@@ -1,5 +1,5 @@
-// An existing search window is reusable. Order it out without closing the
-// GPUI view or minimizing every other EaClip window.
+// Search and LAN conversations reuse their GPUI views. Order them out
+// independently without closing the window or hiding the whole application.
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #include <stdbool.h>
@@ -7,10 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static char searchTransition;
+static char retainedTransition;
 
 bool eaclip_ceabox_window(void *rawView, uint32_t operation) {
-    if (!rawView || !NSThread.isMainThread || operation > 2) return false;
+    if (!rawView || !NSThread.isMainThread || operation > 3) return false;
     @autoreleasepool {
         NSView *view = (__bridge NSView *)rawView;
         NSWindow *window = view.window;
@@ -26,17 +26,21 @@ bool eaclip_ceabox_window(void *rawView, uint32_t operation) {
         // Ordering a window can synchronously deliver focus callbacks. Defer
         // until GPUI releases the app borrow, keeping only the latest request.
         NSObject *transition = [NSObject new];
-        objc_setAssociatedObject(window, &searchTransition, transition, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(window, &retainedTransition, transition, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         __weak NSView *owner = view;
         __weak NSWindow *destination = window;
         dispatch_async(dispatch_get_main_queue(), ^{
             NSWindow *w = destination;
-            if (!w || owner.window != w || objc_getAssociatedObject(w, &searchTransition) != transition)
+            if (!w || owner.window != w || objc_getAssociatedObject(w, &retainedTransition) != transition)
                 return;
-            objc_setAssociatedObject(w, &searchTransition, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(w, &retainedTransition, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (operation == 1) {
                 if ([w isMiniaturized]) [w deminiaturize:nil];
                 [w makeKeyAndOrderFront:nil];
+            } else if (operation == 3) {
+                // The owner resurfaced. Respect an individually minimized
+                // companion and leave the clipboard as the keyboard target.
+                if (![w isMiniaturized]) [w orderFront:nil];
             } else {
                 [w orderOut:nil];
             }
@@ -118,18 +122,35 @@ int main(void) {
         window.releasedWhenClosed = NO;
         window.alphaValue = 0;
         void *view = (__bridge void *)window.contentView;
-        if (eaclip_ceabox_window(NULL,1) || eaclip_ceabox_window(view,3) ||
+        if (eaclip_ceabox_window(NULL,1) || eaclip_ceabox_window(view,4) ||
             eaclip_ceabox_window(view,2)) return 1;
-        if (!eaclip_ceabox_window(view,1) || !eaclip_ceabox_window(view,0)) return 2;
+        NSWindow *companion = [[NSWindow alloc] initWithContentRect:NSMakeRect(-5100,-5000,160,100)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        companion.releasedWhenClosed = NO;
+        companion.alphaValue = 0;
+        NSTextField *draft = [NSTextField textFieldWithString:@"unsent"];
+        [companion.contentView addSubview:draft];
+        void *chat = (__bridge void *)companion.contentView;
+        if (!eaclip_ceabox_window(view,1) || !eaclip_ceabox_window(view,0) ||
+            !eaclip_ceabox_window(chat,1)) return 2;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (window.visible || !eaclip_ceabox_window(view,1)) exit(3);
+            if (window.visible || !companion.visible || !eaclip_ceabox_window(view,1) ||
+                !eaclip_ceabox_window(chat,0)) exit(3);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!window.visible || !eaclip_ceabox_window(view,0)) exit(4);
+                if (!window.visible || companion.visible || !eaclip_ceabox_window(chat,3)) exit(4);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (window.visible) exit(5);
-                    [window close];
-                    puts("Search window reopened and hid without closing its view");
-                    exit(0);
+                    if (!window.visible || !companion.visible || [companion isKeyWindow] ||
+                        draft.window != companion || ![draft.stringValue isEqualToString:@"unsent"]) exit(5);
+                    if (!eaclip_ceabox_window(view,0) || !eaclip_ceabox_window(chat,3) ||
+                        !eaclip_ceabox_window(chat,0)) exit(8);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (window.visible || companion.visible) exit(9);
+                        [window close];
+                        [companion close];
+                        puts("Search window reopened and hid without closing its view");
+                        puts("LAN companion retained its draft and respected owner visibility");
+                        exit(0);
+                    });
                 });
             });
         });

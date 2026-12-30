@@ -16,6 +16,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_lasso.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
         }

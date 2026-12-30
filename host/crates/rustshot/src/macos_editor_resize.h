@@ -85,6 +85,7 @@ static RSEMark *rseChangeEndpoint(RSEMark *m, BOOL start, CGPoint p) {
     if (length2 < 1) return nil;
     CGFloat a = (dx*nx+dy*ny)/length2, b = (dx*ny-dy*nx)/length2;
     copy.bend = CGPointMake(m.bend.x*a-m.bend.y*b,m.bend.x*b+m.bend.y*a);
+    rseScaleCuts(m,copy,CGAffineTransformMake(a,b,-b,a,0,0));
     return copy;
 }
 
@@ -153,6 +154,7 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     } else if (uniform && m.tool != RSESpotlight && m.tool != RSEHighlightBox) {
         copy.weight = MIN(64,MAX(.5,m.weight*sx));
     }
+    rseScaleCuts(m,copy,local);
     return copy;
 }
 

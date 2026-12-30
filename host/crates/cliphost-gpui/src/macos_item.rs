@@ -1,5 +1,6 @@
 //! Native Mac actions for the current history or favorites row. The selection
 //! and core window ticket must both survive asynchronous loading.
+use super::macos_history_share as share;
 use super::macos_return_ui::{Mode, Selection};
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
 use crate::macos_file_preview::Candidate;
@@ -151,6 +152,12 @@ fn menu_actions(rows: &[(&str, bool)], favorite: bool) -> Vec<ItemAction> {
         actions.push(Delete);
     }
     actions
+}
+
+fn offer_device_share(actions: &mut Vec<ItemAction>, favorite: bool, count: usize) {
+    if !favorite && (1..=100).contains(&count) && actions.contains(&ItemAction::Copy) {
+        actions.push(ItemAction::SendToDevice);
+    }
 }
 
 // Placement changes the history context menu only. It must not change the
@@ -558,6 +565,52 @@ impl ClipboardPreview {
         Some((item.generation, item.folder))
     }
 
+    pub(super) fn send_history_to_lan_target(
+        &mut self,
+        ids: Vec<String>,
+        _count: usize,
+        conversation: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self
+            .macos_selection(cx)
+            .filter(|s| !s.favorite && s.ids == ids && s.actions.contains(&ItemAction::Copy))
+        else {
+            return;
+        };
+        let Some(host) = self.model.host() else {
+            return;
+        };
+        let companion = self.lan_companion_is_open(cx);
+        let owner = self.window;
+        cx.spawn(async move |this, cx| {
+            let result = share::to_conversation(&host, owner, &ids, &conversation, cx, |cx| {
+                this.update(cx, |view, cx| {
+                    view.macos_selection(cx).as_ref() == Some(&item)
+                        && (!companion
+                            || view
+                                .lan_companion
+                                .and_then(|handle| handle.read(cx).ok())
+                                .and_then(|lan| lan.history_click_target(cx).ok())
+                                .as_deref()
+                                == Some(conversation.as_str()))
+                })
+                .unwrap_or(false)
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.macos_selection(cx).as_ref() == Some(&item) {
+                    match result {
+                        Ok(true) => view.show_notice(ActionNotice::LanQueue(ids.len()).text(), cx),
+                        Ok(false) => {}
+                        Err(error) => view.show_notice(error, cx),
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_macos_item_menu(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(item) = self
             .macos_selection(cx)
@@ -585,6 +638,7 @@ impl ClipboardPreview {
                     && r.item.summary.ends_with("...")
             });
         let mut actions = item.actions.clone();
+        offer_device_share(&mut actions, item.favorite, item.ids.len());
         let target = item
             .return_mode
             .and_then(|_| crate::macos_return::destination(&host));
@@ -657,6 +711,22 @@ impl ClipboardPreview {
                 },
             );
             let choice = rx.await.ok().flatten();
+            let share_notice = if choice == Some(ItemAction::SendToDevice) {
+                match share::run(&host, owner, lease, &request, &item.ids, None, cx, |cx| {
+                    this.update(cx, |view, cx| {
+                        view.macos_selection(cx).as_ref() == Some(&item)
+                    })
+                    .unwrap_or(false)
+                })
+                .await
+                {
+                    Ok(true) => Some(ActionNotice::LanQueue(item.ids.len()).text()),
+                    Ok(false) => None,
+                    Err(error) => Some(error),
+                }
+            } else {
+                None
+            };
             let export_error = if choice == Some(ItemAction::ExportFavorites) {
                 crate::management::export_favorites(
                     &host,
@@ -824,6 +894,11 @@ impl ClipboardPreview {
                     ItemAction::Edit => this.run_menu_action("edit", item.ids, cx),
                     ItemAction::Favorite => this.favorite_save_invoked(item.id, None, None, cx),
                     ItemAction::FavoriteTo => this.open_favorite_save(item.ids, cx),
+                    ItemAction::SendToDevice => {
+                        if let Some(notice) = share_notice {
+                            this.show_notice(notice, cx);
+                        }
+                    }
                     ItemAction::ExportFavorites => {
                         if let Some(error) = export_error {
                             this.show_notice(error, cx);
@@ -1151,6 +1226,30 @@ mod tests {
         assert!(!menu_actions(&[image, text], false).contains(&PinImages));
         assert!(!menu_actions(&[files], false).contains(&Recognize));
         assert!(menu_actions(&[], false).is_empty());
+    }
+
+    #[test]
+    fn macos_history_share_requires_a_copyable_history_selection_and_explicit_approval() {
+        use ItemAction::*;
+        let offered = |rows: &[(&str, bool)], favorite| {
+            let mut actions = menu_actions(rows, favorite);
+            offer_device_share(&mut actions, favorite, rows.len());
+            actions.contains(&SendToDevice)
+        };
+        assert!(offered(
+            &[("Text", false), ("Image", true), ("File", false)],
+            false
+        ));
+        assert!(offered(&[("Text", false); 100], false));
+        assert!(!offered(&[("Text", false); 101], false));
+        assert!(!offered(&[("Text", false)], true));
+        assert!(!offered(&[("Text", false), ("Action", false)], false));
+        assert!(!offered(&[], false));
+        assert!(share::approved(Some(1), true));
+        assert!(!share::approved(Some(1), false));
+        for answer in [None, Some(0), Some(2)] {
+            assert!(!share::approved(answer, true));
+        }
     }
 
     #[test]

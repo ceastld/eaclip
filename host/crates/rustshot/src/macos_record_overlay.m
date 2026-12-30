@@ -37,17 +37,53 @@ static CGRect overlayFrame(CGRect screen, CGRect selection, CGSize size) {
                       selection.size.width * sx, selection.size.height * sy);
 }
 
-typedef NS_ENUM(NSInteger, InkTool) { InkPass, InkPen, InkArrow, InkBox };
-static const CGFloat palette[][3] = {
-    {1,.18,.19}, {1,.84,.04}, {.13,.92,.42}, {.12,.55,1}, {1,1,1}, {0,0,0}
+static NSString *inkText(NSString *zh, NSString *en) {
+    return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? zh : en;
+}
+
+typedef NS_ENUM(NSInteger, InkTool) {
+    InkPass, InkPen, InkArrow, InkBox, InkHighlight, InkLine, InkEllipse, InkToolCount
 };
-static const CGFloat stroke = 3.5;
-static const CGFloat head = 14;
+static const CGFloat palette[][3] = {
+    {1,.18,.19}, {1,.84,.04}, {.13,.92,.42}, {.12,.55,1}, {1,1,1}, {0,0,0},
+    {1,.49,.11}, {.75,.44,1}
+};
+static const CGFloat widths[][4] = { {2, 3.5, 6, 10}, {8, 14, 22, 32} };
+static const CGFloat opacities[] = {.35, .6, .8, 1};
+typedef struct { NSUInteger colour, weight, opacity; } InkStyle;
+
+static BOOL validStyle(InkStyle style) {
+    return style.colour < sizeof(palette)/sizeof(*palette) &&
+           style.weight < sizeof(widths[0])/sizeof(CGFloat) &&
+           style.opacity < sizeof(opacities)/sizeof(CGFloat);
+}
+
+static BOOL freehand(InkTool tool) {
+    return tool == InkPen || tool == InkHighlight;
+}
+
+static CGPoint inkPoint(CGPoint point, CGSize bounds) {
+    return CGPointMake(MAX(0, MIN(point.x, bounds.width)), MAX(0, MIN(point.y, bounds.height)));
+}
+
+static CGPoint inkEnd(InkTool tool, CGPoint a, CGPoint point, CGSize bounds, BOOL shift) {
+    CGPoint b = inkPoint(point, bounds);
+    if (!shift || freehand(tool)) return b;
+    CGFloat dx = b.x - a.x, dy = b.y - a.y;
+    if (tool == InkLine || tool == InkArrow) {
+        // Nearest 45-degree direction. Keep constrained endpoints inside the ROI.
+        if (fabs(dy) <= fabs(dx) * .41421356) return CGPointMake(b.x, a.y);
+        if (fabs(dx) <= fabs(dy) * .41421356) return CGPointMake(a.x, b.y);
+    }
+    CGFloat side = MIN(fabs(dx), fabs(dy));
+    return CGPointMake(a.x + copysign(side, dx), a.y + copysign(side, dy));
+}
 
 @interface EaClipInkMark : NSObject
 @property(nonatomic) InkTool tool;
-@property(nonatomic) NSUInteger colour;
+@property(nonatomic) InkStyle style;
 @property(nonatomic) CGPoint start, end;
+@property(nonatomic, readonly) CGFloat stroke, head;
 - (void)extend:(CGPoint)point;
 - (void)paint:(CGContextRef)context;
 @end
@@ -61,8 +97,11 @@ static const CGFloat head = 14;
     if (_path) CGPathRelease(_path);
 }
 
+- (CGFloat)stroke { return widths[self.tool == InkHighlight][self.style.weight]; }
+- (CGFloat)head { return self.tool == InkArrow ? MAX(12, self.stroke * 4) : 0; }
+
 - (void)extend:(CGPoint)point {
-    if (self.tool == InkPen) {
+    if (freehand(self.tool)) {
         if (_points >= 8192 || hypot(point.x - self.end.x, point.y - self.end.y) < .5) return;
         if (!_path) {
             _path = CGPathCreateMutable();
@@ -76,27 +115,31 @@ static const CGFloat head = 14;
 }
 
 - (void)paint:(CGContextRef)c {
-    if (self.tool == InkPass || self.colour >= sizeof(palette)/sizeof(*palette)) return;
-    const CGFloat *rgb = palette[self.colour];
-    CGContextSetRGBStrokeColor(c, rgb[0], rgb[1], rgb[2], 1);
-    CGContextSetRGBFillColor(c, rgb[0], rgb[1], rgb[2], 1);
+    if (self.tool <= InkPass || self.tool >= InkToolCount || !validStyle(self.style)) return;
+    const CGFloat *rgb = palette[self.style.colour];
+    CGFloat stroke = self.stroke, alpha = opacities[self.style.opacity];
+    CGContextSetRGBStrokeColor(c, rgb[0], rgb[1], rgb[2], alpha);
+    CGContextSetRGBFillColor(c, rgb[0], rgb[1], rgb[2], alpha);
     CGContextSetLineWidth(c, stroke);
     CGContextSetLineCap(c, kCGLineCapRound);
     CGContextSetLineJoin(c, kCGLineJoinRound);
     CGPoint a = self.start, b = self.end;
     if (CGPointEqualToPoint(a,b) && !_path) {
         CGContextFillEllipseInRect(c, CGRectMake(a.x-stroke/2, a.y-stroke/2, stroke, stroke));
-    } else if (self.tool == InkBox) {
-        CGContextStrokeRect(c, CGRectStandardize(CGRectMake(a.x, a.y, b.x-a.x, b.y-a.y)));
-    } else if (self.tool == InkArrow) {
-        CGFloat angle = atan2(b.y-a.y, b.x-a.x);
-        CGFloat length = MIN(head, hypot(b.x-a.x, b.y-a.y));
+    } else if ((self.tool == InkBox || self.tool == InkEllipse) && a.x != b.x && a.y != b.y) {
+        CGRect rect = CGRectStandardize(CGRectMake(a.x, a.y, b.x-a.x, b.y-a.y));
+        if (self.tool == InkBox) CGContextStrokeRect(c, rect);
+        else CGContextStrokeEllipseInRect(c, rect);
+    } else if (!freehand(self.tool)) {
         CGContextMoveToPoint(c, a.x, a.y);
         CGContextAddLineToPoint(c, b.x, b.y);
-        CGContextStrokePath(c);
-        CGContextMoveToPoint(c, b.x-length*cos(angle-.45), b.y-length*sin(angle-.45));
-        CGContextAddLineToPoint(c, b.x, b.y);
-        CGContextAddLineToPoint(c, b.x-length*cos(angle+.45), b.y-length*sin(angle+.45));
+        if (self.tool == InkArrow) {
+            CGFloat angle = atan2(b.y-a.y, b.x-a.x);
+            CGFloat length = MIN(self.head, hypot(b.x-a.x, b.y-a.y));
+            CGContextMoveToPoint(c, b.x-length*cos(angle-.45), b.y-length*sin(angle-.45));
+            CGContextAddLineToPoint(c, b.x, b.y);
+            CGContextAddLineToPoint(c, b.x-length*cos(angle+.45), b.y-length*sin(angle+.45));
+        }
         CGContextStrokePath(c);
     } else if (_path) {
         CGContextAddPath(c, _path);
@@ -111,6 +154,10 @@ static const CGFloat head = 14;
 @property(nonatomic, readonly) NSArray<EaClipInkMark *> *marks;
 @property(nonatomic, strong) EaClipInkMark *draft;
 @property(nonatomic) BOOL concealed;
+@property(nonatomic) InkTool tool;
+@property(nonatomic) InkStyle style;
+@property(nonatomic, readonly) BOOL acceptsInk;
+- (BOOL)beginAt:(CGPoint)point bounds:(CGSize)bounds;
 - (void)finish;
 - (void)undo;
 - (void)redo;
@@ -119,118 +166,204 @@ static const CGFloat head = 14;
 @end
 
 @implementation EaClipInkDrawing {
-    NSMutableArray<EaClipInkMark *> *_strokes, *_undone;
+    // Finished paths never change. Snapshots share them, so undoing Clear
+    // restores the entire group without making copies of its vector data.
+    NSMutableArray<NSArray<EaClipInkMark *> *> *_states;
+    NSUInteger _index;
+    InkStyle _normal, _highlight;
 }
 - (instancetype)init {
     if ((self = [super init])) {
-        _strokes = [NSMutableArray array];
-        _undone = [NSMutableArray array];
+        _states = [NSMutableArray arrayWithObject:@[]];
+        _normal = (InkStyle){0, 1, 3};
+        _highlight = (InkStyle){1, 1, 0};
     }
     return self;
 }
-- (NSArray<EaClipInkMark *> *)marks { return _strokes; }
+- (NSArray<EaClipInkMark *> *)marks { return _states[_index]; }
+- (InkStyle)style { return self.tool == InkHighlight ? _highlight : _normal; }
+- (void)setStyle:(InkStyle)style {
+    if (self.concealed || !validStyle(style)) return;
+    if (self.tool == InkHighlight) _highlight = style;
+    else _normal = style;
+}
+- (void)setTool:(InkTool)tool {
+    self.draft = nil;
+    _tool = !self.concealed && tool > InkPass && tool < InkToolCount ? tool : InkPass;
+}
+- (BOOL)acceptsInk { return self.tool != InkPass && !self.concealed; }
 - (void)setConcealed:(BOOL)value {
     _concealed = value;
-    if (value) self.draft = nil;
+    if (value) self.tool = InkPass;
+}
+- (BOOL)beginAt:(CGPoint)point bounds:(CGSize)bounds {
+    if (!self.acceptsInk || self.marks.count >= 256) return NO;
+    EaClipInkMark *mark = [EaClipInkMark new];
+    mark.tool = self.tool;
+    mark.style = self.style;
+    mark.start = mark.end = inkPoint(point, bounds);
+    self.draft = mark;
+    return YES;
+}
+- (void)commit:(NSArray<EaClipInkMark *> *)marks {
+    while (_states.count > _index + 1) [_states removeLastObject];
+    [_states addObject:marks];
+    // Every clear starts a disjoint group. Keep at most 256 distinct marks
+    // even when the user repeatedly fills the canvas and clears it.
+    NSUInteger retained = marks.count;
+    for (NSUInteger i = _states.count - 1; i > 0; --i) {
+        if (!_states[i].count) retained += _states[i-1].count;
+        if (retained > 256) {
+            [_states removeObjectsInRange:NSMakeRange(0, i)];
+            break;
+        }
+    }
+    _index = _states.count - 1;
 }
 - (void)finish {
-    if (!self.concealed && self.draft) {
-        [_strokes addObject:self.draft];
-        [_undone removeAllObjects];
+    if (self.acceptsInk && self.draft && self.marks.count < 256) {
+        [self commit:[self.marks arrayByAddingObject:self.draft]];
     }
     self.draft = nil;
 }
 - (void)undo {
     if (self.concealed) return;
     if (self.draft) self.draft = nil;
-    else if (_strokes.count) {
-        [_undone addObject:_strokes.lastObject];
-        [_strokes removeLastObject];
-    }
+    else if (_index) --_index;
 }
 - (void)redo {
-    if (self.concealed || self.draft || !_undone.count) return;
-    [_strokes addObject:_undone.lastObject];
-    [_undone removeLastObject];
+    if (!self.concealed && !self.draft && _index + 1 < _states.count) ++_index;
 }
 - (void)clear {
     if (self.concealed) return;
     self.draft = nil;
-    [_strokes removeAllObjects];
-    [_undone removeAllObjects];
+    if (self.marks.count) [self commit:@[]];
 }
 - (void)paint:(CGContextRef)context dirty:(CGRect)dirty {
     CGContextSaveGState(context);
     CGContextClipToRect(context, dirty);
     CGContextClearRect(context, dirty);
     if (!self.concealed) {
-        for (EaClipInkMark *mark in _strokes) [mark paint:context];
+        for (EaClipInkMark *mark in self.marks) [mark paint:context];
         [self.draft paint:context];
     }
     CGContextRestoreGState(context);
 }
 @end
 
+// The only captured view. The toolbar, hit target and keyboard focus all
+// belong to separate excluded panels. Switching to pass-through orders the
+// input panel out, restoring key focus without reopening this window.
 @interface EaClipInkView : NSView
-@property(nonatomic) InkTool tool;
-@property(nonatomic) NSUInteger colour;
 @property(nonatomic, strong) EaClipInkDrawing *drawing;
-@property(nonatomic, weak) NSSegmentedControl *switcher;
 @end
 
 @implementation EaClipInkView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return NO; }
-- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)drawRect:(NSRect)dirty {
     [self.drawing paint:NSGraphicsContext.currentContext.CGContext dirty:dirty];
 }
+@end
 
-- (void)resetCursorRects {
-    if (self.tool != InkPass) [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor];
+@interface EaClipInkPanel : NSPanel
+@end
+
+@implementation EaClipInkPanel
+- (BOOL)canBecomeKeyWindow { return !self.ignoresMouseEvents; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+typedef NS_ENUM(NSInteger, InkKey) { InkNone, InkLeave, InkUndo, InkRedo };
+static InkKey inkKey(BOOL active, NSString *key, NSEventModifierFlags flags) {
+    if (!active) return InkNone;
+    flags &= NSEventModifierFlagCommand | NSEventModifierFlagShift |
+             NSEventModifierFlagOption | NSEventModifierFlagControl;
+    if (!flags && [key isEqualToString:@"\x1b"]) return InkLeave;
+    if ([key.lowercaseString isEqualToString:@"z"]) {
+        if (flags == NSEventModifierFlagCommand) return InkUndo;
+        if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) return InkRedo;
+    }
+    return InkNone;
 }
 
-- (NSPoint)local:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    return NSMakePoint(MAX(0, MIN(p.x, NSWidth(self.bounds))),
-                       MAX(0, MIN(p.y, NSHeight(self.bounds))));
+@interface EaClipInkInput : NSView
+@property(nonatomic, weak) EaClipInkView *canvas;
+@property(nonatomic, weak) NSSegmentedControl *switcher;
+@end
+
+@implementation EaClipInkInput
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)acceptsFirstResponder { return self.canvas.drawing.acceptsInk; }
+- (BOOL)needsPanelToBecomeKey { return YES; }
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor];
+}
+- (void)leave {
+    self.switcher.selectedSegment = InkPass;
+    [self.switcher sendAction:self.switcher.action to:self.switcher.target];
+}
+- (BOOL)handleKey:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown) return NO;
+    InkKey key = inkKey(self.window.isKeyWindow && self.canvas.drawing.acceptsInk,
+                        event.charactersIgnoringModifiers, event.modifierFlags);
+    if (key == InkNone) return NO;
+    if (!event.isARepeat) {
+        if (key == InkLeave) [self leave];
+        if (key == InkUndo) [self.canvas.drawing undo];
+        if (key == InkRedo) [self.canvas.drawing redo];
+        self.canvas.needsDisplay = YES;
+    }
+    return YES;
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    return [self handleKey:event] || [super performKeyEquivalent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (![self handleKey:event]) [super keyDown:event];
+}
+- (void)cancelOperation:(id)sender {
+    if (self.window.isKeyWindow && self.canvas.drawing.acceptsInk) [self leave];
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    if (self.tool == InkPass || self.drawing.concealed) return;
-    if (self.drawing.marks.count >= 256) { NSBeep(); return; }
-    EaClipInkMark *mark = [EaClipInkMark new];
-    mark.tool = self.tool;
-    mark.colour = self.colour;
-    mark.start = mark.end = [self local:event];
-    self.drawing.draft = mark;
-    [self setNeedsDisplayInRect:NSMakeRect(mark.start.x-4, mark.start.y-4, 8, 8)];
+    EaClipInkDrawing *drawing = self.canvas.drawing;
+    if (!drawing.acceptsInk) return;
+    if (event.modifierFlags & NSEventModifierFlagControl) { [self leave]; return; }
+    [self.window makeFirstResponder:self];
+    CGPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (![drawing beginAt:point bounds:self.bounds.size]) { NSBeep(); return; }
+    EaClipInkMark *mark = drawing.draft;
+    CGFloat margin = mark.stroke / 2 + 2;
+    [self.canvas setNeedsDisplayInRect:NSMakeRect(mark.start.x - margin, mark.start.y - margin,
+                                                 2 * margin, 2 * margin)];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    EaClipInkMark *mark = self.drawing.draft;
+    EaClipInkMark *mark = self.canvas.drawing.draft;
     if (!mark) return;
     CGPoint before = mark.end;
-    [mark extend:[self local:event]];
+    CGPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    [mark extend:inkEnd(mark.tool, mark.start, point, self.bounds.size,
+                        (event.modifierFlags & NSEventModifierFlagShift) != 0)];
     if (CGPointEqualToPoint(before, mark.end)) return;
     // Redraw only the new line segment or the old/new shape bounds.
     NSRect region = NSMakeRect(before.x, before.y, 1, 1);
     region = NSUnionRect(region, NSMakeRect(mark.end.x, mark.end.y, 1, 1));
-    if (mark.tool != InkPen)
+    if (!freehand(mark.tool))
         region = NSUnionRect(region, NSMakeRect(mark.start.x, mark.start.y, 1, 1));
-    [self setNeedsDisplayInRect:NSInsetRect(region, -head-stroke, -head-stroke)];
+    CGFloat margin = mark.head + mark.stroke + 2;
+    [self.canvas setNeedsDisplayInRect:NSInsetRect(region, -margin, -margin)];
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    if (!self.drawing.draft) return;
+    if (!self.canvas.drawing.draft) return;
     [self mouseDragged:event];
-    [self.drawing finish];
+    [self.canvas.drawing finish];
 }
 
-- (void)rightMouseDown:(NSEvent *)event {
-    self.switcher.selectedSegment = InkPass;
-    [self.switcher sendAction:self.switcher.action to:self.switcher.target];
-}
+- (void)rightMouseDown:(NSEvent *)event { [self leave]; }
 @end
 
 static NSScreen *movieScreen(uint32_t display) {
@@ -240,8 +373,9 @@ static NSScreen *movieScreen(uint32_t display) {
     return nil;
 }
 
-static NSPanel *moviePanel(NSRect frame, NSInteger level) {
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:frame
+static NSPanel *moviePanel(NSRect frame, NSInteger level, BOOL input) {
+    Class panelClass = input ? EaClipInkPanel.class : NSPanel.class;
+    NSPanel *panel = [[panelClass alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     panel.releasedWhenClosed = NO;
@@ -255,13 +389,91 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
     return panel;
 }
 
+typedef NS_ENUM(NSUInteger, InkGroup) {
+    InkTools, InkColours, InkWeights, InkOpacity, InkActions, InkVisibility, InkGroupCount
+};
+
+typedef struct {
+    CGRect controls[InkGroupCount];
+    CGSize size;
+    CGRect frame;
+} InkLayout;
+
+static CGRect keepInside(CGRect rect, CGRect visible) {
+    rect.origin.x = MAX(CGRectGetMinX(visible), MIN(rect.origin.x, CGRectGetMaxX(visible)-rect.size.width));
+    rect.origin.y = MAX(CGRectGetMinY(visible), MIN(rect.origin.y, CGRectGetMaxY(visible)-rect.size.height));
+    return rect;
+}
+
+static InkLayout inkLayout(CGRect visible, CGRect area) {
+    // Keep the drag grip and controls reachable on portrait/small displays.
+    // Wrap whole groups first, scaling down only on an exceptionally small screen.
+    InkLayout layout = {0};
+    const CGFloat sizes[] = {236, 206, 125, 158, 106, 40};
+    CGFloat x = 21, y = 8, width = 0;
+    CGFloat limit = visible.size.width >= 930 ? 930 : visible.size.width >= 478 ? 478 : 268;
+    for (NSUInteger i = 0; i < InkGroupCount; ++i) {
+        if (x + sizes[i] + 8 > limit) { x = 21; y += 34; }
+        layout.controls[i] = CGRectMake(x, y, sizes[i], 28);
+        x += sizes[i] + 6;
+        width = MAX(width, x + 2);
+    }
+    layout.size = CGSizeMake(width, y + 36);
+    CGFloat scale = MIN(1, MIN(visible.size.width / width, visible.size.height / layout.size.height));
+    CGFloat w = width * scale, h = layout.size.height * scale;
+    x = CGRectGetMidX(area) - w/2;
+    y = CGRectGetMaxY(area) + 8;
+    if (y + h > CGRectGetMaxY(visible)) y = CGRectGetMinY(area) - h - 8;
+    if (y < CGRectGetMinY(visible)) y = CGRectGetMaxY(visible) - h - 10;
+    layout.frame = keepInside(CGRectMake(x,y,w,h), visible);
+    return layout;
+}
+
+static NSImage *inkDot(NSColor *colour, CGFloat diameter, NSString *name) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        CGFloat edge = (16 - diameter) / 2;
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect, edge, edge)];
+        [colour setFill];
+        [dot fill];
+        if (diameter == 14) {
+            [[NSColor colorWithWhite:1 alpha:.45] setStroke];
+            [dot stroke];
+        }
+        return YES;
+    }];
+    image.accessibilityDescription = name;
+    return image;
+}
+
+static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSString *> *tips,
+                                    NSSegmentSwitchTracking tracking, id target, SEL action) {
+    NSSegmentedControl *control = [[NSSegmentedControl alloc] initWithFrame:NSZeroRect];
+    control.segmentCount = symbols.count;
+    control.trackingMode = tracking;
+    control.target = target;
+    control.action = action;
+    for (NSUInteger i = 0; i < symbols.count; ++i) {
+        NSImage *icon = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:tips[i]];
+        [control setLabel:icon ? @"" : [tips[i] substringToIndex:1] forSegment:i];
+        [control setImage:icon forSegment:i];
+        [control setToolTip:tips[i] forSegment:i];
+    }
+    return control;
+}
+
+@interface EaClipRecordOverlay () <NSWindowDelegate>
+@end
+
 @implementation EaClipRecordOverlay {
     uint32_t _display;
     NSRect _screenFrame;
     CGFloat _backingScale;
-    NSPanel *_surface, *_toolbar;
+    NSPanel *_surface, *_toolbar, *_inputPanel;
     EaClipInkView *_canvas;
-    NSArray<NSControl *> *_editingControls;
+    EaClipInkInput *_input;
+    NSArray<NSControl *> *_controls;
+    NSSegmentedControl *_tools, *_colours, *_weights, *_opacity;
+    BOOL _placing;
 }
 
 - (CGWindowID)windowID {
@@ -277,10 +489,10 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
     _backingScale = screen.backingScaleFactor;
     NSRect area = overlayFrame(_screenFrame, selection, imageSize);
     if (NSIsEmptyRect(area) || !NSContainsRect(NSInsetRect(_screenFrame, -.5, -.5), area)) return NO;
-    _surface = moviePanel(area, NSFloatingWindowLevel + 2);
+    _surface = moviePanel(area, NSFloatingWindowLevel + 2, NO);
     _surface.hasShadow = NO;
     _surface.ignoresMouseEvents = YES;
-    _surface.title = @"EaClip 录屏标注";
+    _surface.title = inkText(@"EaClip 录屏标注", @"EaClip Recording Annotations");
     _canvas = [[EaClipInkView alloc] initWithFrame:_surface.contentView.bounds];
     _canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _canvas.drawing = [EaClipInkDrawing new];
@@ -298,123 +510,201 @@ static NSPanel *moviePanel(NSRect frame, NSInteger level) {
            screen.backingScaleFactor == _backingScale;
 }
 
+- (void)syncStyle {
+    InkStyle style = _canvas.drawing.style;
+    _colours.selectedSegment = style.colour;
+    _weights.selectedSegment = style.weight;
+    _opacity.selectedSegment = style.opacity;
+    for (NSInteger i = 0; i < 4; ++i) {
+        CGFloat width = widths[_canvas.drawing.tool == InkHighlight][i];
+        NSString *desc = [NSString stringWithFormat:inkText(@"粗细 %g 点", @"Width %g pt"), width];
+        NSImage *dot = inkDot(NSColor.blackColor, 4 + 3*i, desc);
+        dot.template = YES;
+        [_weights setImage:dot forSegment:i];
+        [_weights setToolTip:desc forSegment:i];
+    }
+}
+
 - (void)selectTool:(NSSegmentedControl *)control {
-    _canvas.drawing.draft = nil;
-    _canvas.tool = _canvas.drawing.concealed ? InkPass : control.selectedSegment;
-    _surface.ignoresMouseEvents = _canvas.tool == InkPass;
-    [_surface invalidateCursorRectsForView:_canvas];
+    if (control != _tools) return;
+    _canvas.drawing.tool = _toolbar.visible ? control.selectedSegment : InkPass;
+    _tools.selectedSegment = _canvas.drawing.tool;
+    BOOL drawing = _canvas.drawing.acceptsInk;
+    _inputPanel.ignoresMouseEvents = !drawing;
+    if (drawing) {
+        [_inputPanel makeFirstResponder:_input];
+        [_inputPanel makeKeyAndOrderFront:nil];
+    } else {
+        [_inputPanel orderOut:nil];
+    }
+    [self syncStyle];
     _canvas.needsDisplay = YES;
 }
 
-- (void)colour:(NSPopUpButton *)sender {
-    if (sender.indexOfSelectedItem >= 0) _canvas.colour = sender.indexOfSelectedItem;
+- (void)styleChanged:(NSSegmentedControl *)sender {
+    if (!_toolbar.visible || _canvas.drawing.concealed) return;
+    InkStyle style = _canvas.drawing.style;
+    if (sender == _colours) style.colour = sender.selectedSegment;
+    if (sender == _weights) style.weight = sender.selectedSegment;
+    if (sender == _opacity) style.opacity = sender.selectedSegment;
+    _canvas.drawing.style = style;
 }
 
-- (void)undo:(id)sender {
-    [_canvas.drawing undo];
-    _canvas.needsDisplay = YES;
-}
-
-- (void)redo:(id)sender {
-    [_canvas.drawing redo];
-    _canvas.needsDisplay = YES;
-}
-
-- (void)clear:(id)sender {
-    [_canvas.drawing clear];
+- (void)edit:(NSSegmentedControl *)sender {
+    if (!_toolbar.visible) return;
+    if (sender.selectedSegment == 0) [_canvas.drawing undo];
+    if (sender.selectedSegment == 1) [_canvas.drawing redo];
+    if (sender.selectedSegment == 2) [_canvas.drawing clear];
     _canvas.needsDisplay = YES;
 }
 
 - (void)toggleMarks:(NSButton *)sender {
+    if (!_toolbar.visible) return;
     BOOL hide = !_canvas.drawing.concealed;
     _canvas.drawing.concealed = hide;
-    _canvas.switcher.selectedSegment = InkPass;
-    [self selectTool:_canvas.switcher];
-    for (NSControl *control in _editingControls) control.enabled = !hide;
-    sender.title = hide ? @"显示标注" : @"隐藏标注";
-    sender.toolTip = hide ? @"恢复已有标注，保持鼠标穿透。" : @"临时隐藏标注并恢复鼠标穿透，不影响已录制的画面。";
+    _tools.selectedSegment = InkPass;
+    [self selectTool:_tools];
+    for (NSControl *control in _controls) control.enabled = control == sender || !hide;
+    NSString *tip = hide ? inkText(@"显示标注并保持穿透", @"Show marks and keep click-through") :
+                           inkText(@"隐藏标注并穿透，不影响已录画面", @"Hide marks and pass clicks through. Earlier frames stay unchanged.");
+    sender.toolTip = tip;
+    sender.image = [NSImage imageWithSystemSymbolName:hide ? @"eye" : @"eye.slash" accessibilityDescription:tip];
+}
+
+- (void)prepareControls:(NSRect)position {
+    _inputPanel = moviePanel(_surface.frame, NSFloatingWindowLevel + 3, YES);
+    _inputPanel.ignoresMouseEvents = YES;
+    _inputPanel.hasShadow = NO;
+    _inputPanel.title = inkText(@"录屏绘图", @"Draw on Recording");
+    // Accept clicks over empty pixels too. This hit target is never captured.
+    _inputPanel.backgroundColor = [NSColor colorWithWhite:0 alpha:.01];
+    _input = [[EaClipInkInput alloc] initWithFrame:_surface.contentView.bounds];
+    _input.canvas = _canvas;
+    _inputPanel.contentView = _input;
+    [_inputPanel setFrame:_surface.frame display:NO];
+    _inputPanel.delegate = self;
+
+    _toolbar = moviePanel(position, NSFloatingWindowLevel + 4, NO);
+    _toolbar.movableByWindowBackground = YES;
+    _toolbar.hasShadow = YES;
+    _toolbar.delegate = self;
+    _toolbar.title = inkText(@"录屏标注工具", @"Recording Annotation Tools");
+    NSView *bar = _toolbar.contentView;
+    bar.wantsLayer = YES;
+    bar.layer.backgroundColor = [NSColor colorWithWhite:.13 alpha:.97].CGColor;
+    bar.layer.cornerRadius = 11;
+    bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    // Leave the grip as bare window background so it remains draggable.
+    for (int i = 0; i < 6; ++i) {
+        CALayer *dot = [CALayer layer];
+        dot.frame = CGRectMake(8 + 5*(i%2), 16 + 5*(i/2), 2.5, 2.5);
+        dot.cornerRadius = 1.25;
+        dot.backgroundColor = [NSColor colorWithWhite:1 alpha:.6].CGColor;
+        [bar.layer addSublayer:dot];
+    }
+    _tools = inkIcons(@[@"cursorarrow", @"pencil.tip", @"arrow.up.right", @"rectangle",
+                        @"highlighter", @"line.diagonal", @"circle"],
+                      @[inkText(@"穿透（绘图时按 Esc 或右键）", @"Click-through (Esc or right-click while drawing)"),
+                        inkText(@"画笔", @"Pen"), inkText(@"箭头（Shift 锁定方向）", @"Arrow (Shift to snap)"),
+                        inkText(@"矩形（Shift 正方形）", @"Rectangle (Shift for square)"),
+                        inkText(@"荧光笔", @"Highlighter"), inkText(@"直线（Shift 锁定方向）", @"Line (Shift to snap)"),
+                        inkText(@"椭圆（Shift 正圆）", @"Ellipse (Shift for circle)")],
+                      NSSegmentSwitchTrackingSelectOne, self, @selector(selectTool:));
+    _tools.selectedSegment = InkPass;
+    _input.switcher = _tools;
+
+    NSArray<NSString *> *names = @[inkText(@"红色", @"Red"), inkText(@"黄色", @"Yellow"),
+        inkText(@"绿色", @"Green"), inkText(@"蓝色", @"Blue"), inkText(@"白色", @"White"),
+        inkText(@"黑色", @"Black"), inkText(@"橙色", @"Orange"), inkText(@"紫色", @"Purple")];
+    NSMutableArray<NSImage *> *dots = [NSMutableArray array];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        const CGFloat *rgb = palette[i];
+        NSColor *colour = [NSColor colorWithSRGBRed:rgb[0] green:rgb[1] blue:rgb[2] alpha:1];
+        [dots addObject:inkDot(colour, 14, names[i])];
+    }
+    _colours = [NSSegmentedControl segmentedControlWithImages:dots trackingMode:NSSegmentSwitchTrackingSelectOne
+        target:self action:@selector(styleChanged:)];
+    _colours.accessibilityLabel = inkText(@"颜色", @"Color");
+    for (NSInteger i = 0; i < _colours.segmentCount; ++i)
+        [_colours setToolTip:names[i] forSegment:i];
+    _weights = [NSSegmentedControl segmentedControlWithLabels:@[@"", @"", @"", @""]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(styleChanged:)];
+    _weights.accessibilityLabel = inkText(@"粗细", @"Width");
+    _opacity = [NSSegmentedControl segmentedControlWithLabels:@[@"35%", @"60%", @"80%", @"100%"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(styleChanged:)];
+    _opacity.font = [NSFont systemFontOfSize:11];
+    _opacity.accessibilityLabel = _opacity.toolTip = inkText(@"不透明度", @"Opacity");
+    NSSegmentedControl *actions = inkIcons(@[@"arrow.uturn.backward", @"arrow.uturn.forward", @"trash"],
+        @[inkText(@"撤销 ⌘Z", @"Undo ⌘Z"), inkText(@"重做 ⇧⌘Z", @"Redo ⇧⌘Z"),
+          inkText(@"清空标注（可撤销）", @"Clear marks (undoable)")],
+        NSSegmentSwitchTrackingMomentary, self, @selector(edit:));
+    NSString *tip = inkText(@"隐藏标注并穿透，不影响已录画面", @"Hide marks and pass clicks through. Earlier frames stay unchanged.");
+    NSButton *visibility = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"eye.slash"
+        accessibilityDescription:tip] target:self action:@selector(toggleMarks:)];
+    visibility.toolTip = tip;
+    _controls = @[_tools, _colours, _weights, _opacity, actions, visibility];
+    for (NSControl *control in _controls) {
+        if ([control isKindOfClass:NSSegmentedControl.class])
+            [(NSSegmentedControl *)control setSegmentDistribution:NSSegmentDistributionFillEqually];
+        [bar addSubview:control];
+    }
+}
+
+- (void)windowDidResignKey:(NSNotification *)note {
+    if (note.object == _inputPanel && _canvas.drawing.draft) {
+        _canvas.drawing.draft = nil;
+        _canvas.needsDisplay = YES;
+    }
+}
+
+- (void)windowDidMove:(NSNotification *)note {
+    if (note.object != _toolbar || _placing) return;
+    NSScreen *screen = movieScreen(_display);
+    if (!screen) return;
+    NSRect frame = keepInside(_toolbar.frame, screen.visibleFrame);
+    if (!NSEqualRects(frame, _toolbar.frame)) {
+        _placing = YES;
+        [_toolbar setFrameOrigin:frame.origin];
+        _placing = NO;
+    }
 }
 
 - (void)showControls {
     if (!_surface || ![self matchesDisplay]) return;
     NSRect available = movieScreen(_display).visibleFrame;
-    NSRect area = _surface.frame;
-    CGFloat w = 588, h = 44;
-    CGFloat x = MAX(NSMinX(available), MIN(NSMidX(area)-w/2, NSMaxX(available)-w));
-    CGFloat y = NSMaxY(area)+8;
-    if (y+h > NSMaxY(available)) y = NSMinY(area)-h-8;
-    if (y < NSMinY(available)) y = NSMaxY(available)-h-10;
-    NSRect position = NSMakeRect(x,y,w,h);
-    if (!_toolbar) {
-        _toolbar = moviePanel(position, NSFloatingWindowLevel + 3);
-        _toolbar.movableByWindowBackground = YES;
-        _toolbar.hasShadow = YES;
-        _toolbar.title = @"录屏标注工具";
-        NSView *bar = _toolbar.contentView;
-        bar.wantsLayer = YES;
-        bar.layer.backgroundColor = [NSColor colorWithWhite:.13 alpha:.97].CGColor;
-        bar.layer.cornerRadius = 11;
-        bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        // Leave the grip as bare window background so it remains draggable.
-        for (int i = 0; i < 6; ++i) {
-            CALayer *dot = [CALayer layer];
-            dot.frame = CGRectMake(8 + 5*(i%2), 16 + 5*(i/2), 2.5, 2.5);
-            dot.cornerRadius = 1.25;
-            dot.backgroundColor = [NSColor colorWithWhite:1 alpha:.6].CGColor;
-            [bar.layer addSublayer:dot];
-        }
-        NSSegmentedControl *tools = [NSSegmentedControl segmentedControlWithLabels:
-            @[@"穿透", @"画笔", @"箭头", @"矩形"] trackingMode:NSSegmentSwitchTrackingSelectOne
-            target:self action:@selector(selectTool:)];
-        tools.frame = NSMakeRect(21,8,208,28);
-        tools.selectedSegment = InkPass;
-        tools.toolTip = @"选择工具后在录制区域绘制。右键切换回穿透，继续操作原窗口。";
-        [bar addSubview:tools];
-        _canvas.switcher = tools;
-        NSPopUpButton *colour = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(232,8,79,28) pullsDown:NO];
-        [colour addItemsWithTitles:@[@"红色", @"黄色", @"绿色", @"蓝色", @"白色", @"黑色"]];
-        colour.target = self;
-        colour.action = @selector(colour:);
-        [bar addSubview:colour];
-        NSButton *undo = [NSButton buttonWithTitle:@"撤销" target:self action:@selector(undo:)];
-        undo.frame = NSMakeRect(313,8,58,28);
-        [bar addSubview:undo];
-        NSButton *redo = [NSButton buttonWithTitle:@"重做" target:self action:@selector(redo:)];
-        redo.frame = NSMakeRect(372,8,58,28);
-        [bar addSubview:redo];
-        NSButton *clear = [NSButton buttonWithTitle:@"清空" target:self action:@selector(clear:)];
-        clear.frame = NSMakeRect(431,8,58,28);
-        clear.toolTip = @"清空所有标注和撤销记录。";
-        [bar addSubview:clear];
-        _editingControls = @[tools, colour, undo, redo, clear];
-        NSButton *visibility = [NSButton buttonWithTitle:@"隐藏标注" target:self action:@selector(toggleMarks:)];
-        visibility.frame = NSMakeRect(490,8,88,28);
-        visibility.toolTip = @"临时隐藏标注并恢复鼠标穿透，不影响已录制的画面。";
-        [bar addSubview:visibility];
-    }
-    [_toolbar setFrame:position display:YES];
+    if (NSIsEmptyRect(available)) return;
+    InkLayout layout = inkLayout(available, _surface.frame);
+    _placing = YES;
+    if (!_toolbar) [self prepareControls:layout.frame];
+    [self syncStyle];
+    [_toolbar setFrame:layout.frame display:NO];
+    [_toolbar.contentView setBoundsSize:layout.size];
+    for (NSUInteger i = 0; i < InkGroupCount; ++i) _controls[i].frame = layout.controls[i];
     [_toolbar orderFrontRegardless];
+    _placing = NO;
 }
 
 - (void)deactivate {
     // Preserve the included window and its ID through encoder shutdown. It
     // must never intercept clicks or leave the controls up while saving.
-    _surface.ignoresMouseEvents = YES;
-    _canvas.drawing.draft = nil;
-    _canvas.tool = InkPass;
-    _canvas.switcher.selectedSegment = InkPass;
+    _canvas.drawing.tool = InkPass;
+    _tools.selectedSegment = InkPass;
+    _inputPanel.ignoresMouseEvents = YES;
+    [_inputPanel orderOut:nil];
     _canvas.needsDisplay = YES;
-    [_surface invalidateCursorRectsForView:_canvas];
     [_toolbar orderOut:nil];
 }
 
 - (void)close {
     [self deactivate];
+    _inputPanel.delegate = _toolbar.delegate = nil;
+    [_inputPanel close];
     [_toolbar close];
     [_surface close];
-    _toolbar = nil;
-    _editingControls = nil;
-    _surface = nil;
+    _inputPanel = _toolbar = _surface = nil;
+    _controls = nil;
+    _tools = _colours = _weights = _opacity = nil;
+    _input = nil;
     _canvas = nil;
 }
 @end
@@ -458,12 +748,10 @@ int rustshot_movie_overlay_test(void) {
         int result = 0;
         EaClipInkDrawing *drawing = [EaClipInkDrawing new];
         for (NSInteger i = 0; i < 3; i++) {
-            EaClipInkMark *mark = [EaClipInkMark new];
-            mark.tool = InkPen + i;
-            mark.colour = i == 0 ? 0 : i + 1;
-            mark.start = mark.end = CGPointMake(10, 10 + 28*i);
-            [mark extend:CGPointMake(82, 18 + 28*i)];
-            drawing.draft = mark;
+            drawing.tool = InkPen + i;
+            drawing.style = (InkStyle){i == 0 ? 0 : (NSUInteger)i + 1, 1, 3};
+            [drawing beginAt:CGPointMake(10, 10 + 28*i) bounds:CGSizeMake(100, 100)];
+            [drawing.draft extend:CGPointMake(82, 18 + 28*i)];
             [drawing finish];
         }
         for (int step = 0; step < 6; ++step) {
@@ -495,7 +783,8 @@ int rustshot_movie_overlay_test(void) {
             if (step == 3) [drawing redo];
             if (step == 4) {
                 [drawing undo];
-                drawing.draft = [EaClipInkMark new];
+                drawing.tool = InkPen;
+                [drawing beginAt:CGPointMake(10, 85) bounds:CGSizeMake(100, 100)];
                 [drawing finish];
                 [drawing redo];
                 if (drawing.marks.count != 3) { result = 13; break; }
@@ -507,5 +796,129 @@ int rustshot_movie_overlay_test(void) {
         }
         CGContextRelease(context);
         return result;
+    }
+}
+
+// The C bitmap is transparent RGBA. Run the same path builder, clipped
+// painter and history used by the real input panel, with no NSApplication.
+int rustshot_movie_ink_styles_test(void) {
+    @autoreleasepool {
+        uint8_t pixels[100][100][4] = {0};
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!space) return 1;
+        CGContextRef c = CGBitmapContextCreate(pixels, 100, 100, 8, 400, space,
+            kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(space);
+        if (!c) return 2;
+        @try {
+            EaClipInkDrawing *d = [EaClipInkDrawing new];
+            CGRect rect = CGRectMake(0,0,100,100);
+            d.tool = InkHighlight;
+            [d beginAt:CGPointMake(10,50) bounds:rect.size];
+            [d.draft extend:CGPointMake(90,50)];
+            [d.draft extend:CGPointMake(10,50)]; // One stroke must not darken on itself.
+            [d finish];
+            [d paint:c dirty:rect];
+            uint8_t *mid = pixels[50][50];
+            if (mid[3] < 87 || mid[3] > 91 || mid[0] < 85 || mid[1] < 70 || mid[2] > 8) return 3;
+            NSUInteger painted = 0;
+            for (int i = 0; i < 100; ++i) painted += pixels[i][50][3] > 40;
+            if (painted < 13 || painted > 15) return 4;
+            d.style = (InkStyle){7,3,1};
+            d.tool = InkLine;
+            if (d.style.colour || d.style.weight != 1 || d.style.opacity != 3) return 5;
+            [d clear];
+            d.style = (InkStyle){3,3,2};
+            [d beginAt:CGPointMake(-1,50) bounds:rect.size];
+            [d.draft extend:inkEnd(InkLine, d.draft.start, CGPointMake(200,56), rect.size, YES)];
+            [d finish];
+            [d paint:c dirty:rect];
+            if (mid[2] < 200 || mid[3] < 202 || mid[3] > 206 ||
+                !pixels[50][0][3] || !pixels[50][99][3] || pixels[57][50][3]) return 6;
+            [d undo];
+            [d undo];
+            [d paint:c dirty:rect];
+            if (d.marks.count != 1 || mid[3] < 87 || mid[3] > 91 || mid[2] > 8) return 7;
+            [d redo];
+            [d paint:c dirty:rect];
+            if (mid[3]) return 8;
+            d.tool = InkEllipse;
+            [d beginAt:CGPointMake(80,80) bounds:rect.size];
+            [d.draft extend:CGPointMake(20,20)];
+            [d finish];
+            [d redo]; // Committing the ellipse invalidated the old line redo.
+            [d paint:c dirty:rect];
+            if (d.marks.count != 1 || mid[3] || pixels[20][20][3] || !pixels[50][20][3]) return 9;
+            d.tool = InkHighlight;
+            if (d.style.colour != 7 || d.style.weight != 3 || d.style.opacity != 1) return 10;
+            d.style = (InkStyle){0,99,2};
+            if (d.style.weight != 3) return 11;
+            [d beginAt:CGPointMake(50,50) bounds:rect.size];
+            [d paint:c dirty:rect];
+            if (!pixels[50][36][3] || !mid[3]) return 12;
+            d.tool = InkPass;
+            [d finish]; // Delayed mouse-up after cancellation.
+            [d paint:c dirty:rect];
+            if (d.marks.count != 1 || mid[3]) return 13;
+        } @finally {
+            CGContextRelease(c);
+        }
+        return 0;
+    }
+}
+
+int rustshot_movie_ink_interaction_test(void) {
+    @autoreleasepool {
+        CGSize bounds = CGSizeMake(100,80);
+        CGPoint a = CGPointMake(20,20);
+        if (!CGPointEqualToPoint(inkEnd(InkArrow,a,CGPointMake(100,76),bounds,YES), CGPointMake(76,76)) ||
+            !CGPointEqualToPoint(inkEnd(InkBox,a,CGPointMake(-5,65),bounds,YES), CGPointMake(0,40)) ||
+            !CGPointEqualToPoint(inkEnd(InkEllipse,a,CGPointMake(64,140),bounds,YES), CGPointMake(64,64)) ||
+            !CGPointEqualToPoint(inkEnd(InkPen,a,CGPointMake(110,66),bounds,YES), CGPointMake(100,66)))
+            return 1;
+        NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+        if (inkKey(YES,@"\x1b",0) != InkLeave || inkKey(NO,@"z",cmd) != InkNone ||
+            inkKey(YES,@"Z",cmd | NSEventModifierFlagShift) != InkRedo ||
+            inkKey(YES,@"z",cmd) != InkUndo || inkKey(YES,@"z",cmd | NSEventModifierFlagOption) != InkNone)
+            return 2;
+        EaClipInkDrawing *d = [EaClipInkDrawing new];
+        if ([d beginAt:a bounds:bounds]) return 3;
+        d.tool = InkLine;
+        for (int i = 0; i < 256; ++i) {
+            if (![d beginAt:a bounds:bounds]) return 4;
+            [d finish];
+        }
+        if ([d beginAt:a bounds:bounds]) return 5;
+        [d clear];
+        [d undo];
+        if (d.marks.count != 256) return 6;
+        [d redo];
+        [d beginAt:a bounds:bounds];
+        [d finish];
+        [d undo];
+        [d undo]; // The 256 previous marks have been evicted as one group.
+        if (d.marks.count) return 7;
+        [d redo];
+        [d beginAt:a bounds:bounds];
+        d.concealed = YES;
+        d.tool = InkArrow;
+        [d finish];
+        d.concealed = NO;
+        if (d.acceptsInk || d.draft || d.marks.count != 1) return 8;
+
+        const CGFloat sizes[] = {160, 268, 477, 478, 600, 929, 930, 1440};
+        for (NSUInteger i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {
+            CGRect visible = CGRectMake(-1400, -100, sizes[i], 650);
+            InkLayout l = inkLayout(visible, CGRectInset(visible, -20, -35));
+            if (!CGRectContainsRect(CGRectInset(visible,-.01,-.01), l.frame)) return 9;
+            for (NSUInteger j = 0; j < InkGroupCount; ++j) {
+                if (!CGRectContainsRect((CGRect){CGPointZero, l.size}, l.controls[j])) return 10;
+                for (NSUInteger k = 0; k < j; ++k)
+                    if (CGRectIntersectsRect(l.controls[j], l.controls[k])) return 11;
+            }
+            CGRect moved = keepInside(CGRectOffset(l.frame,3000,-800), visible);
+            if (!CGRectContainsRect(CGRectInset(visible,-.01,-.01), moved)) return 12;
+        }
+        return 0;
     }
 }

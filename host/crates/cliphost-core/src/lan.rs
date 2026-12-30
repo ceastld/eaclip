@@ -1337,7 +1337,7 @@ pub fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
 /// C# `LanShareClient.TryProbeAsync` uses a 2s `HttpClient.Timeout`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-enum HttpBody<'a> {
+pub(crate) enum HttpBody<'a> {
     Bytes(&'a [u8]),
     File(&'a Path),
 }
@@ -1478,6 +1478,14 @@ pub fn https_put_file(
     file: &Path,
     content_type: &str,
     extra_headers: &[(&str, &str)],
+    progress: impl FnMut(u64),
+) -> Result<u16, String> {
+    https_put_attachment(host, port, path, fingerprint, HttpBody::File(file), content_type, extra_headers, progress)
+}
+
+pub(crate) fn https_put_attachment(
+    host: &str, port: u16, path: &str, fingerprint: &str,
+    body: HttpBody<'_>, content_type: &str, extra_headers: &[(&str, &str)],
     mut progress: impl FnMut(u64),
 ) -> Result<u16, String> {
     let (status, text) = https_exchange(
@@ -1486,7 +1494,7 @@ pub fn https_put_file(
         "PUT",
         path,
         fingerprint,
-        HttpBody::File(file),
+        body,
         content_type,
         extra_headers,
         None,
@@ -1607,7 +1615,17 @@ fn https_exchange(
     tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     match body {
         HttpBody::Bytes(bytes) if !bytes.is_empty() => {
-            tls.write_all(bytes).map_err(|e| e.to_string())?;
+            if let Some(cb) = progress.as_mut() {
+                let mut sent = 0;
+                for chunk in bytes.chunks(1024 * 1024) {
+                    throw_if_canceled()?;
+                    tls.write_all(chunk).map_err(|e| e.to_string())?;
+                    sent += chunk.len() as u64;
+                    cb(sent);
+                }
+            } else {
+                tls.write_all(bytes).map_err(|e| e.to_string())?;
+            }
         }
         HttpBody::Bytes(_) => {}
         HttpBody::File(path) => {
