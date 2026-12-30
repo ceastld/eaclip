@@ -42,6 +42,7 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 @property(nonatomic,strong) NSMutableArray<RSPinSpan *> *words, *matches;
 @property(nonatomic,strong) NSMutableIndexSet *checked;
 @property(nonatomic) NSUInteger anchor;
+@property(nonatomic) NSInteger granularity;
 @property(nonatomic) NSRange selected;
 @property(nonatomic) BOOL reviewing;
 @property(nonatomic,readwrite) BOOL incomplete;
@@ -83,8 +84,17 @@ static RSPinSpan *span(NSRange range, CGRect box) {
     else [self.checked addIndex:i];
 }
 - (void)selectAll {
+    [self endSelectionDrag];
     if (self.reviewing) [self.checked addIndexesInRange:NSMakeRange(0,self.matches.count)];
     else self.selected = NSMakeRange(0,self.text.length);
+}
+- (void)endSelectionDrag {
+    self.anchor = NSNotFound;
+    self.granularity = 0;
+}
+- (void)clearSelection {
+    [self endSelectionDrag];
+    self.selected = NSMakeRange(0,0);
 }
 - (NSUInteger)nearest:(NSPoint)p frame:(NSRect)frame strict:(BOOL)strict {
     CGFloat best = strict ? 9 : CGFLOAT_MAX;
@@ -95,15 +105,51 @@ static RSPinSpan *span(NSRange range, CGRect box) {
         CGFloat dx = MAX(0,MAX(NSMinX(box)-p.x,p.x-NSMaxX(box)));
         CGFloat dy = MAX(0,MAX(NSMinY(box)-p.y,p.y-NSMaxY(box)));
         CGFloat distance = dx*dx+dy*dy;
+        if (distance == 0 && NSPointInRect(p,box)) return i;
         if (distance < best) { best = distance; index = i; }
     }
     return index;
+}
+- (BOOL)hasTextAt:(NSPoint)p frame:(NSRect)frame {
+    if (self.reviewing || !NSPointInRect(p,frame)) return NO;
+    NSUInteger i = [self nearest:p frame:frame strict:YES];
+    return i != NSNotFound && NSPointInRect(p,projectBox(self.words[i].box,frame));
+}
+- (NSRange)rangeAt:(NSUInteger)i {
+    NSRange spanRange = self.words[i].range;
+    if (self.granularity <= 1) return spanRange;
+    NSUInteger start, end;
+    [self.text getLineStart:&start end:NULL contentsEnd:&end forRange:spanRange];
+    NSRange line = NSMakeRange(start,end-start);
+    if (self.granularity >= 3) return line;
+    // Vision sometimes coalesces a whole word into one measured box. Never
+    // break that range, or split UTF-16 composed characters by byte offset.
+    __block NSRange word = spanRange;
+    [self.text enumerateSubstringsInRange:line
+        options:NSStringEnumerationByWords|NSStringEnumerationSubstringNotRequired
+        usingBlock:^(NSString *text, NSRange range, NSRange enclosing, BOOL *stop) {
+            if (NSIntersectionRange(spanRange,range).length) {
+                word = NSUnionRange(spanRange,range);
+                *stop = YES;
+            }
+        }];
+    return word;
+}
+- (BOOL)beginSelectionAt:(NSPoint)p frame:(NSRect)frame clicks:(NSInteger)clicks {
+    if (self.reviewing) return NO;
+    [self clearSelection];
+    self.anchor = [self nearest:p frame:frame strict:YES];
+    if (self.anchor == NSNotFound) return NO;
+    self.granularity = clicks;
+    if (clicks >= 2) self.selected = [self rangeAt:self.anchor];
+    return YES;
 }
 - (void)startAt:(NSPoint)p frame:(NSRect)frame {
     NSUInteger i = [self nearest:p frame:frame strict:YES];
     if (self.reviewing) {
         [self toggleAt:i];
     } else {
+        self.granularity = 1;
         self.anchor = i;
         self.selected = i == NSNotFound ? NSMakeRange(0,0) : self.words[i].range;
     }
@@ -111,7 +157,13 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 - (void)extendTo:(NSPoint)p frame:(NSRect)frame {
     if (self.reviewing || self.anchor == NSNotFound) return;
     NSUInteger i = [self nearest:p frame:frame strict:NO];
-    if (i != NSNotFound) self.selected = NSUnionRange(self.words[self.anchor].range,self.words[i].range);
+    if (i != NSNotFound) self.selected = NSUnionRange([self rangeAt:self.anchor],[self rangeAt:i]);
+}
+- (void)drawSelectionInFrame:(NSRect)frame {
+    if (self.reviewing || !self.selected.length) return;
+    [[NSColor.systemBlueColor colorWithAlphaComponent:.36] setFill];
+    for (RSPinSpan *word in self.words) if (NSIntersectionRange(word.range,self.selected).length)
+        NSRectFillUsingOperation(projectBox(word.box,frame),NSCompositingOperationSourceOver);
 }
 - (void)drawInFrame:(NSRect)frame {
     if (self.reviewing) {
@@ -129,12 +181,12 @@ static RSPinSpan *span(NSRange range, CGRect box) {
         }
         return;
     }
-    NSColor *fill = [NSColor.systemBlueColor colorWithAlphaComponent:.36];
     NSColor *ink = [NSColor.systemTealColor colorWithAlphaComponent:.8];
+    [self drawSelectionInFrame:frame];
     for (RSPinSpan *word in self.words) {
+        if (NSIntersectionRange(word.range,self.selected).length) continue;
         NSRect r = projectBox(word.box,frame);
-        if (NSIntersectionRange(word.range,self.selected).length) [fill setFill];
-        else { [ink setFill]; r.size.height = 1; }
+        [ink setFill]; r.size.height = 1;
         NSRectFillUsingOperation(r,NSCompositingOperationSourceOver);
     }
 }
@@ -231,7 +283,22 @@ RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request)
     return readImage(image,request,YES);
 }
 
+static RSPinReading *directWords(void) {
+    RSPinReading *r = [RSPinReading new];
+    r.text = @"Alpha 🎨\nBravo beta";
+    [r.words addObject:span(NSMakeRange(0,1),CGRectMake(.10,.62,.05,.12))];
+    [r.words addObject:span(NSMakeRange(1,4),CGRectMake(.15,.62,.20,.12))];
+    [r.words addObject:span(NSMakeRange(6,2),CGRectMake(.42,.62,.10,.12))];
+    [r.words addObject:span(NSMakeRange(9,5),CGRectMake(.10,.20,.25,.12))];
+    [r.words addObject:span(NSMakeRange(15,4),CGRectMake(.40,.20,.20,.12))];
+    RSPinSpan *match = span(NSMakeRange(9,5),CGRectMake(.10,.20,.25,.12));
+    match.kind = 1;
+    [r.matches addObject:match];
+    return r;
+}
 #ifdef RUSTSHOT_SMOKE
+RSPinReading *rsDirectReadingFixture(void) { return directWords(); }
+
 // Only Vision's observations are synthetic. Exercise the real Rust matcher,
 // UTF-16 ranges, outward padding and review state without any model or text file.
 RSPinReading *rsSensitiveFixture(NSString *text, CGSize size, NSDictionary<NSValue *, NSValue *> *boxes) {
@@ -275,6 +342,21 @@ CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) {
 // permission prompt or general pasteboard.
 bool rustshot_macos_pin_test_reading(void) {
     @autoreleasepool {
+        RSPinReading *direct = directWords();
+        NSRect scaled = NSMakeRect(20,50,400,200);
+        NSPoint a = NSMakePoint(70,186), b = NSMakePoint(220,102);
+        if (![direct hasTextAt:a frame:scaled] || [direct hasTextAt:NSMakePoint(200,150) frame:scaled] ||
+            ![direct beginSelectionAt:a frame:scaled clicks:1] || direct.selectedText) return false;
+        [direct extendTo:b frame:scaled];
+        [direct endSelectionDrag];
+        [direct extendTo:a frame:scaled];
+        if (![direct.selectedText isEqual:@"Alpha 🎨\nBravo beta"]) return false;
+        [direct beginSelectionAt:a frame:scaled clicks:2];
+        if (![direct.selectedText isEqual:@"Alpha"]) return false;
+        [direct beginSelectionAt:b frame:scaled clicks:3];
+        if (![direct.selectedText isEqual:@"Bravo beta"]) return false;
+        [direct clearSelection];
+        if (direct.selectedText) return false;
         RSPinReading *r = [RSPinReading new];
         r.text = @"A 🎨\nB";
         [r.words addObject:span(NSMakeRange(0,1),CGRectMake(.1,.7,.2,.2))];

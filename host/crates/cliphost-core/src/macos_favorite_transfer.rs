@@ -10,6 +10,11 @@ use super::macos_local_paths::{self as files, verify_pin as verify_directory, St
 use super::*;
 use std::fs::File;
 
+// Share the platform-specific descriptor, staging and publication code.
+#[path = "local_history_transfer.rs"]
+mod history;
+pub use history::LocalHistoryTransfer;
+
 #[cfg(windows)]
 #[path = "windows_favorite_transfer.rs"]
 mod files;

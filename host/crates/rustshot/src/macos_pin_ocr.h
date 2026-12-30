@@ -18,9 +18,14 @@
 - (BOOL)isChecked:(NSUInteger)index;
 - (void)toggleAt:(NSUInteger)index;
 - (void)selectAll;
+- (void)clearSelection;
+- (BOOL)hasTextAt:(NSPoint)point frame:(NSRect)frame;
+- (BOOL)beginSelectionAt:(NSPoint)point frame:(NSRect)frame clicks:(NSInteger)clicks;
+- (void)endSelectionDrag;
 - (void)startAt:(NSPoint)point frame:(NSRect)frame;
 - (void)extendTo:(NSPoint)point frame:(NSRect)frame;
 - (void)drawInFrame:(NSRect)frame;
+- (void)drawSelectionInFrame:(NSRect)frame;
 - (NSArray<NSValue *> *)checkedBoxes;
 @end
 
@@ -29,6 +34,7 @@ extern RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request
 // OCR text nor character geometry while the user reviews them.
 extern RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request);
 #ifdef RUSTSHOT_SMOKE
+extern RSPinReading *rsDirectReadingFixture(void);
 extern RSPinReading *rsSensitiveFixture(NSString *text, CGSize size, NSDictionary<NSValue *, NSValue *> *boxes);
 #endif
 extern CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) CF_RETURNS_RETAINED;

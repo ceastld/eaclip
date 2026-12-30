@@ -115,6 +115,8 @@ jobs:
           $scratch = Join-Path $env:RUNNER_TEMP 'eaclip-clipboard-tests'
           $env:TEMP = (New-Item -ItemType Directory -Path $scratch -Force).FullName
           $env:TMP = $env:TEMP
+          cargo test --locked -p cliphost-core --features fusion --lib -- macos_history_transfer_ --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Local history transfer tests failed.' }
           cargo test --locked -p cliphost-core --features fusion --lib -- data_bootstrap data_location clipboard:: --test-threads=2
           $suite = $LASTEXITCODE
           # Run alone so switching the process window station cannot affect another test.

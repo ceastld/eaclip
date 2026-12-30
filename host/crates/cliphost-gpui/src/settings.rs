@@ -256,6 +256,10 @@ fn data_page_search_fields() -> Vec<Value> {
         json!({"key":"favoriteTransfer", "label":tr("本地收藏迁移", "Transfer local favorites"),
             "group":"导入收藏 导出收藏 收藏包 收藏文件 eaclip-favorites import favorites export favorites",
             "description":tr("导出收藏到本地文件，或将文件导入新收藏夹。", "Export favorites to a local file or import into a new folder.")}),
+        #[cfg(any(windows, target_os = "macos"))]
+        json!({"key":"historyTransfer", "label":tr("剪贴板历史备份与导入", "Clipboard history backup and import"),
+            "group":"历史备份 备份历史 导出历史 导入历史 还原历史 恢复历史 历史包 eaclip-history backup history export history import history restore history",
+            "description":tr("备份到本地文件，或追加导入剪贴板历史，跳过重复项。", "Back up to a local file or append clipboard history, skipping duplicates.")}),
         json!({"key":"clearHistory", "label":tr("清空历史", "Clear history"),
             "description":tr("清空剪贴板历史、清空非置顶、清空全部记录", "Clear clipboard history, clear unpinned, clear all")}),
     ]
@@ -8966,6 +8970,19 @@ mod tests {
             let hits = index.matches(query, &[DATA_PAGE.into()]);
             assert_eq!(hits.len(), 1, "{query}");
             assert!(hits[0].field_keys.contains("favoriteTransfer"), "{query}");
+            assert_eq!(search_result_section(&hits[0]), None);
+        }
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn macos_history_transfer_search_reaches_the_data_page() {
+        let mut index = SettingsSearchIndex::default();
+        index.upsert(DATA_PAGE, "Data", &json!({"fields":data_page_search_fields()}));
+        for query in ["导入历史", "导出历史", "历史备份", "恢复历史", "eaclip-history", "backup history", "restore history"] {
+            let hits = index.matches(query, &[DATA_PAGE.into()]);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert!(hits[0].field_keys.contains("historyTransfer"), "{query}");
             assert_eq!(search_result_section(&hits[0]), None);
         }
     }

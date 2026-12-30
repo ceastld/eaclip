@@ -368,6 +368,17 @@ jobs:
           grep -F 'macos_history_share_reviews_order_and_persists_only_confirmed_snapshots ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_rechecks_device_set_pairing_mask_and_lease ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_rejects_partial_batches_and_rolls_back_staging ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_round_trips_rich_text_images_order_and_metadata ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_requires_explicit_local_references_and_never_embeds_files ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_validates_frames_and_downgrades_unsafe_rich_text ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_rejects_stale_export_cancelled_import_and_capacity_loss ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_refuses_redirected_files_and_unreviewed_directories ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_restores_missing_occurrences_without_touching_existing_rows ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_rich_sources_image_hashes_and_ordered_paths_survive_reopen ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_image_notes_are_merged_once_only_in_document_storage ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_rolls_back_late_cancellation_and_missing_staged_image ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_rechecks_preview_and_capacity_without_trimming ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_rejects_unsafe_shapes_and_partial_document_projection ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'text_actions_ui_host_persists_stars_and_checks_all_native_mutations ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_split_counts_nonblank_lines_and_preserves_order_and_duplicates ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_split_rechecks_consent_source_threshold_and_page_before_writing ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -492,7 +503,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
-            history_multi_select:: process::model::tests:: favorite_transfer_ macos_selection_export_ \
+            history_multi_select:: process::model::tests:: favorite_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             macos_destination::tests:: history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
@@ -611,4 +622,9 @@ jobs:
           grep -F 'history_ocr_prioritizes_new_images_and_ignores_usage_and_search_refreshes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'history_menu_actions_follow_the_entire_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_share_requires_a_copyable_history_selection_and_explicit_approval ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_counts_skip_overlapping_categories_and_duplicates ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_limit_is_checked_for_each_restore_mode ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_rejects_other_packages_and_multiple_windows_paths ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_reference_review_invalidates_previous_buttons ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_search_reaches_the_data_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'list_shortcuts_and_multi_selection_use_the_platform_modifier ... ok' "$RUNNER_TEMP/mac-actions.txt"
