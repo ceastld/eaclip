@@ -514,6 +514,29 @@ impl Lifetimes {
     }
 }
 
+/// 两个贴图水印专项均从固定的编辑按钮右键进入，继续使用各自的窗口保护。
+pub(crate) async fn open_pin_picker(
+    bar: WindowHandle<PinToolbar>,
+    prepare: impl FnOnce(Input) -> Result<()>,
+    cx: &mut AsyncApp,
+) -> Result<Value> {
+    let mut point = None;
+    for _ in 0..40 {
+        point = bar.update(cx, |v, _, _| v.positions.borrow().get("select").copied())?;
+        if point.is_some() {
+            break;
+        }
+        tick(cx).await;
+    }
+    let point = point.ok_or("贴图编辑按钮未绘制")?;
+    let input = Surface::Primary(bar).input(cx)?;
+    prepare(input)?;
+    input.right_click(point)?;
+    settle(cx).await;
+    Ok(json!({"id":"select","button":"right","hwnd":input.handle,
+        "logical_point":[point.0,point.1],"dpi":input.scale,"posted_own_wndproc":true}))
+}
+
 async fn select_watermark(
     host: Host,
     guard: &OutputGuard,
@@ -522,19 +545,13 @@ async fn select_watermark(
     cx: &mut AsyncApp,
 ) -> Result<()> {
     let primary = host.primary(cx)?;
-    let more = button(
-        host,
-        primary,
-        if matches!(host, Host::Pin(_)) {
-            "more-tools"
-        } else {
-            "more"
-        },
-        guard,
-        stats,
-        cx,
-    )
-    .await?;
+    let more = match primary {
+        Surface::Primary(bar) => {
+            open_pin_picker(bar, |input| install(input, guard, stats), cx).await?
+        }
+        Surface::Image(_) => button(host, primary, "more", guard, stats, cx).await?,
+        _ => return Err("水印工具入口不在一级栏".into()),
+    };
     let surface = match host {
         Host::Image(h) => Surface::Image(h),
         Host::Pin(h) => h.update(cx, |v, _, cx| -> Result<Surface> {
@@ -548,6 +565,18 @@ async fn select_watermark(
         })??,
     };
     let choice = button(host, surface, "watermark", guard, stats, cx).await?;
+    if let Surface::Primary(bar) = primary {
+        bar.update(cx, |v, _, _| {
+            let positions = v.positions.borrow();
+            let group = positions.get(crate::toolbar_groups::ToolGroup::Text.id());
+            ensure(
+                group.is_some()
+                    && group == positions.get("watermark")
+                    && !positions.contains_key("text"),
+                "选择水印后，文字组主按钮未切换为水印",
+            )
+        })??;
+    }
     ensure(
         host.update(cx, |c, _, _| {
             c.editor.tool == Tool::Watermark && c.editor.text_draft.is_none()

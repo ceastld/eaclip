@@ -1,12 +1,15 @@
 //! 贴图两级栏的纯布局：一级靠近图片并与其右缘对齐，二级始终在整组外侧。
 //! 不依赖 HWND；先为所有工具预留二级高度，再决定整组上下位置。
 use crate::{
-    annotation::Tool, geometry::Rect, pin_model::Placement, toolbar_layout::ToolbarLayout,
+    annotation::Tool,
+    geometry::Rect,
+    pin_model::Placement,
+    toolbar_groups::{GRIP_WIDTH, TOOL_WIDTH},
+    toolbar_layout::ToolbarLayout,
 };
 
-/// 默认 7 个绘制工具（含局部橡皮擦）连同固定按钮恰好一行。
-const PRIMARY_WIDTH: f32 = 546.;
-const PRIMARY_HEIGHT: f32 = 48.;
+/// 自定义平铺的宽度上限。默认分组和较短的配置按实际内容收紧。
+const MAX_PRIMARY_WIDTH: f32 = 546.;
 const GAP: f32 = 8.;
 const TOOLS: [Tool; 24] = [
     Tool::Crop,
@@ -41,20 +44,23 @@ pub(crate) struct PinToolbarLayout {
     pub properties_above: bool,
 }
 impl PinToolbarLayout {
+    #[cfg(test)]
     pub fn new(pin: Placement, work: Placement, dpi: f32) -> Self {
-        // 旧入口保留固定单行 546×48 DIP，与默认工具数的配置布局一致。
-        Self::place(pin, work, dpi, PRIMARY_WIDTH, PRIMARY_HEIGHT)
+        let count = crate::toolbar_config::ToolbarConfig::default()
+            .slots()
+            .len();
+        Self::new_with_tool_count(pin, work, dpi, count)
     }
 
-    /// 移动/Edit、更多、历史和输出固定可达；超过一行时增加一级高度。
+    /// 移动、编辑、历史和输出固定可达；超过一行时增加一级高度。
     pub fn new_with_tool_count(pin: Placement, work: Placement, dpi: f32, count: usize) -> Self {
         let dpi = scale(dpi);
         let items = primary_items(count.min(crate::toolbar_config::AVAILABLE_TOOLS.len()));
         let natural = items.iter().sum::<f32>() + items.len().saturating_sub(1) as f32 * 2. + 20.;
-        let logical_width = natural.min(PRIMARY_WIDTH);
+        let logical_width = natural.min(MAX_PRIMARY_WIDTH);
         let physical_width = pixels(logical_width, dpi).min(work.width);
         // 宿主边框 + p(7) 共占 16 DIP；额外 4 DIP 是默认栏原有余量。
-        let inner = (physical_width as f32 / dpi - 16.).max(32.);
+        let inner = (physical_width as f32 / dpi - 16.).max(TOOL_WIDTH);
         let (mut rows, mut used) = (1_f32, 0_f32);
         for item in items {
             let next = if used == 0. { item } else { used + 2. + item };
@@ -65,7 +71,7 @@ impl PinToolbarLayout {
                 used = next;
             }
         }
-        let logical_height = rows * 32. + (rows - 1.) * 2. + 16.;
+        let logical_height = rows * TOOL_WIDTH + (rows - 1.) * 2. + 16.;
         Self::place(pin, work, dpi, logical_width, logical_height)
     }
 
@@ -223,8 +229,11 @@ impl PinToolbarLayout {
 
 fn primary_items(count: usize) -> Vec<f32> {
     let mut items = Vec::with_capacity(count + 10);
-    items.extend(std::iter::repeat_n(32., count + 3)); // 移动/Edit + 绘制工具 + 更多
-    items.extend([7., 32., 32., 7., 32., 32., 32.]); // 两条分隔线、撤销/重做、复制/保存/完成
+    items.push(GRIP_WIDTH);
+    items.extend(std::iter::repeat_n(TOOL_WIDTH, count + 1)); // 编辑、绘制工具
+    items.extend([
+        7., TOOL_WIDTH, TOOL_WIDTH, 7., TOOL_WIDTH, TOOL_WIDTH, TOOL_WIDTH,
+    ]);
     items
 }
 
@@ -259,16 +268,18 @@ mod tests {
     #[test]
     fn configurable_tool_count_preserves_default_and_wraps_all_tools() {
         let pin = pin(250, 300);
-        let legacy = PinToolbarLayout::new(pin, work(), 1.);
-        let defaults = PinToolbarLayout::new_with_tool_count(
+        let grouped = PinToolbarLayout::new(pin, work(), 1.);
+        let flat = PinToolbarLayout::new_with_tool_count(
             pin,
             work(),
             1.,
             crate::toolbar_config::DEFAULT_TOOLS.len(),
         );
-        assert_eq!(legacy, defaults);
+        assert_eq!((flat.primary.width, flat.primary.height), (494, 48));
+        assert_eq!(flat.primary.width - grouped.primary.width, 34);
+        assert_eq!(primary_items(6)[0], GRIP_WIDTH);
         let empty = PinToolbarLayout::new_with_tool_count(pin, work(), 1., 0);
-        assert_eq!((empty.primary.width, empty.primary.height), (308, 48));
+        assert_eq!((empty.primary.width, empty.primary.height), (256, 48));
         let all = PinToolbarLayout::new_with_tool_count(
             pin,
             work(),
@@ -398,7 +409,7 @@ mod tests {
         let pin = pin(250, 300);
         let layout = PinToolbarLayout::new(pin, work(), 1.);
         let secondary = properties(layout, work(), 1., Tool::Text, 1);
-        assert_eq!((layout.primary.width, layout.primary.height), (546, 48));
+        assert_eq!((layout.primary.width, layout.primary.height), (460, 48));
         assert!(!layout.properties_above);
         assert_eq!(layout.primary.y, 558);
         // 贴右下：一级、二级右缘都与图片右缘对齐。
@@ -471,7 +482,7 @@ mod tests {
             height: 240,
         };
         let layout = PinToolbarLayout::new(pin, work, 1.5);
-        assert_eq!((layout.primary.width, layout.primary.height), (819, 72));
+        assert_eq!((layout.primary.width, layout.primary.height), (690, 72));
         assert_eq!(layout.primary.x, work.x);
         for tool in TOOLS {
             let secondary = properties(layout, work, 1.5, tool, 1);
@@ -563,8 +574,14 @@ mod tests {
 
     #[test]
     fn very_short_work_shrinks_secondary_viewport_instead_of_overlapping_primary() {
-        for (height, needs_shrink) in [(2, true), (20, true), (48, true), (55, true), (100, false)]
-        {
+        for (height, needs_shrink) in [
+            (2, true),
+            (20, true),
+            (48, true),
+            (55, true),
+            (100, true),
+            (200, false),
+        ] {
             let work = Placement {
                 x: -700,
                 y: -10,
@@ -589,7 +606,7 @@ mod tests {
             if needs_shrink {
                 assert!(secondary.height < requested, "height={height}");
             } else {
-                // 100px 能容纳 48px 一级 + 8px 间距 + 已由共享布局限制的 28px 二级。
+                // 完整容纳换行后的一级栏、间距和二级栏。
                 assert_eq!(secondary.height, requested);
             }
         }
@@ -673,7 +690,8 @@ mod tests {
         assert_eq!(layout.primary.y, 88);
         let secondary = properties(layout, work, 1., Tool::Polyline, 1);
         // 窄屏逐级收起（色块收成颜色按钮、分段收成下拉）后，折线加对象段两行（78），不需要滚动。
-        assert_eq!((secondary.y, secondary.height), (144, 78));
+        assert_eq!(layout.primary.height, 82);
+        assert_eq!((secondary.y, secondary.height), (178, 78));
         assert!(contains(work, secondary));
         assert!(!overlap(pin, layout.primary) && !overlap(pin, secondary));
         assert!(!overlap(layout.primary, secondary));

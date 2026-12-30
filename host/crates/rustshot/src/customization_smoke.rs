@@ -14,6 +14,7 @@ use crate::{
     preferences::Preferences,
     settings_view::{SettingsTab, SettingsView},
     toolbar_config::{ToolbarConfig, DEFAULT_TOOLS},
+    toolbar_groups::{Slot, ToolGroup},
     toolbar_layout::{PanelRect, ToolbarPanel},
     Result,
 };
@@ -36,11 +37,10 @@ use windows::Win32::{
 const FOLDER: &str = "target/qa/customization";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
-const FIXED_CAPTURE_BUTTONS: [&str; 11] = [
+const FIXED_CAPTURE_BUTTONS: [&str; 10] = [
     "edit",
     "undo",
     "redo",
-    "more",
     "copy",
     "save",
     "cancel",
@@ -381,21 +381,24 @@ async fn recorded_key(
     Ok(())
 }
 
-fn ordered_tools(
+fn ordered_slots(
     positions: &HashMap<&'static str, (f32, f32)>,
-    config: &ToolbarConfig,
-) -> Result<Vec<Tool>> {
-    let mut tools = Vec::with_capacity(config.tools.len());
-    for &tool in &config.tools {
-        let id = crate::capture_toolbar::tool_description(tool).0;
+    slots: &[Slot],
+) -> Result<Vec<Slot>> {
+    let mut tools = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        let id = match slot {
+            Slot::Group(group) => group.id(),
+            Slot::Tool(tool) => crate::capture_toolbar::tool_description(tool).0,
+        };
         let position = positions
             .get(id)
             .copied()
             .ok_or_else(|| format!("配置工具未实际绘制：{id}"))?;
-        tools.push((tool, position));
+        tools.push((slot, position));
     }
     tools.sort_by(|(_, a), (_, b)| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
-    Ok(tools.into_iter().map(|(tool, _)| tool).collect())
+    Ok(tools.into_iter().map(|(slot, _)| slot).collect())
 }
 fn capture_diagnostics(v: &CaptureView, w: &Window) -> String {
     let positions = v.ui_positions.borrow();
@@ -471,21 +474,21 @@ async fn capture_button(
     step(cx).await;
     Ok(())
 }
-async fn pin_button(
-    bar: WindowHandle<PinToolbar>,
-    id: &'static str,
-    cx: &mut AsyncApp,
-) -> Result<()> {
+async fn open_pin_picker(bar: WindowHandle<PinToolbar>, cx: &mut AsyncApp) -> Result<()> {
     let (target, p, bounds) = bar
         .update(cx, |v, w, _| {
-            (input(w), v.positions.borrow().get(id).copied(), viewport(w))
+            (
+                input(w),
+                v.positions.borrow().get("select").copied(),
+                viewport(w),
+            )
         })
         .map_err(|e| e.to_string())?;
     owned(target)?;
     gpui_smoke::isolate_input(HWND(target.handle as *mut _))?;
-    let p = p.ok_or_else(|| format!("贴图工具按钮未绘制：{id}"))?;
+    let p = p.ok_or("贴图编辑按钮未绘制")?;
     ensure(visible(p, bounds), "贴图按钮处于视口外")?;
-    target.click(p);
+    target.right_click(p)?;
     step(cx).await;
     Ok(())
 }
@@ -582,18 +585,20 @@ async fn verify(owner: WindowHandle<CaptureView>, cx: &mut AsyncApp) -> Result<(
     )?;
     settings_button(settings, "toolbar-remove-group-shape", cx).await?;
     settings_button(settings, "toolbar-add-group-shape", cx).await?;
+    settings_button(settings, "toolbar-remove-group-mark", cx).await?;
     let config = ToolbarConfig::load();
+    let slots = config.slots();
     ensure(
-        config.tools
-            == [
-                Tool::Arrow,
-                Tool::Pen,
-                Tool::Text,
-                Tool::Mosaic,
-                Tool::PixelEraser,
-                Tool::Rectangle,
-            ],
-        "真实工具栏设置未移除形状组并重新添加到末尾",
+        config.grouped
+            && slots
+                == [
+                    Slot::Group(ToolGroup::Line),
+                    Slot::Group(ToolGroup::Text),
+                    Slot::Group(ToolGroup::Mosaic),
+                    Slot::Group(ToolGroup::Eraser),
+                    Slot::Group(ToolGroup::Shape),
+                ],
+        "工具栏设置未将形状组移到末尾并隐藏标记组",
     )?;
     settings
         .update(cx, |v, _, _| {
@@ -622,8 +627,8 @@ async fn verify(owner: WindowHandle<CaptureView>, cx: &mut AsyncApp) -> Result<(
         .update(cx, |v, w, _| -> Result<()> {
             let positions = v.ui_positions.borrow();
             ensure(
-                !positions.contains_key("rectangle"),
-                "隐藏矩形仍显示在截图一级栏",
+                !positions.contains_key(ToolGroup::Mark.id()) && !positions.contains_key("pen"),
+                "隐藏标记组仍显示在截图一级栏",
             )?;
             if FIXED_CAPTURE_BUTTONS
                 .iter()
@@ -646,21 +651,22 @@ async fn verify(owner: WindowHandle<CaptureView>, cx: &mut AsyncApp) -> Result<(
                 "工具栏隐藏/重排配置改变了选区条入口或位置",
             )?;
             ensure(
-                ordered_tools(&positions, &config)? == config.tools,
+                ordered_slots(&positions, &slots)? == slots,
                 "截图绘制顺序与设置不一致",
             )
         })
         .map_err(|e| e.to_string())??;
-    capture_button(owner, "more", cx).await?;
-    capture_button(owner, "rectangle", cx).await?;
+    capture_button(owner, "selection-bar-more", cx).await?;
+    capture_button(owner, "more-tools-tab", cx).await?;
+    capture_button(owner, "pen", cx).await?;
     owner
         .update(cx, |v, _, _| -> Result<()> {
             ensure(
-                v.editor.tool == Tool::Rectangle
+                v.editor.tool == Tool::Pen
                     && v.toolbar_panel == ToolbarPanel::None
                     && v.editor.crop == Some(AREA)
                     && Arc::ptr_eq(&v.previews[0], &installed.preview),
-                "隐藏矩形不能从更多选择，或选择工具改动了底图/选区",
+                "隐藏画笔不能从更多选择，或选择工具改动了底图/选区",
             )
         })
         .map_err(|e| e.to_string())??;
@@ -699,9 +705,7 @@ async fn verify(owner: WindowHandle<CaptureView>, cx: &mut AsyncApp) -> Result<(
     // owned HWND 初建位置/尺寸回调可能在下一帧才完成。
     for _ in 0..6 {
         let ready = bar
-            .update(cx, |v, _, _| {
-                v.positions.borrow().contains_key("more-tools")
-            })
+            .update(cx, |v, _, _| v.positions.borrow().contains_key("select"))
             .map_err(|e| e.to_string())?;
         if ready {
             break;
@@ -719,52 +723,44 @@ async fn verify(owner: WindowHandle<CaptureView>, cx: &mut AsyncApp) -> Result<(
     bar.update(cx, |v, _, _| -> Result<()> {
         let positions = v.positions.borrow();
         ensure(
-            !positions.contains_key("rectangle"),
-            "隐藏矩形仍显示在贴图主栏",
+            !positions.contains_key(ToolGroup::Mark.id()) && !positions.contains_key("pen"),
+            "隐藏标记组仍显示在贴图主栏",
         )?;
-        for id in [
-            "move",
-            "select",
-            "undo",
-            "redo",
-            "more-tools",
-            "copy",
-            "save",
-            "done",
-        ] {
+        ensure(!positions.contains_key("more-tools"), "贴图仍显示更多按钮")?;
+        for id in ["move", "select", "undo", "redo", "copy", "save", "done"] {
             ensure(positions.contains_key(id), "贴图自定义移除了固定操作入口")?;
         }
         ensure(
-            ordered_tools(&positions, &config)? == config.tools,
+            ordered_slots(&positions, &slots)? == slots,
             "贴图绘制顺序与截图/设置不一致",
         )
     })
     .map_err(|e| e.to_string())??;
-    pin_button(bar, "more-tools", cx).await?;
+    open_pin_picker(bar, cx).await?;
     let picker = bar
         .update(cx, |v, _, _| v.tool_picker)
         .map_err(|e| e.to_string())?
-        .ok_or("贴图更多按钮未创建工具选择窗")?;
+        .ok_or("右键贴图工具栏未创建工具选择窗")?;
     let (target, p, bounds) = picker
         .update(cx, |v, w, _| {
             (
                 input(w),
-                v.positions.borrow().get("rectangle").copied(),
+                v.positions.borrow().get("pen").copied(),
                 viewport(w),
             )
         })
         .map_err(|e| e.to_string())?;
     owned(target)?;
     gpui_smoke::isolate_input(HWND(target.handle as *mut _))?;
-    let p = p.ok_or("贴图更多未绘制隐藏矩形入口")?;
-    ensure(visible(p, bounds), "贴图更多矩形按钮位于视口外")?;
+    let p = p.ok_or("贴图工具选择窗未绘制隐藏画笔入口")?;
+    ensure(visible(p, bounds), "贴图工具选择窗的画笔按钮位于视口外")?;
     target.click(p);
     step(cx).await;
     pin.update(cx, |v, _, cx| -> Result<()> {
         let canvas = v.canvas.as_ref().ok_or("贴图画布丢失")?;
         ensure(
-            v.chrome && canvas.read(cx).editor.tool == Tool::Rectangle,
-            "贴图更多不能选择隐藏矩形",
+            v.chrome && canvas.read(cx).editor.tool == Tool::Pen,
+            "贴图工具选择窗不能选择隐藏画笔",
         )
     })
     .map_err(|e| e.to_string())??;

@@ -83,12 +83,13 @@ impl CaptureView {
             // 普通字符必须继续交给 Windows TranslateMessage；是否消费由文字编辑器决定。
             return self.text_key(e, w, cx);
         }
-        if key == "escape" && self.editor.cancel_gesture() {
-            self.cancel_pointer();
+        if key == "escape" && self.flyout.close() {
+            cx.stop_propagation();
             cx.notify();
             return true;
         }
-        if key == "escape" && self.editor.group_scope_depth() > 0 && self.flyout.close() {
+        if key == "escape" && self.editor.cancel_gesture() {
+            self.cancel_pointer();
             cx.notify();
             return true;
         }
@@ -117,6 +118,7 @@ impl CaptureView {
             digit_context,
             &self.toolbar_config,
             toolbar_shortcuts::current_tool(self.editor.tool, self.pin_editing),
+            &mut self.tool_groups,
         ) {
             toolbar_shortcuts::DigitRoute::Pass => {}
             toolbar_shortcuts::DigitRoute::Consume => {

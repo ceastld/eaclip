@@ -604,6 +604,17 @@ impl Input {
         );
         self.drag(p, p);
     }
+    pub(crate) fn right_click(self, p: (f32, f32)) -> Result<()> {
+        let h = owned_smoke_window(HWND(self.handle as *mut _))?;
+        let x = (p.0 * self.scale).round() as u32;
+        let y = (p.1 * self.scale).round() as u32;
+        let point = LPARAM(((y << 16) | x) as isize);
+        unsafe {
+            PostMessageW(Some(h), WM_RBUTTONDOWN, WPARAM(2), point)?;
+            PostMessageW(Some(h), WM_RBUTTONUP, WPARAM(0), point)?;
+        }
+        Ok(())
+    }
 }
 pub fn schedule(
     view: &Entity<CaptureView>,

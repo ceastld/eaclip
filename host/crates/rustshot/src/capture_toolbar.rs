@@ -213,18 +213,24 @@ impl MoreItem {
 }
 
 /// 下拉列表中各工具的固定 UI 标识；与主栏按钮区分，避免同帧探针重名。
-fn flyout_option_id(tool: Tool) -> &'static str {
+pub(crate) fn flyout_option_id(tool: Tool) -> &'static str {
     match tool {
+        Tool::Edit => "flyout-edit",
+        Tool::Lasso => "flyout-lasso",
+        Tool::Crop => "flyout-crop",
         Tool::Rectangle => "flyout-rectangle",
         Tool::Ellipse => "flyout-ellipse",
         Tool::Triangle => "flyout-triangle",
         Tool::Diamond => "flyout-diamond",
         Tool::Star => "flyout-star",
+        Tool::Arrow => "flyout-arrow",
         Tool::Polyline => "flyout-polyline",
         Tool::Pen => "flyout-pen",
         Tool::Highlighter => "flyout-highlighter",
         Tool::HighlighterRect => "flyout-highlighter-rect",
+        Tool::Spotlight => "flyout-spotlight",
         Tool::Text => "flyout-text",
+        Tool::Serial => "flyout-serial",
         Tool::Watermark => "flyout-watermark",
         Tool::Mosaic => "flyout-mosaic",
         Tool::Blur => "flyout-blur",
@@ -234,19 +240,19 @@ fn flyout_option_id(tool: Tool) -> &'static str {
         Tool::SmartMosaic => "flyout-smart-mosaic",
         Tool::PixelEraser => "flyout-pixel-eraser",
         Tool::Eraser => "flyout-eraser",
-        _ => "flyout-tool",
     }
 }
 
-fn flyout_root_id(flyout: Flyout) -> &'static str {
+pub(crate) fn flyout_root_id(flyout: Flyout) -> &'static str {
     match flyout {
         Flyout::Tools(group) => group.id(),
+        Flyout::Edit => "group-edit",
         Flyout::Recognize => "group-recognize",
         Flyout::SelectionStyle => "selection-style-menu",
     }
 }
 
-fn flyout_tip(center_x: f32, y: f32, down: bool, p: Palette) -> impl IntoElement {
+pub(crate) fn flyout_tip(center_x: f32, y: f32, down: bool, p: Palette) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -385,6 +391,13 @@ impl Palette {
         }
     }
 }
+pub(crate) fn grip_icon(p: Palette) -> gpui::Svg {
+    toolbar_icons::action(Icon::Grip, p.muted)
+        .w(px(10.))
+        .h(px(20.))
+        .group_hover("toolbar-grip", move |s| s.text_color(rgb(p.foreground)))
+}
+
 use ui_kit::Tip as Hint;
 impl CaptureView {
     pub(crate) fn probe(&self, id: &'static str) -> impl IntoElement {
@@ -654,6 +667,14 @@ impl CaptureView {
         };
         self.schedule_flyout(timer, cx);
     }
+    pub(crate) fn flyout_panel_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.flyout.enter_panel();
+        } else {
+            let timer = self.flyout.leave_panel();
+            self.schedule_flyout(timer, cx);
+        }
+    }
     /// 点击执行当前显示的项，悬停展开本组选项。
     #[allow(clippy::too_many_arguments)]
     fn flyout_trigger(
@@ -793,6 +814,34 @@ impl CaptureView {
             .child(icon)
             .child(self.probe(id))
     }
+    pub(crate) fn tool_flyout_tile(&self, tool: Tool, shown: Tool) -> gpui::Stateful<gpui::Div> {
+        let p = Palette::new(self.light_theme);
+        let label = match tool {
+            Tool::Crop if self.pin_mode => tr!("裁剪副本…", "Crop a copy…"),
+            Tool::Edit if self.pin_mode => tr!(
+                "编辑对象 · 右键主栏查看全部工具",
+                "Edit objects · Right-click the toolbar for all tools"
+            ),
+            _ => tool.label(),
+        };
+        let tip = match shortcut_hints::letter(tool, self.shortcut_context()) {
+            Some(key) => format!("{label} · {key}").into(),
+            None => label.into(),
+        };
+        self.flyout_tile(
+            flyout_option_id(tool),
+            toolbar_icons::icon(
+                tool,
+                if tool == shown {
+                    p.accent
+                } else {
+                    p.foreground
+                },
+            ),
+            tip,
+            tool == shown,
+        )
+    }
     fn flyout_action_tile(
         &self,
         id: &'static str,
@@ -843,26 +892,22 @@ impl CaptureView {
                 }
                 count
             }
-            Flyout::Tools(group) => {
+            Flyout::Tools(_) | Flyout::Edit => {
                 let smart = self.smart_mosaic_available();
-                let shown = self.tool_groups.shown(group, self.editor.tool, smart);
+                let shown = match flyout {
+                    Flyout::Tools(group) => self.tool_groups.shown(group, self.editor.tool, smart),
+                    _ => self.editor.tool,
+                };
                 let mut count = 0;
-                for tool in group.options(smart) {
+                for tool in flyout.tools(smart) {
                     count += 1;
-                    let color = if tool == shown {
-                        p.accent
-                    } else {
-                        p.foreground
-                    };
-                    icons = icons.child(self.flyout_action_tile(
-                        flyout_option_id(tool),
-                        toolbar_icons::icon(tool, color),
-                        tool.label(),
-                        shortcut_hints::letter(tool, self.shortcut_context()),
-                        tool == shown,
-                        Action::Tool(tool),
-                        cx,
-                    ));
+                    icons = icons.child(self.tool_flyout_tile(tool, shown).on_click(cx.listener(
+                        move |v, _, w, cx| {
+                            v.flyout.close();
+                            v.perform(Action::Tool(tool), w, cx);
+                            cx.notify();
+                        },
+                    )));
                 }
                 count
             }
@@ -924,12 +969,7 @@ impl CaptureView {
             .w(px(panel.width))
             .h(px(panel.height + bridge))
             .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
-                if *hovered {
-                    v.flyout.enter_panel();
-                } else {
-                    let timer = v.flyout.leave_panel();
-                    v.schedule_flyout(timer, cx);
-                }
+                v.flyout_panel_hover(*hovered, cx);
             }))
             .child(
                 self.panel("toolbar-flyout", body)
@@ -964,12 +1004,7 @@ impl CaptureView {
                 })
                 .into()
             })
-            .child(
-                toolbar_icons::action(Icon::Grip, p.muted)
-                    .w(px(10.))
-                    .h(px(20.))
-                    .group_hover("toolbar-grip", move |s| s.text_color(rgb(p.foreground))),
-            )
+            .child(grip_icon(p))
             .child(self.probe("toolbar-grip"))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1429,7 +1464,7 @@ impl CaptureView {
         .collect()
     }
     /// “绘制工具”的分组；与主栏下拉同一批工具，按用途排列。
-    fn more_tool_sections(&self) -> Vec<(&'static str, Vec<Tool>)> {
+    pub(crate) fn more_tool_sections(&self) -> Vec<(&'static str, Vec<Tool>)> {
         let smart = self.smart_mosaic_available();
         MORE_TOOL_GROUPS
             .iter()

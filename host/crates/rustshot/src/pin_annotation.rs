@@ -58,6 +58,7 @@ pub(crate) struct ControlState {
     editing: bool,
     config: ToolbarConfig,
     panel: ToolbarPanel,
+    flyout: Option<crate::toolbar_groups::Flyout>,
     light_theme: bool,
     saving: bool,
     processing: bool,
@@ -75,6 +76,7 @@ impl ControlState {
             editing: v.pin_editing,
             config: v.toolbar_config.clone(),
             panel: v.toolbar_panel,
+            flyout: v.flyout.open(),
             light_theme: v.light_theme,
             saving: v.saving,
             processing: v.processing,
@@ -1049,6 +1051,7 @@ mod control_state_tests {
             editing: true,
             config: ToolbarConfig::default(),
             panel: ToolbarPanel::None,
+            flyout: None,
             light_theme: true,
             saving: false,
             processing: false,
@@ -1186,11 +1189,12 @@ mod control_state_tests {
     #[test]
     fn pin_control_stamp_tracks_editing_config_panel_and_input_controls() {
         let baseline = controls(&editor());
-        let changes: [fn(&mut ControlState); 11] = [
+        let changes: [fn(&mut ControlState); 12] = [
             |s| s.editing = false,
             |s| s.config.tools.rotate_left(1),
             |s| s.config.grouped = !s.config.grouped,
             |s| s.panel = ToolbarPanel::Width,
+            |s| s.flyout = Some(crate::toolbar_groups::Flyout::Edit),
             |s| s.light_theme = false,
             |s| s.saving = true,
             |s| s.processing = true,
