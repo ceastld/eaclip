@@ -107,6 +107,11 @@ pub mod macos_record;
 pub mod macos_image_tools;
 
 #[cfg(target_os = "macos")]
+mod image_tool_sharpen;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_sharpen;
+
+#[cfg(target_os = "macos")]
 mod image_split;
 
 #[cfg(any(target_os = "macos", all(windows, test)))]

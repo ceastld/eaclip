@@ -1,6 +1,8 @@
 #pragma once
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import "macos_local_file.h"
+#include <stdbool.h>
 
 typedef struct { size_t items; uint64_t pixels; uint32_t side; } ToolLimits;
 typedef struct { uint32_t width, height; } ToolSize;
@@ -13,6 +15,9 @@ int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *out);
 int rsToolLoadStill(id input, ToolLimits limits, uint64_t *remaining, CGImageRef *out);
 void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished);
 NSString *rsImageToolError(int status);
+typedef bool (*RSImageCancelled)(void *);
+int rsFinishPixels(CGContextRef context, uint16_t amount, BOOL jpeg, void *job, RSImageCancelled cancelled);
+NSPopUpButton *rsSharpenControl(NSRect frame, id target, SEL changed);
 
 static inline CGContextRef newBitmap(ToolSize size) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);

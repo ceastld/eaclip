@@ -7,6 +7,20 @@ use serde::Serialize;
 const MAX_ROWS: usize = 256;
 const MAX_JSON: usize = 8 * 1024 * 1024;
 
+fn gif_delay_ms(delay: image::Delay) -> u32 {
+    // GIF encodes hundredths of a second. Don't spin on zero or 10 ms
+    // delays, and preserve the original timing of slower frames.
+    match std::time::Duration::from(delay).as_millis() {
+        0 => 100,
+        value => value.clamp(20, 655_350) as u32,
+    }
+}
+
+fn animated_gif(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a"))
+        && !matches!(crate::native_content::gif_layout(bytes, 641_000_000), Some((1, _)))
+}
+
 #[derive(Serialize)]
 struct DisplayRow<'a> {
     title: &'a str,
@@ -105,8 +119,12 @@ fn encode(
 pub use native::{install, open_copy, refresh_language};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use native::interrupt_for_mask_change;
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
     use super::*;
+    use crate::view::macos_hover::GifPreview;
     use cliphost_core::{
         host::{MacPasteTarget, MacQuickSession},
         i18n::tr,
@@ -152,8 +170,21 @@ mod native {
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_panel_gif(
+            session: u64,
+            index: u32,
+            width: u32,
+            height: u32,
+            frames: *const GifFrame,
+            count: usize,
+            source_frames: usize,
+            owner: *const c_void,
+            retain: extern "C" fn(*const c_void),
+            release: extern "C" fn(*const c_void, *const c_void, usize),
+        );
         fn ec_quick_panel_rich(session: u64, index: u32, bytes: *const u8, len: usize);
         fn ec_quick_copy();
+        fn ec_quick_interrupt();
     }
 
     struct Gesture {
@@ -162,6 +193,7 @@ mod native {
         cancelled: Arc<AtomicBool>,
         data: OnceLock<MacQuickSession>,
         image: AtomicUsize,
+        revision: AtomicUsize,
         committing: AtomicBool,
     }
 
@@ -173,6 +205,9 @@ mod native {
             self.live()
                 && !self.committing.load(Ordering::Acquire)
                 && self.image.load(Ordering::Acquire) == index
+        }
+        fn request_current(&self, index: usize, revision: usize) -> bool {
+            self.preview_current(index) && self.revision.load(Ordering::Acquire) == revision
         }
     }
 
@@ -209,7 +244,7 @@ mod native {
     struct Bridge {
         host: Arc<HostState>,
         work: mpsc::Sender<Work>,
-        preview: watch::Sender<Option<(Arc<Gesture>, usize)>>,
+        preview: watch::Sender<Option<(Arc<Gesture>, usize, usize)>>,
         active: Option<Arc<Gesture>>,
     }
 
@@ -243,6 +278,7 @@ mod native {
                     data: OnceLock::new(),
                     cancelled: Arc::new(AtomicBool::new(false)),
                     image: AtomicUsize::new(usize::MAX),
+                    revision: AtomicUsize::new(0),
                     committing: AtomicBool::new(false),
                 }));
             }
@@ -267,8 +303,10 @@ mod native {
                 return false;
             }
             if action == PREVIEW {
+                // A → B → A must also retire the original A decode.
+                let revision = gesture.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                 gesture.image.store(index, Ordering::Release);
-                self.preview.send_replace(Some((gesture, index)));
+                self.preview.send_replace(Some((gesture, index, revision)));
                 return true;
             }
             let command = match (action, target) {
@@ -376,6 +414,46 @@ mod native {
     enum Frame {
         Rich(Vec<u8>),
         Image(Vec<u8>),
+        Animation(GifPreview),
+    }
+
+    #[repr(C)]
+    struct GifFrame {
+        bgra: *const u8,
+        bytes: usize,
+        delay_ms: u32,
+    }
+
+    fn present_gif(session: u64, index: u32, gif: GifPreview) {
+        // Each CGDataProvider holds one reference to the same immutable
+        // worker buffers. No GIF bytes or compressed data reach AppKit.
+        extern "C" fn retain(owner: *const c_void) {
+            unsafe { Arc::increment_strong_count(owner.cast::<GifPreview>()) }
+        }
+        extern "C" fn release(owner: *const c_void, _: *const c_void, _: usize) {
+            unsafe { Arc::decrement_strong_count(owner.cast::<GifPreview>()) }
+        }
+        let owner = Arc::new(gif);
+        let (width, height) = owner.frames[0].buffer().dimensions();
+        let frames = owner.frames.iter().map(|frame| {
+            let pixels = frame.buffer().as_raw();
+            GifFrame {
+                bgra: pixels.as_ptr(),
+                bytes: pixels.len(),
+                delay_ms: gif_delay_ms(frame.delay()),
+            }
+        }).collect::<Vec<_>>();
+        // The descriptors are borrowed only during this synchronous call.
+        // Retained providers release their references on any thread.
+        let source_frames = owner.source_frames;
+        let raw = Arc::into_raw(owner);
+        unsafe {
+            ec_quick_panel_gif(
+                session, index, width, height, frames.as_ptr(), frames.len(),
+                source_frames, raw.cast(), retain, release,
+            );
+            drop(Arc::from_raw(raw));
+        }
     }
 
     fn execute(host: &HostState, work: Work) -> Result<Output, String> {
@@ -414,6 +492,9 @@ mod native {
                     )
                     .to_owned()
                 })?;
+                if animated_gif(&bytes) {
+                    return Err(tr("动图不支持静态贴图。", "Cannot pin an animated GIF as a still.").into());
+                }
                 return Ok(Output::Pin {
                     bytes,
                     index: work.index,
@@ -489,7 +570,7 @@ mod native {
 
     pub fn install(host: Arc<HostState>, cx: &mut gpui::App) {
         let (work, mut jobs) = mpsc::channel::<Work>(4);
-        let (preview, mut frames) = watch::channel::<Option<(Arc<Gesture>, usize)>>(None);
+        let (preview, mut frames) = watch::channel::<Option<(Arc<Gesture>, usize, usize)>>(None);
         BRIDGE.with(|slot| {
             slot.replace(Some(Bridge {
                 host: host.clone(),
@@ -519,10 +600,10 @@ mod native {
         // enqueue a separate large allocation per row.
         cx.spawn(async move |cx| {
             while frames.changed().await.is_ok() {
-                let Some((g, index)) = frames.borrow_and_update().clone() else {
+                let Some((g, index, revision)) = frames.borrow_and_update().clone() else {
                     continue;
                 };
-                if !g.preview_current(index) {
+                if !g.request_current(index, revision) {
                     continue;
                 }
                 let owner = host.clone();
@@ -531,7 +612,7 @@ mod native {
                     .background_executor()
                     .spawn(async move {
                         let data = active.data.get()?;
-                        if !active.preview_current(index) {
+                        if !active.request_current(index, revision) {
                             return None;
                         }
                         match visible_kind(data, index)? {
@@ -540,6 +621,7 @@ mod native {
                                 let bytes = crate::view::macos_hover::quick_rich_preview(
                                     &html,
                                     &data.rows[index].preview,
+                                    data.mask_sensitive,
                                 )?;
                                 // Recheck the session, board and full item receipt after parsing.
                                 if !active.preview_current(index)
@@ -551,8 +633,19 @@ mod native {
                             }
                             "image" => {
                                 let bytes = owner.macos_quick_image(data, index)?;
-                                if !active.preview_current(index) {
+                                let current = || active.request_current(index, revision);
+                                if !current() {
                                     return None;
+                                }
+                                if matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+                                    let gif = crate::view::macos_hover::quick_gif(&bytes, current)?;
+                                    drop(bytes);
+                                    // A full animation can outlive a record edit. Recheck
+                                    // its receipt, managed image digest and board version.
+                                    if !current() || owner.macos_quick_image(data, index).is_none() {
+                                        return None;
+                                    }
+                                    return Some(Frame::Animation(gif));
                                 }
                                 crate::view::macos_hover::quick_thumbnail(bytes).map(Frame::Image)
                             }
@@ -560,7 +653,7 @@ mod native {
                         }
                     })
                     .await;
-                if g.preview_current(index) {
+                if g.request_current(index, revision) {
                     match frame {
                         Some(Frame::Rich(bytes)) => unsafe {
                             ec_quick_panel_rich(g.id, index as u32, bytes.as_ptr(), bytes.len())
@@ -568,6 +661,7 @@ mod native {
                         Some(Frame::Image(bytes)) => unsafe {
                             ec_quick_panel_image(g.id, index as u32, bytes.as_ptr(), bytes.len())
                         },
+                        Some(Frame::Animation(gif)) => present_gif(g.id, index as u32, gif),
                         // Only image rows react to a missing thumbnail.
                         None => unsafe {
                             ec_quick_panel_image(g.id, index as u32, std::ptr::null(), 0)
@@ -585,6 +679,35 @@ mod native {
 
     pub fn open_copy() {
         unsafe { ec_quick_copy() }
+    }
+
+    pub(crate) fn interrupt_for_mask_change() {
+        unsafe { ec_quick_interrupt() }
+    }
+
+    #[test]
+    fn macos_quick_gif_rejects_stale_selection_revision() {
+        let gesture = Gesture {
+            id: 10,
+            version: 3,
+            data: OnceLock::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            image: AtomicUsize::new(1),
+            revision: AtomicUsize::new(7),
+            committing: AtomicBool::new(false),
+        };
+        assert!(gesture.request_current(1, 7));
+        gesture.image.store(2, Ordering::Release);
+        assert!(!gesture.request_current(1, 7));
+        gesture.revision.store(9, Ordering::Release);
+        gesture.image.store(1, Ordering::Release);
+        assert!(!gesture.request_current(1, 7));
+        assert!(gesture.request_current(1, 9));
+        gesture.committing.store(true, Ordering::Release);
+        assert!(!gesture.request_current(1, 9));
+        gesture.committing.store(false, Ordering::Release);
+        gesture.cancelled.store(true, Ordering::Release);
+        assert!(!gesture.request_current(1, 9));
     }
 }
 
@@ -694,6 +817,51 @@ mod tests {
             assert_eq!(json["items"][0]["previewTruncated"], reported);
             assert_eq!(json["items"][0]["preview"], if mask { "" } else { text[1] });
         }
+    }
+
+    #[test]
+    fn macos_quick_gif_frames_pin_policy_and_cancellation() {
+        use crate::view::macos_hover::quick_gif;
+        use image::{codecs::gif::GifEncoder, Delay, Frame, Rgba, RgbaImage};
+        let fixture = |count: u8| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = GifEncoder::new(&mut bytes);
+                for i in 0..count {
+                    let mut pixels = RgbaImage::from_pixel(2, 1, Rgba([20, 35, 90 + i, 255]));
+                    pixels.put_pixel(1, 0, Rgba([255, 99, 25, 0]));
+                    let delay = Delay::from_numer_denom_ms(60 + 20 * u32::from(i), 1);
+                    encoder.encode_frame(Frame::from_parts(pixels, 0, 0, delay)).unwrap();
+                }
+            }
+            bytes
+        };
+        let bytes = fixture(2);
+        assert!(animated_gif(&bytes));
+        let gif = quick_gif(&bytes, || true).unwrap();
+        assert_eq!((gif.source_frames, gif.frames.len()), (2, 2));
+        for (i, frame) in gif.frames.iter().enumerate() {
+            assert_eq!(gif_delay_ms(frame.delay()), 60 + i as u32 * 20);
+            assert_eq!(frame.buffer().get_pixel(0, 0).0, [90 + i as u8, 35, 20, 255]);
+            assert_eq!(frame.buffer().get_pixel(1, 0).0, [0, 0, 0, 0]);
+        }
+        assert_eq!(gif_delay_ms(Delay::from_numer_denom_ms(0, 1)), 100);
+        assert_eq!(gif_delay_ms(Delay::from_numer_denom_ms(10, 1)), 20);
+        let still = fixture(1);
+        assert!(!animated_gif(&still));
+        assert_eq!(quick_gif(&still, || true).unwrap().source_frames, 1);
+        let many = fixture(61);
+        assert!(animated_gif(&many));
+        let fallback = quick_gif(&many, || true).unwrap();
+        assert_eq!((fallback.source_frames, fallback.frames.len()), (61, 1));
+        let checks = std::cell::Cell::new(0);
+        assert!(quick_gif(&bytes, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 4
+        }).is_none());
+        assert_eq!(checks.get(), 4);
+        assert!(quick_gif(&bytes[..bytes.len() - 1], || true).is_none());
+        assert!(quick_gif(b"GIF89a", || true).is_none());
     }
 
     #[test]

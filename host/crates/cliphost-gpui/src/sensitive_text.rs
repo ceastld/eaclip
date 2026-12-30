@@ -4,9 +4,17 @@ use gpui::{App, TextPaintMask};
 use regex::Regex;
 use serde_json::Value;
 
-pub(crate) fn configure(config: &Value, cx: &mut App) {
+fn mask_change(config: &Value, current: bool) -> Option<bool> {
     let enabled = config["maskSensitiveText"].as_bool().unwrap_or(false);
-    if enabled != cx.try_global::<TextPaintMask>().is_some() {
+    (enabled != current).then_some(enabled)
+}
+
+pub(crate) fn configure(config: &Value, cx: &mut App) {
+    if let Some(enabled) = mask_change(config, cx.try_global::<TextPaintMask>().is_some()) {
+        // The nonactivating AppKit panel owns a snapshot outside the GPUI
+        // render tree. Retire it and any pending reads before repainting.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        crate::macos_quick::interrupt_for_mask_change();
         if enabled {
             cx.set_global(TextPaintMask(sensitive_ranges));
         } else {
@@ -204,6 +212,26 @@ fn uuid_shape(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_quick_mask_changes_only_interrupt_on_transitions() {
+        let mut current = false;
+        let mut transitions = Vec::new();
+        for config in [
+            serde_json::json!({}),
+            serde_json::json!({"maskSensitiveText":false}),
+            serde_json::json!({"maskSensitiveText":true}),
+            serde_json::json!({"maskSensitiveText":true, "clipListFontSizePx":16}),
+            serde_json::json!({"maskSensitiveText":false}),
+            serde_json::json!({"maskSensitiveText":false}),
+        ] {
+            if let Some(next) = mask_change(&config, current) {
+                transitions.push(next);
+                current = next;
+            }
+        }
+        assert_eq!(transitions, [true, false]);
+    }
 
     fn matches(line: &str) -> Vec<&str> {
         sensitive_ranges(line)

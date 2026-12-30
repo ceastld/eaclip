@@ -25,7 +25,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
 @property(nonatomic) BOOL pinHovered;
-@property(nonatomic) BOOL linkPainted, staleLink;
+@property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
@@ -37,6 +37,11 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) uint64_t imageRevision;
 @property(nonatomic, strong) NSData *pendingImage;
 @property(nonatomic, strong) NSImage *preview;
+@property(nonatomic) BOOL animatedSource;
+@property(nonatomic, copy) NSArray<NSImage *> *gifFrames;
+@property(nonatomic, copy) NSArray<NSNumber *> *gifEnds;
+@property(nonatomic) NSTimeInterval gifStart;
+@property(nonatomic, strong) NSTimer *gifTimer;
 @property(nonatomic, strong) NSAttributedString *richText;
 @property(nonatomic, copy) NSArray<NSArray<NSDictionary *> *> *previewTable;
 @property(nonatomic, copy) NSArray<NSNumber *> *rowHeights;
@@ -178,18 +183,54 @@ static NSArray *richTable(NSDictionary *data, NSString *body) {
     return offset == source.length ? rows : nil;
 }
 
-static NSAttributedString *richPreview(NSArray *runs) {
+// Only accept tightly packed RGBA from the preview worker. ImageIO, file
+// wrappers with contents and HTML importers never see the original bytes.
+static NSAttributedString *richPicture(NSDictionary *size, const uint8_t **pixels,
+                                      size_t *remaining, CGFloat available) {
+    if (![size isKindOfClass:NSDictionary.class] || size.count != 2 ||
+        !richNumber(size[@"width"],320) || !richNumber(size[@"height"],240) ||
+        !*pixels || !isfinite(available) || available < 1) return nil;
+    NSUInteger w = [size[@"width"] unsignedIntegerValue], h = [size[@"height"] unsignedIntegerValue];
+    size_t length = 4 * w * h;
+    if (!length || length > *remaining) return nil;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+        bytesPerRow:w*4 bitsPerPixel:32];
+    if (!bitmap.bitmapData || bitmap.bytesPerRow != w * 4) return nil;
+    memcpy(bitmap.bitmapData, *pixels, length);
+    *pixels += length;
+    *remaining -= length;
+    CGFloat scale = MIN(1, available / w);
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(w*scale,MAX(1,h*scale))];
+    [image addRepresentation:bitmap];
+    NSTextAttachment *attachment = [[NSTextAttachment alloc] initWithFileWrapper:nil];
+    attachment.attachmentCell = [[NSTextAttachmentCell alloc] initImageCell:image];
+    return [NSAttributedString attributedStringWithAttachment:attachment];
+}
+
+static NSAttributedString *richPreview(NSArray *runs, const uint8_t *pixels,
+                                       size_t remaining, CGFloat width) {
     if (![runs isKindOfClass:NSArray.class] || !runs.count || runs.count > 256) return nil;
+    NSUInteger count = 0;
     NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
     paragraph.lineSpacing = 3;
     paragraph.lineBreakMode = NSLineBreakByWordWrapping;
     NSMutableAttributedString *result = [[NSMutableAttributedString alloc] initWithString:@""];
     for (NSDictionary *run in runs) {
         if (![run isKindOfClass:NSDictionary.class] || !validString(run[@"text"],4096) ||
-            ![run[@"text"] length] || !richNumber(run[@"flags"],15)) return nil;
+            !richNumber(run[@"flags"],15)) return nil;
         NSString *text = run[@"text"];
         if (text.length + result.length > 8192) return nil;
         NSUInteger flags = [run[@"flags"] unsignedIntegerValue];
+        if (run[@"image"]) {
+            if (run.count != 3 || text.length || flags || ++count > 4) return nil;
+            NSAttributedString *picture = richPicture(run[@"image"], &pixels, &remaining, width);
+            if (!picture) return nil;
+            [result appendAttributedString:picture];
+            continue;
+        }
+        if (!text.length) return nil;
         NSFont *font = [NSFont systemFontOfSize:14 weight:(flags & 1) ? NSFontWeightBold : NSFontWeightRegular];
         NSMutableDictionary *attributes = [@{NSFontAttributeName:font, NSParagraphStyleAttributeName:paragraph,
                                              NSForegroundColorAttributeName:NSColor.labelColor} mutableCopy];
@@ -209,7 +250,7 @@ static NSAttributedString *richPreview(NSArray *runs) {
         }
         [result appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:attributes]];
     }
-    return validString(result.string,4096) ? result : nil;
+    return !remaining && validString(result.string,4096) ? result : nil;
 }
 
 static NSRect usableArea(NSScreen *screen) {
@@ -348,17 +389,58 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (NSRect)closeRect { return NSMakeRect(NSMaxX(self.bounds) - 38, 9, 26, 26); }
 - (NSRect)pinRect { return NSMakeRect(NSMinX(self.closeRect) - 68, 9, 60, 26); }
-- (BOOL)canPin {
-    return _preview && !_unavailable && _selected >= 0 && _selected < (NSInteger)_items.count &&
+- (BOOL)imageRow {
+    return _selected >= 0 && _selected < (NSInteger)_items.count &&
         [_items[_selected][@"kind"] isEqual:@"image"];
 }
+- (BOOL)canPin {
+    return _preview && !_animatedSource && !_unavailable && self.imageRow;
+}
+
+- (void)clearImage {
+    if (self.canPin) _staleAction = YES;
+    _imagePainted = NO;
+    ++_imageRevision;
+    [_gifTimer invalidate];
+    _gifTimer = nil;
+    _gifFrames = nil;
+    _gifEnds = nil;
+    _animatedSource = NO;
+    _pendingImage = nil;
+    _preview = nil;
+}
+
+// A delayed tick skips to the correct frame instead of queuing redraws.
+// This clock never handles keyboard input, selection or paste deadlines.
+- (void)advanceGifAt:(NSTimeInterval)now {
+    if (_gifFrames.count < 2 || surface() != self) return;
+    [_gifTimer invalidate];
+    NSTimeInterval cycle = _gifEnds.lastObject.doubleValue;
+    NSTimeInterval t = fmod(MAX(0., now - _gifStart), cycle);
+    NSUInteger frame = 0;
+    while (frame + 1 < _gifEnds.count && t >= _gifEnds[frame].doubleValue) ++frame;
+    if (_preview != _gifFrames[frame]) {
+        _preview = _gifFrames[frame];
+        [self setNeedsDisplayInRect:self.previewRect];
+    }
+    uint64_t revision = _imageRevision;
+    __weak ECQuickSurface *owner = self;
+    _gifTimer = [NSTimer timerWithTimeInterval:MAX(.01, _gifEnds[frame].doubleValue - t)
+        repeats:NO block:^(NSTimer *timer) {
+            ECQuickSurface *current = owner;
+            if (current && current.gifTimer == timer && current.imageRevision == revision)
+                [current advanceGifAt:NSProcessInfo.processInfo.systemUptime];
+        }];
+    [NSRunLoop.mainRunLoop addTimer:_gifTimer forMode:NSRunLoopCommonModes];
+}
+
 - (NSRect)rowRect:(NSInteger)index {
     return NSMakeRect(8, rowsTop + (index - _first) * rowHeight, self.split - 17, rowHeight);
 }
 - (NSInteger)hit:(NSPoint)point {
     if (NSPointInRect(point, self.closeRect)) return closeHit;
     if (_linkPainted && NSPointInRect(point, self.pinRect)) return linkHit;
-    if (self.canPin && NSPointInRect(point, self.pinRect)) return pinHit;
+    if (_imagePainted && self.canPin && NSPointInRect(point, self.pinRect)) return pinHit;
     NSInteger slot = (NSInteger)floor((point.y - rowsTop) / rowHeight);
     NSInteger index = _first + slot;
     if (slot >= 0 && slot < _visibleRows && index < (NSInteger)_items.count &&
@@ -368,15 +450,13 @@ static NSString *kindSymbol(NSString *type) {
 
 - (void)selectRow:(NSInteger)index {
     if (index == _selected) return;
+    [self clearImage];
     _selected = index;
-    if (_linkPainted) _staleLink = YES;
+    if (_linkPainted) _staleAction = YES;
     _linkPainted = NO;
     _pinHovered = NO;
     _first = MAX(0, MAX(index - _visibleRows + 1, MIN(_first, index)));
     _pressed = noHit;
-    ++_imageRevision;
-    _pendingImage = nil;
-    _preview = nil;
     _richText = nil;
     _previewTable = nil;
     _rowHeights = nil;
@@ -520,9 +600,11 @@ static NSString *kindSymbol(NSString *type) {
              point:[self eventPoint:event] phase:event.phase momentum:event.momentumPhase];
 }
 - (void)pressAt:(NSPoint)point {
-    if (_staleLink && NSPointInRect(point, self.pinRect)) {
-        // The visible button still belongs to a previous row. A click in
-        // this gap must neither navigate nor turn into a paste on key-up.
+    if (NSPointInRect(point, self.pinRect) &&
+        (_staleAction || (self.imageRow && !_imagePainted))) {
+        // Pin and Open share this slot. A click on an old button, or before
+        // the matching image and button are painted, must consume the gesture
+        // now so that a later Option-up cannot turn it into a paste.
         _pressed = noHit;
         [self emit:ECQuickPanelCancel];
         return;
@@ -661,7 +743,7 @@ static NSString *kindSymbol(NSString *type) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
-// The bounded preview is inert text. Keep one layout for this selection and
+// The preview only contains inert text and pixels. Keep one layout and
 // draw just the visible glyphs, even for thousands of short lines. No text
 // view, responder, data detector or HTML importer participates in scrolling.
 - (void)drawTextPreview:(NSDictionary *)item inside:(NSRect)inside {
@@ -796,6 +878,8 @@ static NSString *kindSymbol(NSString *type) {
     NSString *heading = self.tableFits ? [NSString stringWithFormat:@"%@ · %lu × %lu",
         _english ? @"Table" : @"表格", (unsigned long)_previewTable.count,
         (unsigned long)_previewTable.firstObject.count] : previewHeading(_items[_selected], link != nil, _english);
+    if (_animatedSource)
+        heading = _gifFrames.count > 1 ? @"GIF" : (_english ? @"GIF · First frame" : @"GIF · 首帧");
     drawLine(heading, NSMakeRect(split + 40, 0, titleWidth, 44),
              [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     NSRect close = self.closeRect;
@@ -816,7 +900,10 @@ static NSString *kindSymbol(NSString *type) {
     [self drawPreview:area link:link];
     if (NSContainsRect(dirty, area) && NSContainsRect(dirty, self.pinRect)) {
         _linkPainted = link != nil;
-        _staleLink = NO;
+        // A full redraw of the loading placeholder doesn't authorize the
+        // subsequent asynchronous image. Only that result's own paint does.
+        _imagePainted = self.imageRow && (_preview || _unavailable);
+        _staleAction = NO;
     }
     [self drawFooter:NSMakeRect(0, bottom, width, footer)];
 }
@@ -913,9 +1000,26 @@ void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, 
     if (!view || session != view.session || index != view.selected ||
         ![view.items[index][@"kind"] isEqual:@"html"] ||
         [view.items[index][@"previewTruncated"] boolValue]) return;
+    // ECI1 + little-endian JSON length + JSON + consecutive RGBA planes.
+    // Plain runs and tables continue to use just the bounded JSON form.
+    const uint8_t *pixels = NULL;
+    size_t remaining = 0;
+    if (runs && len >= 8 && memcmp(runs,"ECI1",4) == 0) {
+        uint32_t n;
+        memcpy(&n, runs+4, sizeof(n));
+        n = CFSwapInt32LittleToHost(n);
+        runs += 8;
+        if (n && n <= 64*1024 && n < len-8 && len-8-n <= 4*320*240*4) {
+            pixels = runs+n;
+            remaining = len-8-n;
+            len = n;
+        } else {
+            len = 0;
+        }
+    }
     id data = richJSON(runs, len);
-    view.richText = richPreview(data);
-    view.previewTable = richTable(data, view.items[index][@"preview"]);
+    view.richText = richPreview(data, pixels, remaining, NSWidth(view.previewRect)-28);
+    view.previewTable = pixels ? nil : richTable(data, view.items[index][@"preview"]);
     view.rowHeights = nil;
     view.previewStorage = nil;
     view.needsDisplay = YES;
@@ -926,9 +1030,7 @@ void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, 
     ECQuickSurface *view = surface();
     if (!view || session != view.session || index != view.selected ||
         ![view.items[index][@"kind"] isEqualToString:@"image"]) return;
-    ++view.imageRevision;
-    view.preview = nil;
-    view.pendingImage = nil;
+    [view clearImage];
     view.unavailable = !png || !len || len > 3 * 1024 * 1024;
     if (!view.unavailable) {
         view.pendingImage = [NSData dataWithBytes:png length:len];
@@ -937,14 +1039,86 @@ void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, 
     view.needsDisplay = YES;
 }
 
+// The descriptors are borrowed only for this call. Each provider retains
+// the immutable Rust allocation until its last Core Graphics user is gone.
+typedef struct {
+    const uint8_t *bgra;
+    size_t bytes;
+    uint32_t delayMs;
+} ECQuickGifFrame;
+
+static NSImage *gifImage(const ECQuickGifFrame *frame, uint32_t width, uint32_t height,
+                         CGColorSpaceRef space, void *owner, void (*retainOwner)(void *),
+                         CGDataProviderReleaseDataCallback releaseOwner) {
+    retainOwner(owner);
+    CGDataProviderRef provider = CGDataProviderCreateWithData(owner, frame->bgra, frame->bytes, releaseOwner);
+    if (!provider) {
+        releaseOwner(owner, frame->bgra, frame->bytes);
+        return nil;
+    }
+    CGBitmapInfo format = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    CGImageRef cg = CGImageCreate(width, height, 8, 32, width * 4, space, format, provider,
+                                  NULL, true, kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    if (!cg) return nil;
+    NSImage *image = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(width,height)];
+    CGImageRelease(cg);
+    return image;
+}
+
+void ec_quick_panel_gif(uint64_t session, uint32_t index, uint32_t width, uint32_t height,
+                        const ECQuickGifFrame *frames, size_t count, size_t sourceFrames,
+                        void *owner, void (*retainOwner)(void *),
+                        CGDataProviderReleaseDataCallback releaseOwner) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index != view.selected ||
+        ![view.items[index][@"kind"] isEqual:@"image"]) return;
+    [view clearImage];
+    view.unavailable = YES;
+    view.needsDisplay = YES;
+    if (!frames || !owner || !retainOwner || !releaseOwner ||
+        !width || !height || width > 640 || height > 640 || !count || count > 60 ||
+        sourceFrames < count || sourceFrames > 1024 || (count > 1 && count != sourceFrames) ||
+        (size_t)width * height * 4 * count > 12 * 1024 * 1024) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (!frames[i].bgra || frames[i].bytes != (size_t)width * height * 4 ||
+            frames[i].delayMs < 20 || frames[i].delayMs > 655350) return;
+    }
+    @autoreleasepool {
+        NSMutableArray *images = [NSMutableArray arrayWithCapacity:count];
+        NSMutableArray *ends = [NSMutableArray arrayWithCapacity:count];
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!space) return;
+        NSTimeInterval elapsed = 0;
+        for (size_t i = 0; i < count; ++i) {
+            NSImage *image = gifImage(&frames[i], width, height, space, owner, retainOwner, releaseOwner);
+            if (!image) break;
+            elapsed += frames[i].delayMs / 1000.;
+            [ends addObject:@(elapsed)];
+            [images addObject:image];
+        }
+        CGColorSpaceRelease(space);
+        if (images.count != count) return;
+        view.animatedSource = sourceFrames > 1;
+        view.preview = images.firstObject;
+        view.unavailable = NO;
+        if (count > 1) {
+            view.gifFrames = images;
+            view.gifEnds = ends;
+            view.gifStart = NSProcessInfo.processInfo.systemUptime;
+            [view advanceGifAt:view.gifStart];
+        }
+    }
+}
+
 void ec_quick_panel_close(uint64_t session) {
     if (!NSThread.isMainThread || !activePanel || surface().session != session) return;
     ECQuickPanel *retired = activePanel;
     activePanel = nil;
     ECQuickSurface *view = (ECQuickSurface *)retired.contentView;
     view.callback = NULL;
-    view.pendingImage = nil;
-    view.preview = nil;
+    [view clearImage];
     view.richText = nil;
     view.previewTable = nil;
     view.rowHeights = nil;
@@ -1060,20 +1234,198 @@ static BOOL waitForPreview(void) {
     return !decoding;
 }
 
-static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
+static NSBitmapImageRep *paintRegion(ECQuickSurface *view, NSAppearanceName appearance, NSRect dirty) {
     NSBitmapImageRep *bitmap = testBitmap((NSInteger)NSWidth(view.bounds), (NSInteger)NSHeight(view.bounds));
     NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
-    if (!context) return NO;
+    if (!context) return nil;
     [NSGraphicsContext saveGraphicsState];
     NSGraphicsContext.currentContext = context;
     [[NSAppearance appearanceNamed:appearance] performAsCurrentDrawingAppearance:^{
-        [view drawRect:view.bounds];
+        NSRectClip(dirty);
+        [view drawRect:dirty];
     }];
     [NSGraphicsContext restoreGraphicsState];
-    return YES;
+    return bitmap;
+}
+
+static NSBitmapImageRep *paintBitmap(ECQuickSurface *view, NSAppearanceName appearance) {
+    return paintRegion(view,appearance,view.bounds);
+}
+
+static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
+    return paintBitmap(view, appearance) != nil;
 }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Quick panel failure on line %d\n",__LINE__); return 1; } } while (0)
+
+static unsigned gifRetains, gifReleases;
+static void retainFixtureGif(void *owner) {
+    (void)owner;
+    __atomic_add_fetch(&gifRetains, 1, __ATOMIC_RELAXED);
+}
+static void releaseFixtureGif(void *owner, const void *pixels, size_t count) {
+    (void)owner;
+    (void)pixels;
+    (void)count;
+    __atomic_add_fetch(&gifReleases, 1, __ATOMIC_RELAXED);
+}
+
+static int checkAnimatedPreview(void) {
+    // Both modes use the same isolated panel, without an input hook or
+    // pasteboard. Drive a synthetic clock so this check does not depend on FPS.
+    static const uint8_t red[] = {0,0,255,255, 0,0,0,0};
+    static const uint8_t blue[] = {255,0,0,255, 90,0,0,90};
+    static char owner;
+    ECQuickGifFrame frames[8] = {{red,sizeof(red),60}, {blue,sizeof(blue),120}};
+    NSWindow *key = NSApp.keyWindow;
+    uint32_t calls = testCount;
+    for (int mode = 0; mode < 2; ++mode) @autoreleasepool {
+        uint64_t session = 71 + mode;
+        CHECK(ec_quick_panel_show(session, testModel.bytes, testModel.length, false, mode != 0, fixtureEvent));
+        ECQuickSurface *view = surface();
+        CHECK(ec_quick_panel_select(session, 1));
+        void (^load)(size_t,size_t) = ^(size_t count, size_t total) {
+            const ECQuickGifFrame fixture[] = {{red,sizeof(red),60}, {blue,sizeof(blue),120}};
+            ec_quick_panel_gif(session, 1, 2, 1, fixture, count, total, &owner, retainFixtureGif, releaseFixtureGif);
+        };
+        ec_quick_panel_gif(session+1, 1, 2, 1, frames, 2, 2, &owner, retainFixtureGif, releaseFixtureGif);
+        ec_quick_panel_gif(session, 2, 2, 1, frames, 2, 2, &owner, retainFixtureGif, releaseFixtureGif);
+        CHECK(!view.preview && !view.gifTimer && !view.unavailable);
+        ec_quick_panel_gif(session, 1, 640, 640, frames, 8, 8, &owner, retainFixtureGif, releaseFixtureGif);
+        CHECK(view.unavailable && !view.canPin);
+        frames[1].bytes = 7;
+        ec_quick_panel_gif(session, 1, 2, 1, frames, 2, 2, &owner, retainFixtureGif, releaseFixtureGif);
+        frames[1].bytes = sizeof(blue);
+        CHECK(!view.preview && view.unavailable && !view.gifTimer);
+        load(2, 3);
+        CHECK(!view.preview && !view.canPin);
+        // A static decode queued first must not overwrite the newer GIF.
+        NSData *png = testPNG(3);
+        ec_quick_panel_image(session, 1, png.bytes, png.length);
+        load(2, 2);
+        CHECK(waitForPreview() && view.gifTimer.valid && view.animatedSource && !view.canPin);
+        CHECK(view.gifFrames.count == 2 && view.preview.size.width == 2);
+        [view advanceGifAt:view.gifStart + .030];
+        CHECK(view.preview == view.gifFrames[0] && paintFixture(view,NSAppearanceNameAqua));
+        [view advanceGifAt:view.gifStart + .080];
+        CHECK(view.preview == view.gifFrames[1] && paintFixture(view,NSAppearanceNameDarkAqua));
+        [view advanceGifAt:view.gifStart + .190];
+        CHECK(view.preview == view.gifFrames[0]);
+        [view advanceGifAt:view.gifStart + 3.700];
+        CHECK(view.preview == view.gifFrames[1] && [view hit:fixturePoint(view.pinRect)] == noHit);
+        NSTimer *clock = view.gifTimer;
+        ec_quick_panel_language(session, true);
+        CHECK(view.gifTimer == clock && view.preview == view.gifFrames[1]);
+        CHECK(ec_quick_panel_select(session, 0) && !clock.valid && !view.preview && !view.gifFrames);
+        [clock fire];
+        CHECK(!view.preview && !view.animatedSource && !view.gifTimer);
+        CHECK(ec_quick_panel_select(session, 1));
+        load(1,61);
+        CHECK(view.preview && view.animatedSource && !view.canPin && !view.gifTimer);
+        CHECK(paintFixture(view,NSAppearanceNameAqua));
+        load(1,1);
+        CHECK(view.preview && !view.animatedSource && view.canPin && !view.gifTimer);
+        load(2,2);
+        clock = view.gifTimer;
+        CHECK(clock.valid && !view.canPin);
+        ec_quick_panel_close(session);
+        [clock fire];
+        CHECK(!clock.valid && !view.gifTimer && !view.gifFrames && !view.preview && !activePanel);
+        CHECK(NSApp.keyWindow == key && testCount == calls);
+    }
+    CHECK(__atomic_load_n(&gifRetains, __ATOMIC_RELAXED) == 12);
+    CHECK(__atomic_load_n(&gifReleases, __ATOMIC_RELAXED) > 0);
+    return 0;
+}
+
+static int checkPinPaintGate(void) {
+    static const uint8_t red[] = {0,0,255,255}, blue[] = {255,0,0,255};
+    static char owner;
+    const ECQuickGifFrame frames[] = {{red,sizeof(red),60}, {blue,sizeof(blue),120}};
+    for (int mode=0; mode<2; ++mode) {
+        for (int scenario=0; scenario<6; ++scenario) @autoreleasepool {
+            uint64_t session = 80 + 6*mode + scenario;
+            uint32_t calls = testCount;
+            CHECK(ec_quick_panel_show(session,testModel.bytes,testModel.length,false,mode != 0,fixtureEvent));
+            CHECK(ec_quick_panel_select(session,1));
+            ECQuickSurface *view = surface();
+            NSPoint point = fixturePoint(view.pinRect);
+            if (scenario == 1 || scenario == 5) {
+                ec_quick_panel_gif(session,1,1,1,frames,2,2,&owner,retainFixtureGif,releaseFixtureGif);
+                CHECK(paintFixture(view,NSAppearanceNameAqua) && !view.canPin);
+                [view pressAt:point];
+                [view releaseAt:point];
+                CHECK(surface() == view && testCount == calls);
+            }
+            if (scenario == 0) {
+                // Even a fully painted loading placeholder has no Pin button.
+                CHECK(paintFixture(view,NSAppearanceNameAqua) && !view.imagePainted);
+            } else {
+                // Install an eligible still synchronously. Pumping the run
+                // loop to decode a PNG may already paint the offscreen panel.
+                ec_quick_panel_gif(session,1,1,1,frames,1,1,&owner,retainFixtureGif,releaseFixtureGif);
+                CHECK(view.canPin && !view.imagePainted && [view hit:point] == noHit);
+                CHECK(paintRegion(view,NSAppearanceNameAqua,view.previewRect) && [view hit:point] == noHit);
+                if (scenario != 1) {
+                    CHECK(paintFixture(view,NSAppearanceNameDarkAqua) && [view hit:point] == pinHit);
+                }
+                if (scenario == 2) {
+                    ec_quick_panel_gif(session,1,1,1,frames,1,61,&owner,retainFixtureGif,releaseFixtureGif);
+                } else if (scenario == 3) {
+                    CHECK(ec_quick_panel_select(session,0));
+                } else if (scenario == 4) {
+                    // Same row, different result. Its old button is stale.
+                    ec_quick_panel_gif(session,1,1,1,frames,1,1,&owner,retainFixtureGif,releaseFixtureGif);
+                }
+            }
+            CHECK([view hit:point] == (scenario == 5 ? pinHit : noHit));
+            [view pressAt:point];
+            [view releaseAt:point];
+            CHECK(!activePanel && testSession == session && testCount == calls+1);
+            CHECK(testAction == (scenario == 5 ? ECQuickPanelPin : ECQuickPanelCancel));
+        }
+    }
+    return 0;
+}
+
+static int checkEmbeddedPreview(ECQuickSurface *view) {
+    NSArray *runs = @[@{@"text":@"甲🦀\n", @"flags":@1},
+                      @{@"text":@"", @"flags":@0, @"image":@{@"width":@32,@"height":@16}},
+                      @{@"text":@"二\nBlue", @"flags":@2}];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:runs options:0 error:NULL];
+    uint32_t length = CFSwapInt32HostToLittle((uint32_t)json.length);
+    NSMutableData *wire = [NSMutableData dataWithBytes:"ECI1" length:4];
+    [wire appendBytes:&length length:4];
+    [wire appendData:json];
+    const uint8_t rgba[] = {255,0,255,255};
+    for (NSUInteger i = 0; i < 32*16; ++i) [wire appendBytes:rgba length:4];
+    ec_quick_panel_rich(51,3,wire.bytes,wire.length-1);
+    CHECK(!view.richText);
+    ec_quick_panel_rich(51,3,wire.bytes,wire.length);
+    CHECK([view.richText.string isEqual:@"甲🦀\n\uFFFC二\nBlue"]);
+    NSTextAttachment *image = [view.richText attribute:NSAttachmentAttributeName atIndex:4 effectiveRange:NULL];
+    CHECK(image && !image.fileWrapper && !view.tableFits && !view.canPin);
+    // AppKit must own the pixels after the Rust callback returns.
+    [wire resetBytesInRange:NSMakeRange(8+json.length,32*16*4)];
+    for (NSAppearanceName name in @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) {
+        NSBitmapImageRep *painted = paintBitmap(view, name);
+        CHECK(painted.bitmapData && painted.samplesPerPixel == 4);
+        NSUInteger matches = 0;
+        for (NSInteger y = 0; y < painted.pixelsHigh; ++y) {
+            const uint8_t *row = painted.bitmapData + y*painted.bytesPerRow;
+            for (NSInteger x = (NSInteger)view.split; x < painted.pixelsWide; ++x) {
+                const uint8_t *p = row + x*4;
+                if (p[0] > 210 && p[1] < 45 && p[2] > 210) ++matches;
+            }
+        }
+        CHECK(matches > 100);
+    }
+    [wire appendBytes:rgba length:4];
+    ec_quick_panel_rich(51,3,wire.bytes,wire.length);
+    CHECK(!view.richText && !view.previewStorage);
+    fprintf(stdout, "Rich previews displayed bounded embedded pixels in both appearances.\n");
+    return 0;
+}
 
 static int checkTablePreviews(void) {
     NSMutableArray *rows = [NSMutableArray arrayWithObject:@[
@@ -1279,12 +1631,13 @@ int main(void) {
         CHECK(lastStyle[NSForegroundColorAttributeName] && lastStyle[NSUnderlineStyleAttributeName] &&
               lastStyle[NSStrikethroughStyleAttributeName] && !lastStyle[NSLinkAttributeName]);
         CHECK(paintFixture(view,NSAppearanceNameAqua) && paintFixture(view,NSAppearanceNameDarkAqua));
+        CHECK(checkEmbeddedPreview(view) == 0);
         CHECK(ec_quick_panel_select(51,2) && !view.richText && testCount == 0 && NSApp.keyWindow == key);
         for (id malformed in @[@{@"text":@"bad",@"flags":@YES}, @{@"text":@"bad",@"flags":@16},
                                @{@"text":@"bad",@"flags":@0,@"colors":@[@1,@(-1)]},
                                @{@"text":@"bad",@"flags":@0,@"url":@"file:///never-read"}]) {
             NSData *bytes = [NSJSONSerialization dataWithJSONObject:@[malformed] options:0 error:NULL];
-            CHECK(!richPreview(richJSON(bytes.bytes,bytes.length)));
+            CHECK(!richPreview(richJSON(bytes.bytes,bytes.length),NULL,0,320));
         }
         CHECK(!ec_quick_panel_select(50, 1) && !ec_quick_panel_select(51, 15));
         CHECK(ec_quick_panel_select(51, 14) && view.first + view.visibleRows == 15);
@@ -1365,7 +1718,10 @@ int main(void) {
         CHECK([pinView hit:pinPoint] != pinHit);
         NSData *still = testPNG(3);
         ec_quick_panel_image(56, 1, still.bytes, still.length);
-        CHECK(waitForPreview() && pinView.canPin && [pinView hit:pinPoint] == pinHit);
+        CHECK(!pinView.imagePainted && [pinView hit:pinPoint] == noHit);
+        CHECK(waitForPreview());
+        CHECK(pinView.canPin);
+        CHECK([pinView hit:pinPoint] == (pinView.imagePainted ? pinHit : noHit));
         NSImage *decoded = pinView.preview;
         uint64_t revision = pinView.imageRevision;
         ec_quick_panel_language(56, true);
@@ -1373,6 +1729,7 @@ int main(void) {
               pinView.selected == 1 && pinView.canPin && testCount == 10 && NSApp.keyWindow == key);
         [pinView pointerMoved:pinPoint];
         CHECK(paintFixture(pinView, NSAppearanceNameAqua));
+        CHECK([pinView hit:pinPoint] == pinHit);
         [pinView pressAt:pinPoint];
         [pinView releaseAt:pinPoint];
         CHECK(!activePanel && testCount == 11 && testAction == ECQuickPanelPin &&
@@ -1427,6 +1784,9 @@ int main(void) {
         [stale pressAt:fixturePoint(stale.pinRect)];
         CHECK(!activePanel && testCount == 14 && testAction == ECQuickPanelCancel);
         CHECK(checkPreviewScrolling() == 0);
+        CHECK(checkAnimatedPreview() == 0);
+        CHECK(checkPinPaintGate() == 0);
+        puts("Quick panel GIF previews passed timing, pin policy and lifecycle checks.");
         CHECK(checkTablePreviews() == 0);
         puts("Quick Copy and Paste table previews preserved cells, scrolling and masked fallbacks.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");

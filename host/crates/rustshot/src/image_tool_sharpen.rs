@@ -58,6 +58,7 @@ fn scratch_bytes(width: u32, height: u32, output_bytes: usize) -> ToolResult<usi
 /// 原帧只读到任务成功；新像素全部生成并检查取消后才替换。
 /// 在编码 RGB 上锐化，不进行线性光转换。高斯模糊使用归一化预乘 RGBA，
 /// 消除隐藏 RGB 对相邻像素的影响；最终只增强 RGB，alpha 永远取原值。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn apply(
     image: &mut Image,
     options: SharpenOptions,
@@ -87,52 +88,75 @@ pub(crate) fn apply(
     if options.amount_percent == 0 {
         return check_cancel(cancel);
     }
-    scratch_bytes(image.width, image.height, bytes)?;
+    let output = render_tiles(
+        image.width,
+        image.height,
+        bytes,
+        options,
+        |i| image.bgra[i..i + 4].try_into().unwrap(),
+        || check_cancel(cancel),
+    )?;
+    image.bgra = output;
+    Ok(())
+}
+
+// Both hosts lend a validated, tightly packed pixel source. Reading a
+// straight BGRA pixel on demand avoids a second full-size input conversion.
+pub(crate) fn render_tiles(
+    width: u32,
+    height: u32,
+    bytes: usize,
+    options: SharpenOptions,
+    read: impl Fn(usize) -> [u8; 4] + Sync,
+    check: impl Fn() -> ToolResult<()>,
+) -> ToolResult<Vec<u8>> {
+    scratch_bytes(width, height, bytes)?;
     let mut output = allocate_pixels(bytes)?;
-    check_cancel(cancel)?;
-    let stride = image.width as usize * 4;
-    for top in (0..image.height).step_by(TILE_SIDE as usize) {
-        let bottom = top.saturating_add(TILE_SIDE).min(image.height);
-        for left in (0..image.width).step_by(TILE_SIDE as usize) {
-            check_cancel(cancel)?;
-            let right = left.saturating_add(TILE_SIDE).min(image.width);
+    check()?;
+    let stride = width as usize * 4;
+    for top in (0..height).step_by(TILE_SIDE as usize) {
+        let bottom = top.saturating_add(TILE_SIDE).min(height);
+        for left in (0..width).step_by(TILE_SIDE as usize) {
+            check()?;
+            let right = left.saturating_add(TILE_SIDE).min(width);
             let view = PremultTile {
-                source: image,
+                read: &read,
+                stride,
                 left: left.saturating_sub(HALO),
                 top: top.saturating_sub(HALO),
-                right: right.saturating_add(HALO).min(image.width),
-                bottom: bottom.saturating_add(HALO).min(image.height),
+                right: right.saturating_add(HALO).min(width),
+                bottom: bottom.saturating_add(HALO).min(height),
             };
             // 单个有界小块的调库过程不可中断；外围每块及合成每行均检查取消。
             let blurred =
                 image::imageops::blur_advanced(&view, GaussianBlurParameters::SMOOTHING_5);
-            check_cancel(cancel)?;
+            check()?;
             for y in top..bottom {
-                check_cancel(cancel)?;
+                check()?;
                 for x in left..right {
                     let offset = y as usize * stride + x as usize * 4;
-                    let source = &image.bgra[offset..offset + 4];
+                    let source = read(offset);
                     let blurred = blurred.get_pixel(x - view.left, y - view.top);
-                    sharpen_pixel(source, blurred.0, options, &mut output[offset..offset + 4])?;
+                    sharpen_pixel(&source, blurred.0, options, &mut output[offset..offset + 4])?;
                 }
             }
         }
     }
-    check_cancel(cancel)?;
-    std::mem::swap(&mut image.bgra, &mut output);
-    Ok(())
+    check()?;
+    Ok(output)
 }
 
 /// 只转换实际裁块内的源像素；通道顺序为 RGBA，所有通道归一到 0..=1。
-struct PremultTile<'a> {
-    source: &'a Image,
+struct PremultTile<'a, Read> {
+    read: &'a Read,
+    stride: usize,
     left: u32,
     top: u32,
     right: u32,
     bottom: u32,
 }
 
-impl GenericImageView for PremultTile<'_> {
+impl<Read: Fn(usize) -> [u8; 4]> GenericImageView for PremultTile<'_, Read> {
     type Pixel = Rgba<f32>;
 
     fn dimensions(&self) -> (u32, u32) {
@@ -141,9 +165,8 @@ impl GenericImageView for PremultTile<'_> {
 
     fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
         assert!(x < self.width() && y < self.height());
-        let offset =
-            ((self.top + y) as usize * self.source.width as usize + (self.left + x) as usize) * 4;
-        let pixel = &self.source.bgra[offset..offset + 4];
+        let offset = (self.top + y) as usize * self.stride + (self.left + x) as usize * 4;
+        let pixel = (self.read)(offset);
         let alpha = f32::from(pixel[3]) / 255.;
         Rgba([
             f32::from(pixel[2]) / 255. * alpha,
@@ -324,7 +347,8 @@ mod tests {
         let setting = options(150, 3);
         // 参考整图调库只验证分块坐标和余量；颜色与透明规则由其它测试独立验证。
         let view = PremultTile {
-            source: &tiled,
+            read: &|i: usize| -> [u8; 4] { original[i..i + 4].try_into().unwrap() },
+            stride: tiled.width as usize * 4,
             left: 0,
             top: 0,
             right: tiled.width,

@@ -3,6 +3,11 @@
 use cliphost_core::macos_file_preview::{classify, Kind, MAX_GROUP_FILES};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "macos_text_preview.rs"]
+mod macos_text_preview;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+use macos_text_preview::Preview;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Offer {
     Single(Kind),
@@ -117,16 +122,6 @@ mod ui {
     use rustshot::macos_pin::ItemAction;
     use std::sync::Arc;
 
-    unsafe extern "C" {
-        fn ec_text_preview(
-            name: *const u8,
-            name_len: usize,
-            text: *const u8,
-            len: usize,
-            english: bool,
-        ) -> bool;
-    }
-
     enum Source {
         Single(String, bool, String, Kind),
         Group(FileGroup),
@@ -230,12 +225,7 @@ mod ui {
                                     .map(Loaded::Image),
                                 Kind::Text => host
                                     .macos_text_preview(&id, favorite, &path, &ticket)
-                                    .map(|text| {
-                                        Loaded::Text(
-                                            path.rsplit('/').next().unwrap_or_default().to_owned(),
-                                            text,
-                                        )
-                                    }),
+                                    .map(|text| Loaded::Text(Preview::file(&path, text))),
                             }
                         })
                         .await,
@@ -265,10 +255,9 @@ mod ui {
                                     .map(|content| match content {
                                         FileContents::Video(file) => Loaded::Video(path, file),
                                         FileContents::Image(bytes) => Loaded::Image(bytes),
-                                        FileContents::Text(text) => Loaded::Text(
-                                            path.rsplit('/').next().unwrap_or_default().to_owned(),
-                                            text,
-                                        ),
+                                        FileContents::Text(text) => {
+                                            Loaded::Text(Preview::file(&path, text))
+                                        }
                                     })
                             })
                             .await,
@@ -281,7 +270,7 @@ mod ui {
     pub(crate) enum Loaded {
         Video(String, std::fs::File),
         Image(Vec<u8>),
-        Text(String, String),
+        Text(Preview),
     }
 
     impl Loaded {
@@ -298,22 +287,7 @@ mod ui {
                 Self::Image(bytes) => {
                     rustshot::macos_image_inspect::open(&[bytes]).map_err(|e| e.to_string())?;
                 }
-                Self::Text(name, text) => {
-                    // AppKit copies these strings before returning. It never receives a source URL.
-                    if !unsafe {
-                        ec_text_preview(
-                            name.as_ptr(),
-                            name.len(),
-                            text.as_ptr(),
-                            text.len(),
-                            cliphost_core::i18n::is_english(),
-                        )
-                    } {
-                        return Err(
-                            tr("无法显示文本预览。", "Cannot display the text preview.").to_owned()
-                        );
-                    }
-                }
+                Self::Text(preview) => return preview.open(),
             }
             Ok(())
         }
@@ -322,7 +296,7 @@ mod ui {
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) fn show_read_only_text(title: &str, text: String) -> Result<(), String> {
-    ui::Loaded::Text(title.to_owned(), text).open()
+    Preview::plain(title, text).open()
 }
 
 #[cfg(test)]
