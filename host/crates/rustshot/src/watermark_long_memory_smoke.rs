@@ -5,13 +5,13 @@ use crate::{
     capture_view::{Action, CaptureView},
     gpui_capture::hwnd,
     gpui_smoke::Input,
-    process_memory::{cpu_memory, gpu_memory},
     pin_model::{PinState, Placement},
     pin_properties::PinPropertyPopup,
     pin_property_bar::PinPropertyBar,
     pin_tool_picker::PinToolPicker,
     pin_toolbar::PinToolbar,
     pin_view::{PinAction, PinView},
+    process_memory::{cpu_memory, gpu_memory},
     text_contract_smoke::{self, AdapterStats},
     text_field::TextField,
     toolbar_layout::ToolbarPanel,
@@ -1021,7 +1021,22 @@ async fn cycle(
         "长图不是单一共享原图",
     )?;
     let workspace = workspace_idle(host, cx).await?;
-    let more = button(host, host.primary(cx)?, "more-tools", guard, stats, cx).await?;
+    let Surface::Primary(bar) = host.primary(cx)? else {
+        return Err("长图一级栏缺失".into());
+    };
+    let more = crate::watermark_toolbar_smoke::open_pin_picker(
+        bar,
+        |input| {
+            install(input, guard, stats)?;
+            ensure(
+                guard.matches(HWND(input.handle as *mut _)),
+                "按钮原 HWND 身份失效",
+            )
+        },
+        cx,
+    )
+    .await?;
+    ensure(guard.attempts() == 0, "右键工具栏触发被阻断的输出/关闭")?;
     let picker = host.0.update(cx, |v, _, cx| -> Result<Surface> {
         Ok(v.toolbar.ok_or("一级栏缺失")?.update(cx, |b, _, _| {
             b.tool_picker.map(Surface::Picker).ok_or("工具列表缺失")

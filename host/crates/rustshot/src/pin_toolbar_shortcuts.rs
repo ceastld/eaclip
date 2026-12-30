@@ -1,14 +1,9 @@
-//! 贴图平铺工具栏的显示顺序与数字键共用模型；原生输入由宿主先行识别。
+//! 贴图数字键与主栏共用截图的工具槽位和组内轮换规则；原生输入由宿主先行识别。
 use crate::{
     annotation::Tool,
-    toolbar_config::{normalized_tools, ToolbarConfig},
-    toolbar_groups::{self, GroupMemory, Slot},
+    toolbar_config::ToolbarConfig,
+    toolbar_groups::{self, GroupMemory},
 };
-
-/// 贴图当前平铺显示每个工具；配置 grouped 不会隐式改变它的数字槽位。
-pub(crate) fn visible_tools(config: &ToolbarConfig) -> Vec<Tool> {
-    normalized_tools(&config.tools)
-}
 
 pub(crate) fn number(index: usize) -> Option<u8> {
     // 共享实现的 then_some 会提前求值；越界先拒绝，避免极大 index 转换后加一溢出。
@@ -48,6 +43,7 @@ pub(crate) fn route(
     context: DigitContext,
     config: &ToolbarConfig,
     current: Tool,
+    memory: &mut GroupMemory,
 ) -> DigitRoute {
     let DigitContext::Toolbar { editable } = context else {
         return DigitRoute::Pass;
@@ -69,15 +65,13 @@ pub(crate) fn route(
     if digit == 0 {
         return DigitRoute::Select(Tool::Edit);
     }
-    let tools = visible_tools(config);
-    let Some(&tool) = tools.get(usize::from(digit - 1)) else {
+    let Some(&slot) = config.slots().get(usize::from(digit - 1)) else {
         return DigitRoute::Consume;
     };
-    let mut memory = GroupMemory::default();
     DigitRoute::Select(toolbar_groups::cycle(
-        Slot::Tool(tool),
+        slot,
         current,
-        &mut memory,
+        memory,
         false,
         Tool::Edit,
     ))
@@ -93,7 +87,15 @@ mod tests {
     }
 
     fn plain_route(key: &str, config: &ToolbarConfig, current: Tool) -> DigitRoute {
-        route(key, Default::default(), false, toolbar(), config, current)
+        route(
+            key,
+            Default::default(),
+            false,
+            toolbar(),
+            config,
+            current,
+            &mut GroupMemory::default(),
+        )
     }
 
     #[test]
@@ -104,11 +106,10 @@ mod tests {
             Tool::Arrow,
             Tool::Pen,
             Tool::Text,
-            Tool::Ellipse,
             Tool::Mosaic,
             Tool::PixelEraser,
         ];
-        assert_eq!(visible_tools(&config), expected);
+        assert_eq!(config.slots().len(), expected.len());
         for (index, tool) in expected.into_iter().enumerate() {
             let digit = index as u8 + 1;
             assert_eq!(number(index), Some(digit));
@@ -121,13 +122,13 @@ mod tests {
     }
 
     #[test]
-    fn pin_toolbar_digit_hidden_reordered_tools_stay_flat_and_normalized() {
+    fn pin_toolbar_digit_hidden_reordered_tools_follow_grouping_setting() {
         let mut config = ToolbarConfig {
             tools: vec![
                 Tool::Mosaic,
                 Tool::Crop,
-                Tool::Rectangle,
                 Tool::Ellipse,
+                Tool::Rectangle,
                 Tool::Mosaic,
                 Tool::Edit,
                 Tool::SmartMosaic,
@@ -135,21 +136,25 @@ mod tests {
             ],
             grouped: true,
         };
-        let expected = [Tool::Mosaic, Tool::Rectangle, Tool::Ellipse, Tool::Pen];
-        assert_eq!(visible_tools(&config), expected);
-        config.grouped = false;
-        assert_eq!(visible_tools(&config), expected, "贴图平铺不依截图分组槽");
-        for grouped in [false, true] {
+        for (grouped, expected) in [
+            (true, &[Tool::Mosaic, Tool::Rectangle, Tool::Pen][..]),
+            (
+                false,
+                &[Tool::Mosaic, Tool::Ellipse, Tool::Rectangle, Tool::Pen][..],
+            ),
+        ] {
             config.grouped = grouped;
-            for (index, tool) in expected.into_iter().enumerate() {
+            assert_eq!(config.slots().len(), expected.len());
+            for (index, &tool) in expected.iter().enumerate() {
                 assert_eq!(
                     plain_route(&(index + 1).to_string(), &config, Tool::Edit),
                     DigitRoute::Select(tool)
                 );
             }
-            assert_eq!(plain_route("5", &config, Tool::Text), DigitRoute::Consume);
-            assert!(!visible_tools(&config).contains(&Tool::Arrow));
-            assert!(!visible_tools(&config).contains(&Tool::Text));
+            assert_eq!(
+                plain_route(&(expected.len() + 1).to_string(), &config, Tool::Text),
+                DigitRoute::Consume
+            );
         }
     }
 
@@ -158,9 +163,9 @@ mod tests {
         for count in [0, 1, 8, 9] {
             let config = ToolbarConfig {
                 tools: AVAILABLE_TOOLS[..count].to_vec(),
-                grouped: true,
+                grouped: false,
             };
-            assert_eq!(visible_tools(&config).len(), count);
+            assert_eq!(config.slots().len(), count);
             for digit in 1u8..=9 {
                 let expected = config
                     .tools
@@ -180,11 +185,10 @@ mod tests {
     fn pin_toolbar_digit_more_than_nine_tools_only_numbers_first_nine() {
         let config = ToolbarConfig {
             tools: AVAILABLE_TOOLS.to_vec(),
-            grouped: true,
+            grouped: false,
         };
-        let visible = visible_tools(&config);
-        assert!(visible.len() > 9, "超过九项仍应保留所有可见工具");
-        for (index, tool) in visible.into_iter().enumerate() {
+        assert!(config.slots().len() > 9, "超过九项仍应保留所有可见工具");
+        for (index, &tool) in config.tools.iter().enumerate() {
             if index < 9 {
                 let digit = index as u8 + 1;
                 assert_eq!(number(index), Some(digit));
@@ -202,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_toolbar_digit_held_consumes_and_fresh_press_cycles_back_to_edit() {
+    fn pin_toolbar_digit_held_consumes_and_fresh_press_cycles_through_group() {
         let config = ToolbarConfig::default();
         assert_eq!(
             plain_route("1", &config, Tool::Edit),
@@ -217,6 +221,7 @@ mod tests {
                     toolbar(),
                     &config,
                     Tool::Rectangle,
+                    &mut GroupMemory::default(),
                 ),
                 DigitRoute::Consume,
                 "长按不重复切换，也不提前回到编辑"
@@ -224,30 +229,43 @@ mod tests {
         }
         assert_eq!(
             plain_route("1", &config, Tool::Rectangle),
-            DigitRoute::Select(Tool::Edit)
+            DigitRoute::Select(Tool::Ellipse)
         );
         assert_eq!(
-            plain_route("1", &config, Tool::Edit),
-            DigitRoute::Select(Tool::Rectangle),
-            "抬起后重新按下允许开始下一轮"
+            plain_route("5", &config, Tool::LocalFill),
+            DigitRoute::Select(Tool::Edit),
+            "贴图的打码组不显示智能马赛克"
         );
     }
 
     #[test]
     fn pin_toolbar_digit_move_mode_starts_visible_tool_before_fresh_press_can_cycle() {
         let config = ToolbarConfig::default();
-        let retained = Tool::Rectangle;
+        let retained = Tool::Ellipse;
+        let mut memory = GroupMemory::default();
+        memory.remember(retained);
+        let mut press = |editing| {
+            route(
+                "1",
+                Default::default(),
+                false,
+                toolbar(),
+                &config,
+                current_tool(retained, editing),
+                &mut memory,
+            )
+        };
         assert_eq!(current_tool(retained, false), Tool::Edit);
         assert_eq!(
-            plain_route("1", &config, current_tool(retained, false)),
-            DigitRoute::Select(Tool::Rectangle),
-            "移动模式首次按旧工具数字应激活绘制，而不是切回编辑"
+            press(false),
+            DigitRoute::Select(Tool::Ellipse),
+            "移动模式按数字从最近使用的组员开始"
         );
-        assert_eq!(current_tool(retained, true), Tool::Rectangle);
+        assert_eq!(current_tool(retained, true), Tool::Ellipse);
         assert_eq!(
-            plain_route("1", &config, current_tool(retained, true)),
-            DigitRoute::Select(Tool::Edit),
-            "已激活绘制后重新按下才能切回编辑"
+            press(true),
+            DigitRoute::Select(Tool::Triangle),
+            "已激活绘制后重新按下才能轮换到下一项"
         );
         for editing in [false, true] {
             assert_eq!(
@@ -255,10 +273,14 @@ mod tests {
                 DigitRoute::Select(Tool::Edit)
             );
         }
+        let config = ToolbarConfig {
+            grouped: false,
+            ..config
+        };
         for retained in AVAILABLE_TOOLS {
             assert_eq!(current_tool(retained, false), Tool::Edit);
             assert_eq!(current_tool(retained, true), retained);
-            for (index, visible) in visible_tools(&config).into_iter().enumerate() {
+            for (index, &visible) in config.tools.iter().enumerate() {
                 assert_eq!(
                     plain_route(
                         &(index + 1).to_string(),
@@ -285,6 +307,7 @@ mod tests {
                         DigitContext::Toolbar { editable: false },
                         &config,
                         Tool::Text,
+                        &mut GroupMemory::default(),
                     ),
                     DigitRoute::Consume
                 );
@@ -329,6 +352,7 @@ mod tests {
                         DigitContext::Collapsed,
                         &config,
                         Tool::Text,
+                        &mut GroupMemory::default(),
                     ),
                     DigitRoute::Pass,
                     "折叠状态不替换既有宿主数字键合同"
@@ -360,6 +384,7 @@ mod tests {
                             DigitContext::NativeInput,
                             &config,
                             Tool::Text,
+                            &mut GroupMemory::default(),
                         ),
                         DigitRoute::Pass,
                         "原生文字输入不能被数字工具选择消费"
@@ -396,7 +421,15 @@ mod tests {
         ] {
             for key in ["0", "1", "9"] {
                 assert_eq!(
-                    route(key, modifiers, false, toolbar(), &config, Tool::Edit),
+                    route(
+                        key,
+                        modifiers,
+                        false,
+                        toolbar(),
+                        &config,
+                        Tool::Edit,
+                        &mut GroupMemory::default()
+                    ),
                     DigitRoute::Pass,
                     "含修饰数字保留上层路由，不参与工具切换"
                 );

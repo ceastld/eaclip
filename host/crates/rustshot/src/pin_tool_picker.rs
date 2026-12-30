@@ -23,71 +23,6 @@ enum Choice {
     Tool(Tool),
     CropCopy,
 }
-// 固定 UI 标识与截图工具一致；列表只负责可达性，不定义另一个工具或属性模型。
-use crate::i18n::Text;
-type ToolItem = (&'static str, Text, Tool);
-type ToolGroup = (Text, &'static [ToolItem]);
-const GROUPS: &[ToolGroup] = &[
-    (
-        Text("线条与形状", "Lines and shapes"),
-        &[
-            ("pen", Text("画笔", "Pen"), Tool::Pen),
-            ("polyline", Text("折线", "Polyline"), Tool::Polyline),
-            ("rectangle", Text("矩形", "Rectangle"), Tool::Rectangle),
-            ("ellipse", Text("椭圆", "Ellipse"), Tool::Ellipse),
-            ("triangle", Text("三角形", "Triangle"), Tool::Triangle),
-            ("diamond", Text("菱形", "Diamond"), Tool::Diamond),
-            ("star", Text("五角星", "Star"), Tool::Star),
-            ("arrow", Text("箭头", "Arrow"), Tool::Arrow),
-            ("serial", Text("序号", "Number"), Tool::Serial),
-        ],
-    ),
-    (
-        Text("文字与强调", "Text and emphasis"),
-        &[
-            ("text", Text("文字", "Text"), Tool::Text),
-            ("watermark", Text("水印", "Watermark"), Tool::Watermark),
-            (
-                "highlighter",
-                Text("荧光笔", "Highlighter"),
-                Tool::Highlighter,
-            ),
-            (
-                "highlighter_rect",
-                Text("高亮框", "Highlight box"),
-                Tool::HighlighterRect,
-            ),
-            ("spotlight", Text("聚光灯", "Spotlight"), Tool::Spotlight),
-        ],
-    ),
-    (
-        Text("遮挡与恢复", "Redact and restore"),
-        &[
-            ("mosaic", Text("马赛克", "Mosaic"), Tool::Mosaic),
-            ("blur", Text("模糊", "Blur"), Tool::Blur),
-            (
-                "mosaic_brush",
-                Text("打码笔", "Mosaic brush"),
-                Tool::MosaicBrush,
-            ),
-            ("blur_brush", Text("模糊笔", "Blur brush"), Tool::BlurBrush),
-            ("local-fill", Text("填充", "Fill"), Tool::LocalFill),
-            (
-                "pixel-eraser",
-                Text("局部橡皮擦", "Pixel eraser"),
-                Tool::PixelEraser,
-            ),
-            ("eraser", Text("对象橡皮擦", "Object eraser"), Tool::Eraser),
-        ],
-    ),
-    (
-        Text("编辑与裁剪", "Edit and crop"),
-        &[
-            ("edit", Text("对象编辑", "Edit objects"), Tool::Edit),
-            ("lasso", Text("套索裁剪", "Lasso crop"), Tool::Lasso),
-        ],
-    ),
-];
 const SIZE: (f32, f32) = (356., 468.);
 
 pub(crate) struct PinToolPicker {
@@ -320,36 +255,28 @@ impl Render for PinToolPicker {
             .pb(px(ui_kit::MENU_PAD))
             .flex()
             .flex_col();
-        for (index, &(title, items)) in GROUPS.iter().enumerate() {
-            let mut cells = Vec::with_capacity(items.len() + 1);
-            for &(id, label, tool) in items {
-                cells.push(
-                    self.item(
-                        id,
-                        label.get(),
-                        Choice::Tool(tool),
-                        active_tool == Some(tool),
-                        palette,
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-            }
-            if index == GROUPS.len() - 1 {
-                cells.push(
-                    self.item(
+        for (title, tools) in canvas.more_tool_sections() {
+            let mut cells = Vec::with_capacity(tools.len());
+            for tool in tools {
+                let (id, label, choice) = match tool {
+                    Tool::Crop => (
                         "crop-copy",
                         tr!("裁剪副本…", "Crop a copy…"),
                         Choice::CropCopy,
-                        false,
-                        palette,
-                        cx,
-                    )
-                    .into_any_element(),
+                    ),
+                    _ => (
+                        crate::capture_toolbar::tool_description(tool).0,
+                        tool.label(),
+                        Choice::Tool(tool),
+                    ),
+                };
+                cells.push(
+                    self.item(id, label, choice, active_tool == Some(tool), palette, cx)
+                        .into_any_element(),
                 );
             }
             groups = groups
-                .child(ui_kit::section_title(palette, title.get()))
+                .child(ui_kit::section_title(palette, title))
                 .child(ui_kit::two_columns(cells));
         }
         div()

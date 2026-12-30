@@ -486,7 +486,7 @@ async fn toolbar_check(
                 .unwrap()
                 .read(cx)
                 .toolbar_config
-                .tools
+                .slots()
                 .len()
         })
         .map_err(|e| e.to_string())?;

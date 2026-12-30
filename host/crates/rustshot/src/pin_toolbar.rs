@@ -1,7 +1,7 @@
 //! 与贴图分开的浮窗：小贴图不裁切工具栏，按钮回到宿主窗口执行同一文档命令。
 use crate::{
     annotation::Tool,
-    capture_toolbar::{shortcut_hints, Palette},
+    capture_toolbar::{flyout_root_id, grip_icon, shortcut_hints, Palette},
     capture_view::{Action, CaptureView},
     gpui_capture::hwnd,
     pin_annotation::ControlState,
@@ -14,6 +14,7 @@ use crate::{
     pin_toolbar_layout::PinToolbarLayout,
     pin_view::{PinAction, PinView},
     toolbar_config::ToolbarConfig,
+    toolbar_groups::{Flyout, Slot, ToolGroup, GRIP_WIDTH, TOOL_WIDTH},
     toolbar_icons::{self, Icon},
     toolbar_layout::ToolbarPanel,
     Result,
@@ -24,12 +25,15 @@ use gpui::{
     WindowOptions,
 };
 use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+#[path = "pin_tool_flyout.rs"]
+mod tool_flyout;
+use tool_flyout::PinToolFlyout;
+
 #[derive(Clone, Copy)]
 enum Command {
-    Draw(Action),
+    Draw(Tool, Option<ToolGroup>),
     Pin(PinAction),
     Move,
-    MoreTools,
 }
 pub(crate) struct PinToolbar {
     owner: WindowHandle<PinView>,
@@ -43,13 +47,15 @@ pub(crate) struct PinToolbar {
     properties_geometry: Option<PropertiesGeometry>,
     pub(crate) properties: Option<WindowHandle<PinPropertyBar>>,
     pub(crate) tool_picker: Option<WindowHandle<PinToolPicker>>,
+    pub(crate) flyout: Option<WindowHandle<PinToolFlyout>>,
+    hovered_group: Option<Flyout>,
     properties_above: bool,
     properties_pending: bool,
     properties_failed: bool,
     tool_count: usize,
     pub(crate) positions:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, (f32, f32)>>>,
-    picker_probe: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    picker_point: Option<(f32, f32)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PropertiesGeometry {
@@ -58,7 +64,6 @@ struct PropertiesGeometry {
     dpi: f32,
     topmost: bool,
     above: bool,
-    picker_point: Option<(f32, f32)>,
     light_theme: bool,
     english: bool,
 }
@@ -134,7 +139,7 @@ impl PinView {
                 let _ = bar.update(cx, |v, w, cx| {
                     if let Ok(p) = native::rect(HWND(owner as *mut _)) {
                         let count = v.canvas.as_ref().map_or(v.tool_count, |canvas| {
-                            toolbar_shortcuts::visible_tools(&canvas.read(cx).toolbar_config).len()
+                            canvas.read(cx).toolbar_config.slots().len()
                         });
                         v.tool_count = count;
                         let layout = placement(p, dpi, count);
@@ -159,6 +164,35 @@ fn placement(pin: Placement, dpi: f32, count: usize) -> PinToolbarLayout {
     let work = native::work_area((pin.x + pin.width as i32 / 2, pin.y + pin.height as i32 / 2));
     PinToolbarLayout::new_with_tool_count(pin, work, dpi, count)
 }
+fn toolbar_window(p: Placement, dpi: f32) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(p.x as f32 / dpi), px(p.y as f32 / dpi)),
+            size(px(p.width as f32 / dpi), px(p.height as f32 / dpi)),
+        ))),
+        kind: gpui::WindowKind::PopUp,
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        is_resizable: false,
+        is_minimizable: false,
+        focus: false,
+        // Windows 会先按 show 显示 HWND，再进入构造视图；先隐藏设置无激活样式。
+        show: false,
+        ..Default::default()
+    }
+}
+
+fn own_toolbar(w: &Window, parent: usize) {
+    let h = hwnd(w);
+    unsafe {
+        SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP.0 as isize);
+        SetWindowLongPtrW(
+            h,
+            GWL_EXSTYLE,
+            GetWindowLongPtrW(h, GWL_EXSTYLE) | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize,
+        );
+        SetWindowLongPtrW(h, GWLP_HWNDPARENT, parent as isize);
+    }
+}
 fn open(
     owner: WindowHandle<PinView>,
     canvas: Entity<CaptureView>,
@@ -167,117 +201,93 @@ fn open(
     cx: &mut App,
 ) -> Result<WindowHandle<PinToolbar>> {
     let owner_hwnd = hwnd(w).0 as usize;
-    let tool_count = toolbar_shortcuts::visible_tools(&canvas.read(cx).toolbar_config).len();
+    let tool_count = canvas.read(cx).toolbar_config.slots().len();
     let dpi = w.scale_factor();
     let layout = placement(native::rect(hwnd(w))?, dpi, tool_count);
     let p = layout.primary;
-    Ok(cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(p.x as f32 / dpi), px(p.y as f32 / dpi)),
-                size(px(p.width as f32 / dpi), px(p.height as f32 / dpi)),
-            ))),
-            kind: gpui::WindowKind::PopUp,
-            // 圆角外侧由桌面合成透明角区，不能用不透明 HWND 背景填回方角。
-            window_background: gpui::WindowBackgroundAppearance::Transparent,
-            is_resizable: false,
-            is_minimizable: false,
-            focus: false,
-            // Windows 会先按 show 显示 HWND，再进入构造视图；先隐藏设置无激活样式。
-            show: false,
-            ..Default::default()
-        },
-        move |w, cx| {
-            w.set_window_title(brand_title!("贴图标注工具栏", "Pin annotation toolbar"));
-            let h = hwnd(w);
-            unsafe {
-                SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP.0 as isize);
-                SetWindowLongPtrW(
-                    h,
-                    GWL_EXSTYLE,
-                    GetWindowLongPtrW(h, GWL_EXSTYLE)
-                        | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize,
-                );
-                SetWindowLongPtrW(h, GWLP_HWNDPARENT, owner_hwnd as isize);
-            }
-            native::place_later(h, p, Some(topmost), true, cx);
-            let focus = cx.focus_handle();
-            w.focus(&focus);
-            let view = cx.new(|cx| {
-                let mut view = PinToolbar {
-                    owner,
-                    native_window: h,
-                    _bounds_subscription: None,
-                    last_visible_bounds: None,
-                    focus,
-                    canvas: None,
-                    canvas_subscription: None,
-                    controls: None,
-                    properties_geometry: None,
-                    properties: None,
-                    tool_picker: None,
-                    properties_above: layout.properties_above,
-                    properties_pending: false,
-                    properties_failed: false,
-                    tool_count,
-                    positions: Default::default(),
-                    picker_probe: Default::default(),
-                };
-                view._bounds_subscription =
-                    Some(cx.observe_window_bounds(w, |view: &mut PinToolbar, _, cx| {
-                        view.notify_owner_geometry_change(cx);
-                    }));
-                view.bind_canvas(Some(canvas), w, cx);
-                view
-            });
-            let weak = view.downgrade();
-            let closed = w.window_handle().downcast::<PinToolbar>();
-            w.on_window_should_close(cx, move |_, cx| {
-                let accepted = weak
-                    .update(cx, |v, cx| {
-                        if v.canvas.as_ref().is_some_and(|canvas| {
-                            !canvas.update(cx, |v, cx| {
-                                let ok = v.finish_content_or_status();
-                                if !ok {
-                                    cx.notify();
-                                }
-                                ok
-                            })
-                        }) {
-                            return false;
-                        }
-                        v.close_children(cx);
-                        if let Some(canvas) = &v.canvas {
-                            canvas.update(cx, |v, cx| {
-                                v.toolbar_panel = ToolbarPanel::None;
-                                cx.notify();
-                            });
-                        }
-                        true
-                    })
-                    .unwrap_or(true);
-                if !accepted {
-                    return false;
-                }
-                cx.defer(move |cx| {
-                    let _ = owner.update(cx, |v, w, cx| {
-                        if v.toolbar == closed {
-                            if let Err(error) = v.set_canvas_active(false, w, cx) {
-                                v.status = error.to_string();
-                                cx.notify();
-                                return;
-                            }
-                            v.toolbar = None;
-                            v.chrome = false;
-                            cx.notify();
-                        }
-                    });
-                });
-                true
-            });
+    Ok(cx.open_window(toolbar_window(p, dpi), move |w, cx| {
+        w.set_window_title(brand_title!("贴图标注工具栏", "Pin annotation toolbar"));
+        let h = hwnd(w);
+        own_toolbar(w, owner_hwnd);
+        native::place_later(h, p, Some(topmost), true, cx);
+        let focus = cx.focus_handle();
+        w.focus(&focus);
+        let view = cx.new(|cx| {
+            let mut view = PinToolbar {
+                owner,
+                native_window: h,
+                _bounds_subscription: None,
+                last_visible_bounds: None,
+                focus,
+                canvas: None,
+                canvas_subscription: None,
+                controls: None,
+                properties_geometry: None,
+                properties: None,
+                tool_picker: None,
+                flyout: None,
+                hovered_group: None,
+                properties_above: layout.properties_above,
+                properties_pending: false,
+                properties_failed: false,
+                tool_count,
+                positions: Default::default(),
+                picker_point: None,
+            };
+            view._bounds_subscription =
+                Some(cx.observe_window_bounds(w, |view: &mut PinToolbar, _, cx| {
+                    view.notify_owner_geometry_change(cx);
+                }));
+            view.bind_canvas(Some(canvas), w, cx);
             view
-        },
-    )?)
+        });
+        let weak = view.downgrade();
+        let closed = w.window_handle().downcast::<PinToolbar>();
+        w.on_window_should_close(cx, move |_, cx| {
+            let accepted = weak
+                .update(cx, |v, cx| {
+                    if v.canvas.as_ref().is_some_and(|canvas| {
+                        !canvas.update(cx, |v, cx| {
+                            let ok = v.finish_content_or_status();
+                            if !ok {
+                                cx.notify();
+                            }
+                            ok
+                        })
+                    }) {
+                        return false;
+                    }
+                    v.close_children(cx);
+                    if let Some(canvas) = &v.canvas {
+                        canvas.update(cx, |v, cx| {
+                            v.toolbar_panel = ToolbarPanel::None;
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+                .unwrap_or(true);
+            if !accepted {
+                return false;
+            }
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |v, w, cx| {
+                    if v.toolbar == closed {
+                        if let Err(error) = v.set_canvas_active(false, w, cx) {
+                            v.status = error.to_string();
+                            cx.notify();
+                            return;
+                        }
+                        v.toolbar = None;
+                        v.chrome = false;
+                        cx.notify();
+                    }
+                });
+            });
+            true
+        });
+        view
+    })?)
 }
 impl PinToolbar {
     /// 同实例持有的工具栏实际可见窗口矩形；只读，不移动、显示或请求焦点。
@@ -304,11 +314,8 @@ impl PinToolbar {
     fn palette(&self, cx: &App) -> Palette {
         crate::theme::palette(cx)
     }
-    fn command(&mut self, command: Command, w: &mut Window, cx: &mut Context<Self>) {
-        if matches!(command, Command::MoreTools) {
-            self.toggle_picker(w, cx);
-            return;
-        }
+    fn command(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.dismiss_flyout(cx);
         if !matches!(command, Command::Pin(PinAction::Undo | PinAction::Redo)) {
             let allowed = self
                 .owner
@@ -328,11 +335,11 @@ impl PinToolbar {
         }
         self.close_picker(cx);
         let _ = self.owner.update(cx, |v, w, cx| match command {
-            Command::Draw(a) => {
+            Command::Draw(tool, _) => {
                 if let Err(error) = v.set_canvas_active(true, w, cx) {
                     v.status = error.to_string();
                 } else {
-                    v.annotation(a, w, cx);
+                    v.annotation(Action::Tool(tool), w, cx);
                 }
             }
             Command::Pin(a) => v.perform(a, w, cx),
@@ -341,11 +348,12 @@ impl PinToolbar {
                     v.status = error.to_string();
                 }
             }
-            Command::MoreTools => {}
         });
         cx.notify();
     }
     fn close_children(&mut self, cx: &mut App) {
+        self.hovered_group = None;
+        self.dismiss_flyout(cx);
         self.close_picker(cx);
         self.close_properties(cx);
     }
@@ -369,11 +377,12 @@ impl PinToolbar {
             toolbar: hwnd(w),
             bounds: native::rect(hwnd(w))?,
             dpi: w.scale_factor(),
-            point: self.positions.borrow().get("more-tools").copied(),
+            point: self.picker_point,
             topmost: self.owner.read(cx).is_ok_and(|v| v.state.topmost),
         })
     }
     fn toggle_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_flyout(cx);
         if self
             .tool_picker
             .is_some_and(|picker| picker.read(cx).is_ok())
@@ -476,7 +485,6 @@ impl PinToolbar {
             dpi: w.scale_factor(),
             topmost: self.owner.read(cx).is_ok_and(|v| v.state.topmost),
             above: self.properties_above,
-            picker_point: self.picker_probe.get(),
             light_theme: crate::theme::is_light(cx),
             english: crate::i18n::is_english(),
         };
@@ -515,6 +523,7 @@ impl PinToolbar {
         self.canvas = canvas;
     }
     fn sync_properties(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.sync_flyout(w, cx);
         self.sync_picker(w, cx);
         let Some(canvas) = self.canvas.clone() else {
             self.close_properties(cx);
@@ -569,21 +578,10 @@ impl PinToolbar {
     }
     fn probe(&self, id: &'static str) -> impl IntoElement {
         let positions = self.positions.clone();
-        let picker_probe = self.picker_probe.clone();
         gpui::canvas(
-            move |b, w, cx| {
+            move |b, _, _| {
                 let point = (f32::from(b.center().x), f32::from(b.center().y));
                 positions.borrow_mut().insert(id, point);
-                if id == "more-tools" && picker_probe.replace(Some(point)) != Some(point) {
-                    // 首次绘制/换行后的新锚点在 prepaint 才可用；无需靠下一次闲置 render 补同步。
-                    if let Some(bar) = w.window_handle().downcast::<PinToolbar>() {
-                        cx.defer(move |cx| {
-                            let _ = bar.update(cx, |v, w, cx| {
-                                v.schedule_properties_if_changed(w, cx);
-                            });
-                        });
-                    }
-                }
             },
             |_, _, _, _| {},
         )
@@ -616,34 +614,49 @@ impl PinToolbar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette(cx);
-        let hint: SharedString = match command {
-            Command::Draw(Action::Tool(tool)) => {
-                let shortcut = self.canvas.as_ref().map_or_else(
-                    || {
-                        shortcut_hints::for_tool(
-                            tool,
-                            shortcut_hints::Context::Pin,
-                            &ToolbarConfig::default(),
-                        )
-                    },
-                    |canvas| {
-                        shortcut_hints::for_tool(
-                            tool,
-                            shortcut_hints::Context::Pin,
-                            &canvas.read(cx).toolbar_config,
-                        )
-                    },
-                );
-                shortcut_hints::tooltip(label, shortcut).into()
+        let (group, hint): (_, SharedString) = match command {
+            Command::Draw(tool, group) => {
+                let context = shortcut_hints::Context::Pin;
+                let default;
+                let config = if let Some(canvas) = &self.canvas {
+                    &canvas.read(cx).toolbar_config
+                } else {
+                    default = ToolbarConfig::default();
+                    &default
+                };
+                let hint = match group {
+                    Some(group) => {
+                        shortcut_hints::group_tooltip(label, group, tool, context, config)
+                    }
+                    None => shortcut_hints::tooltip(
+                        label,
+                        shortcut_hints::for_tool(tool, context, config),
+                    ),
+                };
+                (group, hint.into())
             }
-            _ => label.into(),
+            _ => (None, label.into()),
         };
+        let flyout = match command {
+            Command::Draw(Tool::Edit, _) => Some(Flyout::Edit),
+            _ => group.map(Flyout::Tools),
+        };
+        let open = flyout.is_some()
+            && self
+                .canvas
+                .as_ref()
+                .is_some_and(|c| c.read(cx).flyout.open() == flyout);
+        let grip = matches!(command, Command::Move);
         div()
-            .id(id)
+            .id(flyout.map_or(id, flyout_root_id))
             .relative()
-            .group("pin-toolbar-button")
-            .w(px(32.))
-            .h(px(32.))
+            .group(if grip {
+                "toolbar-grip"
+            } else {
+                "pin-toolbar-button"
+            })
+            .w(px(if grip { GRIP_WIDTH } else { TOOL_WIDTH }))
+            .h(px(TOOL_WIDTH))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -651,16 +664,36 @@ impl PinToolbar {
             .rounded_md()
             .opacity(if enabled { 1. } else { 0.3 })
             .when(enabled, |d| {
-                d.cursor_pointer().hover(move |s| s.bg(rgb(palette.hover)))
+                d.cursor_pointer().hover(move |s| {
+                    s.bg(rgb(if active {
+                        palette.selected
+                    } else {
+                        palette.hover
+                    }))
+                })
             })
             .bg(rgb(if active {
                 palette.selected
+            } else if open {
+                palette.hover
             } else {
                 palette.background
             }))
-            .tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
+            .when(!open, |d| {
+                d.tooltip(move |_, cx| cx.new(|_| Hint(hint.clone())).into())
+            })
+            .when_some(flyout, |d, group| {
+                d.child(self.probe(flyout_root_id(group)))
+                    .on_mouse_move(cx.listener(move |v, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.pressed_button.is_none() {
+                            v.hover_group(Some(group), cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
             .child(match command {
-                Command::Draw(Action::Tool(tool)) => toolbar_icons::icon(
+                Command::Move => grip_icon(palette).into_any_element(),
+                Command::Draw(tool, _) => toolbar_icons::icon(
                     tool,
                     if active {
                         palette.accent
@@ -696,9 +729,9 @@ impl PinToolbar {
                 )
             })
             .child(self.probe(id))
-            .on_click(cx.listener(move |v, _, w, cx| {
+            .on_click(cx.listener(move |v, _, _, cx| {
                 if enabled {
-                    v.command(command, w, cx);
+                    v.command(command, cx);
                 }
             }))
     }
@@ -710,21 +743,27 @@ impl Render for PinToolbar {
         if let Ok(canvas) = self.owner.read(cx).map(|v| v.canvas.clone()) {
             self.bind_canvas(canvas, w, cx);
         }
+        // 跨 HWND 时 Windows 只改变窗口悬停状态，按钮收不到移出事件。
+        if !w.is_window_hovered() {
+            self.hover_group(None, cx);
+        }
         self.schedule_properties_if_changed(w, cx);
-        let (tool, editing, configured) = self.canvas.as_ref().map_or_else(
+        let (tool, editing, configured, memory) = self.canvas.as_ref().map_or_else(
             || {
                 (
-                    None,
+                    Tool::Edit,
                     false,
-                    toolbar_shortcuts::visible_tools(&ToolbarConfig::default()),
+                    ToolbarConfig::default().slots(),
+                    Default::default(),
                 )
             },
             |c| {
                 let v = c.read(cx);
                 (
-                    Some(v.editor.tool),
+                    toolbar_shortcuts::current_tool(v.editor.tool, v.pin_editing),
                     v.pin_editing,
-                    toolbar_shortcuts::visible_tools(&v.toolbar_config),
+                    v.toolbar_config.slots(),
+                    v.tool_groups,
                 )
             },
         );
@@ -746,7 +785,10 @@ impl Render for PinToolbar {
             .flex_shrink_0();
         tools = tools.child(self.button(
             "move",
-            tr!("拖动贴图", "Drag pin"),
+            tr!(
+                "切换到移动模式 · 拖动图片移动贴图",
+                "Switch to move mode · Drag the image to move the pin"
+            ),
             Icon::Grip,
             Command::Move,
             !editing,
@@ -754,38 +796,36 @@ impl Render for PinToolbar {
         ));
         tools = tools.child(self.tool_button(
             "select",
-            tr!("编辑对象", "Edit objects"),
+            tr!(
+                "编辑对象 · 悬停选择裁剪 · 右键查看全部工具",
+                "Edit objects · Hover for crop tools · Right-click for all tools"
+            ),
             Icon::Edit,
-            Command::Draw(Action::Tool(Tool::Edit)),
-            editing && tool == Some(Tool::Edit),
+            Command::Draw(Tool::Edit, None),
+            editing
+                && (tool == Tool::Edit
+                    || tool == Tool::Lasso && !configured.contains(&Slot::Tool(Tool::Lasso))),
             Some(0),
             true,
             cx,
         ));
-        for (index, &tool_kind) in configured.iter().enumerate() {
+        for (index, &slot) in configured.iter().enumerate() {
+            let (tool_kind, group) = match slot {
+                Slot::Tool(t) => (t, None),
+                Slot::Group(g) => (memory.shown(g, tool, false), Some(g)),
+            };
             let (id, label) = crate::capture_toolbar::tool_description(tool_kind);
             tools = tools.child(self.tool_button(
                 id,
                 label,
                 Icon::Edit, // Draw 分支使用该工具的共享矢量图，不维护第二份图标映射。
-                Command::Draw(Action::Tool(tool_kind)),
-                editing && tool == Some(tool_kind),
+                Command::Draw(tool_kind, group),
+                editing && tool == tool_kind,
                 toolbar_shortcuts::number(index),
                 true,
                 cx,
             ));
         }
-        tools = tools.child(self.button(
-            "more-tools",
-            tr!("更多绘制工具", "More drawing tools"),
-            Icon::More,
-            Command::MoreTools,
-            self.canvas.as_ref().is_some_and(|v| {
-                v.read(cx).toolbar_panel == ToolbarPanel::Tools
-                    || editing && tool.is_some_and(|t| t != Tool::Edit && !configured.contains(&t))
-            }),
-            cx,
-        ));
         tools = tools.child(
             div()
                 .w(px(1.))
@@ -821,7 +861,7 @@ impl Render for PinToolbar {
             ),
             (
                 "done",
-                tr!("完成标注 · 空格 / Esc", "Finish annotating · Space / Esc"),
+                tr!("完成标注 · 空格", "Finish annotating · Space"),
                 Icon::Confirm,
                 PinAction::Chrome,
             ),
@@ -871,12 +911,38 @@ impl Render for PinToolbar {
             .font_family("Microsoft YaHei UI")
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|v, e: &gpui::MouseMoveEvent, w, cx| {
+                // 让主栏上下内边距也成为通往气泡的悬停区域。
+                if let Some(flyout) = v.hovered_group {
+                    let y = f32::from(e.position.y);
+                    let edge = y <= 8. || y >= f32::from(w.viewport_size().height) - 8.;
+                    if edge
+                        && v.positions
+                            .borrow()
+                            .get(flyout_root_id(flyout))
+                            .is_some_and(|&(x, _)| {
+                                (x - f32::from(e.position.x)).abs() <= TOOL_WIDTH / 2.
+                            })
+                    {
+                        return;
+                    }
+                }
+                v.hover_group(None, cx);
+            }))
             .capture_any_mouse_down(cx.listener(|v, _, _, cx| {
                 let _ = v
                     .owner
                     .update(cx, |owner, _, cx| owner.dismiss_context_menu(cx));
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    v.picker_point = Some((e.position.x.into(), e.position.y.into()));
+                    v.toggle_picker(w, cx);
+                }),
+            )
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, _, cx| {
                 let _ = v.owner.update(cx, |v, w, cx| v.key(e, w, cx));
             }))
@@ -888,10 +954,9 @@ impl Render for PinToolbar {
 mod control_geometry_tests {
     use super::PropertiesGeometry;
     use crate::pin_model::Placement;
-    use std::cell::Cell;
 
     #[test]
-    fn pin_control_geometry_primary_tracks_layout_theme_language_and_first_probe() {
+    fn pin_control_geometry_primary_tracks_layout_theme_and_language() {
         let baseline = PropertiesGeometry {
             bounds: Some(Placement {
                 x: 100,
@@ -908,18 +973,16 @@ mod control_geometry_tests {
             dpi: 1.,
             topmost: true,
             above: false,
-            picker_point: None,
             light_theme: true,
             english: false,
         };
-        let changes: [fn(&mut PropertiesGeometry); 9] = [
+        let changes: [fn(&mut PropertiesGeometry); 8] = [
             |g| g.bounds.as_mut().unwrap().x += 1,
             |g| g.bounds.as_mut().unwrap().height += 1,
             |g| g.work_area.as_mut().unwrap().height -= 40,
             |g| g.dpi = 1.5,
             |g| g.topmost = false,
             |g| g.above = true,
-            |g| g.picker_point = Some((42., 18.)),
             |g| g.light_theme = false,
             |g| g.english = true,
         ];
@@ -928,12 +991,5 @@ mod control_geometry_tests {
             change(&mut next);
             assert_ne!(next, baseline);
         }
-        let probe = Cell::new(None);
-        let first = Some((42., 18.));
-        assert_ne!(probe.replace(first), first);
-        assert_eq!(probe.replace(first), first);
-        let wrapped = Some((10., 54.));
-        assert_ne!(probe.replace(wrapped), wrapped);
-        assert_eq!(probe.replace(wrapped), wrapped);
     }
 }

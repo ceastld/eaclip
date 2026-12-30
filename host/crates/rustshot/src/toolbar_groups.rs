@@ -85,10 +85,7 @@ impl ToolGroup {
     }
     /// 智能马赛克只在普通截图可用；图片编辑与贴图不列出。
     pub(crate) fn options(self, smart_mosaic: bool) -> impl Iterator<Item = Tool> {
-        self.members()
-            .iter()
-            .copied()
-            .filter(move |tool| smart_mosaic || *tool != Tool::SmartMosaic)
+        Flyout::Tools(self).tools(smart_mosaic)
     }
 }
 
@@ -193,8 +190,24 @@ pub(crate) fn cycle(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flyout {
     Tools(ToolGroup),
+    Edit,
     Recognize,
     SelectionStyle,
+}
+
+impl Flyout {
+    /// 固定的鼠标按钮保留 0 键，其下挂的裁剪操作不占用绘制槽位。
+    pub(crate) fn tools(self, smart_mosaic: bool) -> impl Iterator<Item = Tool> {
+        let members: &[Tool] = match self {
+            Self::Tools(group) => group.members(),
+            Self::Edit => &[Tool::Edit, Tool::Lasso, Tool::Crop],
+            Self::Recognize | Self::SelectionStyle => &[],
+        };
+        members
+            .iter()
+            .copied()
+            .filter(move |&tool| smart_mosaic || tool != Tool::SmartMosaic)
+    }
 }
 
 /// 识别气泡的各项；主按钮执行本次会话最近使用的一项（默认文字识别）。
@@ -367,6 +380,23 @@ impl FlyoutHover {
 mod tests {
     use super::*;
     use crate::toolbar_config::{AVAILABLE_TOOLS, DEFAULT_TOOLS};
+
+    #[test]
+    fn default_pin_flyouts_cover_all_drawing_tools_once_without_a_more_button() {
+        let tools = std::iter::once(Flyout::Edit)
+            .chain(slots(&DEFAULT_TOOLS, true).into_iter().map(|slot| {
+                let Slot::Group(group) = slot else {
+                    panic!("默认绘制栏应全部按组显示")
+                };
+                Flyout::Tools(group)
+            }))
+            .flat_map(|flyout| flyout.tools(false))
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), AVAILABLE_TOOLS.len() + 2);
+        for tool in AVAILABLE_TOOLS.into_iter().chain([Tool::Edit, Tool::Crop]) {
+            assert_eq!(tools.iter().filter(|&&t| t == tool).count(), 1, "{tool:?}");
+        }
+    }
 
     #[test]
     fn toolbar_groups_merge_family_at_first_member_and_keep_ungrouped_order() {

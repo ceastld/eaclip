@@ -204,7 +204,11 @@ async fn fresh_with_fixture(
     let pin = cx
         .update(|cx| {
             PinView::open_state(
-                if themed { escape_fixture(cx) } else { fixture() },
+                if themed {
+                    escape_fixture(cx)
+                } else {
+                    fixture()
+                },
                 (work.x + 100, work.y + 100),
                 PinState::default(),
                 cx,
@@ -358,7 +362,9 @@ async fn auto_ocr_click_regression(
         input.drag(point(105.), point(295.));
         pause(cx).await;
         if !pin
-            .update(cx, |v, _, _| v.state.locked == locked && v.has_selected_text())
+            .update(cx, |v, _, _| {
+                v.state.locked == locked && v.has_selected_text()
+            })
             .map_err(|e| e.to_string())?
         {
             return Err(format!("未能再次拖选文字，锁定={locked}").into());
@@ -477,7 +483,8 @@ async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
         if !expanded {
             input.key(0x20);
             pause(cx).await;
-            if pin.update(cx, |v, _, _| v.chrome || v.toolbar.is_some())
+            if pin
+                .update(cx, |v, _, _| v.chrome || v.toolbar.is_some())
                 .map_err(|e| e.to_string())?
             {
                 return Err("Esc 验收未收起工具栏".into());
@@ -494,7 +501,8 @@ async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
             }
             input.key(0x1b);
             pause(cx).await;
-            if !pin.update(cx, |v, _, _| v.chrome && v.toolbar.is_some())
+            if !pin
+                .update(cx, |v, _, _| v.chrome && v.toolbar.is_some())
                 .map_err(|e| e.to_string())?
                 || inspect(pin, cx, |v| {
                     v.editor.is_dragging() || !v.editor.document.items().is_empty()
@@ -516,7 +524,10 @@ async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
         if pin.update(cx, |_, _, _| ()).is_ok()
             || unsafe { IsWindow(Some(HWND(input.handle as *mut _))).as_bool() }
             || unsafe { IsWindow(Some(HWND(bar.handle as *mut _))).as_bool() }
-            || cx.update(|cx| cx.windows().len()).map_err(|e| e.to_string())? != 1
+            || cx
+                .update(|cx| cx.windows().len())
+                .map_err(|e| e.to_string())?
+                != 1
         {
             return Err(format!("{label} 单次 Esc 没有关闭贴图或遗留工具栏窗口").into());
         }
@@ -565,6 +576,48 @@ fn require_style(actual: Style, expected: Style, label: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) async fn grouped_shortcuts(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<()> {
+    let image_state = |cx: &mut AsyncApp| {
+        pin.update(cx, |v, _, _| {
+            (v.original_size, v.image_size, v.state.adjustments)
+        })
+        .map_err(|e| e.to_string())
+    };
+    let original = image_state(cx)?;
+    // 点击栏按钮后，后续键盘消息确实发给工具栏 HWND。
+    button(pin, "pen", cx).await?;
+    // 切换到别组后记住椭圆，轮完回编辑，再从矩形开始。
+    for (key, tool) in [
+        (b'1', Tool::Rectangle),
+        (b'1', Tool::Ellipse),
+        (b'2', Tool::Arrow),
+        (b'3', Tool::Pen),
+        (b'4', Tool::Text),
+        (b'5', Tool::Mosaic),
+        (b'6', Tool::PixelEraser),
+        (b'1', Tool::Ellipse),
+        (b'1', Tool::Triangle),
+        (b'1', Tool::Diamond),
+        (b'1', Tool::Star),
+        (b'1', Tool::Edit),
+        (b'1', Tool::Rectangle),
+    ] {
+        bar_input(pin, cx)?.key(usize::from(key));
+        pause(cx).await;
+        if inspect(pin, cx, |v| (v.editor.tool, v.pin_editing))? != (tool, true) {
+            return Err(format!("工具栏焦点快捷键 {} 没有选择 {tool:?}", char::from(key)).into());
+        }
+        if image_state(cx)? != original {
+            return Err("绘制工具快捷键误旋转/翻转/修改原图".into());
+        }
+    }
+    println!(
+        "{{\"test\":\"native_pin_toolbar_focus_shortcuts_do_not_process_image\",\"ok\":true}}"
+    );
+    Ok(())
+}
+
 pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
     *errors.borrow_mut() = Some("贴图细节专项未完成全部步骤".into());
     let previous_foreground = unsafe { GetForegroundWindow() }.0 as usize;
@@ -582,7 +635,11 @@ pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
         crate::toolbar_config::ToolbarConfig::default().save_at(expected.join("toolbar.json"))?;
         let work = native::work_area((100, 100));
         let pin = PinView::open_state(
-            if only_escape { escape_fixture(cx) } else { fixture() },
+            if only_escape {
+                escape_fixture(cx)
+            } else {
+                fixture()
+            },
             (work.x + 100, work.y + 100),
             PinState::default(),
             cx,
@@ -617,19 +674,7 @@ pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
             if start <= 2 {
             input.key(0x20);
             pause(cx).await;
-            let original = keepalive.update(cx, |v, _, _| (v.original_size, v.image_size, v.state.adjustments)).map_err(|e| e.to_string())?;
-            // 点击栏按钮后，后续键盘消息确实发给工具栏 HWND。
-            button(keepalive, "pen", cx).await?;
-            for (key, tool) in [(0x31, Tool::Rectangle), (0x32, Tool::Arrow), (0x33, Tool::Pen), (0x35, Tool::Ellipse)] {
-                bar_input(keepalive, cx)?.key(key);
-                pause(cx).await;
-                if inspect(keepalive, cx, |v| (v.editor.tool, v.pin_editing))? != (tool, true) { return Err(format!("工具栏焦点快捷键 {key:X} 没有选择 {tool:?}").into()); }
-                if keepalive.update(cx, |v, _, _| (v.original_size, v.image_size, v.state.adjustments)).map_err(|e| e.to_string())? != original { return Err("绘制工具快捷键误旋转/翻转/修改原图".into()); }
-            }
-            println!("{{\"test\":\"native_pin_toolbar_focus_shortcuts_do_not_process_image\",\"ok\":true}}");
-
-            bar_input(keepalive, cx)?.key(0x31);
-            pause(cx).await;
+            grouped_shortcuts(keepalive, cx).await?;
             held_mouse(input, (40, 50), true)?;
             held_mouse(input, (240, 180), false)?;
             pause(cx).await;

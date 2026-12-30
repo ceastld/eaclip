@@ -2,7 +2,7 @@
 use crate::{
     annotation::Tool,
     capture::Image,
-    capture_toolbar::{tool_description, Palette},
+    capture_toolbar::{flyout_option_id, tool_description, Palette},
     capture_view::CaptureView,
     desktop::DesktopCapture,
     export,
@@ -14,7 +14,8 @@ use crate::{
     pin_toolbar::PinToolbar,
     pin_toolbar_layout::PinToolbarLayout,
     pin_view::{PinAction, PinView},
-    toolbar_config::{AVAILABLE_TOOLS, DEFAULT_TOOLS},
+    toolbar_config::{ToolbarConfig, AVAILABLE_TOOLS, DEFAULT_TOOLS},
+    toolbar_groups::{Flyout, Slot, ToolGroup, GRIP_WIDTH, TOOL_WIDTH},
     toolbar_layout::ToolbarPanel,
     Result,
 };
@@ -43,6 +44,15 @@ use windows::Win32::{
 const FOLDER: &str = "target/qa/pin-toolbar";
 const CHROME_FOLDER: &str = "target/qa/pin-toolbar-chrome";
 const PROBE_ID: usize = 0x52535442;
+
+#[test]
+#[cfg(any(debug_assertions, feature = "smoke-tests"))]
+#[ignore = "单独运行隔离的原生贴图工具栏，在自有窗口验证按钮、属性栏与布局"]
+fn native_pin_grouped_toolbar() {
+    std::env::set_var("RUSTSHOT_PIN_SMOKE_CASE", "toolbar");
+    crate::run_pin("--pin-smoke").unwrap();
+}
+
 unsafe extern "system" fn backdrop_proc(h: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     DefWindowProcW(h, message, wp, lp)
 }
@@ -325,13 +335,9 @@ async fn settled_bars(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<B
                 pin_rect.x + pin_rect.width as i32 / 2,
                 pin_rect.y + pin_rect.height as i32 / 2,
             ));
-            let layout = PinToolbarLayout::new(pin_rect, work, pin_scale);
-            let property_work = native::work_area((
-                layout.primary.x + layout.primary.width as i32 / 2,
-                layout.primary.y + layout.primary.height as i32 / 2,
-            ));
-            let (tool, count, draft, probe) = inspect(pin, cx, |v| {
+            let (slots, tool, count, draft, probe) = inspect(pin, cx, |v| {
                 (
+                    v.toolbar_config.slots().len(),
                     v.editor
                         .selected_annotation()
                         .map_or(v.editor.tool, |a| a.tool),
@@ -340,6 +346,11 @@ async fn settled_bars(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<B
                     v.ui_positions.borrow().get("property-toolbar").copied(),
                 )
             })?;
+            let layout = PinToolbarLayout::new_with_tool_count(pin_rect, work, pin_scale, slots);
+            let property_work = native::work_area((
+                layout.primary.x + layout.primary.width as i32 / 2,
+                layout.primary.y + layout.primary.height as i32 / 2,
+            ));
             let properties = PinToolbarLayout::properties(
                 layout.primary,
                 property_work,
@@ -558,7 +569,8 @@ fn diagnostics(pin: WindowHandle<PinView>, label: &str, cx: &mut AsyncApp) -> Re
     }
     Ok(())
 }
-fn pixels(rects: [Placement; 2], backdrop: &NativeBackdrop, background: u32) -> Result<[Image; 2]> {
+fn pixels(bars: Bars, backdrop: &NativeBackdrop, background: u32) -> Result<[Image; 2]> {
+    let rects = bars.rects()?;
     backdrop.covers(rects)?;
     let desktop = DesktopCapture::capture()?;
     let read = |p: Placement| {
@@ -584,9 +596,15 @@ fn pixels(rects: [Placement; 2], backdrop: &NativeBackdrop, background: u32) -> 
         let mut white = 0;
         let mut samples = 0;
         let mut colours = BTreeMap::<[u8; 3], u32>::new();
-        // 栏内右侧留白应为不透明背景；避开文字、按钮和四角的圆角/边框。
+        // 已去掉外侧 3 个物理像素。二级栏含边框仅 5 DIP，不能取到最后一个数值框。
+        let inset = if bar == 0 {
+            8. * bars.primary.scale
+        } else {
+            crate::property_items::BAR_INSET * 0.5 * bars.properties.scale
+        };
+        let sample_width = (inset.floor() as u32).saturating_sub(3).clamp(1, 4);
         for y in image.height / 3..(image.height * 2 / 3).max(image.height / 3 + 1) {
-            for x in image.width.saturating_sub(5)..image.width.saturating_sub(1) {
+            for x in image.width - sample_width..image.width {
                 let i = ((y * image.width + x) * 4) as usize;
                 let pixel = &image.bgra[i..i + 3];
                 *colours.entry([pixel[2], pixel[1], pixel[0]]).or_default() += 1;
@@ -624,7 +642,7 @@ async fn drawing_stable(
     frame(cx).await;
     let rects = initial.rects()?;
     let color = background(pin, cx)?;
-    let before = pixels(rects, backdrop, color)?;
+    let before = pixels(initial, backdrop, color)?;
     let probe = BarProbe::new(initial)?;
     let count = inspect(pin, cx, |v| v.editor.document.items().len())?;
     for (message, point) in [
@@ -647,7 +665,7 @@ async fn drawing_stable(
             if active.rects()? != rects || !inspect(pin, cx, |v| v.editor.is_dragging())? {
                 return Err(format!("{tool:?} 按住绘制时二级栏跳动或手势丢失").into());
             }
-            let during = pixels(rects, backdrop, color)?;
+            let during = pixels(active, backdrop, color)?;
             for (a, b) in before.iter().zip(&during) {
                 if a.width != b.width || a.height != b.height || a.bgra != b.bgra {
                     return Err(format!("{tool:?} 按住绘制时工具栏像素变化或消失").into());
@@ -668,6 +686,158 @@ async fn drawing_stable(
     backdrop.hide();
     Ok(())
 }
+// 向自有 HWND 投递鼠标移动时，真实指针仍留在用户窗口。只让配套的合成离开
+// 事件通过，避免系统 TrackMouseEvent 把测试指针立即赶出工具组。
+const MOUSE_LEAVE: u32 = 0x02a3;
+unsafe extern "system" fn hover_events(
+    h: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if message == MOUSE_LEAVE && wp.0 != SMOKE_MOVE {
+        return LRESULT(0);
+    }
+    if message == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(h, Some(hover_events), id);
+    }
+    DefSubclassProc(h, message, wp, lp)
+}
+fn hover_at(input: Input, point: (f32, f32)) -> Result<()> {
+    let h = HWND(input.handle as *mut _);
+    gpui_smoke::isolate_input(h)?;
+    unsafe {
+        SetWindowSubclass(h, Some(hover_events), PROBE_ID, 0).ok()?;
+    }
+    input.hover((
+        (point.0 * input.scale).round() as u32,
+        (point.1 * input.scale).round() as u32,
+    ))
+}
+fn leave(input: Input) -> Result<()> {
+    unsafe {
+        PostMessageW(
+            Some(HWND(input.handle as *mut _)),
+            MOUSE_LEAVE,
+            WPARAM(SMOKE_MOVE),
+            LPARAM(0),
+        )?;
+    }
+    Ok(())
+}
+async fn grouped_hover(
+    pin: WindowHandle<PinView>,
+    backdrop: &NativeBackdrop,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let bar = primary(pin, cx)?;
+    let (input, positions) = bar
+        .update(cx, |v, w, _| {
+            (
+                Input {
+                    handle: hwnd(w).0 as usize,
+                    scale: w.scale_factor(),
+                },
+                v.positions.borrow().clone(),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    if positions.contains_key("more-tools")
+        || positions.contains_key("ellipse")
+        || (positions["select"].0 - positions["move"].0 - (GRIP_WIDTH + TOOL_WIDTH) / 2. - 2.).abs()
+            > 1.
+    {
+        return Err("贴图主栏没有合并同类工具、移除更多按钮或收窄移动把手".into());
+    }
+    for (id, flyout, choice) in [
+        ("select", Flyout::Edit, Tool::Lasso),
+        (
+            "group-shape",
+            Flyout::Tools(ToolGroup::Shape),
+            Tool::Ellipse,
+        ),
+        ("group-line", Flyout::Tools(ToolGroup::Line), Tool::Arrow),
+    ] {
+        clear_positions(pin, cx)?;
+        hover_at(input, *positions.get(id).ok_or("主栏缺少工具组")?)?;
+        frame(cx).await;
+        let panel = bar
+            .update(cx, |v, _, _| v.flyout)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{id} 悬停后未打开工具组"))?;
+        let popup = panel
+            .update(cx, |_, w, _| Input {
+                handle: hwnd(w).0 as usize,
+                scale: w.scale_factor(),
+            })
+            .map_err(|e| e.to_string())?;
+        let h = HWND(popup.handle as *mut _);
+        if unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } & WS_EX_NOACTIVATE.0 as isize == 0 {
+            return Err("悬停工具组会抢走贴图输入焦点".into());
+        }
+        let pair = Bars {
+            primary: popup,
+            properties: input,
+        };
+        backdrop.position(pair)?;
+        frame(cx).await;
+        export::save_png(
+            chrome_pixels(pair, backdrop)?,
+            &Path::new(FOLDER).join(format!("flyout-{id}.png")),
+        )?;
+        backdrop.hide();
+        let point = inspect(pin, cx, |v| {
+            v.ui_positions
+                .borrow()
+                .get(flyout_option_id(choice))
+                .copied()
+        })?
+        .ok_or_else(|| format!("悬停菜单未绘制 {choice:?}"))?;
+        leave(input)?;
+        hover_at(popup, point)?;
+        frame(cx).await;
+        if inspect(pin, cx, |v| v.flyout.open())? != Some(flyout) {
+            return Err("移入贴图工具组时气泡提前消失".into());
+        }
+        if choice == Tool::Arrow {
+            leave(popup)?;
+        } else {
+            popup.click(point);
+        }
+        frame(cx).await;
+        if bar
+            .update(cx, |v, _, _| v.flyout.is_some())
+            .map_err(|e| e.to_string())?
+            || inspect(pin, cx, |v| v.flyout.open().is_some())?
+        {
+            return Err("选择工具或移出后悬停气泡未关闭".into());
+        }
+        if choice != Tool::Arrow
+            && inspect(pin, cx, |v| (v.editor.tool, v.pin_editing))? != (choice, true)
+        {
+            return Err(format!("悬停菜单未激活 {choice:?}").into());
+        }
+    }
+    unsafe {
+        let _ = RemoveWindowSubclass(HWND(input.handle as *mut _), Some(hover_events), PROBE_ID);
+    }
+    button(pin, "pen", cx).await?;
+    button(pin, "ellipse", cx).await?;
+    if inspect(pin, cx, |v| v.editor.tool)? != Tool::Ellipse {
+        return Err("形状组没有记住椭圆".into());
+    }
+    // 从椭圆轮回编辑，再从矩形开始绘制。
+    for _ in 0..4 {
+        input.key(0x31);
+        frame(cx).await;
+    }
+    println!(
+        "{{\"test\":\"native_pin_group_hover_cross_window_selection_and_leave\",\"ok\":true}}"
+    );
+    Ok(())
+}
 async fn picker_tool(
     pin: WindowHandle<PinView>,
     id: &'static str,
@@ -682,12 +852,23 @@ async fn picker_tool(
     {
         return Err("Move 模式未收起二级绘制属性栏".into());
     }
-    button(pin, "more-tools", cx).await?;
+    let (primary_input, select) = bar
+        .update(cx, |v, w, _| {
+            (
+                Input {
+                    handle: hwnd(w).0 as usize,
+                    scale: w.scale_factor(),
+                },
+                v.positions.borrow().get("select").copied(),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    primary_input.right_click(select.ok_or("编辑按钮未绘制")?)?;
     frame(cx).await;
     let picker = bar
         .update(cx, |v, _, _| v.tool_picker)
         .map_err(|e| e.to_string())?
-        .ok_or("Move 状态点击更多工具后 Picker 自行关闭")?;
+        .ok_or("Move 状态右键工具栏后 Picker 自行关闭")?;
     if inspect(pin, cx, |v| v.toolbar_panel)? != ToolbarPanel::Tools {
         return Err("Move 状态下 Picker 没有保持打开面板状态".into());
     }
@@ -772,7 +953,8 @@ async fn edge_layout(
         let main = settled_bars(pin, cx).await?.rects()?[0];
         for (id, tool) in [
             ("text", Tool::Text),
-            ("pen", Tool::Pen),
+            // 从“更多”选择的荧光笔应留在标记组主按钮上。
+            ("highlighter", Tool::Highlighter),
             ("rectangle", Tool::Rectangle),
         ] {
             clear_positions(pin, cx)?;
@@ -785,7 +967,7 @@ async fn edge_layout(
             }
             backdrop.position(active)?;
             frame(cx).await;
-            let images = pixels(active.rects()?, backdrop, background(pin, cx)?)?;
+            let images = pixels(active, backdrop, background(pin, cx)?)?;
             if tool == Tool::Rectangle {
                 for (j, image) in images.into_iter().enumerate() {
                     export::save_png(
@@ -815,7 +997,7 @@ fn collapsed(pin: WindowHandle<PinView>, old: Bars, cx: &mut AsyncApp) -> Result
     }
     Ok(())
 }
-/// 首屏实际按钮中心与原生视口一起验证，不以旧默认六工具的固定高度判断换行。
+/// 用实际按钮中心与原生视口一起验证默认分组和全部工具平铺时的布局。
 async fn chrome_layout(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<Bars> {
     let mut last = None;
     let mut reason = String::new();
@@ -834,13 +1016,13 @@ async fn chrome_layout(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<
                     )
                 })
                 .map_err(|e| e.to_string())?;
-            let tools = inspect(pin, cx, |v| v.toolbar_config.tools.clone())?;
+            let slots = inspect(pin, cx, |v| v.toolbar_config.slots())?;
             let (p, dpi) = pin
                 .update(cx, |_, w, _| (native::rect(hwnd(w)), w.scale_factor()))
                 .map_err(|e| e.to_string())?;
             let p = p?;
             let work = native::work_area((p.x + p.width as i32 / 2, p.y + p.height as i32 / 2));
-            let expected = PinToolbarLayout::new_with_tool_count(p, work, dpi, tools.len()).primary;
+            let expected = PinToolbarLayout::new_with_tool_count(p, work, dpi, slots.len()).primary;
             if rects[0] != expected
                 || rects[0]
                     .width
@@ -853,45 +1035,40 @@ async fn chrome_layout(pin: WindowHandle<PinView>, cx: &mut AsyncApp) -> Result<
             {
                 return Err("一级栏换行位置或视口尚未收敛".into());
             }
-            let ids = tools
+            let ids = slots
                 .iter()
-                .map(|&t| tool_description(t).0)
-                .chain([
-                    "move",
-                    "select",
-                    "more-tools",
-                    "undo",
-                    "redo",
-                    "copy",
-                    "save",
-                    "done",
-                ])
+                .map(|&slot| match slot {
+                    Slot::Tool(tool) => tool_description(tool).0,
+                    // 此专项只选过各组的首项，检查按钮本体而非下拉角标的位置。
+                    Slot::Group(group) => tool_description(group.members()[0]).0,
+                })
+                .chain(["move", "select", "undo", "redo", "copy", "save", "done"])
                 .collect::<Vec<_>>();
             let mut centers = Vec::new();
             for id in ids {
                 let &(x, y) = positions
                     .get(id)
                     .ok_or_else(|| format!("换行后按钮未绘制：{id}"))?;
+                let width = if id == "move" { GRIP_WIDTH } else { TOOL_WIDTH };
                 if !x.is_finite()
                     || !y.is_finite()
-                    || x < 16.
-                    || y < 16.
-                    || x + 16. > viewport.0 + 0.5
-                    || y + 16. > viewport.1 + 0.5
+                    || x < width / 2.
+                    || y < TOOL_WIDTH / 2.
+                    || x + width / 2. > viewport.0 + 0.5
+                    || y + TOOL_WIDTH / 2. > viewport.1 + 0.5
                 {
                     return Err(
                         format!("按钮 {id} 超出实际一级视口：({x},{y}) / {viewport:?}").into(),
                     );
                 }
-                if centers
-                    .iter()
-                    .any(|&(a, b): &(f32, f32)| (x - a).abs() < 31.5 && (y - b).abs() < 31.5)
-                {
+                if centers.iter().any(|&(a, b, other): &(f32, f32, f32)| {
+                    (x - a).abs() < (width + other) / 2. - 0.5 && (y - b).abs() < TOOL_WIDTH - 0.5
+                }) {
                     return Err(format!("换行按钮重叠：{id}").into());
                 }
-                centers.push((x, y));
+                centers.push((x, y, width));
             }
-            if tools.len() == AVAILABLE_TOOLS.len()
+            if slots.len() == AVAILABLE_TOOLS.len()
                 && !centers.iter().any(|p| (p.1 - centers[0].1).abs() > 30.)
             {
                 return Err("全工具配置未在实际窗口内换行".into());
@@ -1067,6 +1244,7 @@ async fn chrome(
                         },
                         cx,
                     );
+                    v.toolbar_config.grouped = !all;
                     v.toolbar_config.tools = if all {
                         AVAILABLE_TOOLS.to_vec()
                     } else {
@@ -1171,6 +1349,7 @@ pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
         }
         std::fs::create_dir_all(&expected)?;
         std::fs::write(expected.join("tool-presets.json"), "{}\n")?;
+        ToolbarConfig::default().save_at(expected.join("toolbar.json"))?;
         let work = native::work_area((100, 100));
         let backdrop = NativeBackdrop::new()?;
         let pin = PinView::open_state(
@@ -1207,6 +1386,9 @@ pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
             input.key(0x20);
             frame(cx).await;
             primary(pin, cx)?;
+            crate::pin_detail_smoke::grouped_shortcuts(pin, cx).await?;
+            grouped_hover(pin, &backdrop, cx).await?;
+            button(pin, "move", cx).await?;
             clear_positions(pin, cx)?;
             button(pin, "rectangle", cx).await?;
             require_properties(pin, Tool::Rectangle, &["property-toolbar", "width-menu", "filled", "radius-menu"], &["font-menu"], cx)?;
@@ -1238,7 +1420,7 @@ pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
             collapsed(pin, old, cx)?;
             input.key(0x20);
             frame(cx).await;
-            button(pin, "pen", cx).await?;
+            button(pin, "highlighter", cx).await?;
             let reopened = bars(pin, cx)?;
             button(pin, "done", cx).await?;
             collapsed(pin, reopened, cx)?;

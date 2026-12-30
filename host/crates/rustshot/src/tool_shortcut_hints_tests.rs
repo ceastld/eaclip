@@ -55,7 +55,7 @@ fn tool_shortcut_hint_letters_cover_routes_even_when_toolbar_tools_are_hidden() 
         let shortcut = for_tool(tool, Context::Pin, &hidden);
         assert_eq!(shortcut.letter, pin_letter, "贴图字母键：{tool:?}");
         assert_eq!(shortcut.digit, (tool == Tool::Edit).then_some(0));
-        assert!(!shortcut.cycles, "贴图平铺工具不应提示组内轮换");
+        assert!(!shortcut.cycles, "贴图隐藏工具和固定编辑入口不提示组内轮换");
     }
 }
 
@@ -147,7 +147,7 @@ fn tool_shortcut_hint_capture_digits_follow_reordered_groups_and_real_cycle_memb
 }
 
 #[test]
-fn tool_shortcut_hint_pin_digits_match_flat_normalized_route_and_fixed_edit_zero() {
+fn tool_shortcut_hint_pin_digits_match_visible_slots_and_fixed_edit_zero() {
     let mut tools = vec![Tool::Crop, Tool::Edit, Tool::SmartMosaic, Tool::Lasso];
     tools.extend(AVAILABLE_TOOLS.iter().rev().copied());
     tools.extend([Tool::Lasso, Tool::Text]);
@@ -156,43 +156,50 @@ fn tool_shortcut_hint_pin_digits_match_flat_normalized_route_and_fixed_edit_zero
             tools: tools.clone(),
             grouped,
         };
-        let visible = toolbar_shortcuts::visible_tools(&config);
-        assert_eq!(visible.len(), AVAILABLE_TOOLS.len());
-        assert_eq!(visible[0], Tool::Lasso);
-        for (index, tool) in visible.into_iter().enumerate() {
-            let shortcut = for_tool(tool, Context::Pin, &config);
-            assert_eq!(shortcut.digit, toolbar_shortcuts::number(index));
-            assert!(!shortcut.cycles, "贴图 grouped 设置不改变平铺路由");
-            if let Some(digit) = shortcut.digit {
-                for (current, expected) in [(Tool::Edit, tool), (tool, Tool::Edit)] {
-                    assert_eq!(
-                        toolbar_shortcuts::route(
-                            &digit.to_string(),
-                            Default::default(),
-                            false,
-                            DigitContext::Toolbar { editable: true },
-                            &config,
-                            current,
-                        ),
-                        DigitRoute::Select(expected),
-                        "提示数字必须选中对应按钮，再按回到编辑"
-                    );
+        let slots = config.slots();
+        assert_eq!(slots.len(), if grouped { 7 } else { AVAILABLE_TOOLS.len() });
+        assert_eq!(slots[0], Slot::Tool(Tool::Lasso));
+        let mut memory = GroupMemory::default();
+        let mut press = |digit: u8, current| {
+            let route = toolbar_shortcuts::route(
+                &digit.to_string(),
+                Default::default(),
+                false,
+                DigitContext::Toolbar { editable: true },
+                &config,
+                current,
+                &mut memory,
+            );
+            if let DigitRoute::Select(tool) = route {
+                // 与画布执行 Action::Tool 后的记忆一致。
+                memory.remember(tool);
+            }
+            route
+        };
+        for (index, slot) in slots.into_iter().enumerate() {
+            let members = match slot {
+                Slot::Tool(tool) => vec![tool],
+                Slot::Group(group) => group.options(false).collect(),
+            };
+            let digit = toolbar_shortcuts::number(index);
+            let mut current = Tool::Edit;
+            for &tool in &members {
+                let shortcut = for_tool(tool, Context::Pin, &config);
+                assert_eq!(shortcut.digit, digit);
+                assert_eq!(shortcut.cycles, matches!(slot, Slot::Group(_)));
+                if let Some(digit) = digit {
+                    assert_eq!(press(digit, current), DigitRoute::Select(tool));
+                    current = tool;
                 }
+            }
+            if let Some(digit) = digit {
+                assert_eq!(press(digit, current), DigitRoute::Select(Tool::Edit));
+                assert_eq!(press(digit, Tool::Edit), DigitRoute::Select(members[0]));
             }
         }
         assert_eq!(for_tool(Tool::Edit, Context::Pin, &config).digit, Some(0));
         for current in AVAILABLE_TOOLS {
-            assert_eq!(
-                toolbar_shortcuts::route(
-                    "0",
-                    Default::default(),
-                    false,
-                    DigitContext::Toolbar { editable: true },
-                    &config,
-                    current,
-                ),
-                DigitRoute::Select(Tool::Edit)
-            );
+            assert_eq!(press(0, current), DigitRoute::Select(Tool::Edit));
         }
         assert_eq!(
             for_tool(Tool::SmartMosaic, Context::Pin, &config).digit,
@@ -262,6 +269,9 @@ fn tool_shortcut_hint_tooltips_preserve_gestures_and_name_group_letters_as_group
     assert!(group.contains("组内") && group.contains('M') && group.contains('B'));
     let pen_group = group_tooltip("画笔", ToolGroup::Mark, Tool::Pen, context, &config);
     assert!(pen_group.contains("组内") && pen_group.contains('H'));
+    let pin_group = group_tooltip("画笔", ToolGroup::Mark, Tool::Pen, Context::Pin, &config);
+    assert!(pin_group.contains("1 轮换") && pin_group.contains("组内 H"));
+    assert!(!pin_group.contains('S'), "贴图没有聚光灯字母快捷键");
     assert_eq!(for_tool(Tool::Pen, context, &config).letter, None);
     assert_eq!(
         for_tool(Tool::Highlighter, context, &config).letter,

@@ -1,7 +1,6 @@
 //! 工具提示读取实际数字槽位；字母只描述既有路由，不修改按键行为。
 use crate::{
     annotation::Tool,
-    pin_keys::toolbar_shortcuts,
     toolbar_config::ToolbarConfig,
     toolbar_groups::{self, Slot, ToolGroup},
 };
@@ -48,28 +47,18 @@ pub(crate) fn for_tool(tool: Tool, context: Context, config: &ToolbarConfig) -> 
         shortcut.cycles = matches!(context, Context::Capture { .. });
         return shortcut;
     }
-    match context {
-        Context::Capture { smart_mosaic } => {
-            if tool == Tool::SmartMosaic && !smart_mosaic {
-                return shortcut;
-            }
-            if let Some((index, slot)) = config
-                .slots()
-                .into_iter()
-                .enumerate()
-                .find(|(_, slot)| slot.contains(tool))
-                .filter(|(index, _)| *index < 9)
-            {
-                shortcut.digit = toolbar_groups::shortcut_number(index);
-                shortcut.cycles = matches!(slot, Slot::Group(_));
-            }
-        }
-        Context::Pin => {
-            shortcut.digit = toolbar_shortcuts::visible_tools(config)
-                .iter()
-                .position(|visible| *visible == tool)
-                .and_then(toolbar_shortcuts::number);
-        }
+    if tool == Tool::SmartMosaic && !matches!(context, Context::Capture { smart_mosaic: true }) {
+        return shortcut;
+    }
+    if let Some((index, slot)) = config
+        .slots()
+        .into_iter()
+        .take(9)
+        .enumerate()
+        .find(|(_, slot)| slot.contains(tool))
+    {
+        shortcut.digit = toolbar_groups::shortcut_number(index);
+        shortcut.cycles = matches!(slot, Slot::Group(_));
     }
     shortcut
 }
