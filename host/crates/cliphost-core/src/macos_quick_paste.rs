@@ -4,6 +4,8 @@ use super::*;
 use crate::quick_paste;
 
 const MAX_ROWS: usize = 256;
+const SUMMARY_CHARS: usize = 4095;
+const PAGE_CHARS: usize = 8192;
 const RETIRED: crate::i18n::Text = crate::i18n::Text(
     "便捷粘贴已失效，请重新选择。",
     "Quick Paste expired. Select an item again.",
@@ -32,16 +34,20 @@ pub struct MacQuickRow {
     pub preview_truncated: bool,
 }
 
+fn display_char(ch: char, multiline: bool) -> char {
+    match ch {
+        '\n' | '\r' | '\t' if multiline => ch,
+        c if c.is_control() => ' ',
+        c => c,
+    }
+}
+
 fn bounded(value: &str, max: usize, multiline: bool) -> (String, bool) {
     let mut chars = value.chars();
     let mut text: String = chars
         .by_ref()
         .take(max)
-        .map(|ch| match ch {
-            '\n' | '\r' | '\t' if multiline => ch,
-            c if c.is_control() => ' ',
-            c => c,
-        })
+        .map(|ch| display_char(ch, multiline))
         .collect();
     let truncated = chars.next().is_some();
     if truncated {
@@ -51,10 +57,51 @@ fn bounded(value: &str, max: usize, multiline: bool) -> (String, bool) {
     (text, truncated)
 }
 
+fn plain_body(item: &ClipRecord) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    if !item.kind.is_text_like() {
+        return None;
+    }
+    if let Some(body) = item.body_text.as_deref().filter(|s| !s.is_empty()) {
+        return Some(Cow::Borrowed(body));
+    }
+    if matches!(item.kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) {
+        return crate::clipboard::macos_rich::html_text(item.html_data.as_deref()?)
+            .filter(|text| !text.is_empty())
+            .map(Cow::Owned);
+    }
+    None
+}
+
+// The record is already in memory for receipt verification. Retain just
+// one UTF-8 page, never a vector of all the pages or a second full body.
+fn text_page(item: &ClipRecord, row: &MacQuickRow, page: usize) -> Option<(String, usize)> {
+    if !row.preview_truncated || !row.truncated || item.kind.as_str() != row.kind {
+        return None;
+    }
+    let body = plain_body(item)?;
+    let (prefix, cut) = bounded(&body, SUMMARY_CHARS, true);
+    if !cut || prefix != row.preview {
+        return None;
+    }
+    let count = body.chars().count().div_ceil(PAGE_CHARS);
+    if page >= count {
+        return None;
+    }
+    let text = body
+        .chars()
+        .skip(page.checked_mul(PAGE_CHARS)?)
+        .take(PAGE_CHARS)
+        .map(|ch| display_char(ch, true))
+        .collect();
+    Some((text, count))
+}
+
 fn summary(item: &ClipRecord) -> Option<MacQuickRow> {
     let source = item.source_process_name.rsplit(['/', '\\']).next()?;
     let (source, short_source) = bounded(source, 95, false);
     let derived;
+    let text;
     let (preview, title) = match item.kind {
         ClipKind::ImageClipItem => ("", tr("图片", "Image")),
         ClipKind::FileClipItem => {
@@ -70,19 +117,12 @@ fn summary(item: &ClipRecord) -> Option<MacQuickRow> {
             (derived.as_str(), "")
         }
         kind if kind.is_text_like() => {
-            let mut body = item.body_text.as_deref().unwrap_or_default();
-            if body.is_empty() && matches!(kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) {
-                derived = crate::clipboard::macos_rich::html_text(item.html_data.as_deref()?)?;
-                body = &derived;
-            }
-            if body.is_empty() {
-                return None;
-            }
-            (body, item.title.as_deref().unwrap_or_default().trim())
+            text = plain_body(item)?;
+            (text.as_ref(), item.title.as_deref().unwrap_or_default().trim())
         }
         _ => return None,
     };
-    let (preview, short_preview) = bounded(preview, 4095, true);
+    let (preview, short_preview) = bounded(preview, SUMMARY_CHARS, true);
     let (title, short_title) = if title.is_empty() {
         // The mask also sees the longer preview, including the title prefix.
         (bounded(preview.trim(), 199, false).0, false)
@@ -223,6 +263,7 @@ mod native {
         cancel_generation: u64,
         config: QuickPasteConfig,
         mask_sensitive: bool,
+        mask_epoch: u64,
     }
 
     pub struct MacQuickSession {
@@ -253,6 +294,7 @@ mod native {
                 && inner.fifo_generation == self.fifo_generation
                 && inner.qp.cancel_generation == self.cancel_generation
                 && inner.config.mask_sensitive_text == self.mask_sensitive
+                && inner.macos_mask_epoch == self.mask_epoch
                 && idle(inner)
         }
     }
@@ -329,6 +371,7 @@ mod native {
                     cancel_generation: inner.qp.cancel_generation,
                     config: inner.qp_config.clone(),
                     mask_sensitive: inner.config.mask_sensitive_text,
+                    mask_epoch: inner.macos_mask_epoch,
                 });
                 inner.macos_quick = Arc::downgrade(&ticket);
                 let mut hidden = inner.deferred_hidden.lock().clone();
@@ -416,6 +459,24 @@ mod native {
         pub fn macos_quick_html(&self, session: &MacQuickSession, index: usize) -> Option<String> {
             self.require_external_effects("preview Mac quick paste").ok()?;
             session.html(self, index, pasteboard_version)
+        }
+
+        /// Worker only. The full record stays in the store layer. The UI
+        /// receives the selected plain-text page and total number of pages.
+        pub fn macos_quick_text_page(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            page: usize,
+        ) -> Option<(String, usize)> {
+            self.require_external_effects("preview Mac quick paste").ok()?;
+            session.read_text_page(self, index, page, pasteboard_version)
+        }
+
+        /// A queued reply may have waited on the main run loop. Do not
+        /// block that loop on the database or on a busy UI-state lock.
+        pub fn macos_quick_text_current(&self, session: &MacQuickSession, index: usize) -> bool {
+            session.text_current(self, index, pasteboard_version)
         }
 
         /// Additional formatting for a previously authorized hover body.
@@ -684,6 +745,41 @@ mod native {
                 return Err(RETIRED.get().into());
             }
             Ok(body.to_owned())
+        }
+
+        fn text_current(
+            &self,
+            host: &HostState,
+            index: usize,
+            board: impl Fn() -> Option<i64>,
+        ) -> bool {
+            !self.ticket.mask_sensitive
+                && !self.mask_sensitive
+                && !self.ticket.claimed.load(Ordering::Acquire)
+                && self.rows.get(index).is_some_and(|row| row.preview_truncated)
+                && board() == Some(self.ticket.version)
+                && host.inner.try_lock().is_some_and(|inner| self.valid(&inner, index))
+        }
+
+        fn read_text_page(
+            &self,
+            host: &HostState,
+            index: usize,
+            page: usize,
+            board: impl Fn() -> Option<i64>,
+        ) -> Option<(String, usize)> {
+            if !self.text_current(host, index, &board) {
+                return None;
+            }
+            let load = || {
+                let item = self.load_source(host, index).ok()?;
+                (self.storage_revisions.get(index)? == &storage_revision(&item)).then_some(item)
+            };
+            let result = text_page(&load()?, &self.rows[index], page)?;
+            // A tail edit can preserve the whole visible prefix. Check the
+            // original record receipt again after scanning a large body.
+            load()?;
+            self.text_current(host, index, board).then_some(result)
         }
 
         fn html(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Option<String> {
@@ -1173,6 +1269,57 @@ mod native {
         }
 
         #[test]
+        fn macos_quick_long_text_rechecks_mask_version_and_unseen_tail() {
+            let (_root, host) = fixture();
+            host.inner.lock().config.mask_sensitive_text = false;
+            let body = format!("{}{}末行", "甲".repeat(PAGE_CHARS), "🦀".repeat(PAGE_CHARS));
+            let item = ClipRecord::new_text(body.clone(), "fixture");
+            host.store().lock().insert_clip(&item, true).unwrap();
+            let mut session = open(&host, VERSION);
+            assert_eq!(session.rows[0].preview.chars().count(), SUMMARY_CHARS);
+            assert_eq!(
+                session.read_text_page(&host, 0, 1, || Some(VERSION)),
+                Some(("🦀".repeat(PAGE_CHARS), 3))
+            );
+            assert_eq!(
+                session.read_text_page(&host, 0, 2, || Some(VERSION)),
+                Some(("末行".into(), 3))
+            );
+            assert!(session.read_text_page(&host, 1, 0, || Some(VERSION)).is_none());
+            assert!(session.read_text_page(&host, 0, 0, || Some(VERSION + 1)).is_none());
+            let original = session.storage_revisions[0].replace(blake3::hash(b"stale"));
+            assert!(session.read_text_page(&host, 0, 0, || Some(VERSION)).is_none());
+            session.storage_revisions[0] = original;
+            host.inner.lock().deferred_hidden.lock().insert(item.id.clone());
+            assert!(session.read_text_page(&host, 0, 0, || Some(VERSION)).is_none());
+            host.inner.lock().deferred_hidden.lock().remove(&item.id);
+            for on in [true, false] {
+                let mut inner = host.inner.lock();
+                let mut config = inner.config.clone();
+                config.mask_sensitive_text = on;
+                inner.macos_config_changing(&config);
+                inner.config = config;
+            }
+            assert!(session.read_text_page(&host, 0, 0, || Some(VERSION)).is_none());
+            host.inner.lock().config.mask_sensitive_text = true;
+            let mut private = open(&host, VERSION);
+            private.mask_sensitive = false;
+            assert!(private.read_text_page(&host, 0, 0, || Some(VERSION)).is_none());
+            host.inner.lock().config.mask_sensitive_text = false;
+            let original = open(&host, VERSION);
+            let replacement = open(&host, VERSION);
+            assert!(original.read_text_page(&host, 0, 0, || Some(VERSION)).is_none());
+            let mut edited = host.store().lock().get_clip(&item.id).unwrap();
+            assert_eq!(edited.body_text.as_deref(), Some(body.as_str()));
+            edited.body_text.as_mut().unwrap().push('!');
+            host.store().lock().save_clip(&edited).unwrap();
+            assert!(replacement.read_text_page(&host, 0, 2, || Some(VERSION)).is_none());
+            let latest = open(&host, VERSION);
+            latest.ticket.cancelled.store(true, Ordering::Release);
+            assert!(latest.read_text_page(&host, 0, 1, || Some(VERSION)).is_none());
+        }
+
+        #[test]
         fn macos_quick_html_binds_plain_preview_to_the_original_revision() {
             let (_root, host) = fixture();
             let mut item = ClipRecord::new_text("styled", "fixture");
@@ -1257,6 +1404,38 @@ fn samples(n: usize) -> Vec<ClipRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_quick_long_text_pages_preserve_unicode_boundaries_and_middle() {
+        for len in [SUMMARY_CHARS + 1, PAGE_CHARS, PAGE_CHARS + 1, PAGE_CHARS * 4] {
+            let body = "甲🦀\n\té".chars().cycle().take(len).collect::<String>();
+            let mut item = ClipRecord::new_text(body.clone(), "source");
+            item.title = Some("Do not use the title as the body".into());
+            let mut row = summary(&item).unwrap();
+            let pages = len.div_ceil(PAGE_CHARS);
+            let mut restored = String::new();
+            for page in 0..pages {
+                let (text, total) = text_page(&item, &row, page).unwrap();
+                assert_eq!(total, pages);
+                assert!(text.len() <= PAGE_CHARS * 4 && text.chars().count() <= PAGE_CHARS);
+                restored.push_str(&text);
+            }
+            assert_eq!(restored, body);
+            assert!(text_page(&item, &row, pages).is_none());
+            assert!(text_page(&item, &row, usize::MAX).is_none());
+            row.preview.push('!');
+            assert!(text_page(&item, &row, 0).is_none());
+        }
+        let mut item = ClipRecord::new_text("x".repeat(SUMMARY_CHARS), "test");
+        assert!(text_page(&item, &summary(&item).unwrap(), 0).is_none());
+        item.kind = ClipKind::HtmlClipItem;
+        item.html_data = Some("<img src='https://example.invalid/'>".into());
+        item.body_text = Some(format!("{}\0end", "x".repeat(PAGE_CHARS)));
+        let row = summary(&item).unwrap();
+        assert_eq!(text_page(&item, &row, 1), Some((" end".into(), 2)));
+        item.kind = ClipKind::FileClipItem;
+        assert!(text_page(&item, &row, 0).is_none());
+    }
 
     #[test]
     fn macos_quick_preview_distinguishes_body_and_metadata_truncation() {

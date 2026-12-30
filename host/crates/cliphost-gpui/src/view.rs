@@ -688,6 +688,15 @@ impl ClipboardPreview {
             .unwrap_or_default();
         let focus = cx.focus_handle();
         focus.focus(window);
+        #[cfg(target_os = "macos")]
+        if !snapshot {
+            let owner = cx.weak_entity();
+            search.update(cx, |input, _| {
+                input.bind_list_search(focus.clone(), move |cx| {
+                    owner.upgrade()?.read(cx).macos_search_list(cx)
+                });
+            });
+        }
         let list = ListState::new(page.rows.len(), ListAlignment::Top, px(150.0));
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |event, _, cx| {
@@ -1546,6 +1555,23 @@ impl ClipboardPreview {
                 self.list_overlay_open(),
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_search_list(&self, cx: &gpui::App) -> Option<crate::input::list_search::List> {
+        // Keep accepting text while a previous search page is loading.
+        if self.favorites_active || self.exit_pending || self.main_transition_pending
+            || self.list_overlay_open() || self.menu_lease.is_some() || self.favorite_lease.is_some()
+            || self.phrases.picking_source || self.native_dragging || self.native_drag_over.is_some()
+            || self.scrollbar_drag_active(cx) || self.editor_window.is_some()
+            || self.favorites.as_ref().is_some_and(|v| v.read(cx).sidebar_menu_open())
+            || self.model.host().is_some_and(|host| !crate::input::list_search::host_available(&host))
+        {
+            return None;
+        }
+        Some(crate::input::list_search::List::History {
+            digit_shortcuts: self.configuration["usingNumberKeyToPaste"].as_bool().unwrap_or(true),
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -6126,6 +6152,19 @@ impl ClipboardPreview {
     }
 
     #[cfg(debug_assertions)]
+    pub fn show_isolated_favorites_visual(
+        &mut self, host: Arc<HostState>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        assert!(matches!(self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
+        self.ensure_favorites_view(host, window, cx);
+        self.favorites_active = true;
+        self.favorites.as_ref().unwrap().update(cx, |favorites, cx| {
+            favorites.set_route("/favorites", window, cx);
+        });
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
     pub fn set_context_menu_layout_visual(&mut self, open: bool, cx: &mut Context<Self>) -> bool {
         if !matches!(self.model, UiModel::Fixture(_)) { return false; }
         // Exercise the production visibility branch without a real menu lease.
@@ -7894,6 +7933,16 @@ impl Render for ClipboardPreview {
                     return;
                 }
                 let modifiers = &event.keystroke.modifiers;
+                #[cfg(target_os = "macos")]
+                if event.keystroke.key == "backspace" && !modifiers.modified()
+                    && this.focus.is_focused(window) && window.is_window_active()
+                    && !cx.has_active_drag() && this.macos_search_list(cx).is_some()
+                {
+                    this.search.update(cx, |input, cx| input.list_search_backspace(cx));
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(index) = this.macos_digit_copy(window, cx).index(
                     &event.keystroke.key, modifiers, event.is_held,

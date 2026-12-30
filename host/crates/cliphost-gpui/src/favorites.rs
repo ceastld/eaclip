@@ -1152,6 +1152,16 @@ impl NativeFavoritesView {
             input.set_metrics(160.0, tokens.typography.font_size, 8.0, cx);
             input
         });
+        let focus = cx.focus_handle();
+        #[cfg(target_os = "macos")]
+        {
+            let owner = cx.weak_entity();
+            search.update(cx, |input, _| {
+                input.bind_list_search(focus.clone(), move |cx| {
+                    owner.upgrade()?.read(cx).macos_search_list()
+                });
+            });
+        }
         let search_subscription =
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 SearchEvent::Changed(query) => {
@@ -1218,7 +1228,7 @@ impl NativeFavoritesView {
             content_cache: ContentResourceCache::default(),
             content_image_height: 0,
             image_sizes: BTreeMap::new(),
-            focus: cx.focus_handle(),
+            focus,
             search,
             name,
             body,
@@ -2041,6 +2051,8 @@ impl NativeFavoritesView {
     pub(crate) fn search_focus_report(&self, window: &Window, cx: &gpui::App) -> Value {
         json!({"list": self.focus.is_focused(window),
             "search": self.search.read(cx).focus_handle().is_focused(window),
+            "loaded": self.memory_ready && !self.loading && self.error.is_none(),
+            "total": self.total,
             "query": self.query})
     }
 
@@ -3367,6 +3379,15 @@ impl NativeFavoritesView {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_search_list(&self) -> Option<crate::input::list_search::List> {
+        (self.active && self.sidebar.is_none() && !self.blocks_external_navigation()
+            && !self.display_panel && self.menu_lease.is_none()
+            && !self.native_dragging && self.native_drag_over.is_none() && !self.scrollbar_drag_active()
+            && crate::input::list_search::host_available(&self.host))
+            .then_some(crate::input::list_search::List::Favorites)
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" && self.drag_ui.active() {
             favorite_drag::cancel_active(window, cx);
@@ -3424,6 +3445,12 @@ impl NativeFavoritesView {
             return;
         }
         match key {
+            #[cfg(target_os = "macos")]
+            "backspace" if self.focus.is_focused(window) && window.is_window_active()
+                && !cx.has_active_drag() && self.macos_search_list().is_some() => {
+                self.search.update(cx, |input, cx| input.list_search_backspace(cx));
+                window.prevent_default();
+            }
             "down" => self.navigate(1, false, cx),
             "up" => self.navigate(-1, false, cx),
             "home" => self.navigate(-1, true, cx),

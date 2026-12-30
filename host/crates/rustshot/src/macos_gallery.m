@@ -9,6 +9,7 @@
 #import "macos_gallery_gif.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -166,15 +167,15 @@ static GalleryEntry gEntry(NSURL *url) {
     return gEntryChecked(url, (RSGFileID){0});
 }
 
-static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
+static BOOL gInFilter(GalleryEntry row, NSInteger filter) {
     if (filter == 4 && ![row[@"star"] boolValue]) return NO;
     if (filter >= 1 && filter <= 3 && ![row[@"kind"] isEqual:@[@"Image", @"GIF", @"Movie"][filter - 1]]) return NO;
-    return !query.length || [row[@"path"] localizedStandardContainsString:query];
+    return YES;
 }
 
 // AVFoundation sees a private, read-only source, never a pathname or network
 // URL. Decoder range requests share a small budget on a serial delegate queue.
-@interface RSGFilmSource : NSObject <AVAssetResourceLoaderDelegate>
+@interface RSGMediaSource : NSObject <AVAssetResourceLoaderDelegate>
 @property(nonatomic) int handle;
 @property(nonatomic) off_t size;
 @property(nonatomic) NSUInteger remaining;
@@ -183,7 +184,7 @@ static BOOL gMatches(GalleryEntry row, NSInteger filter, NSString *query) {
 @property(nonatomic, strong) NSURL *url;
 @end
 
-@implementation RSGFilmSource
+@implementation RSGMediaSource
 - (void)dealloc { if (_handle >= 0) close(_handle); }
 - (BOOL)resourceLoader:(AVAssetResourceLoader *)loader
     shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
@@ -227,14 +228,20 @@ static BOOL gMovieHeader(int fd) {
          !memcmp(header + 4, "mdat", 4) || !memcmp(header + 4, "wide", 4));
 }
 
-static AVURLAsset *gMovieAsset(int fd, GalleryEntry row, NSUInteger budget, id *lease) {
-    if (!gMovieHeader(fd)) return nil;
-    RSGFilmSource *source = [RSGFilmSource new];
+static RSGMediaSource *gMediaSource(int fd, GalleryEntry row, NSUInteger budget) {
+    RSGMediaSource *source = [RSGMediaSource new];
     source.handle = fcntl(fd,F_DUPFD_CLOEXEC,0);
     if (source.handle < 0) return nil;
     source.size = [row[@"size"] longLongValue];
     source.identity = row[@"identity"];
     source.remaining = budget;
+    return source;
+}
+
+static AVURLAsset *gMovieAsset(int fd, GalleryEntry row, NSUInteger budget, id *lease) {
+    if (!gMovieHeader(fd)) return nil;
+    RSGMediaSource *source = gMediaSource(fd,row,budget);
+    if (!source) return nil;
     BOOL mov = [[row[@"path"] pathExtension].lowercaseString isEqual:@"mov"];
     source.type = mov ? UTTypeQuickTimeMovie.identifier : UTTypeMPEG4Movie.identifier;
     NSString *url = [NSString stringWithFormat:@"eaclip-media://local/%@.%@",NSUUID.UUID.UUIDString,mov ? @"mov" : @"mp4"];
@@ -280,12 +287,15 @@ bool rustshot_gallery_open_video(const uint8_t *path, size_t len, int pinned) {
     }
 }
 
-BOOL rsgVideoCurrent(NSDictionary *entry) {
-    if (!gVideo(entry)) return NO;
+static BOOL gStillCurrent(GalleryEntry entry) {
     int fd = gCurrent(entry);
     if (fd < 0) return NO;
     close(fd);
     return YES;
+}
+
+BOOL rsgVideoCurrent(NSDictionary *entry) {
+    return gVideo(entry) && gStillCurrent(entry);
 }
 
 NSFileHandle *rsgHoldMovie(NSDictionary *entry) {
@@ -343,9 +353,15 @@ static id gMoviePreview(int fd, GalleryEntry row) {
 
 // ImageIO receives bounded data from the checked descriptor. Exclude vector,
 // PDF and multi-image formats from editing; a GIF thumbnail shows frame one.
-static id gRaster(NSData *bytes, BOOL gif, BOOL preview) {
-    if (!bytes.length) return nil;
-    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)bytes, NULL);
+static NSString *gImageDimensions(NSUInteger w, NSUInteger h, NSNumber *orientation) {
+    NSInteger turn = orientation ? orientation.integerValue : 1;
+    if (turn < 1 || turn > 8) return nil;
+    return [NSString stringWithFormat:@"%lux%lu",(unsigned long)(turn >= 5 ? h : w),
+        (unsigned long)(turn >= 5 ? w : h)];
+}
+
+// Consumes the source. Search uses the same format and size limits as previews.
+static id gConsumeRaster(CGImageSourceRef src, BOOL gif, BOOL preview, NSString **dimensions) {
     if (!src) return nil;
     @try {
         NSString *type = (__bridge NSString *)CGImageSourceGetType(src);
@@ -360,6 +376,7 @@ static id gRaster(NSData *bytes, BOOL gif, BOOL preview) {
         NSUInteger w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
         NSUInteger h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
         if (!w || !h || w > 65536 || h > 65536 || w > 80000000 / h) return nil;
+        if (dimensions) *dimensions = gImageDimensions(w,h,props[(__bridge NSString *)kCGImagePropertyOrientation]);
         if (!preview) return type;
         NSDictionary *opts = @{
             (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
@@ -373,13 +390,20 @@ static id gRaster(NSData *bytes, BOOL gif, BOOL preview) {
     }
 }
 
+static id gRaster(NSData *bytes, BOOL gif, BOOL preview) {
+    if (!bytes.length) return nil;
+    return gConsumeRaster(CGImageSourceCreateWithData((__bridge CFDataRef)bytes, NULL),gif,preview,NULL);
+}
+
+#import "macos_gallery_search.h"
+
 static id gThumbnail(GalleryEntry entry) {
     int fd = gCurrent(entry);
     if (fd < 0) return nil;
     @try {
         id image = [entry[@"kind"] isEqual:@"Movie"] ? gMoviePreview(fd, entry) :
             gRaster(gRead(fd, MaxImage), [entry[@"kind"] isEqual:@"GIF"], YES);
-        return [gIdentity(fd) isEqual:entry[@"identity"]] ? image : nil;
+        return image && [gIdentity(fd) isEqual:entry[@"identity"]] && gStillCurrent(entry) ? image : nil;
     } @finally {
         close(fd);
     }
@@ -595,9 +619,14 @@ static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) {
 @property(nonatomic, copy) NSArray<GalleryEntry> *rows;
 @property(nonatomic, copy) NSArray<GalleryEntry> *chosen;
 @property(nonatomic) BOOL restoring;
-@property(nonatomic, strong) NSCache<NSString *, id> *cache;
-@property(nonatomic, strong) NSMutableSet<NSString *> *loading;
+@property(nonatomic, strong) NSCache<NSArray *, id> *cache;
+@property(nonatomic, strong) NSMutableSet<NSArray *> *loading;
 @property(nonatomic, strong) NSOperationQueue *previews;
+@property(nonatomic, strong) NSOperationQueue *searches;
+@property(nonatomic, strong) NSCache<NSArray *, NSString *> *pixelSizes;
+@property(nonatomic, copy) NSDictionary<NSString *, NSString *> *sizeLabels;
+@property(nonatomic, copy) NSArray<GalleryEntry> *searchSelection;
+@property(nonatomic) BOOL searchInitial;
 @property(nonatomic, strong) dispatch_queue_t catalog;
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic) NSUInteger pending;
@@ -625,6 +654,9 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         _previews = [NSOperationQueue new];
         _previews.maxConcurrentOperationCount = 2;
         _previews.qualityOfService = NSQualityOfServiceUtility;
+        _searches = [NSOperationQueue new];
+        _searches.maxConcurrentOperationCount = 1;
+        _searches.qualityOfService = NSQualityOfServiceUserInitiated;
         _cache = [NSCache new];
         _cache.countLimit = 150;
         _loading = [NSMutableSet set];
@@ -725,7 +757,10 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.addButton.title = gText(@"添加文件…", @"Add Files…");
     self.refreshButton.title = gText(@"刷新", @"Refresh");
     self.clear.title = gText(@"清空索引…", @"Clear Index…");
-    self.search.placeholderString = gText(@"搜索文件名或目录", @"Search filenames and folders");
+    self.search.placeholderString = gText(@"文件、目录、日期、尺寸 · 昨天 1920×1080",
+                                         @"File, folder, date, size · Yesterday 1920×1080");
+    self.search.toolTip = gText(@"空格分隔关键词，按添加日期和显示尺寸检索，例如 2026/12/28 图片 1920×1080",
+                                @"Combine words, date added and display size, e.g. 2026/12/28 image 1920×1080");
     self.selectVisible.title = gText(@"全选 ⌘A",@"Select All ⌘A");
     self.actions[GReveal].title = gText(@"在 Finder 中显示", @"Show in Finder");
     self.actions[GEdit].title = gText(@"标注…", @"Annotate…");
@@ -828,20 +863,16 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.chosen = gSelection(self.rows,self.table.selectedRowIndexes,nil);
     [self showSelection];
 }
-- (void)filterRows:(id)sender {
-    BOOL initial = !self.rows.count && !self.chosen.count;
-    ++self.generation;
-    [self.previews cancelAllOperations];
-    [self.loading removeAllObjects];
-    NSMutableArray *filtered = [NSMutableArray array];
-    for (GalleryEntry row in self.all) {
-        if (gMatches(row, self.filter.indexOfSelectedItem, self.search.stringValue)) [filtered addObject:row];
-    }
+- (void)applySearch:(NSArray<GalleryEntry> *)filtered labels:(NSDictionary *)labels generation:(NSUInteger)generation {
+    if (generation != self.generation || !self.searchSelection) return;
+    NSString *warning = [self.status.stringValue isEqual:self.selectionSummary] ? nil : self.status.stringValue;
     self.restoring = YES;
     self.rows = filtered;
+    self.sizeLabels = labels;
     NSMutableIndexSet *indexes = [NSMutableIndexSet indexSet];
-    self.chosen = gRestore(self.rows,self.chosen,indexes);
-    if (initial && self.rows.count) {
+    self.chosen = gRestore(self.rows,self.searchSelection,indexes);
+    self.searchSelection = nil;
+    if (self.searchInitial && self.rows.count) {
         [indexes addIndex:0];
         self.chosen = @[self.rows.firstObject];
     }
@@ -852,9 +883,65 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     self.empty.hidden = self.rows.count > 0;
     [self updateEmptyMessage];
     [self showSelection];
+    if (warning.length) self.status.stringValue = warning;
+}
+- (void)filterRows:(id)sender {
+    NSUInteger generation = ++self.generation;
+    [self.previews cancelAllOperations];
+    [self.searches cancelAllOperations];
+    [self.loading removeAllObjects];
+    if (!self.searchSelection) {
+        self.searchSelection = self.chosen;
+        self.searchInitial = !self.rows.count && !self.chosen.count;
+    }
+    NSArray *all = self.all;
+    NSInteger filter = self.filter.indexOfSelectedItem;
+    NSString *query = [self.search.stringValue copy];
+    if (!query.length || !all.count) {
+        [self applySearch:gSearchRows(all,filter,@"",nil,nil,nil,nil,nil) labels:nil generation:generation];
+        return;
+    }
+    // While typing, retain the pre-search selection only for restoration. No
+    // command should target an item left over from the preceding results.
+    self.restoring = YES;
+    self.rows = self.chosen = @[];
+    self.sizeLabels = nil;
+    [self.table reloadData];
+    self.restoring = NO;
+    self.empty.hidden = NO;
+    [self updateEmptyMessage];
+    [self showSelection];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        if (self.generation != generation || !self.searchSelection) return;
+        if (!self.pixelSizes) {
+            self.pixelSizes = [NSCache new];
+            self.pixelSizes.countLimit = MaxEntries;
+        }
+        NSCache *sizes = self.pixelSizes;
+        NSBlockOperation *operation = [NSBlockOperation new];
+        __weak NSOperation *weakJob = operation;
+        [operation addExecutionBlock:^{
+            @autoreleasepool {
+                NSOperation *job = weakJob;
+                if (!job || job.cancelled) return;
+                NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+                NSMutableDictionary *labels = [NSMutableDictionary dictionary];
+                NSArray *hits = gSearchRows(all,filter,query,calendar,NSDate.date,job,^NSString *(GalleryEntry row) {
+                    return gPixelSize(row,job,sizes);
+                },labels);
+                NSArray *rows = gCurrentSizeHits(hits,labels,job);
+                if (job.cancelled) return;
+                dispatch_async(dispatch_get_main_queue(),^{
+                    [self applySearch:rows labels:labels generation:generation];
+                });
+            }
+        }];
+        [self.searches addOperation:operation];
+    });
 }
 - (void)updateEmptyMessage {
-    self.empty.stringValue = self.all.count ? gText(@"没有匹配的项目", @"No matches") :
+    self.empty.stringValue = self.searchSelection ? gText(@"正在检索图库…",@"Searching the gallery…") :
+        self.all.count ? gText(@"没有匹配的项目", @"No matches") :
         gText(@"添加图片或录屏，或在 EaClip 中保存文件后回到这里。", @"Add images or recordings, or save a file in EaClip.");
 }
 - (void)controlTextDidChange:(NSNotification *)notification { [self filterRows:nil]; }
@@ -867,7 +954,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return self.rows.count; }
 - (void)preview:(GalleryEntry)entry index:(NSInteger)index {
-    NSString *key = entry[@"identity"];
+    NSArray *key = @[entry[@"path"],entry[@"identity"]];
     if ([self.loading containsObject:key]) return;
     [self.loading addObject:key];
     NSUInteger generation = self.generation;
@@ -904,7 +991,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
     }
     GalleryEntry entry = self.rows[index];
     NSString *path = entry[@"path"];
-    id image = [self.cache objectForKey:entry[@"identity"]];
+    id image = [self.cache objectForKey:@[path,entry[@"identity"]]];
     if (!image) [self preview:entry index:index];
     NSString *symbol = [entry[@"kind"] isEqual:@"Movie"] ? @"play.rectangle" : @"photo";
     cell.imageView.image = image && image != NSNull.null ? image :
@@ -915,8 +1002,9 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
     NSString *size = [NSByteCountFormatter stringFromByteCount:[entry[@"size"] longLongValue]
         countStyle:NSByteCountFormatterCountStyleFile];
-    cell.detail.stringValue = [NSString stringWithFormat:@"%@   ·   %@   ·   %@%@",
-        path.pathExtension.uppercaseString, size, added,
+    NSString *pixels = self.sizeLabels[path];
+    cell.detail.stringValue = [NSString stringWithFormat:@"%@   ·   %@%@   ·   %@%@",
+        path.pathExtension.uppercaseString, pixels ? [pixels stringByAppendingString:@"   ·   "] : @"",size, added,
         image == NSNull.null ? gText(@"   ·   预览不可用", @"   ·   Preview unavailable") : @""];
     cell.folder.stringValue = path.stringByDeletingLastPathComponent;
     cell.toolTip = path;
@@ -952,8 +1040,10 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                     [self buttons];
                     return;
                 }
-                if (change == GReload || change == GRemove || change == GClear || change == GImport)
+                if (change == GReload || change == GRemove || change == GClear || change == GImport) {
                     [self.cache removeAllObjects];
+                    self.pixelSizes = nil;
+                }
                 self.all = rows;
                 [self filterRows:nil];
                 if (skipped) self.status.stringValue = [NSString stringWithFormat:
@@ -1190,6 +1280,10 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 - (void)windowWillClose:(NSNotification *)notification {
     self.opened = NO;
     ++self.generation;
+    [self.searches cancelAllOperations];
+    self.searchSelection = nil;
+    self.pixelSizes = nil;
+    self.sizeLabels = nil;
     [self.previews cancelAllOperations];
     [self.loading removeAllObjects];
     [self.cache removeAllObjects];
@@ -1201,6 +1295,53 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 @end
 
 static RSGallery *gallery;
+
+// A fixed local midnight across New Year, synthetic catalog only. The matching
+// row is outside the first screen and has no thumbnail or size in the index.
+static BOOL gSearchFixture(void) {
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    calendar.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:1798761720]; // 2027-01-01 00:02
+    GalleryEntry last = @{@"path":@"/Design/海报 Draft.PNG", @"kind":@"Image", @"added":@1798761480,
+                          @"star":@YES, @"identity":@"last"};
+    NSMutableArray *rows = [NSMutableArray array];
+    for (int i=0; i<30; i++) {
+        [rows addObject:@{@"kind":@"Image", @"path":[NSString stringWithFormat:@"/Design/%d.png",i],
+                          @"added":@1798761720, @"star":@NO}];
+    }
+    [rows addObject:last];
+    __block NSInteger reads = 0;
+    GSizeReader reader = ^NSString *(GalleryEntry row) {
+        ++reads;
+        return row == last ? @"1920x1080" : nil;
+    };
+    NSMutableDictionary *labels = [NSMutableDictionary dictionary];
+    if (gSearchRows(rows,0,@"x",calendar,now,nil,reader,nil).count ||
+        gSearchRows(rows,0,@"xx",calendar,now,nil,reader,nil).count ||
+        gSearchRows(rows,0,@"1x2x3",calendar,now,nil,reader,nil).count || reads ||
+        !gDimensionWord(@"1920x") || !gDimensionWord(@"x1080")) return NO;
+    NSArray *hits = gSearchRows(rows,0,@" 昨天  1920×1080 ",calendar,now,nil,reader,labels);
+    if (![hits isEqualToArray:@[last]] || reads != 1 || ![labels[last[@"path"]] isEqual:@"1920×1080"]) return NO;
+    if (gSearchRows(rows,1,@"DESIGN/海报\tdraft 2026/12/31 Yesterday 图片",calendar,now,nil,reader,nil).count != 1 ||
+        gSearchRows(rows,2,@"1920x1080",calendar,now,nil,reader,nil).count ||
+        gSearchRows(rows,0,@"1920x1080 absent",calendar,now,nil,reader,nil).count ||
+        gSearchRows(rows,0,@"今天 Today",calendar,now,nil,reader,nil).count != 30 || reads != 1) return NO;
+    if (gSearchRows(rows,4,@"1920X1080 1080",calendar,now,nil,reader,labels).count != 1 ||
+        gSearchRows(rows,3,@"movie",calendar,now,nil,reader,nil).count ||
+        gSearchRows(rows,4,@"1080x1920",calendar,now,nil,reader,nil).count || reads != 3) return NO;
+    NSBlockOperation *cancelled = [NSBlockOperation new];
+    [cancelled cancel];
+    if (gSearchRows(rows,0,@"1920×1080",calendar,now,cancelled,reader,nil) || reads != 3) return NO;
+    NSDate *today = [calendar startOfDayForDate:now];
+    return [gDateTerms(@1798624800,calendar,today) containsString:@"周三 wednesday"] &&
+        [gDateTerms(@1794736800,calendar,today) containsString:@"2026年11月15日 nov 15, 2026"] &&
+        [gImageDimensions(1080,1920,@6) isEqual:@"1920x1080"] &&
+        [gImageDimensions(1080,1920,@5) isEqual:@"1920x1080"] &&
+        [gImageDimensions(1080,1920,@3) isEqual:@"1080x1920"] &&
+        !gImageDimensions(1080,1920,@9) &&
+        [gMovieDimensions(CGSizeMake(1080,1920),CGAffineTransformMake(0,1,-1,0,1920,0))
+            isEqual:@"1920x1080"] && !gMovieDimensions(CGSizeZero,CGAffineTransformIdentity);
+}
 
 #ifdef RUSTSHOT_SMOKE
 int rustshot_gallery_language_smoke(RSUITestSwitch choose) {
@@ -1229,6 +1370,18 @@ int rustshot_gallery_language_smoke(RSUITestSwitch choose) {
                     ![[fixture.tools.menu itemWithTag:GInspect].title isEqual:
                         (zh ? @"查看与测量…" : @"Inspect and Measure…")]) return 3;
             }
+            if (!gSearchFixture() || ![fixture.search.placeholderString containsString:@"1920×1080"]) return 5;
+            fixture.all = @[movie];
+            [fixture filterRows:nil];
+            NSUInteger stale = fixture.generation;
+            if (!fixture.searchSelection || fixture.selected || fixture.actions[GCopy].enabled) return 6;
+            fixture.search.stringValue = @"昨天 1920×1080";
+            [fixture filterRows:nil];
+            [fixture applySearch:@[] labels:nil generation:stale];
+            if (fixture.searchSelection.firstObject != movie || fixture.selected || fixture.rows.count) return 7;
+            [fixture applySearch:@[] labels:nil generation:fixture.generation];
+            if (fixture.searchSelection || fixture.selected || fixture.empty.hidden || fixture.window.visible) return 8;
+            puts("Gallery search matched dates, dimensions and multiple keywords without stale results.");
             return 0;
         } @catch (NSException *error) { return 4; }
         @finally { [fixture.window close]; }
@@ -1272,6 +1425,7 @@ bool rustshot_gallery_idle(void) {
     // windows remain live until the delegate receives windowWillClose.
     return NSThread.isMainThread && !gallery.opened && !gallery.window.visible &&
         !gallery.window.attachedSheet && !gallery.reloads && !gallery.previews.operationCount &&
+        !gallery.searches.operationCount &&
         !rustshot_gallery_busy();
 }
 
@@ -1359,9 +1513,10 @@ bool rustshot_gallery_test_media(void) {
         placeholder.st_flags = SF_DATALESS;
         if (gResident(&placeholder)) return false;
 #endif
-        return gMatches(row, 1, @"board") && !gMatches(row, 2, @"") &&
-            gMatches(row, 4, @"sample") && !gMatches(row, 3, @"") &&
-            !gMatches(row, 0, @"missing") && [gKind(@"a.mov") isEqual:@"Movie"] &&
+        return gSearchFixture() && gSearchRows(@[row],1,@"board",nil,nil,nil,nil,nil).count == 1 &&
+            !gInFilter(row,2) && gSearchRows(@[row],4,@"sample",nil,nil,nil,nil,nil).count == 1 &&
+            !gInFilter(row,3) && !gSearchRows(@[row],0,@"missing",nil,nil,nil,nil,nil).count &&
+            [gKind(@"a.mov") isEqual:@"Movie"] &&
             [gKind(@"a.GIF") isEqual:@"GIF"] && !gKind(@"a.txt");
     }
 }
@@ -1473,6 +1628,14 @@ bool rustshot_gallery_test_catalog(void) {
             NSArray *rows = gUpdate(dir, GImport, @[url,url], nil, nil, &skipped);
             if (skipped || rows.count != 1 || !gThumbnail(rows.firstObject)) return false;
             GalleryEntry initial = rows.firstObject;
+            NSCache *sizes = [NSCache new];
+            if (![gPixelSize(initial,nil,sizes) isEqual:@"8x4"]) return false;
+            NSArray *hits = rows;
+            NSMutableDictionary *labels = [@{initial[@"path"]:@"8×4"} mutableCopy];
+            if (![gCurrentSizeHits(hits,labels,nil) isEqualToArray:rows]) return false;
+            NSMutableDictionary *alias = [initial mutableCopy];
+            alias[@"path"] = [base stringByAppendingPathComponent:@"link.png"];
+            if (gPixelSize(alias,nil,sizes)) return false;
             rows = gUpdate(dir, GStar, nil, initial, nil, &skipped);
             if (![rows.firstObject[@"star"] boolValue] || ![gLoad(dir) isEqualToArray:rows]) return false;
             if (gUpdate(dir, GRemove, nil, initial, nil, &skipped) ||
@@ -1489,13 +1652,15 @@ bool rustshot_gallery_test_catalog(void) {
                 ![png writeToURL:url options:NSDataWritingAtomic error:NULL]) return false;
             int stale = gCurrent(initial);
             if (stale >= 0) { close(stale); return false; }
+            if (gPixelSize(initial,nil,sizes) || gPixelSize(initial,nil,nil)) return false;
+            if (gCurrentSizeHits(hits,labels,nil).count || labels.count) return false;
             NSArray *delayed = gUpdateChecked(dir, GImport, @[url], nil, nil, &skipped, expected);
             if (skipped != 1 || ![delayed isEqualToArray:rows] || ![gLoad(dir) isEqualToArray:rows])
                 return false;
             skipped = 0;
             rows = gUpdate(dir, GImport, @[url], nil, nil, &skipped);
             if (rows.count != 1 || ![rows.firstObject[@"star"] boolValue] ||
-                !gThumbnail(rows.firstObject)) return false;
+                !gThumbnail(rows.firstObject) || ![gPixelSize(rows.firstObject,nil,sizes) isEqual:@"8x4"]) return false;
             if (![gUpdate(dir, GRemove, nil, rows.firstObject, nil, &skipped) isEqualToArray:@[]]) return false;
             rows = gUpdate(dir, GImport, @[url], nil, nil, &skipped);
             if (rows.count != 1 || ![gUpdate(dir, GClear, nil, nil, rows, &skipped) isEqualToArray:@[]]) return false;

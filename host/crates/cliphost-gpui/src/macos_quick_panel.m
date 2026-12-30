@@ -33,6 +33,10 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) BOOL previewMomentum;
 @property(nonatomic) CGFloat previewOffset, previewMaximum;
 @property(nonatomic, strong) NSTextStorage *previewStorage;
+@property(nonatomic, copy) NSString *pageText;
+@property(nonatomic) NSUInteger page, pages, requestedPage;
+@property(nonatomic) BOOL loadingPage, pagerPainted;
+@property(nonatomic) ECQuickTextRequest requestPage;
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic) uint64_t imageRevision;
 @property(nonatomic, strong) NSData *pendingImage;
@@ -48,6 +52,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) CGFloat measuredColumnWidth;
 @property(nonatomic) BOOL unavailable;
 - (void)selectRow:(NSInteger)index;
+- (void)clearPage;
 - (void)resetPointer;
 @end
 
@@ -88,6 +93,8 @@ static BOOL linkRow(NSDictionary *item) {
         url.host.length && !url.user && !url.password;
 }
 
+static BOOL richNumber(id value, NSUInteger maximum);
+
 static NSDictionary *readModel(const uint8_t *json, size_t len) {
     if (!json || !len || len > 8 * 1024 * 1024) return nil;
     NSData *bytes = [NSData dataWithBytes:json length:len];
@@ -110,6 +117,14 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
             return nil;
         if ((item[@"canOpen"] && !isFlag(item[@"canOpen"])) ||
             (item[@"previewTruncated"] && !isFlag(item[@"previewTruncated"]))) return nil;
+        NSArray *swatch = item[@"swatch"];
+        if (swatch) {
+            if (![swatch isKindOfClass:NSArray.class] || swatch.count != 4 ||
+                ![item[@"kind"] isEqual:@"text"] || [item[@"previewTruncated"] boolValue] ||
+                [item[@"canOpen"] boolValue] || ![item[@"preview"] length] ||
+                [item[@"preview"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 256) return nil;
+            for (id channel in swatch) if (!richNumber(channel,255)) return nil;
+        }
         if ([item[@"kind"] isEqual:@"masked"] &&
             ([item[@"title"] length] || [item[@"preview"] length])) return nil;
         if ([item[@"kind"] isEqual:@"queue"] &&
@@ -295,6 +310,28 @@ static void fillRound(NSRect rect, CGFloat radius, NSColor *color) {
     [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
 }
 
+static void drawSwatch(NSArray<NSNumber *> *rgba, NSRect rect, CGFloat radius) {
+    NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect,.5,.5)
+        xRadius:radius yRadius:radius];
+    [NSGraphicsContext saveGraphicsState];
+    [shape addClip];
+    if (rgba[3].integerValue < 255) {
+        CGFloat step = NSWidth(rect) < 30 ? 4 : 8;
+        [[NSColor colorWithSRGBRed:.94 green:.94 blue:.94 alpha:1] setFill];
+        NSRectFill(rect);
+        [[NSColor colorWithSRGBRed:.61 green:.61 blue:.61 alpha:1] setFill];
+        for (NSInteger y=0; y*step<NSHeight(rect); ++y)
+            for (NSInteger x=y%2; x*step<NSWidth(rect); x+=2)
+                NSRectFill(NSMakeRect(NSMinX(rect)+x*step,NSMinY(rect)+y*step,step,step));
+    }
+    [[NSColor colorWithSRGBRed:rgba[0].doubleValue/255. green:rgba[1].doubleValue/255.
+        blue:rgba[2].doubleValue/255. alpha:rgba[3].doubleValue/255.] setFill];
+    NSRectFillUsingOperation(rect, NSCompositingOperationSourceOver);
+    [NSGraphicsContext restoreGraphicsState];
+    [NSColor.separatorColor setStroke];
+    [shape stroke];
+}
+
 static void drawLine(NSString *text, NSRect rect, NSFont *font, NSColor *color,
                      NSTextAlignment alignment) {
     NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
@@ -449,6 +486,15 @@ static NSString *kindSymbol(NSString *type) {
     return noHit;
 }
 
+- (void)clearPage {
+    _pageText = nil;
+    _requestPage = NULL;
+    _page = _pages = _requestedPage = 0;
+    _loadingPage = _pagerPainted = NO;
+    _previewStorage = nil;
+    _previewOffset = _previewMaximum = 0;
+}
+
 - (void)selectRow:(NSInteger)index {
     if (index == _selected) return;
     [self clearImage];
@@ -461,8 +507,7 @@ static NSString *kindSymbol(NSString *type) {
     _richText = nil;
     _previewTable = nil;
     _rowHeights = nil;
-    _previewStorage = nil;
-    _previewOffset = _previewMaximum = 0;
+    [self clearPage];
     _previewMomentum = NO;
     if (_wheelTarget == ECWheelPreview) _wheelTarget = ECWheelCancelled;
     _unavailable = NO;
@@ -600,7 +645,52 @@ static NSString *kindSymbol(NSString *type) {
     [self scrollBy:event.scrollingDeltaY precise:event.hasPreciseScrollingDeltas
              point:[self eventPoint:event] phase:event.phase momentum:event.momentumPhase];
 }
+- (NSRect)pageButton:(NSInteger)i {
+    NSRect area = self.previewRect;
+    CGFloat x = i < 2 ? NSMinX(area)+6+i*24 : NSMaxX(area)-6-(4-i)*24;
+    return NSMakeRect(x, NSMaxY(area)-27, 24, 24);
+}
+
+- (NSUInteger)pageDestination:(NSInteger)i {
+    if (i == 0) return 0;
+    if (i == 1) return _page ? _page-1 : 0;
+    if (i == 2 && _page+1 < _pages) return _page+1;
+    return _pages-1;
+}
+
+- (void)drawPager {
+    NSRect area = self.previewRect;
+    [NSColor.separatorColor setFill];
+    NSRectFill(NSMakeRect(NSMinX(area)+6, NSMaxY(area)-31, NSWidth(area)-12, 1));
+    NSArray *symbols = @[@"backward.end.fill", @"chevron.left", @"chevron.right", @"forward.end.fill"];
+    for (NSInteger i=0; i<4; ++i) {
+        BOOL enabled = !_loadingPage && [self pageDestination:i] != _page;
+        NSRect button = [self pageButton:i];
+        if (enabled) fillRound(NSInsetRect(button,1,1),5,[NSColor.controlAccentColor colorWithAlphaComponent:.10]);
+        drawSymbol(symbols[i],NSInsetRect(button,5,5),
+                   enabled ? NSColor.controlAccentColor : NSColor.disabledControlTextColor);
+    }
+    NSString *label = _loadingPage ? @"…" : [NSString stringWithFormat:@"%lu / %lu",
+        (unsigned long)_page+1, (unsigned long)_pages];
+    drawLine(label, NSMakeRect(NSMinX(area)+54,NSMaxY(area)-27,NSWidth(area)-108,24),
+             [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
+             NSColor.secondaryLabelColor, NSTextAlignmentCenter);
+}
+
 - (void)pressAt:(NSPoint)point {
+    if (_pages > 1 && _pagerPainted && !_loadingPage && _requestPage && surface() == self) {
+        for (NSInteger i=0; i<4; ++i) {
+            if (!NSPointInRect(point,[self pageButton:i])) continue;
+            _pressed = noHit;
+            NSUInteger destination = [self pageDestination:i];
+            if (destination == _page) return;
+            _loadingPage = YES;
+            _requestedPage = destination;
+            if (!_requestPage(_session,(uint32_t)_selected,destination)) [self clearPage];
+            self.needsDisplay = YES;
+            return;
+        }
+    }
     if (NSPointInRect(point, self.pinRect) &&
         (_staleAction || (self.imageRow && (!_imagePainted || !_allowPin)))) {
         // Pin and Open share this slot. A click on an old button, or before
@@ -656,6 +746,11 @@ static NSString *kindSymbol(NSString *type) {
     BOOL pinned = [item[@"pinned"] boolValue];
     NSRect name = NSMakeRect(NSMaxX(badge) + 10, row.origin.y,
                              row.size.width - (pinned ? 74 : 56), rowHeight);
+    if (item[@"swatch"]) {
+        drawSwatch(item[@"swatch"],NSMakeRect(NSMinX(name),floor(NSMidY(row))-10,20,20),5);
+        name.origin.x += 27;
+        name.size.width -= 27;
+    }
     drawLine(title, name, [NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular],
              NSColor.labelColor, NSTextAlignmentNatural);
     if (pinned) drawSymbol(@"pin.fill", NSMakeRect(NSMaxX(row) - 21, NSMidY(row) - 7, 14, 14),
@@ -756,7 +851,7 @@ static NSString *kindSymbol(NSString *type) {
             NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
             style.lineSpacing = 3;
             style.lineBreakMode = NSLineBreakByWordWrapping;
-            _previewStorage = [[NSTextStorage alloc] initWithString:rowPreview(item, _english)
+            _previewStorage = [[NSTextStorage alloc] initWithString:(_pageText ?: rowPreview(item, _english))
                 attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],
                     NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style}];
         }
@@ -786,6 +881,16 @@ static NSString *kindSymbol(NSString *type) {
     NSDictionary *item = _items[_selected];
     fillRound(area, 9, NSColor.controlBackgroundColor);
     NSRect inside = NSInsetRect(area, 14, 12);
+    if (item[@"swatch"]) {
+        CGFloat side = MIN(60, MIN(NSHeight(inside), floor(NSWidth(inside)/3)));
+        drawSwatch(item[@"swatch"], NSMakeRect(NSMinX(inside),NSMinY(inside),side,side),8);
+        inside.origin.x += side + 10;
+        inside.size.width -= side + 10;
+    }
+    if (_pages > 1) {
+        [self drawPager];
+        inside.size.height -= 26;
+    }
     if ([item[@"kind"] isEqualToString:@"image"]) {
         if (!_preview) {
             NSString *status = _unavailable ?
@@ -882,6 +987,9 @@ static NSString *kindSymbol(NSString *type) {
         (unsigned long)_previewTable.firstObject.count] : previewHeading(_items[_selected], link != nil, _english);
     if (_animatedSource)
         heading = _gifFrames.count > 1 ? @"GIF" : (_english ? @"GIF · First frame" : @"GIF · 首帧");
+    if (_pageText)
+        heading = _pages > 1 ? (_english ? @"Paged text" : @"分页预览") : (_english ? @"Full text" : @"全文");
+    if (_items[_selected][@"swatch"]) heading = _english ? @"Color" : @"颜色";
     drawLine(heading, NSMakeRect(split + 40, 0, titleWidth, 44),
              [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     NSRect close = self.closeRect;
@@ -900,6 +1008,7 @@ static NSString *kindSymbol(NSString *type) {
         fillRound(NSMakeRect(split - 5, rowsTop + top, 3, thumb), 1.5, NSColor.tertiaryLabelColor);
     }
     [self drawPreview:area link:link];
+    if (NSContainsRect(dirty, area)) _pagerPainted = _pages > 1;
     if (NSContainsRect(dirty, area) && NSContainsRect(dirty, self.pinRect)) {
         _linkPainted = link != nil;
         // A full redraw of the loading placeholder doesn't authorize the
@@ -1007,6 +1116,47 @@ bool ec_quick_panel_select(uint64_t session, uint32_t index) {
 bool ec_quick_panel_contains_pointer(uint64_t session) {
     if (!NSThread.isMainThread || !activePanel || surface().session != session) return false;
     return activePanel.visible && NSPointInRect(NSEvent.mouseLocation, activePanel.frame);
+}
+
+void ec_quick_panel_text(uint64_t session, uint32_t index, size_t page, size_t pages,
+                         const uint8_t *text, size_t len, ECQuickTextRequest request) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index != view.selected) return;
+    NSDictionary *item = view.items[index];
+    if (![item[@"previewTruncated"] boolValue] || [item[@"canOpen"] boolValue] ||
+        ![@[@"text",@"link",@"html"] containsObject:item[@"kind"]]) return;
+    if (view.loadingPage ? view.requestedPage != page : (page != 0 || view.pageText != nil)) return;
+
+    // One plain-text page. No HTML parsing, link handling, files or changes
+    // to the immutable chooser rows. Reject a reply for a different prefix.
+    NSString *body = text && len && len <= 8192 * 4 && !memchr(text,0,len)
+        ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : nil;
+    BOOL valid = pages && page < pages && (pages == 1 || request) &&
+        (!view.pages || pages == view.pages) && validString(body,8192) &&
+        (page == pages-1 || !validString(body,8191));
+    if (valid && page == 0) {
+        NSString *prefix = item[@"preview"];
+        valid = [prefix hasSuffix:@"…"] && !validString(prefix,4094) &&
+            !validString(body,4095) && body.length >= prefix.length-1 &&
+            [body compare:[prefix substringToIndex:prefix.length-1] options:NSLiteralSearch
+                    range:NSMakeRange(0,prefix.length-1)] == NSOrderedSame;
+    }
+    if (!valid) {
+        [view clearPage];
+        view.needsDisplay = YES;
+        return;
+    }
+    // A reader may have already started scrolling the first 4095 characters.
+    if (view.page != page) view.previewOffset = view.previewMaximum = 0;
+    view.page = page;
+    view.pages = pages;
+    view.loadingPage = NO;
+    view.pagerPainted = NO;
+    view.requestPage = request;
+    view.pageText = body;
+    view.previewStorage = nil;
+    view.needsDisplay = YES;
 }
 
 void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, size_t len) {
@@ -1137,7 +1287,7 @@ void ec_quick_panel_close(uint64_t session) {
     view.richText = nil;
     view.previewTable = nil;
     view.rowHeights = nil;
-    view.previewStorage = nil;
+    [view clearPage];
     [retired orderOut:nil];
     [retired close];
 }
@@ -1602,6 +1752,124 @@ static int checkPreviewScrolling(void) {
     return 0;
 }
 
+static NSUInteger requestedFixturePage, fixturePages;
+
+static bool fixtureTextRequest(uint64_t session, uint32_t index, size_t page) {
+    if (surface().session != session || index != 0 || page >= 3) return false;
+    requestedFixturePage = page;
+    ++fixturePages;
+    return true;
+}
+
+static void fixtureTextReply(uint64_t session, uint32_t index, size_t page, size_t pages, NSString *value) {
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    ec_quick_panel_text(session,index,page,pages,data.bytes,data.length,fixtureTextRequest);
+}
+
+static int checkPagedTextAndSwatches(void) {
+    NSString *first = [@"开头\n" stringByPaddingToLength:8192 withString:@"原文第一段\n" startingAtIndex:0];
+    NSString *middle = [@"Middle\n" stringByPaddingToLength:8192 withString:@"正文\n" startingAtIndex:0];
+    NSString *tail = @"最后一段 🦀";
+    NSString *summary = [[first substringToIndex:4094] stringByAppendingString:@"…"];
+    NSArray *items = @[
+        @{@"kind":@"text", @"title":@"长文", @"preview":summary, @"pinned":@NO, @"previewTruncated":@YES},
+        @{@"kind":@"text", @"title":@"#ff00ff80", @"preview":@"#ff00ff80", @"pinned":@YES,
+          @"swatch":@[@255,@0,@255,@128]},
+        @{@"kind":@"masked", @"title":@"", @"preview":@"", @"pinned":@NO}
+    ];
+    NSData *wire = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":items}
+        options:0 error:NULL];
+    for (NSUInteger i = 0; i < items.count; ++i) {
+        NSMutableDictionary *row = [items[i] mutableCopy];
+        row[@"swatch"] = i == 1 ? @[@256,@0,@0,@255] : @[@255,@0,@0,@255];
+        NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":@[row]}
+            options:0 error:NULL];
+        CHECK(!readModel(invalid.bytes,invalid.length));
+    }
+    NSWindow *key = NSApp.keyWindow;
+    for (int mode = 0; mode < 2; ++mode) @autoreleasepool {
+        uint64_t session = 121 + mode;
+        uint32_t calls = testCount;
+        fixturePages = 0;
+        CHECK(ec_quick_panel_show(session,wire.bytes,wire.length,mode == 0,mode != 0,fixtureEvent));
+        ECQuickSurface *view = surface();
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && [view.previewStorage.string isEqual:summary]);
+        NSPoint inside = fixturePoint(view.previewRect);
+        [view wheel:-1 precise:NO point:inside];
+        CHECK(view.previewOffset == 20);
+        fixtureTextReply(session+1,0,0,3,first);
+        fixtureTextReply(session,1,0,3,first);
+        CHECK(!view.pageText && !view.pages);
+        fixtureTextReply(session,0,0,3,first);
+        CHECK(view.pages == 3 && !view.pagerPainted);
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && view.pagerPainted && view.previewOffset == 20);
+        CHECK([view.previewStorage.string isEqual:first] && [view.items[0][@"preview"] isEqual:summary]);
+        // A page click must not confirm the selected record, even in copy mode.
+        NSPoint next = fixturePoint([view pageButton:2]);
+        [view pressAt:next];
+        [view releaseAt:next];
+        [view pressAt:next];
+        CHECK(view.loadingPage && fixturePages == 1 && requestedFixturePage == 1 && testCount == calls);
+        fixtureTextReply(session,0,0,3,first);
+        fixtureTextReply(session,0,2,3,tail);
+        CHECK(view.loadingPage && view.page == 0);
+        fixtureTextReply(session,0,1,3,middle);
+        CHECK(paintFixture(view,NSAppearanceNameDarkAqua) && view.page == 1 && !view.loadingPage);
+        CHECK(view.previewOffset == 0 && [view.previewStorage.string isEqual:middle]);
+        [view wheel:-1e6 precise:YES point:inside];
+        CHECK(view.previewOffset == view.previewMaximum && view.previewMaximum > 100 && view.selected == 0);
+        [view pressAt:fixturePoint([view pageButton:3])];
+        CHECK(fixturePages == 2 && requestedFixturePage == 2);
+        fixtureTextReply(session,0,2,3,tail);
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && view.page == 2 && view.previewOffset == 0);
+        CHECK([view.previewStorage.string isEqual:tail] && !view.linkPainted && !view.canPin);
+        [view pressAt:fixturePoint([view pageButton:1])];
+        CHECK(fixturePages == 3 && requestedFixturePage == 1);
+        fixtureTextReply(session,0,1,3,middle);
+        CHECK(paintFixture(view,NSAppearanceNameAqua));
+        [view pressAt:fixturePoint([view pageButton:0])];
+        CHECK(fixturePages == 4 && requestedFixturePage == 0);
+        CHECK(ec_quick_panel_select(session,2));
+        fixtureTextReply(session,0,0,3,first);
+        fixtureTextReply(session,2,0,3,first);
+        CHECK(!view.pageText && !view.requestPage && !view.previewStorage && !view.loadingPage);
+        CHECK(ec_quick_panel_select(session,0));
+        fixtureTextReply(session,0,0,1,middle);
+        CHECK(!view.pageText);
+        ec_quick_panel_text(session,0,0,1,(const uint8_t *)"x",4*8192+1,fixtureTextRequest);
+        CHECK(!view.pageText);
+        NSString *single = [first substringToIndex:5000];
+        fixtureTextReply(session,0,0,1,single);
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && !view.pagerPainted);
+        CHECK([view.previewStorage.string isEqual:single]);
+        CHECK(ec_quick_panel_select(session,1) && !view.pageText);
+        for (NSAppearanceName appearance in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]) {
+            NSBitmapImageRep *bitmap = paintBitmap(view,appearance);
+            CHECK(bitmap.bitmapData && bitmap.samplesPerPixel == 4);
+            CHECK([view.previewStorage.string isEqual:@"#ff00ff80"]);
+            // Magenta over a checkerboard must retain both background tones.
+            NSUInteger list = 0, detail = 0;
+            int low = 255, high = 0;
+            for (NSInteger y=0; y<bitmap.pixelsHigh; ++y) {
+                const uint8_t *row = bitmap.bitmapData + y*bitmap.bytesPerRow;
+                for (NSInteger x=0; x<bitmap.pixelsWide; ++x) {
+                    const uint8_t *p = row + x*4;
+                    if (p[0] < p[1]+32 || p[2] < p[1]+32 || p[1] < 20) continue;
+                    if (x < view.split) { ++list; continue; }
+                    ++detail;
+                    low = MIN(low,p[1]);
+                    high = MAX(high,p[1]);
+                }
+            }
+            CHECK(list > 100 && detail > 750 && high-low > 12);
+        }
+        CHECK(testCount == calls && NSApp.keyWindow == key);
+        ec_quick_panel_close(session);
+        CHECK(!view.pageText && !view.requestPage && !view.previewStorage);
+    }
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -1821,6 +2089,8 @@ int main(void) {
         CHECK(checkAnimatedPreview() == 0);
         CHECK(checkPinPaintGate() == 0);
         puts("Quick panel GIF previews passed timing, pin policy and lifecycle checks.");
+        CHECK(checkPagedTextAndSwatches() == 0);
+        puts("Quick Copy and Paste passed long text and color swatch checks.");
         CHECK(checkTablePreviews() == 0);
         puts("Quick Copy and Paste table previews preserved cells, scrolling and masked fallbacks.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");

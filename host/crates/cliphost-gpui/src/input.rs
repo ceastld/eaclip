@@ -20,6 +20,10 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_list_search.rs"]
+pub(crate) mod list_search;
+
 actions!(
     clip_search_input,
     [
@@ -243,6 +247,8 @@ pub(crate) fn to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
 pub struct SearchInput {
     state: TextState,
     focus: FocusHandle,
+    #[cfg(any(target_os = "macos", test))]
+    list_search: Option<list_search::Binding>,
     placeholder: SharedString,
     colors: InputColors,
     height: f32,
@@ -297,6 +303,8 @@ impl SearchInput {
         Self {
             state: TextState::default(),
             focus: cx.focus_handle(),
+            #[cfg(any(target_os = "macos", test))]
+            list_search: None,
             placeholder: tr("搜索剪贴板", "Search…").into(),
             colors: InputColors::default(),
             height: 28.,
@@ -1027,6 +1035,10 @@ impl Element for InputText {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        #[cfg(target_os = "macos")]
+        if let Some(binding) = &self.input.read(cx).list_search {
+            binding.register(&self.input, bounds, window, cx);
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(selection) = prepaint.selection.take() {
                 window.paint_quad(selection);

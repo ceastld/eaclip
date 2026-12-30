@@ -10,6 +10,7 @@
 #import "macos_editor_arrow.h"
 #import "macos_watermark.h"
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1723,6 +1724,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (void)configure;
 - (void)refresh;
 - (void)refreshControlsResuming:(BOOL)resume;
+- (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks;
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
 - (void)editColour;
@@ -1781,9 +1783,10 @@ bool rustshot_macos_editor_active(void) {
 }
 @end
 
-static NSString *rseRecognize(id pixels, BOOL codes, NSData **plan) {
+static NSString *rseRecognize(id pixels, BOOL codes, NSData **plan, RSPinReading **reading) {
     CGImageRef image = (__bridge CGImageRef)pixels;
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    VNImageRequestHandler *handler = reading ? nil :
+        [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     if (codes) {
         VNDetectBarcodesRequest *request = [VNDetectBarcodesRequest new];
@@ -1796,7 +1799,12 @@ static NSString *rseRecognize(id pixels, BOOL codes, NSData **plan) {
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
         request.usesLanguageCorrection = YES;
-        if (![handler performRequests:@[request] error:nil]) return nil;
+        if (reading) {
+            // The pin reader performs this request exactly once. Keep plain
+            // text available even if bounds are missing or exceed its limits.
+            *reading = rsPinRead(image,request);
+            if (!request.results) return nil;
+        } else if (![handler performRequests:@[request] error:nil]) return nil;
         for (VNRecognizedTextObservation *item in request.results) {
             NSString *line = [item topCandidates:1].firstObject.string;
             if (line.length) [lines addObject:line];
@@ -1822,7 +1830,7 @@ int rustshot_macos_recognize_text(const uint8_t *bytes, size_t length, void *con
         @try {
             id image = rseDecode([NSData dataWithBytes:bytes length:length]);
             if (!image) return 1;
-            NSString *text = rseRecognize(image,NO,NULL);
+            NSString *text = rseRecognize(image,NO,NULL,NULL);
             if (!text) return 4;
             if (![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
                 return 2;
@@ -1864,6 +1872,8 @@ static BOOL rseCopyString(NSString *text) {
         return rsePublishString(board,board.changeCount,text,NO) == RSEPublished;
     } @catch (NSException *e) { return NO; }
 }
+
+#import "macos_editor_find.h"
 
 @implementation RSECanvas
 - (RSEMark *)picked { return self.picks.lastObject; }
@@ -2210,7 +2220,7 @@ static BOOL rseCopyString(NSString *text) {
         @[@"arrow.uturn.backward", rseBarText(@"撤销",@"Undo"), rseBarText(@"撤销 ⌘Z",@"Undo ⌘Z")],
         @[@"arrow.uturn.forward", rseBarText(@"重做",@"Redo"), rseBarText(@"重做 ⇧⌘Z",@"Redo ⇧⌘Z")],
         @[@"text.viewfinder", rseBarText(@"识字",@"Recognize text"),
-          rseBarText(@"识别中英文 R",@"Recognize Chinese and English text R")],
+          rseBarText(@"识别中英文 R · 在原图查找并高亮全部",@"Recognize Chinese and English text R · Find and highlight all on the image")],
         @[@"qrcode.viewfinder", rseBarText(@"扫码",@"Scan codes"),
           rseBarText(@"识别二维码和条形码",@"Scan QR codes and barcodes")],
         @[@"rectangle.expand.vertical", rseBarText(@"长图",@"Scrolling capture"),
@@ -4599,6 +4609,46 @@ static BOOL rseCopyString(NSString *text) {
         }
     });
 }
+- (void)showFind:(RSEFindPass *)pass reading:(RSPinReading *)reading pixels:(id)pixels
+             text:(NSString *)text paragraphPlan:(NSData *)plan {
+    NSWindow *owner = self.window;
+    if (!owner || owner != rseWindow || owner.contentView != self || !owner.visible ||
+        owner.miniaturized || owner.attachedSheet || !pass.current) return;
+    NSRect available = owner.screen.visibleFrame;
+    NSRect frame = NSMakeRect(0,0,MAX(620,MIN(980,NSWidth(available)-48)),
+                                 MAX(300,MIN(610,NSHeight(available)-112)));
+    RSEFindForm *form = [[RSEFindForm alloc] initWithFrame:frame pass:pass pixels:pixels
+        reading:reading text:text plan:plan];
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.title = rseBarText(@"识别结果 · 在原图查找",@"Recognition Results · Find on Image");
+    sheet.restorable = NO;
+    sheet.releasedWhenClosed = NO;
+    sheet.hidesOnDeactivate = NO;
+    sheet.sharingType = NSWindowSharingNone;
+    sheet.contentView = form;
+    sheet.initialFirstResponder = form.search;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
+        @try {
+            RSECanvas *canvas = pass.owner;
+            NSWindow *window = canvas.window;
+            if (!window || window != rseWindow || window.contentView != canvas) return;
+            [window makeFirstResponder:canvas];
+            if (response == NSModalResponseCancel) return;
+            if (!pass.current) {
+                canvas.hint.stringValue = rseBarText(@"画面已变化，请重新识别。",@"The image changed. Recognize the text again.");
+                return;
+            }
+            if (response == RSEFindMark) {
+                canvas.hint.stringValue = [form applyHighlights] ?
+                    rseBarText(@"已高亮全部匹配项    ⌘Z 整批撤销",@"All matches highlighted    ⌘Z Undo this batch") :
+                    rseBarText(@"未添加高亮，请重新识别。",@"No highlights added. Recognize the text again.");
+                return;
+            }
+            if (response == RSEFindCopy && form.publisher.published) [window close];
+        } @finally { [form discard]; }
+    }];
+}
 - (void)showText:(NSString *)text paragraphPlan:(NSData *)plan notice:(NSString *)notice {
     if (!text.length) {
         self.hint.stringValue = text ?
@@ -4608,7 +4658,8 @@ static BOOL rseCopyString(NSString *text) {
     }
     NSAlert *alert = [NSAlert new];
     alert.messageText = rseBarText(@"识别结果",@"Recognition Results");
-    NSScrollView *pane = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,400,210)];
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0,0,400,250)];
+    NSScrollView *pane = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,40,400,210)];
     pane.hasVerticalScroller = YES;
     RSERecognitionField *field = [[RSERecognitionField alloc] initWithFrame:pane.bounds];
     field.richText = NO;
@@ -4618,18 +4669,24 @@ static BOOL rseCopyString(NSString *text) {
     field.font = [NSFont systemFontOfSize:15];
     field.string = text;
     pane.documentView = field;
-    alert.accessoryView = pane;
+    [accessory addSubview:pane];
+    NSTextField *status = [NSTextField wrappingLabelWithString:@""];
+    status.frame = NSMakeRect(0,0,400,36);
+    status.font = [NSFont systemFontOfSize:12];
+    status.stringValue = rseBarText(@"仅复制选中文字请用 ⌘C。",@"Use ⌘C to copy only the selected text.");
+    [accessory addSubview:status];
+    alert.accessoryView = accessory;
     NSString *copyTitle = rseBarText(@"复制文字",@"Copy Text");
     NSString *backTitle = rseBarText(@"返回标注",@"Back to Editor");
-    NSModalResponse copyResponse = NSAlertFirstButtonReturn;
+    NSButton *copy;
     if (notice.length) {
         // A stale automatic copy can be retried only by explicit user action.
         alert.informativeText = notice;
         [alert addButtonWithTitle:backTitle].keyEquivalent = @"\e";
-        [alert addButtonWithTitle:copyTitle].keyEquivalent = @"";
-        copyResponse = NSAlertSecondButtonReturn;
+        copy = [alert addButtonWithTitle:copyTitle];
+        copy.keyEquivalent = @"";
     } else {
-        [alert addButtonWithTitle:copyTitle];
+        copy = [alert addButtonWithTitle:copyTitle];
         [alert addButtonWithTitle:backTitle].keyEquivalent = @"\e";
     }
     if (plan.length && plan.length == text.length) {
@@ -4641,14 +4698,19 @@ static BOOL rseCopyString(NSString *text) {
         alert.informativeText = rseBarText(@"复制文字保留换行。段落复制仅合并选中文字或全文中的同段折行，修改后请使用复制文字。",
             @"Copy Text keeps line breaks. Join Lines merges wrapped lines in the selection or full text. Use Copy Text after edits.");
     }
+    RSERecognitionCopy *publisher = [RSERecognitionCopy new];
+    publisher.pass = [[RSEFindPass alloc] initWithCanvas:self];
+    publisher.field = field;
+    publisher.status = status;
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
-        if (!self.window || self.window.contentView != self) return;
-        if (result == copyResponse || (plan && result == NSAlertThirdButtonReturn)) {
-            NSString *value = result == copyResponse ? field.string : field.paragraphs;
-            if (value.length && rseCopyString(value)) [self.window close];
-            else self.hint.stringValue = rseBarText(@"未能复制文字，请重试",@"Could not copy the text. Try again.");
-        }
+        if (result == RSEFindCopy && publisher.published && publisher.pass.current &&
+            self.window && self.window == rseWindow && self.window.contentView == self) [self.window close];
     }];
+    // NSAlert installs its own dismiss actions during layout. Leave Back alone.
+    copy.target = publisher;
+    copy.action = @selector(publish:);
+    field.joinButton.target = publisher;
+    field.joinButton.action = @selector(publish:);
 }
 - (void)save:(NSData *)png {
     if (!self.window || self.saving || self.window.attachedSheet) return;
@@ -4681,6 +4743,7 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     BOOL analyze = tool == RSERecognize || tool == RSECode || tool == RSETable;
+    RSEFindPass *find = tool == RSERecognize && !directText ? [[RSEFindPass alloc] initWithCanvas:self] : nil;
     BOOL quick = tool == RSEQuickSave;
     BOOL apply = tool == RSEApplyPin;
     self.saving = quick;
@@ -4705,6 +4768,8 @@ static BOOL rseCopyString(NSString *text) {
             NSData *png = nil;
             NSString *text = nil;
             NSData *paragraphPlan = nil;
+            RSPinReading *reading = nil;
+            id findPixels = nil;
             NSArray *table = nil;
             int tableStatus = 4;
             id pinPixels = nil;
@@ -4715,8 +4780,11 @@ static BOOL rseCopyString(NSString *text) {
                     tableStatus = rseReadTable(rendered,(__bridge void *)data,rseTableCollect);
                     if (tableStatus == 0 && data.length)
                         table = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-                } else if (directText && rendered) text = rseRecognize(rendered,NO,NULL);
-                else if (analyze && rendered) text = rseRecognize(rendered,tool == RSECode,&paragraphPlan);
+                } else if (find && rendered) {
+                    text = rseRecognize(rendered,NO,&paragraphPlan,&reading);
+                    if (reading && text.length) findPixels = rendered;
+                } else if (directText && rendered) text = rseRecognize(rendered,NO,NULL,NULL);
+                else if (analyze && rendered) text = rseRecognize(rendered,tool == RSECode,&paragraphPlan,NULL);
                 else if (rendered) png = rseEncode(rendered);
                 if (apply && png.length <= rseLimit) {
                     png = [png copy];
@@ -4782,6 +4850,14 @@ static BOOL rseCopyString(NSString *text) {
                     if (tableStatus != 0 || !table.count ||
                         !rustshot_macos_table_preview(canvas.window,table))
                         canvas.hint.stringValue = rseTableError(tableStatus);
+                    return;
+                }
+                if (find && !find.current) {
+                    canvas.hint.stringValue = rseBarText(@"画面已变化，请重新识别。",@"The image changed. Recognize the text again.");
+                    return;
+                }
+                if (findPixels) {
+                    [canvas showFind:find reading:reading pixels:findPixels text:text paragraphPlan:paragraphPlan];
                     return;
                 }
                 if (analyze) { [canvas showText:text paragraphPlan:paragraphPlan notice:nil]; return; }
@@ -5871,6 +5947,15 @@ static int rseSmokeShapes(id source) {
     // Premultiplied BGRA: red cover, transparent hole, white second piece.
     if (bytes.length != 800 || p[0] > 5 || p[2] < 250 || p[3] != 255 ||
         p[3*80+3*4+3] != 0 || p[15*4] < 250 || p[15*4+3] != 255) return 41;
+    // The rearranged pixels can be searched, but their boxes cannot be
+    // written back to the separated original areas.
+    RSEFindForm *form = [[RSEFindForm alloc] initWithFrame:NSMakeRect(0,0,720,420)
+        pass:[[RSEFindPass alloc] initWithCanvas:canvas] pixels:packed
+        reading:rsDirectReadingFixture() text:@"Alpha 🎨\nBravo beta" plan:nil];
+    form.search.stringValue = @"Bravo";
+    [form refreshQuery];
+    if (form.image.hits.count != 1 || form.highlight.enabled || [form applyHighlights]) return 730;
+    [form discard];
     [canvas invoke:RSEUndo];
     if (!canvas.shape.info.polygon || canvas.marks.firstObject != cover) return 42;
     [canvas invoke:RSERedo];
@@ -7521,8 +7606,152 @@ static int rseSmokeErasers(id source) {
     return 0;
 }
 
+// Exercise the real change-count and item logic without opening a pasteboard.
+@interface RSEFindBoardProbe : NSObject
+@property NSInteger changeCount;
+@property(copy) NSString *value;
+@property BOOL reject;
+@end
+@implementation RSEFindBoardProbe
+- (NSInteger)clearContents {
+    _value = nil;
+    return ++_changeCount;
+}
+- (BOOL)writeObjects:(NSArray<NSPasteboardItem *> *)items {
+    if (_reject || items.count != 1) return NO;
+    self.value = [items.firstObject stringForType:NSPasteboardTypeString];
+    return self.value != nil;
+}
+@end
+
+static int rseSmokeFindCopy(RSEFindPass *pass, id pixels, NSString *text) {
+    RSEFindBoardProbe *probe = [RSEFindBoardProbe new];
+    NSPasteboard *board = (NSPasteboard *)(id)probe;
+    probe.changeCount = 7;
+    probe.value = @"newer copy";
+    RSEFindForm *form = [[RSEFindForm alloc] initWithFrame:NSMakeRect(0,0,620,300) pass:pass pixels:pixels
+        reading:rsDirectReadingFixture() text:text plan:[NSMutableData dataWithLength:text.length]];
+    RSERecognitionCopy *copy = form.publisher;
+    NSButton *button = (NSButton *)[form viewWithTag:RSEFindCopy];
+    if (!copy || button.target != copy || button.action != @selector(publish:) ||
+        form.body.joinButton.target != copy || form.body.joinButton.action != button.action) return 732;
+    RSERecognitionCopy *joined = [RSERecognitionCopy new];
+    joined.pass = pass;
+    joined.field = form.body;
+    form.body.selectedRange = NSMakeRange(9,5);
+    RSEFindBoardProbe *selected = [RSEFindBoardProbe new];
+    if (![joined publishTo:(NSPasteboard *)(id)selected expected:0 paragraphs:YES] ||
+        ![selected.value isEqual:@"Bravo"]) return 736;
+    form.body.string = @"edited\n识别文字";
+    [form.body didChangeText];
+    if ([copy publishTo:board expected:6 paragraphs:NO] || [copy publishTo:board expected:7 paragraphs:YES] ||
+        copy.published || ![probe.value isEqual:@"newer copy"] || probe.changeCount != 7) return 733;
+    probe.reject = YES;
+    if ([copy publishTo:board expected:7 paragraphs:NO] || copy.published || !form.status.stringValue.length ||
+        ![form.body.string isEqual:@"edited\n识别文字"] || probe.changeCount != 8) return 734;
+    probe.reject = NO;
+    if (![copy publishTo:board expected:8 paragraphs:NO] || !copy.published ||
+        ![probe.value isEqual:form.body.string] || [copy publishTo:board expected:9 paragraphs:NO] ||
+        probe.changeCount != 9) return 735;
+    [form discard];
+    return 0;
+}
+
 // Synthetic measured ranges cover the whole path after Vision. No screen,
 // pasteboard, external image, permission prompt, or visible window.
+static int rseSmokeFind(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    CGRect crop = CGRectMake(32,24,128,96);
+    v.selection = crop;
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(52,48),CGPointMake(58,62));
+    [v commit:cover];
+    // The original image is white. The preview must use the same masked,
+    // undecorated crop as recognition even if export adds an outer shadow.
+    id pixels = rseFinalPixels((__bridge CGImageRef)source,crop,v.marks,nil,nil,rustshot_finish_preset(4),RSERecognize);
+    if (!pixels || CGImageGetWidth((__bridge CGImageRef)pixels) != 128) return 710;
+    NSData *before = rseWatermarkPixels(source,crop,v.marks,nil);
+    NSString *text = @"Alpha 🎨\nBravo beta";
+    RSEFindPass *pass = [[RSEFindPass alloc] initWithCanvas:v];
+    int copyResult = rseSmokeFindCopy(pass,pixels,text);
+    if (copyResult) return copyResult;
+    RSEFindForm *form = [[RSEFindForm alloc] initWithFrame:NSMakeRect(0,0,620,300)
+        pass:pass pixels:pixels reading:rsDirectReadingFixture() text:text plan:[NSMutableData dataWithLength:text.length]];
+    if (!pass.current || form.highlight.enabled || !form.body.joinButton ||
+        !NSContainsRect(form.bounds,form.overview.frame) ||
+        NSIntersectsRect(form.highlight.frame,form.body.joinButton.frame)) return 711;
+    form.search.stringValue = @"a";
+    [form refreshQuery];
+    if (form.image.hits.count != 3 || form.highlights.count != 3 || !form.highlight.enabled ||
+        !form.nextHit.enabled || !form.previous.enabled || !NSEqualRanges(form.body.selectedRange,NSMakeRange(4,1)))
+        return 712;
+    [form step:form.previous];
+    if (form.image.index != 2 || !NSEqualRanges(form.body.selectedRange,NSMakeRange(18,1))) return 713;
+    if (![form performKeyEquivalent:rseSmokeDigit(@"g",NSEventModifierFlagCommand,NO)] ||
+        form.image.index != 0) return 714;
+    [form step:form.nextHit];
+    if (form.image.index != 1 || !NSEqualRanges(form.body.selectedRange,NSMakeRange(11,1))) return 715;
+    form.search.stringValue = @"🎨";
+    if ([form applyHighlights]) return 716; // the field changed ahead of its notification
+    [form refreshQuery];
+    if (form.image.hits.count != 1 || !NSEqualRanges(form.body.selectedRange,NSMakeRange(6,2)) ||
+        form.nextHit.enabled || CGRectIsEmpty(form.image.focus)) return 717;
+    [form fit:nil];
+    form.image.frame = NSMakeRect(0,0,128,96);
+    if (!NSEqualRects(form.image.imageFrame,form.image.bounds)) return 718;
+    CGContextRef ctx = rseBitmap(128,96);
+    if (!ctx) return 719;
+    BOOL preview = NO;
+    [NSGraphicsContext saveGraphicsState];
+    @try {
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        [form.image drawRect:form.image.bounds];
+        CGContextFlush(ctx);
+        const uint8_t *p = CGBitmapContextGetData(ctx);
+        // Active match is on the first line. A flipped hit or an unmasked
+        // preview fails one of these checks. Preview does not change history.
+        preview = p[4*(30*128+23)] < 5 && p[4*(30*128+60)+2] < 220 && p[4*(66*128+60)+2] > 250;
+    } @finally { [NSGraphicsContext restoreGraphicsState]; CGContextRelease(ctx); }
+    if (!preview || v.history.count != 1 || v.marks.count != 1) return 720;
+    form.body.string = @"changed";
+    [form refreshQuery];
+    if (form.highlight.enabled || form.image.hits || [form applyHighlights]) return 721;
+    form.body.string = text;
+    form.search.stringValue = @"bravo";
+    [form refreshQuery];
+    if (form.image.hits.count || form.highlight.enabled) return 722;
+    form.search.stringValue = @"a";
+    [form refreshQuery];
+    if (rseFindMarks(form.image.hits.boxes,crop,2) ||
+        rseFindMarks(@[[NSValue valueWithRect:NSMakeRect(.9,.1,.2,.1)]],crop,256)) return 723;
+    NSArray *joined = rseFindMarks(@[[NSValue valueWithRect:NSMakeRect(.125,.5,.125,.125)],
+                                    [NSValue valueWithRect:NSMakeRect(.25,.5,.125,.125)]],crop,1);
+    if (joined.count != 1 || !CGRectEqualToRect(rseFrame(joined.firstObject),CGRectMake(48,60,32,12))) return 731;
+    v.selection = CGRectOffset(crop,1,0);
+    RSEFindBoardProbe *probe = [RSEFindBoardProbe new];
+    if ([form applyHighlights] || [form.publisher publishTo:(NSPasteboard *)(id)probe expected:0 paragraphs:NO] ||
+        probe.changeCount || form.publisher.published) return 724;
+    v.selection = crop;
+    if (![form applyHighlights] || [form applyHighlights] || v.marks.count != 4 ||
+        v.history.count != 2 || v.marks.lastObject != cover || v.marks.firstObject.tool != RSEHighlightBox)
+        return 725;
+    NSData *after = rseWatermarkPixels(source,crop,v.marks,nil);
+    if (!rseEffectPixel(after,23,30,0,0,0) || !rseEffectPixel(after,32,30,255,241,153) ||
+        !rseEffectPixel(after,23,70,255,241,153) || !rseEffectPixel(after,56,70,255,241,153) ||
+        !rseEffectPixel(after,56,30,255,255,255)) return 726;
+    [v invoke:RSEUndo];
+    if (![before isEqual:rseWatermarkPixels(source,crop,v.marks,nil)] ||
+        pass.current || [form applyHighlights]) return 727; // same marks, newer revision
+    [v invoke:RSERedo];
+    if (![after isEqual:rseWatermarkPixels(source,crop,v.marks,nil)]) return 728;
+    [form discard];
+    if (form.reading || form.image.pixels || form.image.hits || form.body.string.length ||
+        form.search.stringValue.length || form.highlights || form.pass) return 729;
+    puts("Screenshot OCR find, navigation and undoable highlights passed.");
+    return 0;
+}
+
 static int rseSmokeSmart(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     v.source = source;
@@ -8509,6 +8738,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (groupResize) return groupResize;
             int smart = rseSmokeSmart(source);
             if (smart) return smart;
+            int find = rseSmokeFind(source);
+            if (find) return find;
             int erasers = rseSmokeErasers(source);
             if (erasers) return erasers;
             int polyline = rseSmokePolyline(source);

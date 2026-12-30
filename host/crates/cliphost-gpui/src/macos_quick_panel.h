@@ -28,6 +28,11 @@ void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, 
 // Session zero retires the tool in whichever gesture is currently visible.
 void ec_quick_panel_disable_pin(uint64_t session);
 void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, size_t len);
+// Text is borrowed for this call. The page callback carries no pointers to
+// Rust data and requests a preview only, never a new row or an action.
+typedef bool (*ECQuickTextRequest)(uint64_t session, uint32_t index, size_t page);
+void ec_quick_panel_text(uint64_t session, uint32_t index, size_t page, size_t pages,
+                         const uint8_t *text, size_t len, ECQuickTextRequest request);
 void ec_quick_panel_close(uint64_t session);
 
 #ifdef __cplusplus
