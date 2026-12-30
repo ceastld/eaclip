@@ -11,6 +11,7 @@
 #include <stdio.h>
 
 extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
+extern int rustshot_sharpen_rgba(uint8_t *,size_t,uint32_t,uint32_t,uint16_t,void *,RSImageCancelled);
 
 enum { AdjustMaxBytes = 64*1024*1024 };
 typedef struct {
@@ -18,13 +19,14 @@ typedef struct {
     int turns;
     BOOL mirrorX, mirrorY, jpeg;
     int brightness, contrast, saturation, quality;
+    uint16_t sharpen;
 } RSAdjustment;
 
 static BOOL adjustValid(RSAdjustment p, ToolLimits limits) {
     return p.size.width && p.size.height && p.size.width <= limits.side && p.size.height <= limits.side &&
         (uint64_t)p.size.width*p.size.height <= limits.pixels && p.turns >= 0 && p.turns < 4 &&
         p.brightness >= -100 && p.brightness <= 100 && p.contrast >= 0 && p.contrast <= 200 &&
-        p.saturation >= 0 && p.saturation <= 200 && p.quality >= 1 && p.quality <= 100;
+        p.saturation >= 0 && p.saturation <= 200 && p.quality >= 1 && p.quality <= 100 && p.sharpen <= 200;
 }
 
 static ToolSize adjustOriented(ToolSize input, int turns) {
@@ -67,7 +69,8 @@ static uint32_t adjustLinked(uint32_t value, uint32_t from, uint32_t to) {
 // Operate directly on the sRGB premultiplied channels. The neutral point and
 // brightness offset scale with alpha. JPEG gets a white matte *after* edits.
 static int adjustColors(CGContextRef context, RSAdjustment p, RSAdjustJob *job) {
-    if (!p.jpeg && !p.brightness && p.contrast == 100 && p.saturation == 100) return ToolOK;
+    if (!p.brightness && p.contrast == 100 && p.saturation == 100) return ToolOK;
+    CGContextFlush(context);
     uint8_t *base = CGBitmapContextGetData(context);
     if (!base) return ToolInput;
     size_t stride = CGBitmapContextGetBytesPerRow(context);
@@ -81,12 +84,43 @@ static int adjustColors(CGContextRef context, RSAdjustment p, RSAdjustJob *job) 
             float luma = .2126f*pixel[0] + .7152f*pixel[1] + .0722f*pixel[2];
             for (int c=0; c<3; ++c) {
                 float v = (luma+(pixel[c]-luma)*saturation)*contrast + offset*alpha;
-                pixel[c] = (uint8_t)(MIN(alpha,MAX(0,(int)(v+.5f))) + (p.jpeg ? 255-alpha : 0));
+                pixel[c] = (uint8_t)MIN(alpha,MAX(0,(int)(v+.5f)));
             }
-            if (p.jpeg) pixel[3] = 255;
         }
     }
     return ToolOK;
+}
+
+static bool adjustCancelled(void *context) {
+    return ((__bridge RSAdjustJob *)context).cancelled;
+}
+
+// Runs on the worker after geometry and color edits. Composite onto white
+// only after sharpening, so transparent edges never pick up white fringes.
+int rsFinishPixels(CGContextRef context, uint16_t amount, BOOL jpeg, void *job, RSImageCancelled cancelled) {
+    if (!context || !job || !cancelled) return ToolInput;
+    if (cancelled(job)) return ToolCancel;
+    if (!amount && !jpeg) return ToolOK;
+    CGContextFlush(context);
+    size_t w = CGBitmapContextGetWidth(context), h = CGBitmapContextGetHeight(context);
+    if (!w || !h || w > 65535 || h > 65535 || w*h > 32000000 ||
+        CGBitmapContextGetBytesPerRow(context) != w*4) return ToolSizeError;
+    uint8_t *base = CGBitmapContextGetData(context);
+    if (!base) return ToolInput;
+    if (amount) {
+        int status = rustshot_sharpen_rgba(base,w*h*4,(uint32_t)w,(uint32_t)h,amount,job,cancelled);
+        if (status) return status;
+    }
+    if (jpeg) for (size_t y=0; y<h; ++y) {
+        if (cancelled(job)) return ToolCancel;
+        uint8_t *p = base + y*w*4;
+        for (size_t x=0; x<w; ++x,p+=4) {
+            if (p[3] == 255) continue;
+            for (int c=0; c<3; ++c) p[c] = (uint8_t)MIN(255,p[c]+255-p[3]);
+            p[3] = 255;
+        }
+    }
+    return cancelled(job) ? ToolCancel : ToolOK;
 }
 
 static size_t adjustAppend(void *context, const void *bytes, size_t length) {
@@ -138,6 +172,7 @@ static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
         CGContextSetInterpolationQuality(context,kCGInterpolationHigh);
         CGContextDrawImage(context,CGRectMake(-(draw.width/2.),-(draw.height/2.),draw.width,draw.height),input);
         int status = adjustColors(context,p,job);
+        if (!status) status = rsFinishPixels(context,p.sharpen,p.jpeg,(__bridge void *)job,adjustCancelled);
         if (status || job.cancelled) return status ?: ToolCancel;
         CGImageRef frame = CGBitmapContextCreateImage(context);
         if (!frame) return ToolSizeError;
@@ -256,6 +291,21 @@ static NSString *adjustText(NSString *zh, NSString *en) {
     return rsUIIsChinese() ? zh : en;
 }
 
+NSPopUpButton *rsSharpenControl(NSRect frame, id target, SEL changed) {
+    NSPopUpButton *control = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO];
+    for (NSNumber *amount in @[@0,@25,@50,@100]) {
+        [control addItemWithTitle:amount.intValue ? [NSString stringWithFormat:@"%@%%",amount] :
+            adjustText(@"关",@"Off")];
+        control.lastItem.tag = amount.integerValue;
+    }
+    [control selectItemAtIndex:0];
+    [control setAccessibilityLabel:adjustText(@"锐化",@"Sharpen")];
+    control.toolTip = adjustText(@"按最终尺寸增强边缘，保留透明度。",@"Sharpen edges at the output size and preserve alpha.");
+    control.target = target;
+    control.action = changed;
+    return control;
+}
+
 static NSString *adjustError(int status) {
     if (status == ToolSizeError) return adjustText(@"宽高各限 1 至 65535 像素，总计最多 3200 万像素。",
         @"Choose dimensions up to 65,535 px per side and 32 MP total.");
@@ -309,7 +359,7 @@ static RSAdjustmentWindow *adjustSession;
     RSAdjustPreview *_image;
     NSTextField *_sourceLabel, *_status, *_width, *_height, *_angle, *_note;
     NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel;
-    NSPopUpButton *_format;
+    NSPopUpButton *_format, *_sharpen;
     NSMutableArray<NSSlider *> *_sliders;
     NSMutableArray<NSTextField *> *_values;
     int _turns;
@@ -393,9 +443,12 @@ static RSAdjustmentWindow *adjustSession;
     _mirrorY = [self check:adjustText(@"垂直镜像",@"Flip vertically") rect:NSMakeRect(682,365,145,24)];
     _sliders = [NSMutableArray array];
     _values = [NSMutableArray array];
-    [self slider:adjustText(@"亮度",@"Brightness") y:318 min:-100 max:100];
-    [self slider:adjustText(@"对比度",@"Contrast") y:280 min:0 max:200];
-    [self slider:adjustText(@"饱和度",@"Saturation") y:242 min:0 max:200];
+    [self slider:adjustText(@"亮度",@"Brightness") y:329 min:-100 max:100];
+    [self slider:adjustText(@"对比度",@"Contrast") y:295 min:0 max:200];
+    [self slider:adjustText(@"饱和度",@"Saturation") y:261 min:0 max:200];
+    [self label:adjustText(@"锐化",@"Sharpen") rect:NSMakeRect(526,227,82,20)];
+    _sharpen = rsSharpenControl(NSMakeRect(612,225,212,27),self,@selector(changed:));
+    [_window.contentView addSubview:_sharpen];
     [self label:adjustText(@"格式",@"Format") rect:NSMakeRect(526,192,82,20)];
     _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(612,190,212,27) pullsDown:NO];
     [_format addItemsWithTitles:@[@"PNG",@"JPEG"]];
@@ -478,6 +531,7 @@ static RSAdjustmentWindow *adjustSession;
     _lock.state = NSControlStateValueOn;
     _mirrorX.state = _mirrorY.state = NSControlStateValueOff;
     [_format selectItemAtIndex:0];
+    [_sharpen selectItemAtIndex:0];
     _sliders[0].intValue = 0;
     _sliders[1].intValue = _sliders[2].intValue = 100;
     _sliders[3].intValue = 90;
@@ -500,7 +554,7 @@ static RSAdjustmentWindow *adjustSession;
         {adjustDimension(_width),adjustDimension(_height)}, _turns,
         _mirrorX.state == NSControlStateValueOn, _mirrorY.state == NSControlStateValueOn,
         _format.indexOfSelectedItem == 1, _sliders[0].intValue, _sliders[1].intValue,
-        _sliders[2].intValue, _sliders[3].intValue
+        _sliders[2].intValue, _sliders[3].intValue, (uint16_t)_sharpen.selectedItem.tag
     };
     [self controls];
     if (!adjustValid(p,_limits)) {
@@ -703,6 +757,19 @@ void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished) {
 
 // Synthetic pixels only. The fixture never opens a window, consults a screen,
 // requests permissions, reads the general pasteboard or updates the gallery.
+int rsSingleSharpenFixture(CGImageRef input, ToolSize size, uint16_t amount, id __strong *preview,
+                           NSData *__strong *encoded) {
+    ToolLimits limits = {1,32000000,65535};
+    RSAdjustment p = {.size=size,.contrast=100,.saturation=100,.quality=90,.sharpen=amount};
+    RSAdjustResult *result = [RSAdjustResult new];
+    int code = adjustRender(input,p,limits,[RSAdjustJob new],result);
+    if (!code) {
+        *preview = result.preview;
+        *encoded = result.data;
+    }
+    return code;
+}
+
 static CGImageRef adjustFixtureImage(void) {
     CGContextRef surface = newBitmap((ToolSize){80,48});
     if (!surface) return NULL;

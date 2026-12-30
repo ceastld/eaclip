@@ -390,7 +390,11 @@ fn code_line(line: &str, spec: &Spec, carry: &mut Carry) -> Vec<(Range<usize>, T
     while i < bytes.len() {
         let rest = &line[i..];
         if let Some(marker) = spec.line.iter().find(|marker| {
-            if spec.ignore_case { rest.to_ascii_lowercase().starts_with(&marker.to_ascii_lowercase()) } else { rest.starts_with(**marker) }
+            if spec.ignore_case {
+                rest.get(..marker.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(marker))
+            } else {
+                rest.starts_with(**marker)
+            }
         }) {
             // `rem` only counts at a statement start.
             if !marker.trim().eq_ignore_ascii_case("rem") || line[..i].trim().is_empty() {
@@ -513,13 +517,15 @@ fn config_line(line: &str, language: Language) -> Vec<(Range<usize>, Token)> {
         let value = body.0 + at + 1;
         let rest = line[value..].trim_start();
         let start = line.len() - rest.len();
+        let mut comment_start = value;
         if rest.starts_with('"') || rest.starts_with('\'') {
-            spans.push((start..string_end(line, start, rest.chars().next().unwrap()), Token::String));
+            comment_start = string_end(line, start, rest.chars().next().unwrap());
+            spans.push((start..comment_start, Token::String));
         } else if rest.parse::<f64>().is_ok() || matches!(rest, "true" | "false" | "null" | "yes" | "no") {
             spans.push((start..line.len(), Token::Number));
         }
-        if let Some(hash) = line[value..].find(" #") {
-            spans.push((value + hash + 1..line.len(), Token::Comment));
+        if let Some(hash) = line[comment_start..].find(" #") {
+            spans.push((comment_start + hash + 1..line.len(), Token::Comment));
         }
     }
     spans

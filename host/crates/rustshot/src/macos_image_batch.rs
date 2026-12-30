@@ -120,6 +120,8 @@ unsafe extern "C" {
     fn rustshot_batch_busy() -> bool;
     #[cfg(test)]
     fn rustshot_batch_test(planner: Planner) -> i32;
+    #[cfg(test)]
+    fn rustshot_batch_sharpen_test() -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -131,7 +133,11 @@ pub fn is_busy() -> bool {
 #[cfg(target_os = "macos")]
 pub fn open(images: &[Vec<u8>]) -> Result<(), String> {
     if !valid_inputs(images.iter().map(Vec::len)) {
-        return Err("请选择 1 至 128 张静态图片，每张最多 32 MiB，合计最多 64 MiB。".into());
+        return Err(tr!(
+            "请选择 1 至 128 张静态图片，每张最多 32 MiB，合计最多 64 MiB。",
+            "Choose 1–128 still images, up to 32 MiB each and 64 MiB in total."
+        )
+        .into());
     }
     let parts = images
         .iter()
@@ -142,9 +148,17 @@ pub fn open(images: &[Vec<u8>]) -> Result<(), String> {
         .collect::<Vec<_>>();
     match unsafe { rustshot_batch_open(parts.as_ptr(), parts.len(), plan) } {
         0 => Ok(()),
-        1 => Err("请在主线程打开图片导出窗口。".into()),
-        2 => Err("已有图片分割或批量导出任务。".into()),
-        _ => Err("无法打开图片导出窗口。".into()),
+        1 => Err(tr!(
+            "请在主线程打开图片导出窗口。",
+            "Open image export on the main thread."
+        )
+        .into()),
+        2 => Err(tr!(
+            "已有图片分割或批量导出任务。",
+            "An image split or batch export is in progress."
+        )
+        .into()),
+        _ => Err(tr!("无法打开图片导出窗口。", "Could not open image export.").into()),
     }
 }
 
@@ -213,5 +227,11 @@ mod tests {
     #[test]
     fn macos_batch_and_split_preserve_order_edges_alpha_and_exclusive_publication() {
         assert_eq!(unsafe { rustshot_batch_test(plan) }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sharpen_single_and_batch_previews_match_encoded_pixels() {
+        assert_eq!(unsafe { rustshot_batch_sharpen_test() }, 0);
     }
 }

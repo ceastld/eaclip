@@ -14,10 +14,11 @@ pub enum ImageToolsError {
 impl fmt::Display for ImageToolsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::MainThread => "请在主线程打开图片工具。",
-            Self::Busy => "图片工具正在运行。",
-            Self::Selection => "请检查所选静态图片的数量和大小，合计不超过 64 MiB。",
-            Self::Unavailable => "无法打开图片工具。",
+            Self::MainThread => tr!("请在主线程打开图片工具。", "Open image tools on the main thread."),
+            Self::Busy => tr!("图片工具正在运行。", "Image tools are already running."),
+            Self::Selection => tr!("请检查所选静态图片的数量和大小，合计不超过 64 MiB。",
+                "Check the number and size of the selected still images. The total limit is 64 MiB."),
+            Self::Unavailable => tr!("无法打开图片工具。", "Could not open image tools."),
         })
     }
 }

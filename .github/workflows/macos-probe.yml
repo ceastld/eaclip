@@ -116,7 +116,7 @@ jobs:
             -o "$RUNNER_TEMP/list-return"
           "$RUNNER_TEMP/list-return"
 
-      - name: Check the read-only text preview and local Find without opening a window
+      - name: Check the read-only text preview, syntax highlighting and local Find without opening a window
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_TEXT_PREVIEW_SMOKE \
             crates/cliphost-gpui/src/macos_text_preview.m -framework AppKit -o "$RUNNER_TEMP/text-preview"
@@ -186,8 +186,15 @@ jobs:
           grep -F 'synthetic_images_export_ordered_pdf_pages_png_and_animated_gif ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'pdf_accepts_a_single_image_and_bounds_ordered_pages ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'adjustment_renders_and_saves_verified_copies_without_ui ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'sharpen_rgba_matches_shared_kernel_across_tiles_and_preserves_alpha ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'sharpen_rgba_cancels_mid_tile_without_committing_or_exceeding_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'image_tool_sharpen_noop_preflight_and_cancel_preserve_working_frame ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'image_tool_sharpen_preserves_alpha_hidden_rgb_and_constant_visible_color ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'image_tool_sharpen_enhances_edges_respects_threshold_and_handles_tiny_images ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'image_tool_sharpen_tiles_match_whole_image_kernel_without_seams ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_split_shares_rounding_ratios_pixel_remainders_and_refuses_empty_cells ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_batch_and_split_preserve_order_edges_alpha_and_exclusive_publication ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_sharpen_single_and_batch_previews_match_encoded_pixels ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_inspect_limits ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_inspect_geometry_and_distance ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'local_fill_brush_samples_only_the_stroke_ring_and_leaves_gaps_intact ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -624,7 +631,7 @@ jobs:
             language_refresh_keeps_optimistic_values_and_form_shape \
             macos_destination::tests:: macos_star_ history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
-            fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_clear_preference_ gif_budget_ \
+            fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_text_preview_ macos_clear_preference_ gif_budget_ \
             macos_text_tools_ macos_text_actions_ macos_return_ macos_notice_ text_actions::tests:: \
             main_window_pages_group_navigation_and_join_search super_menu_navigation_combines_counts_without_changing_config_routes \
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
@@ -666,6 +673,16 @@ jobs:
           grep -F 'macos_hover_rich_styles_lists_and_breaks_are_bounded_text_runs ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rich_preview_never_exports_markup_links_hidden_text_or_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_rich_preview_rejects_mismatch_secrets_and_limits ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_rich_projects_only_checked_png_jpeg_pixels_in_order ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_rich_images_apply_size_mask_and_resource_limits ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_rich_images_reject_mismatched_or_hidden_sources ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_preview_preserves_utf16_positions_across_tabs_and_mixed_newlines ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_preview_handles_multiline_and_literal_markup_without_opening_paths ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_preview_falls_back_atomically_without_trimming_plain_or_large_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_gif_rejects_stale_selection_revision ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_mask_changes_only_interrupt_on_transitions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_gif_frames_pin_policy_and_cancellation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_gif_budget_caps_retained_pixels_and_source_work ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'language_refresh_keeps_optimistic_values_and_form_shape ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_clipboard_choice_binds_only_explicit_add_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_clipboard_media_confirmation_is_bounded_and_private ... ok' "$RUNNER_TEMP/mac-actions.txt"

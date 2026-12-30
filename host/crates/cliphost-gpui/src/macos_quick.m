@@ -551,6 +551,34 @@ static void releaseOption(void) {
     mockNow += .05;
     quickTick(active);
 }
+static BOOL checkMaskInterrupt(void) {
+    unsigned cancelled = cancels, copied = copies, pasted = pastes, remembered = remembers;
+    for (int paste = 0; paste < 2; ++paste) {
+        // Quick Copy can stay over EaClip's own settings, with no foreground
+        // change to dismiss a preview when its privacy setting is changed.
+        mockPID = getpid() + paste;
+        for (int visible = 0; visible < 2; ++visible) {
+            mockFlags = NSEventModifierFlagOption;
+            if (paste) useCommand(ECKeyNext);
+            else ec_quick_copy();
+            uint64_t session = active.session;
+            if (!session || shown) return NO;
+            if (visible) {
+                list(session);
+                if (shown != session) return NO;
+            }
+            ec_quick_interrupt();
+            ec_quick_interrupt();
+            // Neither a late list nor a stale click or key-up may revive it.
+            list(session);
+            panelEvent(session, ECQuickPanelConfirm, 1);
+            releaseOption();
+            if (active || shown || mockBound[ECKeyDelete] || cancels != ++cancelled ||
+                copies != copied || pastes != pasted || remembers != remembered) return NO;
+        }
+    }
+    return YES;
+}
 int main(void) {
     @autoreleasepool {
         mockPID = getpid()+1;
@@ -741,7 +769,9 @@ int main(void) {
             releaseOption();
             if (active || links != 2 || shown || pastes != 2 || copies != 1) return 39;
         }
+        if (!checkMaskInterrupt()) return 40;
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
+        puts("Mask changes retired pending and visible Quick Copy and Paste sessions.");
         puts("Quick paste passed isolated focus, key-up, selection, cancellation, copy and FIFO checks");
         puts("Quick Paste language changes preserved gestures, selections and queue targets.");
         puts("Quick link clicks consumed the gesture and rejected stale sessions and pasteboards.");

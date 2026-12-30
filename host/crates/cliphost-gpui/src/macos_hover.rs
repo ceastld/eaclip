@@ -44,8 +44,8 @@ fn text_thumb(height: f32, maximum: f32, offset: f32) -> Option<(f32, f32)> {
 }
 
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
-pub(crate) fn quick_rich_preview(html: &str, body: &str) -> Option<Vec<u8>> {
-    rich::RichPreview::project(html, body, 4096)?.encode()
+pub(crate) fn quick_rich_preview(html: &str, body: &str, masked: bool) -> Option<Vec<u8>> {
+    rich::RichPreview::project(html, body, 4096, masked)?.encode()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,37 +271,83 @@ fn bgra_frame(mut pixels: image::RgbaImage, delay: image::Delay) -> image::Frame
     image::Frame::from_parts(pixels, 0, 0, delay)
 }
 
-// Limit both source work and retained BGRA frames. Shrink each composited
-// canvas immediately so a 100-frame recording never retains 100 originals.
-fn gif_preview(bytes: &[u8], limits: image::Limits, still_only: bool) -> Option<Preview> {
-    use image::{AnimationDecoder, ImageDecoder};
-    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-    let (w, h) = decoder.dimensions();
-    if !valid_size((w, h)) || bytes.last() != Some(&0x3b) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GifMode {
+    Still,
+    Hover,
+    Quick,
+}
+
+pub(crate) struct GifPreview {
+    pub(crate) frames: Vec<image::Frame>,
+    pub(crate) source_frames: usize,
+    original: (u32, u32),
+}
+
+fn gif_plan(w: u32, h: u32, count: usize, mode: GifMode) -> Option<(u32, u32, usize)> {
+    if !valid_size((w, h)) || !(1..=1024).contains(&count) {
         return None;
     }
-    let (count, _) = crate::native_content::gif_layout(bytes, 641_000_000)?;
     let area = u64::from(w) * u64::from(h);
-    if count > 1024 || area * count as u64 > 160_000_000 {
+    if area * count as u64 > 160_000_000 {
         return None;
     }
-    decoder.set_limits(limits).ok()?;
-    let wanted = if still_only { 1 } else { count };
-    const BUDGET: usize = 24 * 1024 * 1024;
-    let scale = ((BUDGET / 4 / wanted) as f64 / area as f64)
+    // A long animation can still have a useful first frame. Preserve the
+    // source count so it never acquires the static image's Pin action.
+    let quick = mode == GifMode::Quick;
+    let wanted = match mode {
+        GifMode::Still => 1,
+        GifMode::Quick if count > 60 || area * count as u64 > 40_000_000 => 1,
+        _ => count,
+    };
+    let budget = (if quick { 12 } else { 24 }) * 1024 * 1024;
+    let edge = if quick { 640. } else { 960. };
+    let scale = ((budget / 4 / wanted) as f64 / area as f64)
         .sqrt()
-        .min(960.0 / w.max(h) as f64)
+        .min(edge / w.max(h) as f64)
         .min(1.);
     let width = ((w as f64 * scale) as u32).max(1);
     let height = ((h as f64 * scale) as u32).max(1);
+    (width as usize * height as usize * 4 * wanted <= budget).then_some((width, height, wanted))
+}
+
+// Limit both source work and retained BGRA frames. Shrink each composited
+// canvas immediately so a 100-frame recording never retains 100 originals.
+fn gif_preview(
+    bytes: &[u8],
+    limits: image::Limits,
+    mode: GifMode,
+    current: impl Fn() -> bool,
+) -> Option<GifPreview> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if bytes.last() != Some(&0x3b) {
+        return None;
+    }
+    let (count, _) = crate::native_content::gif_layout(bytes, 641_000_000)?;
+    let (width, height, wanted) = gif_plan(w, h, count, mode)?;
+    decoder.set_limits(limits).ok()?;
     let mut frames = Vec::with_capacity(wanted);
     let mut source = decoder.into_frames();
     for _ in 0..wanted {
+        if !current() {
+            return None;
+        }
         let frame = source.next()?.ok()?;
         let delay = frame.delay();
-        let pixels = frame.into_buffer();
-        if pixels.dimensions() != (w, h) {
+        let mut pixels = frame.into_buffer();
+        if pixels.dimensions() != (w, h) || !current() {
             return None;
+        }
+        // GIF canvas alpha is binary. Zero hidden RGB before resampling so
+        // AppKit receives premultiplied BGRA even at a translucent edge.
+        if mode == GifMode::Quick {
+            for pixel in pixels.chunks_exact_mut(4) {
+                if pixel[3] == 0 {
+                    pixel[..3].fill(0);
+                }
+            }
         }
         let pixels = if (width, height) == (w, h) {
             pixels
@@ -310,10 +356,30 @@ fn gif_preview(bytes: &[u8], limits: image::Limits, still_only: bool) -> Option<
         };
         frames.push(bgra_frame(pixels, delay));
     }
-    if !still_only && source.next().is_some() {
+    if !current() || (wanted == count && source.next().is_some()) {
         return None;
     }
-    Some(Preview::Image(frames, w, h))
+    Some(GifPreview {
+        frames,
+        source_frames: count,
+        original: (w, h),
+    })
+}
+
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(65_535);
+    limits.max_image_height = Some(65_535);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    limits
+}
+
+#[cfg(any(feature = "fusion", test))]
+pub(crate) fn quick_gif(bytes: &[u8], current: impl Fn() -> bool) -> Option<GifPreview> {
+    if bytes.len() > 32 * 1024 * 1024 || !current() {
+        return None;
+    }
+    gif_preview(bytes, image_limits(), GifMode::Quick, current)
 }
 
 fn decode(bytes: Vec<u8>, image: bool) -> Option<Preview> {
@@ -339,12 +405,14 @@ fn decode_preview(bytes: Vec<u8>, image: bool, still_only: bool) -> Option<Previ
     }
     let format = image::guess_format(&bytes).ok()?;
     let input = Cursor::new(bytes.as_slice());
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(65_535);
-    limits.max_image_height = Some(65_535);
-    limits.max_alloc = Some(192 * 1024 * 1024);
+    let limits = image_limits();
     let raster = match format {
-        ImageFormat::Gif => return gif_preview(&bytes, limits, still_only),
+        ImageFormat::Gif => {
+            let mode = if still_only { GifMode::Still } else { GifMode::Hover };
+            let gif = gif_preview(&bytes, limits, mode, || true)?;
+            let (w, h) = gif.original;
+            return Some(Preview::Image(gif.frames, w, h));
+        }
         ImageFormat::Png => {
             let decoder =
                 image::codecs::png::PngDecoder::with_limits(input, limits.clone()).ok()?;
@@ -785,9 +853,17 @@ mod ui {
                         let digest = blake3::hash(&bytes);
                         let preview = decode(bytes, source.image)?;
                         let styled = match &preview {
-                            Preview::Text(text, count) if source.rich && *count <= HOVER_TEXT_LIMIT => worker
-                                .macos_hover_html(&source.id, source.favorite, text, &token)
-                                .and_then(|html| rich::RichPreview::project(&html, text, HOVER_TEXT_LIMIT)),
+                            Preview::Text(text, count) if source.rich && *count <= HOVER_TEXT_LIMIT => {
+                                let read = || worker.macos_hover_html(&source.id, source.favorite, text, &token);
+                                read().and_then(|html| {
+                                    let doc = rich::RichPreview::project(&html, text, HOVER_TEXT_LIMIT, masked)?;
+                                    // A record can acquire new image content while retaining its text.
+                                    if doc.has_images() && read()? != html {
+                                        return None;
+                                    }
+                                    Some(doc.for_hover())
+                                })
+                            }
                             _ => None,
                         };
                         let link = match &preview {
@@ -894,6 +970,13 @@ mod ui {
             source: Source,
             cx: &mut Context<Self>,
         ) -> Self {
+            if styled.as_ref().is_some_and(rich::RichPreview::has_images) {
+                cx.on_release(|card, cx| {
+                    if let Some(styled) = card.styled.as_mut() {
+                        styled.release(cx);
+                    }
+                }).detach();
+            }
             match preview {
                 Preview::Text(text, count) => Self {
                     theme,
@@ -1239,7 +1322,7 @@ mod ui {
                 let content = if let Some(table) = table {
                     body.child(self.table_view(table))
                 } else if let Some(styled) = self.styled.as_ref().filter(|s| s.table.is_none()) {
-                    body.child(styled.styled(color(&t.surface).l < 0.5))
+                    body.child(styled.view(color(&t.surface).l < 0.5, width))
                 } else {
                     body.child(self.text.clone())
                 };
@@ -1520,6 +1603,22 @@ mod tests {
         assert_eq!(scaled.dimensions(), (960, 4));
         assert_eq!(scaled.get_pixel(0, 0).0, [99, 42, 11, 200]);
         assert!(decode(b"invalid".to_vec(), true).is_none());
+    }
+
+    #[test]
+    fn macos_quick_gif_budget_caps_retained_pixels_and_source_work() {
+        use GifMode::*;
+        assert_eq!(gif_plan(1000, 800, 51, Quick), Some((640, 512, 1)));
+        assert_eq!(gif_plan(16, 8, 61, Quick), Some((16, 8, 1)));
+        assert_eq!(gif_plan(16, 8, 61, Hover), Some((16, 8, 61)));
+        assert_eq!(gif_plan(16, 8, 60, Still), Some((16, 8, 1)));
+        let (w, h, count) = gif_plan(824, 800, 60, Quick).unwrap();
+        assert_eq!(count, 60);
+        assert!(w <= 640 && h <= 640 && w > h && h > 0);
+        assert!(w as usize * h as usize * 4 * count <= 12 * 1024 * 1024);
+        for (w, h, frames) in [(0, 1, 2), (1, 1, 0), (1, 1, 1025), (8000, 4000, 6)] {
+            assert!(gif_plan(w, h, frames, Quick).is_none());
+        }
     }
 
     #[test]

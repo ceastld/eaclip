@@ -2,6 +2,7 @@
 // directory becomes visible. Never reopen source files or use a pasteboard.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
+#import "macos_language.h"
 #import "macos_image_adjust.h"
 #import "macos_watermark.h"
 #include <dirent.h>
@@ -17,7 +18,15 @@ enum { RSMaxPieces = 128 };
 typedef struct { uint32_t x, y, width, height, row, column; } RSCell;
 typedef size_t (*RSPlanner)(uint32_t, uint32_t, uint32_t, const char *, const char *, RSCell *, size_t);
 typedef struct { const uint8_t *bytes; size_t len; } RSBatchPart;
-typedef struct { BOOL jpeg; double quality; uint32_t longest; } RSBatchOptions;
+typedef struct { BOOL jpeg; double quality; uint32_t longest; uint16_t sharpen; } RSBatchOptions;
+
+static NSString *batchText(NSString *zh, NSString *en) {
+    return rsUIIsChinese() ? zh : en;
+}
+
+static bool batchCancelled(void *job) {
+    return atomic_load((atomic_int *)job) != 0;
+}
 
 static ToolSize batchSize(CGImageRef source, RSBatchOptions options) {
     size_t w = CGImageGetWidth(source), h = CGImageGetHeight(source);
@@ -26,7 +35,7 @@ static ToolSize batchSize(CGImageRef source, RSBatchOptions options) {
 }
 
 // The preview and final output both use a top-left origin and the final
-// scaled pixel dimensions. JPEG gets its opaque white background first.
+// scaled pixel dimensions. A preprocessed frame already has any JPEG matte.
 static void batchDraw(CGContextRef ctx, CGImageRef source, ToolSize size, BOOL jpeg, RSWatermark *mark) {
     CGRect box = CGRectMake(0,0,size.width,size.height);
     CGContextSaveGState(ctx);
@@ -42,35 +51,83 @@ static void batchDraw(CGContextRef ctx, CGImageRef source, ToolSize size, BOOL j
     rswDraw(ctx,box,mark);
 }
 
-static NSData *batchEncode(CGImageRef source, RSBatchOptions options, RSWatermark *mark) {
+// A single full-size render path feeds the accessory preview, watermark
+// editor and export. Never sharpen the watermark or a downscaled thumbnail.
+static int batchFrame(CGImageRef source, RSBatchOptions options, RSWatermark *mark,
+                      atomic_int *cancel, CGImageRef *out) {
+    if (atomic_load(cancel)) return ToolCancel;
     ToolSize size = batchSize(source,options);
-    CGContextRef context = NULL;
+    if (!options.jpeg && !options.sharpen && !mark && CGImageGetWidth(source) == size.width &&
+        CGImageGetHeight(source) == size.height) {
+        *out = CGImageRetain(source);
+        return ToolOK;
+    }
+    CGContextRef context = newBitmap(size);
+    if (!context) return ToolSizeError;
+    @try {
+        CGContextTranslateCTM(context,0,size.height);
+        CGContextScaleCTM(context,1,-1);
+        batchDraw(context,source,size,options.jpeg && !options.sharpen,nil);
+        if (options.sharpen) {
+            int status = rsFinishPixels(context,options.sharpen,options.jpeg,cancel,batchCancelled);
+            if (status) return status;
+        }
+        if (atomic_load(cancel)) return ToolCancel;
+        rswDraw(context,CGRectMake(0,0,size.width,size.height),mark);
+        *out = CGBitmapContextCreateImage(context);
+        return *out ? ToolOK : ToolSizeError;
+    } @finally { CGContextRelease(context); }
+}
+
+static int batchEncode(CGImageRef source, RSBatchOptions options, RSWatermark *mark,
+                       atomic_int *cancel, NSData *__strong *output) {
     CGImageRef converted = NULL;
     CGImageDestinationRef dst = NULL;
     @try {
-        if (options.jpeg || mark || CGImageGetWidth(source) != size.width || CGImageGetHeight(source) != size.height) {
-            context = newBitmap(size);
-            if (!context) return nil;
-            CGContextTranslateCTM(context,0,size.height);
-            CGContextScaleCTM(context,1,-1);
-            batchDraw(context,source,size,options.jpeg,mark);
-            converted = CGBitmapContextCreateImage(context);
-            if (!converted) return nil;
-        }
+        int status = batchFrame(source,options,mark,cancel,&converted);
+        if (status || atomic_load(cancel)) return status ?: ToolCancel;
         NSMutableData *data = [NSMutableData data];
         dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
             options.jpeg ? CFSTR("public.jpeg") : CFSTR("public.png"),1,NULL);
-        if (!dst) return nil;
+        if (!dst) return ToolSave;
         NSDictionary *props = options.jpeg ?
             @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(options.quality)} : @{};
-        CGImageDestinationAddImage(dst,converted ?: source,(__bridge CFDictionaryRef)props);
-        if (!CGImageDestinationFinalize(dst) || !data.length) return nil;
-        return data;
+        CGImageDestinationAddImage(dst,converted,(__bridge CFDictionaryRef)props);
+        if (!CGImageDestinationFinalize(dst) || !data.length) return ToolSave;
+        if (atomic_load(cancel)) return ToolCancel;
+        *output = data;
+        return ToolOK;
     } @finally {
         if (dst) CFRelease(dst);
         if (converted) CGImageRelease(converted);
-        if (context) CGContextRelease(context);
     }
+}
+
+static int batchFirstPreview(NSData *bytes, RSBatchOptions options, atomic_int *cancel,
+                             id __strong *thumbnail, ToolSize *size) {
+    if (atomic_load(cancel)) return ToolCancel;
+    uint64_t remaining = 32000000;
+    CGImageRef input = NULL;
+    NSData *encoded = nil;
+    @try {
+        int code = rustshot_decode_still(bytes,&remaining,&input);
+        if (code) return code;
+        *size = batchSize(input,options);
+        code = batchEncode(input,options,nil,cancel,&encoded);
+        if (code) return code;
+    } @finally { if (input) CGImageRelease(input); }
+    if (atomic_load(cancel)) return ToolCancel;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)encoded,NULL);
+    if (!source) return ToolSave;
+    @try {
+        NSDictionary *props = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize:@(MIN(512,MAX(size->width,size->height))),
+            (__bridge NSString *)kCGImageSourceShouldCacheImmediately:@YES
+        };
+        *thumbnail = CFBridgingRelease(CGImageSourceCreateThumbnailAtIndex(source,0,(__bridge CFDictionaryRef)props));
+        return *thumbnail && CGImageSourceGetStatus(source) == kCGImageStatusComplete ? ToolOK : ToolSave;
+    } @finally { CFRelease(source); }
 }
 
 enum { BatchWorking, BatchCancelled, BatchPublishing };
@@ -131,7 +188,7 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
     BOOL slicing = split != NULL;
     size_t count = slicing ? plan.length / sizeof(RSCell) : images.count;
     if (count < 2 || count > RSMaxPieces || (slicing && count*sizeof(RSCell) != plan.length) ||
-        !isfinite(options.quality) || options.quality < 0 || options.quality > 1 ||
+        !isfinite(options.quality) || options.quality < 0 || options.quality > 1 || options.sharpen > 200 ||
         !destination.isFileURL || !gPathOK(destination.path)) return ToolInput;
     if (atomic_load(cancel)) return ToolCancel;
     NSString *leaf = destination.lastPathComponent;
@@ -171,8 +228,9 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                         name = [NSString stringWithFormat:@"%03zu.%@",i+1,ext];
                     }
                     if (atomic_load(cancel)) return ToolCancel;
-                    NSData *encoded = batchEncode(image,options,mark);
-                    if (!encoded) return ToolSave;
+                    NSData *encoded = nil;
+                    int code = batchEncode(image,options,mark,cancel,&encoded);
+                    if (code) return code;
                     if (encoded.length > space) return ToolOutputLimit;
                     space -= encoded.length;
                     [names addObject:name];
@@ -249,8 +307,17 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
 
 static atomic_bool batchBusy;
 bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
+
+@interface RSBatchPreviewJob : NSObject {
+@public atomic_int cancel;
+}
+@end
+@implementation RSBatchPreviewJob
+@end
+
 @interface RSBatchPanel : NSObject <NSTextFieldDelegate,NSOpenSavePanelDelegate>
 - (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner;
+- (void)updateSample;
 @end
 
 @implementation RSBatchPanel {
@@ -259,7 +326,12 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     NSOpenPanel *_panel;
     RSGridPreview *_preview;
     NSTextField *_columns, *_rows, *_status;
-    NSPopUpButton *_mode, *_format, *_size;
+    NSPopUpButton *_mode, *_format, *_size, *_sharpen;
+    NSImageView *_sample;
+    NSTextField *_sampleStatus;
+    RSBatchPreviewJob *_sampleJob;
+    RSBatchOptions _submitted;
+    dispatch_queue_t _queue;
     NSSlider *_quality;
     NSButton *_includeMark;
     struct stat _watermarkParent;
@@ -269,15 +341,16 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 }
 
 - (void)cancel:(id)sender {
-    if (batchClaim(&_cancel,BatchCancelled)) _progress.button.title = @"正在取消…";
-    else if (atomic_load(&_cancel) == BatchPublishing) _progress.button.title = @"正在完成导出…";
+    if (batchClaim(&_cancel,BatchCancelled)) _progress.button.title = batchText(@"正在取消…",@"Canceling…");
+    else if (atomic_load(&_cancel) == BatchPublishing)
+        _progress.button.title = batchText(@"正在完成导出…",@"Finishing export…");
 }
 
 - (void)progress:(NSString *)text {
     _progress = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _progress.button.title = text;
     NSMenu *menu = [NSMenu new];
-    [menu addItemWithTitle:@"取消导出" action:@selector(cancel:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:batchText(@"取消导出",@"Cancel export") action:@selector(cancel:) keyEquivalent:@""].target = self;
     _progress.menu = menu;
 }
 
@@ -290,15 +363,22 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     [self removeProgress];
     _panel.delegate = nil;
     _panel = nil;
-    atomic_store(&batchBusy,false);
+    // A dismissed picker may have a decoding preview in flight. Hold the
+    // busy flag until all worker-owned full-size pixels have been released.
+    dispatch_async(_queue, ^{ atomic_store(&batchBusy,false); });
     if (!result && folder) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[folder]];
     else if (result != ToolCancel || _recovery) {
         NSAlert *alert = [NSAlert new];
-        alert.messageText = @"图片导出未完成";
+        alert.messageText = batchText(@"图片导出未完成",@"Image export failed");
         alert.informativeText = _recovery ? [NSString stringWithFormat:
-            @"无法确认临时图片已全部移除，请检查原保存位置。\n%@",_recovery.path] : result == ToolSizeError ?
-            @"每张图片最多 3200 万像素，整批最多 2.56 亿像素。" :
-            result == ToolOutputLimit ? @"导出结果合计不能超过 512 MiB。" : rsImageToolError(result);
+            batchText(@"无法确认临时图片已全部移除，请检查原保存位置。\n%@",
+                      @"Some temporary images may remain. Check the selected folder.\n%@"),_recovery.path] :
+            result == ToolSizeError ? batchText(@"每张图片最多 3200 万像素，整批最多 2.56 亿像素。",
+                @"Choose images of up to 32 MP each and 256 MP in total.") :
+            result == ToolOutputLimit ? batchText(@"导出结果合计不能超过 512 MiB。",@"Combined output is limited to 512 MiB.") :
+            result == ToolInput ? batchText(@"请选择支持的本地静态图片。",@"Choose supported local still images.") :
+            result == ToolExists ? batchText(@"目标文件夹已存在，请重新选择。",@"That folder already exists. Choose another location.") :
+            batchText(@"导出失败，请检查可用空间和写入权限。",@"Check free space and write access to the selected folder.");
         [alert runModal];
     }
 }
@@ -307,6 +387,7 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 
 - (void)refresh:(id)sender {
     _quality.enabled = _format.indexOfSelectedItem == 1;
+    if (_sample && sender) [self updateSample];
     if (!_preview) return;
     CGImageRef image = (__bridge CGImageRef)_preview.raster;
     RSCell cells[RSMaxPieces];
@@ -319,8 +400,10 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     _preview.cells = [NSData dataWithBytes:cells length:count*sizeof(RSCell)];
     [_preview setNeedsDisplay:YES];
     _status.stringValue = count ?
-        [NSString stringWithFormat:@"%zu × %zu px   ·   %zu 块，按行编号",CGImageGetWidth(image),CGImageGetHeight(image),count]
-        : @"请分成 2 至 128 块，每块至少 1 像素。比例可填 1:2。";
+        [NSString stringWithFormat:batchText(@"%zu × %zu px   ·   %zu 块，按行编号",@"%zu × %zu px   ·   %zu pieces in row order"),
+            CGImageGetWidth(image),CGImageGetHeight(image),count]
+        : batchText(@"请分成 2 至 128 块，每块至少 1 像素。比例可填 1:2。",
+            @"Use 2–128 pieces, 1 px minimum. Try a ratio such as 1:2.");
     _status.textColor = count ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
 }
 
@@ -335,7 +418,8 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 }
 
 - (RSBatchOptions)options {
-    RSBatchOptions options = {_format.indexOfSelectedItem == 1,_quality.doubleValue,0};
+    RSBatchOptions options = {.jpeg=_format.indexOfSelectedItem == 1,.quality=_quality.doubleValue,
+                              .sharpen=(uint16_t)_sharpen.selectedItem.tag};
     if (_size) {
         uint32_t sizes[] = {0,640,1280,1920,2560};
         NSInteger index = _size.indexOfSelectedItem;
@@ -344,17 +428,57 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     return options;
 }
 
+- (void)clearSample {
+    if (_sampleJob) atomic_store(&_sampleJob->cancel,BatchCancelled);
+    _sampleJob = nil;
+    _sample.image = nil;
+}
+
+- (void)updateSample {
+    [self clearSample];
+    if (!_panel || !_sample) return;
+    _sampleStatus.stringValue = batchText(@"正在更新预览…",@"Updating preview…");
+    RSBatchPreviewJob *job = [RSBatchPreviewJob new];
+    atomic_init(&job->cancel,BatchWorking);
+    _sampleJob = job;
+    RSBatchOptions options = self.options;
+    NSData *bytes = _sources.firstObject;
+    // The same serial queue runs export. A canceled preview never competes
+    // with it for a decoded full-size frame or a second sharpening buffer.
+    dispatch_async(_queue, ^{
+        @autoreleasepool {
+            id thumb = nil;
+            ToolSize size = {0};
+            int code = ToolInput;
+            @try { code = batchFirstPreview(bytes,options,&job->cancel,&thumb,&size); }
+            @catch (NSException *error) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_sampleJob != job || !self->_panel || atomic_load(&job->cancel)) return;
+                self->_sampleJob = nil;
+                if (code || !thumb) {
+                    self->_sampleStatus.stringValue = batchText(@"无法生成预览",@"Preview unavailable");
+                    return;
+                }
+                CGImageRef raster = (__bridge CGImageRef)thumb;
+                self->_sample.image = [[NSImage alloc] initWithCGImage:raster
+                    size:NSMakeSize(CGImageGetWidth(raster),CGImageGetHeight(raster))];
+                self->_sampleStatus.stringValue = [NSString stringWithFormat:@"%u × %u px",size.width,size.height];
+            });
+        }
+    });
+}
+
 - (void)export:(NSURL *)parent watermark:(RSWatermark *)mark {
     [self refresh:nil];
     if ((_preview && !_preview.cells.length) || !parent.isFileURL) { [self finish:ToolInput at:nil]; return; }
-    RSBatchOptions options = self.options;
+    RSBatchOptions options = _submitted;
     NSString *name = [NSString stringWithFormat:@"EaClip-%@-%@",_preview ? @"Split":@"Batch",
                       [NSUUID.UUID.UUIDString substringToIndex:8]];
     NSURL *target = [parent URLByAppendingPathComponent:name isDirectory:YES];
     NSData *plan = _preview.cells;
     id raster = _preview.raster;
-    [self progress:@"正在导出图片…"];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+    [self progress:batchText(@"正在导出图片…",@"Exporting images…")];
+    dispatch_async(_queue, ^{
         @autoreleasepool {
             int result;
             struct stat folder = {0};
@@ -375,24 +499,29 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     BOOL valid = fd >= 0 && !fstat(fd,&_watermarkParent);
     if (fd >= 0) close(fd);
     if (!valid) { [self finish:ToolSave at:nil]; return; }
-    [self progress:@"正在准备水印预览…"];
-    RSBatchOptions options = self.options;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+    [self progress:batchText(@"正在准备水印预览…",@"Preparing watermark preview…")];
+    RSBatchOptions options = _submitted;
+    dispatch_async(_queue, ^{
         @autoreleasepool {
             uint64_t remaining = 32000000;
-            CGImageRef image = NULL;
+            CGImageRef image = NULL, frame = NULL;
             int result = ToolInput;
-            @try { result = rustshot_decode_still(self->_sources.firstObject,&remaining,&image); }
-            @catch (NSException *e) {}
-            id pixels = CFBridgingRelease(image);
+            @try {
+                result = atomic_load(&self->_cancel) ? ToolCancel :
+                    rustshot_decode_still(self->_sources.firstObject,&remaining,&image);
+                if (!result) result = batchFrame(image,options,nil,&self->_cancel,&frame);
+            } @catch (NSException *e) { result = ToolInput; }
+            @finally { if (image) CGImageRelease(image); }
+            id pixels = CFBridgingRelease(frame);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self removeProgress];
                 if (atomic_load(&self->_cancel)) { [self finish:ToolCancel at:nil]; return; }
                 if (result || !pixels) { [self finish:result ?: ToolInput at:nil]; return; }
-                ToolSize size = batchSize((__bridge CGImageRef)pixels,options);
+                ToolSize size = {(uint32_t)CGImageGetWidth((__bridge CGImageRef)pixels),
+                                 (uint32_t)CGImageGetHeight((__bridge CGImageRef)pixels)};
                 BOOL opened = rswEdit(nil,CGSizeMake(size.width,size.height),nil,
                     ^(CGContextRef ctx, RSWatermark *draft) {
-                        batchDraw(ctx,(__bridge CGImageRef)pixels,size,options.jpeg,draft);
+                        batchDraw(ctx,(__bridge CGImageRef)pixels,size,NO,draft);
                     }, ^(BOOL applied, RSWatermark *mark) {
                         if (!applied || !mark) [self finish:ToolCancel at:nil];
                         else [self export:parent watermark:mark];
@@ -405,42 +534,45 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 
 - (void)choose:(id)raster {
     _panel = [NSOpenPanel openPanel];
-    _panel.title = raster ? @"分割图片" : @"批量导出";
-    _panel.prompt = @"导出";
-    _panel.message = @"选择保存位置，结果将放入新的子文件夹。JPEG 使用白色背景。";
+    _panel.title = raster ? batchText(@"分割图片",@"Split Image") : batchText(@"批量导出",@"Batch Export");
+    _panel.prompt = batchText(@"导出",@"Export");
+    _panel.message = batchText(@"选择保存位置，结果将放入新的子文件夹。JPEG 使用白色背景。",
+        @"Choose a location for a new output folder. JPEG uses a white background.");
     _panel.canChooseFiles = NO;
     _panel.canChooseDirectories = YES;
     _panel.canCreateDirectories = YES;
     _panel.resolvesAliases = NO;
     _panel.delegate = self;
-    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0,0,458,raster ? 253:108)];
+    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0,0,478,253)];
     void (^caption)(NSString *,CGFloat,CGFloat) = ^(NSString *text,CGFloat x,CGFloat y) {
         NSTextField *label = [NSTextField labelWithString:text];
         [label sizeToFit];
         [label setFrameOrigin:NSMakePoint(x,y)];
         [view addSubview:label];
     };
-    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(70,4,96,28) pullsDown:NO];
+    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(108,4,112,28) pullsDown:NO];
     [_format addItemsWithTitles:@[@"PNG",@"JPEG"]];
     _format.action = @selector(refresh:);
     _format.target = self;
-    caption(@"格式",16,10);
+    caption(batchText(@"格式",@"Format"),16,10);
     [view addSubview:_format];
-    caption(@"JPEG 质量",187,10);
-    _quality = [NSSlider sliderWithValue:0.9 minValue:0.1 maxValue:1 target:nil action:NULL];
-    _quality.frame = NSMakeRect(275,6,155,24);
+    caption(batchText(@"JPEG 质量",@"JPEG quality"),238,10);
+    _quality = [NSSlider sliderWithValue:0.9 minValue:0.1 maxValue:1 target:self action:@selector(refresh:)];
+    _quality.continuous = NO;
+    _quality.frame = NSMakeRect(329,6,134,24);
     [view addSubview:_quality];
     if (raster) {
         _preview = [[RSGridPreview alloc] initWithFrame:NSMakeRect(10,81,211,164)];
         _preview.raster = raster;
         [view addSubview:_preview];
         _mode = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(235,207,201,28) pullsDown:NO];
-        [_mode addItemsWithTitles:@[@"等分（列数 / 行数）",@"像素（每块宽 / 高）",@"比例（例如 1:2）"]];
+        [_mode addItemsWithTitles:@[batchText(@"等分（列数 / 行数）",@"Equal rows and columns"),
+            batchText(@"像素（每块宽 / 高）",@"Pixels per piece"),batchText(@"比例（例如 1:2）",@"Ratio (e.g. 1:2)")]];
         _mode.action = @selector(refresh:);
         _mode.target = self;
         [view addSubview:_mode];
-        caption(@"列 / 宽",242,164);
-        caption(@"行 / 高",242,121);
+        caption(batchText(@"列 / 宽",@"Cols / W"),242,164);
+        caption(batchText(@"行 / 高",@"Rows / H"),242,121);
         BOOL wide = CGImageGetWidth((__bridge CGImageRef)raster)>1;
         _columns = [NSTextField textFieldWithString:wide ? @"2" : @"1"];
         _rows = [NSTextField textFieldWithString:wide ? @"1" : @"2"];
@@ -454,20 +586,41 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         _status.frame = NSMakeRect(14,44,436,23);
         [view addSubview:_status];
     } else {
-        caption([NSString stringWithFormat:@"按选择顺序导出 %lu 张图片，不放大小图。",(unsigned long)_sources.count],16,80);
-        caption(@"最长边",16,46);
-        _size = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(70,40,145,28) pullsDown:NO];
-        [_size addItemsWithTitles:@[@"保留原尺寸",@"640 px",@"1280 px",@"1920 px",@"2560 px"]];
+        _sample = [[NSImageView alloc] initWithFrame:NSMakeRect(16,114,204,132)];
+        _sample.imageScaling = NSImageScaleProportionallyUpOrDown;
+        _sample.imageFrameStyle = NSImageFrameGrayBezel;
+        [view addSubview:_sample];
+        caption(batchText(@"首张输出预览（加水印前）",@"First output before watermark"),238,213);
+        _sampleStatus = [NSTextField labelWithString:@""];
+        _sampleStatus.frame = NSMakeRect(238,177,224,24);
+        _sampleStatus.textColor = NSColor.secondaryLabelColor;
+        [view addSubview:_sampleStatus];
+        caption([NSString stringWithFormat:batchText(@"按选择顺序导出 %lu 张图片",@"Export %lu images in order"),
+            (unsigned long)_sources.count],238,148);
+        caption(batchText(@"较小的图片保持原尺寸",@"Smaller images keep their size"),238,122);
+        caption(batchText(@"锐化",@"Sharpen"),16,82);
+        _sharpen = rsSharpenControl(NSMakeRect(108,76,112,28),self,@selector(refresh:));
+        [view addSubview:_sharpen];
+        caption(batchText(@"最长边",@"Longest side"),16,46);
+        _size = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(108,40,112,28) pullsDown:NO];
+        [_size addItemsWithTitles:@[batchText(@"保留原尺寸",@"Original"),@"640 px",@"1280 px",@"1920 px",@"2560 px"]];
+        _size.target = self;
+        _size.action = @selector(refresh:);
         [view addSubview:_size];
-        _includeMark = [NSButton checkboxWithTitle:@"为整批添加水印…" target:nil action:NULL];
-        _includeMark.frame = NSMakeRect(236,41,205,26);
+        _includeMark = [NSButton checkboxWithTitle:batchText(@"为整批添加水印…",@"Watermark all images…")
+            target:nil action:NULL];
+        _includeMark.frame = NSMakeRect(238,41,224,26);
         [view addSubview:_includeMark];
     }
     [self refresh:nil];
     _panel.accessoryView = view;
     [_panel setAccessoryViewDisclosed:YES];
+    if (_sample) [self updateSample];
     [_panel beginWithCompletionHandler:^(NSModalResponse response) {
         NSURL *parent = self->_panel.URL;
+        self->_submitted = self.options;
+        [self clearSample];
+        self->_sample = nil;
         self->_panel.delegate = nil;
         self->_panel = nil;
         if (response != NSModalResponseOK) [self finish:ToolCancel at:nil];
@@ -478,11 +631,12 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 
 - (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner {
     atomic_init(&_cancel,BatchWorking);
+    _queue = dispatch_queue_create("cc.alinko.rustshot.batch",DISPATCH_QUEUE_SERIAL);
     _planner = planner;
     _sources = sources;
     if (sources.count > 1) { [self choose:nil]; return; }
-    [self progress:@"正在准备分割预览…"];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+    [self progress:batchText(@"正在准备分割预览…",@"Preparing split preview…")];
+    dispatch_async(_queue, ^{
         @autoreleasepool {
             uint64_t remaining = 32000000;
             CGImageRef image = NULL;
@@ -532,6 +686,115 @@ int rustshot_batch_open(const RSBatchPart *parts, size_t count, RSPlanner planne
 }
 
 // No windows, source files, system pasteboard or gallery writes in this test.
+extern int rsSingleSharpenFixture(CGImageRef,ToolSize,uint16_t,id __strong *,NSData *__strong *);
+
+static NSData *batchTestPixels(CGImageRef image, ToolSize size) {
+    if (!image || CGImageGetWidth(image) != size.width || CGImageGetHeight(image) != size.height) return nil;
+    CGContextRef ctx = newBitmap(size);
+    if (!ctx) return nil;
+    CGContextSetBlendMode(ctx,kCGBlendModeCopy);
+    CGContextDrawImage(ctx,CGRectMake(0,0,size.width,size.height),image);
+    CGContextFlush(ctx);
+    NSData *rgba = [NSData dataWithBytes:CGBitmapContextGetData(ctx) length:size.width*size.height*4];
+    CGContextRelease(ctx);
+    return rgba;
+}
+
+static NSData *batchTestDecode(NSData *bytes, ToolSize size) {
+    uint64_t remaining = 32000000;
+    CGImageRef image = NULL;
+    if (!bytes || rustshot_decode_still(bytes,&remaining,&image)) return nil;
+    NSData *pixels = batchTestPixels(image,size);
+    CGImageRelease(image);
+    return pixels;
+}
+
+static BOOL batchTestSame(NSData *actual, NSData *expected) {
+    if (!actual.length || actual.length != expected.length) return NO;
+    const uint8_t *a = actual.bytes, *b = expected.bytes;
+    for (NSUInteger i=0; i<actual.length; ++i)
+        if (abs(a[i]-b[i]) > (i%4 == 3 ? 0 : 1)) return NO;
+    return YES;
+}
+
+int rustshot_batch_sharpen_test(void) {
+    @autoreleasepool {
+        ToolSize size = {512,32};
+        CGContextRef ctx = newBitmap(size);
+        if (!ctx) return 1;
+        uint8_t *raw = CGBitmapContextGetData(ctx);
+        for (unsigned y=0; y<size.height; ++y) for (unsigned x=0; x<size.width; ++x) {
+            uint8_t *p = raw + (y*size.width+x)*4;
+            p[3] = x<8 ? 0 : x<32 ? 128 : 255;
+            p[0] = (x<256 ? 64 : 192)*p[3]/255;
+            p[1] = (y<16 ? 80 : 140)*p[3]/255;
+            p[2] = 34*p[3]/255;
+        }
+        id fixture = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGContextRelease(ctx);
+        if (!fixture) return 2;
+        atomic_int state;
+        atomic_init(&state,BatchWorking);
+        NSData *png = nil;
+        RSBatchOptions options = {.quality=.9};
+        if (batchEncode((__bridge CGImageRef)fixture,options,nil,&state,&png)) return 3;
+        // As in real use, all entry points start from the same decoded PNG.
+        uint64_t remaining = 32000000;
+        CGImageRef input = NULL;
+        if (rustshot_decode_still(png,&remaining,&input)) return 3;
+        __attribute__((objc_precise_lifetime)) id owner = CFBridgingRelease(input);
+        if (!owner) return 3;
+        int previous = 256;
+        for (NSNumber *amount in @[@0,@25,@50,@100]) {
+            options.sharpen = amount.unsignedShortValue;
+            id single = nil, sample = nil;
+            NSData *saved = nil, *batch = nil;
+            ToolSize out = {0};
+            if (rsSingleSharpenFixture(input,size,options.sharpen,&single,&saved) ||
+                batchFirstPreview(png,options,&state,&sample,&out) ||
+                out.width != size.width || out.height != size.height ||
+                batchEncode(input,options,nil,&state,&batch)) return 4;
+            NSData *pixels = batchTestDecode(saved,size);
+            if (!batchTestSame(batchTestPixels((__bridge CGImageRef)single,size),pixels) ||
+                !batchTestSame(batchTestPixels((__bridge CGImageRef)sample,size),pixels) ||
+                !batchTestSame(batchTestDecode(batch,size),pixels)) return 5;
+            const uint8_t *p = pixels.bytes;
+            if (p[3] || p[16*4+3] != 128 || p[255*4+3] != 255 ||
+                abs(p[64*4+2]-34)>1 || abs(p[(24*512+64)*4+1]-140)>1) return 6;
+            if (p[255*4] >= previous || (!options.sharpen && abs(p[255*4]-64)>1) ||
+                (options.sharpen && p[256*4] <= 192)) return 7;
+            previous = p[255*4];
+        }
+        // Scaling is done before sharpening in both paths. The watermark
+        // editor receives this same final-size frame.
+        options.longest = 256;
+        ToolSize half = {256,16}, out = {0};
+        id single = nil, sample = nil;
+        NSData *saved = nil;
+        CGImageRef base = NULL;
+        if (rsSingleSharpenFixture(input,half,100,&single,&saved) ||
+            batchFirstPreview(png,options,&state,&sample,&out) ||
+            out.width != half.width || out.height != half.height ||
+            batchFrame(input,options,nil,&state,&base)) return 8;
+        id held = CFBridgingRelease(base);
+        NSData *pixels = batchTestPixels((__bridge CGImageRef)held,half);
+        if (!batchTestSame(batchTestDecode(saved,half),pixels) ||
+            !batchTestSame(batchTestPixels((__bridge CGImageRef)sample,half),pixels)) return 9;
+        options.jpeg = YES;
+        if (batchFrame(input,options,nil,&state,&base)) return 10;
+        held = CFBridgingRelease(base);
+        pixels = batchTestPixels((__bridge CGImageRef)held,half);
+        const uint8_t *p = pixels.bytes;
+        if (!p || p[0] < 250 || p[1] < 250 || p[2] < 250 || p[3] != 255) return 11;
+        options.sharpen = 201;
+        if (batchEncode(input,options,nil,&state,&saved) != ToolSizeError ||
+            rsSingleSharpenFixture(input,size,201,&single,&saved) != ToolSizeError) return 12;
+        atomic_store(&state,BatchCancelled);
+        options.sharpen = 100;
+        return batchFirstPreview(png,options,&state,&sample,&out) == ToolCancel ? 0 : 13;
+    }
+}
+
 static int batchExport(NSArray<NSData *> *images, CGImageRef split, NSData *plan, RSBatchOptions options,
                        NSURL *destination, atomic_int *cancel) {
     return batchExportTo(images,split,plan,options,destination,cancel,NULL,NULL,nil,NULL);
@@ -584,7 +847,7 @@ int rustshot_batch_test(RSPlanner planner) {
             RSCell cells[2] = {0};
             if (planner(7,3,0,"2","1",cells,2) != 2 || cells[1].width != 4) return 5;
             NSData *plan = [NSData dataWithBytes:cells length:sizeof(cells)];
-            RSBatchOptions png = {NO,1,0}, jpg = {YES,.88,3};
+            RSBatchOptions png = {NO,1,0,0}, jpg = {YES,.88,3,0};
             struct stat identity;
             if (batchExportTo(nil,image,plan,png,folder,&cancel,&identity,NULL,nil,NULL) ||
                 !currentToolPath(folder,YES,&identity)) return 6;
@@ -599,8 +862,17 @@ int rustshot_batch_test(RSPlanner planner) {
             id blank = CFBridgingRelease(CGImageCreateWithImageInRect(image,CGRectMake(3,0,4,3)));
             RSWatermark *mark = rswMake(nil,logo,0,3,100,0,0,RSWTile);
             if (!blank || !mark || rswMake(nil,blank,0,3,100,0,0,RSWTile)) return 18;
-            if (!batchSample(batchEncode((__bridge CGImageRef)blank,png,mark),4,3,BatchClear) ||
-                !batchSample(batchEncode((__bridge CGImageRef)blank,jpg,mark),3,2,BatchRed)) return 19;
+            NSData *marked = nil;
+            atomic_store(&cancel,BatchWorking);
+            if (batchEncode((__bridge CGImageRef)blank,png,mark,&cancel,&marked) ||
+                !batchSample(marked,4,3,BatchClear) ||
+                batchEncode((__bridge CGImageRef)blank,jpg,mark,&cancel,&marked) ||
+                !batchSample(marked,3,2,BatchRed)) return 19;
+            png.sharpen = jpg.sharpen = 100;
+            if (batchEncode((__bridge CGImageRef)blank,png,mark,&cancel,&marked) ||
+                !batchSample(marked,4,3,BatchClear) ||
+                batchEncode((__bridge CGImageRef)blank,jpg,mark,&cancel,&marked) ||
+                !batchSample(marked,3,2,BatchRed)) return 20;
             atomic_store(&cancel,BatchWorking);
             if (batchExport(nil,image,plan,png,folder,&cancel) != ToolExists ||
                 ![[NSData dataWithContentsOfURL:one] isEqual:red]) return 8;

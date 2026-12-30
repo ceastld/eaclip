@@ -207,7 +207,11 @@ mod native {
         if !matches!(kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) {
             return None;
         }
-        html.filter(|s| !s.is_empty() && s.len() <= 64 * 1024 && !s.contains('\0'))
+        // The renderer enforces the 64 KiB markup budget separately from
+        // embedded thumbnails. Never pass larger ordinary documents down.
+        html.filter(|s| !s.is_empty() && s.len() <= 1024 * 1024 && !s.contains('\0')
+            && (s.len() <= 64 * 1024 || s.as_bytes().windows(11)
+                .any(|w| w.eq_ignore_ascii_case(b"data:image/"))))
     }
 
     pub(in crate::host) struct Ticket {
@@ -1191,6 +1195,9 @@ mod native {
             updated.ticket.cancelled.store(true, Ordering::Release);
             assert!(updated.html(&host, 0, || Some(VERSION)).is_none());
             assert!(bounded_html(ClipKind::HtmlClipItem, Some("x".repeat(65537))).is_none());
+            let rich = format!("styled<img src='DATA:IMAGE/PNG;base64,{}'>", "a".repeat(65537));
+            assert!(bounded_html(ClipKind::HtmlClipItem, Some(rich.clone())).is_some());
+            assert!(bounded_html(ClipKind::HtmlClipItem, Some(rich.repeat(16))).is_none());
             assert!(bounded_html(ClipKind::TextClipItem, item.html_data).is_none());
         }
 
