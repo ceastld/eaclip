@@ -9,6 +9,8 @@ enum { RSMaxFindHits = 512, RSMaxFindBoxes = 4096, RSMaxFindQuery = 256 };
 @interface RSPinReading : NSObject
 @property(nonatomic, readonly) NSString *selectedText;
 @property(nonatomic, readonly) NSString *selectedParagraphs;
+@property(nonatomic, readonly) NSRange selectionRange;
+- (NSArray<NSValue *> *)selectionBoxes;
 @property(nonatomic, readonly) BOOL reviewing;
 @property(nonatomic, readonly) BOOL canReview;
 @property(nonatomic, readonly) BOOL incomplete;

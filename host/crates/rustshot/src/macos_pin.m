@@ -223,8 +223,31 @@ static NSRect batchFrame(NSRect work, NSUInteger index, NSUInteger count, NSSize
 
 typedef NS_ENUM(NSInteger, RSPinOperation) {
     RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo, RSReadText, RSRedact, RSRedo,
-    RSGray, RSInvert, RSLighter, RSDarker, RSHighlightHits
+    RSGray, RSInvert, RSLighter, RSDarker, RSHighlightHits,
+    RSMarkHighlight, RSMarkUnderline, RSMarkWave, RSMarkStrike
 };
+
+static BOOL pinMarkOperation(RSPinOperation op) {
+    return op >= RSMarkHighlight && op <= RSMarkStrike;
+}
+
+// Per-pin override. Zero uses yellow for highlights and red for lines.
+static const uint32_t pinMarkColors[] = {0,0xff4b5c,0xffd54f,0x30b884,0x378de5,0x20252b};
+static uint32_t pinMarkColor(RSPinOperation op, uint32_t selected) {
+    return selected ? selected : (op == RSMarkHighlight ? 0xffd54f : 0xff4b5c);
+}
+
+static NSImage *pinMarkSwatch(uint32_t rgb) {
+    return [NSImage imageWithSize:NSMakeSize(14,14) flipped:NO drawingHandler:^BOOL(NSRect bounds) {
+        NSBezierPath *chip = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(bounds,1,1)];
+        [[NSColor colorWithSRGBRed:((rgb>>16)&255)/255. green:((rgb>>8)&255)/255.
+                               blue:(rgb&255)/255. alpha:1] setFill];
+        [chip fill];
+        [NSColor.separatorColor setStroke];
+        [chip stroke];
+        return YES;
+    }];
+}
 
 static BOOL pinColorOperation(RSPinOperation op) {
     return op == RSGray || op == RSInvert || op == RSLighter || op == RSDarker;
@@ -267,30 +290,76 @@ static void pinAdjustColors(uint8_t *rgba, size_t count, RSPinOperation op) {
     }
 }
 
-// Highlight only the current visible raster. The source-atop operator leaves
-// alpha unchanged, including transparent cutouts. Fill the union just once.
-static CGImageRef pinHighlight(CGImageRef image, NSArray<NSValue *> *boxes) CF_RETURNS_RETAINED;
-static CGImageRef pinHighlight(CGImageRef image, NSArray<NSValue *> *boxes) {
-    if (!image || !boxes.count || boxes.count > RSMaxFindBoxes) return NULL;
+// Vision and Core Graphics both use bottom-left coordinates. Work at original
+// resolution, independent of the pin's zoom and the display backing scale.
+static BOOL pinWave(CGContextRef ctx, CGRect rect, CGFloat width, NSUInteger *budget) {
+    CGFloat wavelength = clampValue(rect.size.height*.45,5,12);
+    NSUInteger cycles = MAX(1,round(rect.size.width/wavelength));
+    NSUInteger steps = cycles*8;
+    if (steps > *budget) return NO;
+    *budget -= steps;
+    CGFloat amplitude = MIN((rect.size.height-width)/2,MIN(rect.size.width*.12,
+        clampValue(rect.size.height*.065,1,1.8)));
+    CGFloat baseline = CGRectGetMinY(rect)+width/2+amplitude;
+    CGContextSaveGState(ctx);
+    CGContextClipToRect(ctx,rect);
+    CGContextSetLineWidth(ctx,width);
+    CGContextSetLineJoin(ctx,kCGLineJoinRound);
+    CGContextMoveToPoint(ctx,CGRectGetMinX(rect),baseline);
+    for (NSUInteger i=1; i<=steps; ++i) {
+        CGFloat t = (CGFloat)i/steps;
+        CGContextAddLineToPoint(ctx,CGRectGetMinX(rect)+t*rect.size.width,
+                                baseline+amplitude*sin(2*M_PI*cycles*t));
+    }
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+    return YES;
+}
+
+// The source-atop operator leaves alpha unchanged, including transparent
+// cutouts. Fill the union of the highlight boxes just once.
+static CGImageRef pinTextMark(CGImageRef image, NSArray<NSValue *> *boxes,
+                             RSPinOperation op, uint32_t rgb) CF_RETURNS_RETAINED;
+static CGImageRef pinTextMark(CGImageRef image, NSArray<NSValue *> *boxes,
+                             RSPinOperation op, uint32_t rgb) {
+    if (!image || !boxes.count || boxes.count > RSMaxFindBoxes || !pinMarkOperation(op)) return NULL;
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
-    if (!w || !h || w > MaxPixels/h) return NULL;
+    if (!w || !h || w > 32768 || h > 32768 || w > MaxPixels/h) return NULL;
     CGContextRef ctx = pinBitmap(w,h,NULL);
     if (!ctx) return NULL;
-    CGContextDrawImage(ctx, CGRectMake(0,0,w,h),image);
-    for (NSValue *value in boxes) {
-        CGRect r = value.rectValue;
-        if (CGRectIsEmpty(r) || !CGRectContainsRect(CGRectMake(0,0,1,1),r)) {
-            CGContextRelease(ctx);
-            return NULL;
+    @try {
+        CGContextDrawImage(ctx,CGRectMake(0,0,w,h),image);
+        CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
+        CGFloat red = ((rgb>>16)&255)/255., green = ((rgb>>8)&255)/255., blue = (rgb&255)/255.;
+        CGContextSetRGBFillColor(ctx,red,green,blue,op == RSMarkHighlight ? .42 : 1);
+        CGContextSetRGBStrokeColor(ctx,red,green,blue,1);
+        NSUInteger budget = 262144;
+        for (NSValue *value in boxes) {
+            CGRect r = value.rectValue;
+            if (!isfinite(r.origin.x) || !isfinite(r.origin.y) ||
+                !isfinite(r.size.width) || !isfinite(r.size.height) ||
+                r.size.width <= 0 || r.size.height <= 0 ||
+                !CGRectContainsRect(CGRectMake(0,0,1,1),r)) return NULL;
+            CGRect rect = CGRectIntegral(CGRectMake(r.origin.x*w,r.origin.y*h,r.size.width*w,r.size.height*h));
+            CGFloat width = clampValue(round(rect.size.height*.1),1,4);
+            if (op == RSMarkWave) {
+                if (!pinWave(ctx,rect,width,&budget)) return NULL;
+                continue;
+            }
+            if (op == RSMarkUnderline || op == RSMarkStrike) {
+                if (op == RSMarkStrike) rect.origin.y += round((rect.size.height-width)*.45);
+                rect.size.height = width;
+            }
+            CGContextAddRect(ctx,rect);
         }
-        CGContextAddRect(ctx,CGRectIntegral(CGRectMake(r.origin.x*w,r.origin.y*h,r.size.width*w,r.size.height*h)));
-    }
-    CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
-    CGContextSetRGBFillColor(ctx,1,.82,0,.42);
-    CGContextFillPath(ctx);
-    CGImageRef result = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    return result;
+        if (op != RSMarkWave) CGContextFillPath(ctx);
+        return CGBitmapContextCreateImage(ctx);
+    } @finally { CGContextRelease(ctx); }
+}
+
+static CGImageRef pinHighlight(CGImageRef image, NSArray<NSValue *> *boxes) CF_RETURNS_RETAINED;
+static CGImageRef pinHighlight(CGImageRef image, NSArray<NSValue *> *boxes) {
+    return pinTextMark(image,boxes,RSMarkHighlight,0xffd100);
 }
 
 // Always create independent pixels. A sub-image retaining the source bitmap
@@ -506,6 +575,26 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (NSMenu *)pinMenu;
 @end
 
+// A closed menu must not keep a screenshot or any recognized text alive.
+// The exact range matters even if the next selection has the same spelling.
+@interface RSPinSelection : NSObject
+@property(nonatomic,weak) NSImage *image;
+@property(nonatomic,weak) NSData *png;
+@property(nonatomic,weak) RSPinReading *reading;
+@property(nonatomic) NSRange range;
+@property(nonatomic) NSUInteger generation, epoch;
+- (BOOL)matchesPin:(RSPinPanel *)pin;
+@end
+@implementation RSPinSelection
+- (BOOL)matchesPin:(RSPinPanel *)pin {
+    return pin && _image && pin.picture == _image && _png && pin.png == _png &&
+        _epoch == pin.contentEpoch && _generation == shelf().generation &&
+        !pin.privacy.current && !pin.redacting && !pin.finishingPin && !pin.locked &&
+        !pin.input && !pin.scan && !pin.attachedSheet && pin.visible && !pin.ignoresMouseEvents &&
+        !shelf().confirming && !shelf().recent.terminating && [shelf().pins containsObject:pin];
+}
+@end
+
 @class RSPinDirect, RSPinFind;
 @interface RSPinCanvas : NSView
 @property(nonatomic, strong) NSTrackingArea *tracking;
@@ -521,7 +610,9 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic, strong) RSPinDirect *direct;
 @property(nonatomic) BOOL temporaryReading, textTracking, draggedText;
 @property(nonatomic) NSTimeInterval suppressCloseUntil;
-@property(nonatomic,strong) NSObject *selectionMenuToken;
+@property(nonatomic,strong) RSPinSelection *selectionMenuToken;
+@property(nonatomic) uint32_t textMarkColor;
+- (NSArray<NSValue *> *)selectionMarkBoxes;
 - (BOOL)hasTextBody;
 - (void)selectTool:(RSPinOperation)tool;
 - (void)readText:(id)sender;
@@ -895,6 +986,63 @@ static NSDictionary *textStyle(CGFloat size) {
     RSPinPanel *created = shelf().pins.lastObject;
     if (created != pin && [created.text isEqual:text]) [created editText:self];
 }
+- (NSArray<NSValue *> *)selectionMarkBoxes {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    RSPinSelection *ticket = self.selectionMenuToken;
+    if (![ticket matchesPin:pin] || pin.contentView != self || pin.working ||
+        self.tool != RSReadText || self.find || self.readingRequest || self.textTracking ||
+        !self.reading || self.reading.reviewing || self.reading != ticket.reading ||
+        !NSEqualRanges(self.reading.selectionRange,ticket.range) ||
+        (self.temporaryReading && self.readyText != self.reading)) return nil;
+    return [self.reading selectionBoxes];
+}
+- (void)markSelection:(NSMenuItem *)item {
+    if (!self.selectionMenuToken || item.representedObject != self.selectionMenuToken ||
+        !pinMarkOperation(item.tag)) return;
+    [(RSPinPanel *)self.window transform:item.tag crop:CGRectZero];
+}
+- (void)chooseMarkColor:(NSMenuItem *)item {
+    if (item.representedObject != self.selectionMenuToken || item.tag < 0 ||
+        item.tag >= (NSInteger)(sizeof(pinMarkColors)/sizeof(*pinMarkColors)) ||
+        !self.selectionMarkBoxes.count) return;
+    // Like Windows, keep this choice on the pin. Changing it doesn't touch
+    // pixels or history. A fresh menu must confirm which mark to apply.
+    self.textMarkColor = pinMarkColors[item.tag];
+    self.selectionMenuToken = nil;
+}
+- (void)addSelectionMarks:(NSMenu *)menu {
+    if (!self.selectionMenuToken.range.length) return;
+    BOOL ready = self.selectionMarkBoxes.count != 0;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSArray *names = @[label(@"高亮",@"Highlight"),label(@"下划线",@"Underline"),
+        label(@"波浪线",@"Wavy Underline"),label(@"删除线",@"Strikethrough")];
+    for (NSUInteger i=0; i<names.count; ++i) {
+        NSMenuItem *item = menuAction(menu,names[i],self,@selector(markSelection:));
+        item.tag = RSMarkHighlight+i;
+        item.image = pinMarkSwatch(pinMarkColor(item.tag,self.textMarkColor));
+        item.representedObject = self.selectionMenuToken;
+        item.enabled = ready;
+        item.toolTip = ready ? label(@"只标记当前选区，可用 ⌘Z 撤销。",@"Mark this selection only. Undo with ⌘Z.") :
+            label(@"请解锁贴图并选中可完整定位的文字。",@"Unlock the pin and select complete text boxes.");
+    }
+    NSMenuItem *color = menuAction(menu,label(@"下次标记颜色",@"Next Mark Color"),nil,NULL);
+    color.enabled = ready;
+    NSMenu *palette = [[NSMenu alloc] initWithTitle:color.title];
+    palette.autoenablesItems = NO;
+    NSArray *colors = @[label(@"默认（黄底、红线）",@"Default (yellow fill, red lines)"),
+        label(@"红色",@"Red"),label(@"黄色",@"Yellow"),label(@"绿色",@"Green"),
+        label(@"蓝色",@"Blue"),label(@"黑色",@"Black")];
+    for (NSUInteger i=0; i<colors.count; ++i) {
+        NSMenuItem *item = menuAction(palette,colors[i],self,@selector(chooseMarkColor:));
+        item.tag = i;
+        if (i) item.image = pinMarkSwatch(pinMarkColors[i]);
+        item.enabled = ready;
+        item.representedObject = self.selectionMenuToken;
+        item.state = self.textMarkColor == pinMarkColors[i] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    color.submenu = palette;
+    [menu addItem:NSMenuItem.separatorItem];
+}
 - (NSMenu *)readingMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
@@ -927,7 +1075,14 @@ static NSDictionary *textStyle(CGFloat size) {
         menuAction(menu,label(@"取消打码预览  Esc", @"Cancel Preview  Esc"),self,@selector(exitReading:));
         return menu;
     }
-    self.selectionMenuToken = [NSObject new];
+    RSPinSelection *token = [RSPinSelection new];
+    token.image = pin.picture;
+    token.png = pin.png;
+    token.reading = self.reading;
+    token.range = self.reading ? self.reading.selectionRange : NSMakeRange(0,0);
+    token.generation = shelf().generation;
+    token.epoch = pin.contentEpoch;
+    self.selectionMenuToken = token;
     NSMenuItem *copy = menuAction(menu,label(@"复制所选文字  ⌘C", @"Copy Selected Text  ⌘C"),self,
                                   @selector(useSelection:));
     copy.tag = 0;
@@ -944,6 +1099,7 @@ static NSDictionary *textStyle(CGFloat size) {
     edit.tag = 1;
     edit.representedObject = self.selectionMenuToken;
     edit.enabled = copy.enabled && !pin.privacy.current;
+    [self addSelectionMarks:menu];
     menuAction(menu,label(@"全选文字  ⌘A", @"Select All Text  ⌘A"),self,
                @selector(selectReading:)).enabled = self.reading != nil;
     [self addFindToMenu:menu];
@@ -2314,14 +2470,20 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop {
     if (self.working || shelf().confirming || !self.picture) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
-    BOOL adjustment = pinColorOperation(op) || op == RSHighlightHits;
+    BOOL marking = pinMarkOperation(op);
+    BOOL adjustment = pinColorOperation(op) || op == RSHighlightHits || marking;
     if (adjustment && (self.locked || self.finishingPin || self.redacting || self.input ||
         self.ignoresMouseEvents || !self.visible || self.attachedSheet || shelf().recent.terminating ||
         ![shelf().pins containsObject:self] || canvas.reading.reviewing ||
-        (op != RSHighlightHits && canvas.tool != RSNone))) return;
+        (!marking && op != RSHighlightHits && canvas.tool != RSNone))) return;
     NSArray<NSValue *> *boxes = op == RSRedact ? [canvas.reading checkedBoxes] : nil;
     if (op == RSRedact && (self.locked || !boxes.count)) return;
-    if (op == RSHighlightHits) {
+    RSPinSelection *markSource = marking ? canvas.selectionMenuToken : nil;
+    uint32_t markColor = pinMarkColor(op,canvas.textMarkColor);
+    if (marking) {
+        boxes = canvas.selectionMarkBoxes;
+        if (!boxes.count) return;
+    } else if (op == RSHighlightHits) {
         boxes = [canvas.find boxesToMark];
         if (!boxes.count) return;
     }
@@ -2363,6 +2525,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
                 else {
                     CGImageRef processed = op == RSRedact
                         ? rsPinRedact((__bridge CGImageRef)pixels,boxes)
+                        : marking ? pinTextMark((__bridge CGImageRef)pixels,boxes,op,markColor)
                         : op == RSHighlightHits ? pinHighlight((__bridge CGImageRef)pixels,boxes)
                         : transformPin((__bridge CGImageRef)pixels, op, crop);
                     result = CFBridgingRelease(processed);
@@ -2381,6 +2544,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
                 if ((moving || adjustment) && (pin.contentEpoch != epoch || shelf().generation != generation ||
                     pin.locked || pin.finishingPin || !pin.visible || pin.ignoresMouseEvents ||
                     shelf().confirming || shelf().recent.terminating ||
+                    (marking && ![markSource matchesPin:pin]) ||
                     (moving && pinHistoryTarget(pin.history,op).png != restore))) return;
                 CGImageRef image = (__bridge CGImageRef)result;
                 if (!image || !png) {
@@ -2394,7 +2558,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     });
 }
 - (void)operate:(NSMenuItem *)item {
-    if (self.working) return;
+    if (self.working || pinMarkOperation(item.tag)) return;
     if (pinColorOperation(item.tag) && ![item.representedObject isEqual:@(self.contentEpoch)]) return;
     if (item.tag == RSPick || item.tag == RSCrop)
         [(RSPinCanvas *)self.contentView selectTool:item.tag];
@@ -3297,6 +3461,61 @@ static RSPinHistory *pinHistoryDecode(RSPinHistory *history, RSPinOperation op,
     @finally { CGImageRelease(image); }
 }
 
+int rustshot_macos_pin_test_mark_pixels(void) {
+    @autoreleasepool {
+        uint8_t input[64][64][4], output[64][64][4];
+        memset(input,255,sizeof(input));
+        for (int y=0; y<64; ++y) {
+            memset(input[y][20],0,4);
+            memset(input[y][21],128,4);
+        }
+        CGContextRef bitmap = pinBitmap(64,64,input);
+        if (!bitmap) return 1;
+        id original = CFBridgingRelease(CGBitmapContextCreateImage(bitmap));
+        CGContextRelease(bitmap);
+        CGImageRef source = (__bridge CGImageRef)original;
+        NSData *before = source ? pngData(source) : nil;
+        if (!before || pinMarkColor(RSMarkHighlight,0) != 0xffd54f ||
+            pinMarkColor(RSMarkStrike,0) != 0xff4b5c) return 2;
+        NSArray *boxes = @[[NSValue valueWithRect:CGRectMake(.125,.625,.75,.25)],
+                           [NSValue valueWithRect:CGRectMake(.5,.125,.375,.25)]];
+        for (RSPinOperation op=RSMarkHighlight; op<=RSMarkStrike; ++op) @autoreleasepool {
+            id marked = CFBridgingRelease(pinTextMark(source,boxes,op,0xff4b5c));
+            if (!marked) return 3;
+            CGImageRef image = (__bridge CGImageRef)marked;
+            memset(output,0,sizeof(output));
+            CGContextRef ctx = pinBitmap(64,64,output);
+            if (!ctx) return 4;
+            CGContextDrawImage(ctx,CGRectMake(0,0,64,64),image);
+            CGContextRelease(ctx);
+            NSUInteger changed[2] = {0,0};
+            for (int y=0; y<64; ++y) for (int x=0; x<64; ++x) {
+                if (output[y][x][3] != input[y][x][3] || (x == 20 && memcmp(input[y][x],output[y][x],4))) return 5;
+                if (output[y][x][1] == input[y][x][1]) continue;
+                BOOL top = y >= 8 && y < 24 && x >= 8 && x < 56;
+                BOOL bottom = y >= 40 && y < 56 && x >= 32 && x < 56;
+                if (!top && !bottom) return 6;
+                ++changed[bottom ? 1 : 0];
+                int local = y-(top ? 8 : 40);
+                if ((op == RSMarkUnderline && local < 14) || (op == RSMarkWave && local < 10) ||
+                    (op == RSMarkStrike && (local < 8 || local > 9))) return 7;
+            }
+            if (!changed[0] || !changed[1] || (op == RSMarkHighlight && changed[1] != 24*16) ||
+                (op == RSMarkWave && changed[1] <= 24*2)) return 8;
+            NSData *png = pngData(image);
+            RSPinHistory *state = pinHistoryDecode(nil,op,before,png,MaxResident);
+            if (!png || [png isEqual:before] || state.past.count != 1) return 9;
+            state = pinHistoryDecode(state,RSUndo,png,state.past.lastObject.png,MaxResident);
+            if (state.past.count || ![state.future.lastObject.png isEqual:png]) return 10;
+            state = pinHistoryDecode(state,RSRedo,before,state.future.lastObject.png,MaxResident);
+            if (state.future.count || ![state.past.lastObject.png isEqual:before]) return 11;
+        }
+        id invalid = CFBridgingRelease(pinTextMark(source,@[boxes[0],
+            [NSValue valueWithRect:CGRectMake(.9,0,.5,.2)]],RSMarkWave,0xff4b5c));
+        return invalid || ![pinHex(source,10,10) isEqual:@"#FFFFFF"] ? 12 : 0;
+    }
+}
+
 int rustshot_macos_pin_test_adjustments(void) {
     @autoreleasepool {
         uint8_t rgba[] = {255,0,0,255, 0,0,0,0, 64,32,0,128, 0,255,0,255};
@@ -3810,6 +4029,120 @@ static int pinScanSmoke(RSPinKeyFixture *pin, RSPinCanvas *view) {
     }
 }
 
+static NSMenuItem *pinSmokeMarkColor(NSMenu *menu, NSInteger index) {
+    for (NSMenuItem *item in menu.itemArray) {
+        NSMenuItem *choice = [item.submenu itemWithTag:index];
+        if (choice.action == @selector(chooseMarkColor:)) return choice;
+    }
+    return nil;
+}
+
+// Exercise the real selection menu, raster replacement and recovery snapshot
+// on an isolated white pin. The worker is synchronous only in this fixture.
+static int pinSelectionMarkSmoke(RSPinKeyFixture *source) {
+    RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    pin.releasedWhenClosed = NO;
+    RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+    pin.contentView = view;
+    pin.natural = source.natural;
+    pin.zoom = 2;
+    pin.picture = source.picture;
+    pin.png = source.png;
+    pin.simulatedVisible = YES;
+    NSUInteger pending = pendingPinEdits;
+    [shelf().pins addObject:pin];
+    @try {
+        view.direct = pinDirectTicket(pin);
+        pinDirectFinish(view,view.direct,rsDirectReadingFixture());
+        void (^selectAcrossLines)(void) = ^{
+            NSRect frame = imageFrame(view.bounds,pin.picture.size);
+            [view beginTextGesture:NSMakePoint(188,136) clicks:1 temporary:YES];
+            [view.reading extendTo:NSMakePoint(80,52) frame:frame];
+            [view.reading endSelectionDrag];
+            view.textTracking = NO;
+        };
+        selectAcrossLines();
+        if (![view.reading.selectedText isEqual:@"🎨\nBravo"]) return 190;
+        NSMenu *menu = view.readingMenu;
+        for (int op=RSMarkHighlight; op<=RSMarkStrike; ++op) {
+            NSMenuItem *item = [menu itemWithTag:op];
+            if (!item.enabled || item.action != @selector(markSelection:)) return 191;
+        }
+        NSMenuItem *blue = pinSmokeMarkColor(menu,4);
+        if (!blue.enabled || !blue.image || pinSmokeMarkColor(menu,0).state != NSControlStateValueOn) return 192;
+        [view chooseMarkColor:blue];
+        [view markSelection:[menu itemWithTag:RSMarkHighlight]];
+        if (view.textMarkColor != 0x378de5 || pin.history || !view.temporaryReading ||
+            ![view.reading.selectedText isEqual:@"🎨\nBravo"]) return 193;
+        menu = view.readingMenu;
+        if (pinSmokeMarkColor(menu,4).state != NSControlStateValueOn) return 194;
+        NSMenuItem *stale = [menu itemWithTag:RSMarkHighlight];
+        pin.locked = YES;
+        [view markSelection:stale];
+        pin.locked = NO;
+        pin.redacting = YES;
+        [view markSelection:stale];
+        pin.redacting = NO;
+        pin.png = NSData.data;
+        [view markSelection:stale];
+        pin.png = source.png;
+        [view.reading selectAll];
+        [view markSelection:stale];
+        if (pin.history || pin.working || view.selectionMarkBoxes || view.tool != RSReadText) return 195;
+        selectAcrossLines();
+        NSMenuItem *mark = [view.readingMenu itemWithTag:RSMarkHighlight];
+        [view markSelection:mark];
+        if (!mark.enabled || view.tool || view.direct || view.reading || pin.working || pin.result ||
+            pin.history.past.count != 1 || ![pin.history.past.lastObject.png isEqual:source.png] ||
+            [pin.png isEqual:source.png] || pendingPinEdits != pending) return 196;
+        RSSessionPin *snapshot = sessionCaptureOne(pin);
+        CGImageRef image = (__bridge CGImageRef)snapshot.pixels;
+        if (!image || snapshot.text || [pinHex(image,90,32) isEqual:@"#FFFFFF"] ||
+            [pinHex(image,25,75) isEqual:@"#FFFFFF"] || ![pinHex(image,25,32) isEqual:@"#FFFFFF"] ||
+            ![pinHex(image,90,75) isEqual:@"#FFFFFF"]) return 197;
+        NSData *marked = pin.png;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (![pin.png isEqual:source.png]) return 198;
+        [pin transform:RSRedo crop:CGRectZero];
+        [view markSelection:mark];
+        if (![pin.png isEqual:marked] || pin.history.past.count != 1) return 199;
+        [pin transform:RSUndo crop:CGRectZero];
+        // Continuous selection also works without a speculative OCR ticket.
+        view.tool = RSReadText;
+        view.reading = rsDirectReadingFixture();
+        [view.reading selectAll];
+        stale = [view.readingMenu itemWithTag:RSMarkUnderline];
+        ++pin.contentEpoch;
+        [view markSelection:stale];
+        if (pin.history.past.count || ![pin.png isEqual:source.png]) return 200;
+        [view markSelection:[view.readingMenu itemWithTag:RSMarkUnderline]];
+        snapshot = sessionCaptureOne(pin);
+        image = (__bridge CGImageRef)snapshot.pixels;
+        if (!image || pin.history.past.count != 1 || pin.history.future.count ||
+            ![pinHex(image,25,37) isEqual:@"#378DE5"] || ![pinHex(image,25,32) isEqual:@"#FFFFFF"]) return 201;
+        view.tool = RSReadText;
+        view.reading = rsDirectReadingFixture();
+        [view.reading selectAll];
+        stale = [view.readingMenu itemWithTag:RSMarkWave];
+        [view reviewPrivate:nil];
+        [view markSelection:stale];
+        if (!view.reading.reviewing || [view.readingMenu itemWithTag:RSMarkWave] || !pin.privacy.current) return 202;
+        [view exitReading:nil];
+        [view.reading selectAll];
+        mark = [view.readingMenu itemWithTag:RSMarkStrike];
+        [view markSelection:mark];
+        if (!mark || mark.enabled || pin.history.past.count != 1 || sessionCaptureOne(pin) ||
+            pendingPinEdits != pending || pin.copiedText || pin.working) return 203;
+        return 0;
+    } @finally {
+        pin.simulatedVisible = NO;
+        [view selectTool:RSNone];
+        [shelf().pins removeObjectIdenticalTo:pin];
+    }
+}
+
 static int pinDirectSelectionSmoke(void) {
     if (!pinDirectSize(NSMakeSize(2000,2000)) || pinDirectSize(NSMakeSize(2001,2000)) ||
         pinDirectSize(NSMakeSize(4097,1)) || pinDirectSize(NSZeroSize)) return 41;
@@ -3834,6 +4167,8 @@ static int pinDirectSelectionSmoke(void) {
     NSUInteger pending = pendingPinEdits;
     [shelf().pins addObject:pin];
     @try {
+        int marks = pinSelectionMarkSmoke(pin);
+        if (marks) return marks;
         int scans = pinScanSmoke(pin,view);
         if (scans) return scans;
         RSPinDirect *old = pinDirectTicket(pin);

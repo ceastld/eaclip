@@ -6,6 +6,8 @@ use std::io::Cursor;
 
 #[path = "macos_rich_preview.rs"]
 mod rich;
+#[path = "macos_hover_files.rs"]
+mod files;
 
 const HOVER_TEXT_LIMIT: usize = 2048;
 
@@ -127,9 +129,19 @@ fn wrap_address(address: &str, width: f32, height: f32, advance: f32) -> Option<
 struct FileList {
     count: i32,
     visible: std::sync::Arc<str>,
+    prefix: std::sync::Arc<[String]>,
 }
 
 impl FileList {
+    fn fallback(&self, masked: bool) -> String {
+        if masked && (self.prefix.is_empty() ||
+            self.prefix.iter().take(8).any(|p| files::sensitive_path(p)))
+        {
+            return cliphost_core::i18n::tr("已遮挡", "Masked").into();
+        }
+        self.visible.to_string()
+    }
+
     fn new(count: i32, paths: &[String]) -> Option<Self> {
         if count <= 0 || paths.is_empty() {
             return None;
@@ -177,6 +189,7 @@ impl FileList {
         Some(Self {
             count,
             visible: lines.join("\n").into(),
+            prefix: files::prefix(count, paths).into(),
         })
     }
 }
@@ -832,14 +845,23 @@ mod ui {
                 let preview = cx
                     .background_executor()
                     .spawn(async move {
-                        if let Some(files) = source.files {
-                            // Passive list metadata has no copy, editor or pin
-                            // action. No record lookup can turn it into an open.
+                        if let Some(list) = source.files {
+                            // Only read names from the original record. Disk
+                            // access requires a subsequent, explicit click.
+                            let snapshot = if cfg!(feature = "fusion") && !list.prefix.is_empty() {
+                                worker.macos_hover_files(
+                                    &source.id, source.favorite, list.count as usize,
+                                    &list.prefix, masked, &token,
+                                ).ok().map(|group| files::Snapshot::new(group, masked))
+                            } else {
+                                None
+                            };
                             return Some((
-                                Preview::Text(files.visible.to_string(), files.count as usize),
+                                Preview::Text(list.fallback(masked), list.count as usize),
                                 None,
                                 None,
                                 None,
+                                snapshot,
                             ));
                         }
                         let bytes = worker
@@ -871,10 +893,10 @@ mod ui {
                                 .macos_hover_link(&source.id, source.favorite, text, masked, &token),
                             _ => None,
                         };
-                        Some((preview, Some(digest), styled, link))
+                        Some((preview, Some(digest), styled, link, None))
                     })
                     .await;
-                let Some((preview, digest, styled, link)) = preview else {
+                let Some((preview, digest, styled, link, files)) = preview else {
                     return;
                 };
                 let _ = cx.update(|window, cx| {
@@ -892,6 +914,7 @@ mod ui {
                                 digest,
                                 masked,
                                 link,
+                                files,
                             };
                             pending.anchor = window.mouse_position();
                             pending.card =
@@ -924,6 +947,7 @@ mod ui {
         digest: Option<blake3::Hash>,
         masked: bool,
         link: Option<cliphost_core::host::MacHoverLink>,
+        files: Option<files::Snapshot>,
     }
 
     impl Source {
@@ -936,6 +960,10 @@ mod ui {
         }
 
         fn current(&self, action: Action, window: &Window, cx: &App) -> bool {
+            self.actions(cx).contains(&action) && self.bound(window, cx)
+        }
+
+        fn bound(&self, window: &Window, cx: &App) -> bool {
             available(window, cx)
                 && self.state.upgrade().is_some_and(|state| {
                     state.borrow().as_ref().is_some_and(|pending| {
@@ -945,7 +973,6 @@ mod ui {
                     })
                 })
                 && self.page.current(&self.row, cx)
-                && self.actions(cx).contains(&action)
                 && self.host.is_native_clipboard_action_current(&self.ticket)
         }
     }
@@ -970,6 +997,14 @@ mod ui {
             source: Source,
             cx: &mut Context<Self>,
         ) -> Self {
+            if source.files.is_some() {
+                cx.on_release(|card, cx| {
+                    if let Some(files) = card.source.files.as_mut() {
+                        files.clear(cx, None);
+                        files.group.retire_hover();
+                    }
+                }).detach();
+            }
             if styled.as_ref().is_some_and(rich::RichPreview::has_images) {
                 cx.on_release(|card, cx| {
                     if let Some(styled) = card.styled.as_mut() {
@@ -1213,6 +1248,146 @@ mod ui {
         }
     }
 
+    #[cfg(feature = "fusion")]
+    impl Card {
+        fn file_current(&self, index: usize, window: &Window, cx: &App) -> bool {
+            self.source.files.as_ref()
+                .and_then(|files| files.entries.get(index))
+                .is_some_and(|entry| entry.kind.is_some())
+                && self.source.masked == cx.try_global::<gpui::TextPaintMask>().is_some()
+                && self.source.bound(window, cx)
+        }
+
+        fn preview_file(
+            &mut self,
+            index: usize,
+            in_window: bool,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            if self.busy || !self.file_current(index, window, cx) {
+                return;
+            }
+            let Some(files) = self.source.files.as_mut() else { return };
+            let expanded = files.detail.as_ref().is_some_and(|(i, _)| *i == index);
+            if in_window && !expanded {
+                return;
+            }
+            if !in_window && expanded {
+                files.clear(cx, Some(window));
+                self.status = None;
+                cx.notify();
+                return;
+            }
+            let group = files.group.clone();
+            let host = self.source.host.clone();
+            let masked = self.source.masked;
+            self.busy = true;
+            self.status = Some(tr("正在读取所选文件…", "Reading selected file…"));
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let worker = group.clone();
+                let response = cx.background_executor().spawn(async move {
+                    files::load(&host, &worker, index, in_window, masked)
+                }).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.busy = false;
+                    this.status = None;
+                    cx.notify();
+                    if !this.file_current(index, window, cx) {
+                        return;
+                    }
+                    let Some(files) = this.source.files.as_mut() else { return };
+                    if !Arc::ptr_eq(&files.group, &group) {
+                        return;
+                    }
+                    match response {
+                        Some(files::Response::Inline(detail)) => {
+                            files.clear(cx, Some(window));
+                            files.detail = Some((index, detail));
+                            this.scroll.scroll_to_top_of_item(index);
+                        }
+                        Some(files::Response::Window(preview)) => {
+                            if preview.open().is_err() {
+                                this.status = Some(tr("无法打开预览", "Cannot open preview"));
+                            }
+                        }
+                        None => {
+                            files.clear(cx, Some(window));
+                            this.status = Some(tr("无法预览所选文件", "Cannot preview this file"));
+                        }
+                    }
+                });
+            }).detach();
+        }
+
+        fn file_rows(
+            &self, list: &files::Snapshot, width: f32, height: f32, cx: &mut Context<Self>,
+        ) -> Vec<gpui::Div> {
+            use cliphost_core::macos_file_preview::Kind;
+            let t = &self.theme;
+            let hover = color(&t.hover);
+            let accent = color(&t.accent);
+            let muted = color(&t.text_muted);
+            list.entries.iter().enumerate().map(|(index, entry)| {
+                let detail = list.detail.as_ref().filter(|(i, _)| *i == index);
+                let mut line = div().w_full().flex().items_center().gap(px(5.)).py(px(3.))
+                    .child(div().text_color(muted).text_size(px(11.)).child(format!("{}", index+1)))
+                    .child(div().flex_1().min_w_0().child(entry.label.clone()));
+                if let Some(kind) = entry.kind {
+                    let label = match (detail.is_some(), kind) {
+                        (true, _) => tr("收起", "Collapse"),
+                        (_, Kind::Text) => tr("预览文本", "Text"),
+                        (_, Kind::Image) => tr("预览图片", "Image"),
+                        (_, Kind::Video) => tr("预览视频…", "Video…"),
+                    };
+                    line = line.child(
+                        div().id(("hover-file", index)).cursor_pointer().rounded_md()
+                            .flex_none().text_size(px(12.)).text_color(accent)
+                            .px(px(6.)).py(px(2.)).hover(move |s| s.bg(hover))
+                            .when(self.busy, |b| b.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.preview_file(index, false, window, cx);
+                            }))
+                            .child(label),
+                    );
+                }
+                let mut row = div().w_full().flex().flex_col().flex_none().child(line);
+                if let Some((_, detail)) = detail {
+                    let mut panel = div().w_full().px(px(6.)).py(px(4.)).rounded_md().bg(hover);
+                    let mut size = String::new();
+                    let content = match detail {
+                        files::Detail::Text(text, count) => {
+                            if *count > HOVER_TEXT_LIMIT {
+                                size = format!("{HOVER_TEXT_LIMIT}/{count}");
+                            }
+                            div().w_full().child(text.clone()).into_any_element()
+                        }
+                        files::Detail::Image(image, ratio) => {
+                            let w = (width - 12.).max(1.);
+                            img(image.clone()).w(px(w)).h(px((height - 65.).max(40.).min(w / ratio)))
+                                .object_fit(ObjectFit::Contain).id(("file-preview", image.id.0))
+                                .into_any_element()
+                        }
+                    };
+                    panel = panel.child(div().w_full().flex().items_center().pb(px(4.))
+                        .child(div().flex_1().text_color(muted).text_size(px(11.)).child(size))
+                        .child(div().id(("hover-file-window", index)).cursor_pointer().text_color(accent)
+                            .text_size(px(12.)).when(self.busy, |b| b.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.preview_file(index, true, window, cx);
+                            }))
+                            .child(tr("在窗口中查看…", "View in window…"))))
+                        .child(content);
+                    row = row.child(panel);
+                }
+                row
+            }).collect()
+        }
+    }
+
     impl Render for Card {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             if !self.source.row.image
@@ -1326,6 +1501,23 @@ mod ui {
                 } else {
                     body.child(self.text.clone())
                 };
+                let viewport = div()
+                    .id("mac-hover-body")
+                    .w_full()
+                    .max_h(px(height))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll);
+                #[cfg(feature = "fusion")]
+                let viewport = if let Some(files) = self.source.files.as_ref() {
+                    // Keep the anchor on the same side of the row when an
+                    // inline detail expands under the pointer.
+                    viewport.h(px(height)).text_size(px(13.)).line_height(px(19.)).text_color(color(&t.text))
+                        .children(self.file_rows(files, width, height, cx))
+                } else {
+                    viewport.child(content)
+                };
+                #[cfg(not(feature = "fusion"))]
+                let viewport = viewport.child(content);
                 let scroll = self.scroll.clone();
                 let thumb = scroll.clone();
                 let ink = color(&t.text_muted).opacity(0.6);
@@ -1341,15 +1533,7 @@ mod ui {
                                 cx.stop_propagation();
                             }
                         })
-                        .child(
-                            div()
-                                .id("mac-hover-body")
-                                .w_full()
-                                .max_h(px(height))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .child(content),
-                        )
+                        .child(viewport)
                         .child(
                             canvas(
                                 |_, _, _| (),
@@ -1715,5 +1899,8 @@ mod tests {
         assert_eq!(many.visible.lines().count(), 9);
         assert!(many.visible.ends_with("… +42"));
         assert!(many.visible.len() < 2048);
+        let filtered = FileList::new(3, &[format!("/Users/test/{}password=abc123.md", " ".repeat(240))]).unwrap();
+        assert_ne!(filtered.fallback(true), filtered.fallback(false));
+        assert_eq!(filtered.fallback(true), cliphost_core::i18n::tr("已遮挡", "Masked"));
     }
 }

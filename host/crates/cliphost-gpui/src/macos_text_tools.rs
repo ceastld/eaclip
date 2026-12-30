@@ -47,6 +47,9 @@ fn rules(list: &Value) -> Result<Vec<Rule>, String> {
             Some("SingleReplace") => tr("替换", "Replace"),
             Some("Pair") => tr("前后缀", "Wrap text"),
             Some("Send") => tr("固定文本", "Fixed text"),
+            Some("ZExpression") if item["data"]["Expresstion"].is_string() => {
+                tr("本地表达式", "Local expression")
+            }
             _ => continue,
         };
         let (Some(id), Some(token)) = (item["id"].as_str(), item["ruleToken"].as_str()) else {
@@ -479,6 +482,22 @@ mod tests {
         }
         assert!(rules(&json!({"actions":[]})).is_err());
         assert!(labels(&[]).is_none());
+    }
+
+    #[test]
+    fn macos_text_tools_local_expression_labels_omit_the_template() {
+        let list = json!({"actions":[
+            {"type":"ZExpression","id":"12","ruleToken":"token","supported":true,
+                "data":{"Expresstion":"$$private {text}"}},
+            {"type":"ZExpression","id":"13","ruleToken":"token","supported":false,
+                "title":"unsupported","data":{"Expresstion":"$={[cliptext]}"}}
+        ]});
+        let options = rules(&list).unwrap();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].id, "12");
+        let json = String::from_utf8(labels(&options).unwrap()).unwrap();
+        assert!(json.contains(tr("本地表达式", "Local expression")));
+        assert!(!json.contains("private") && !json.contains("unsupported"));
     }
 
     #[test]

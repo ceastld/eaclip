@@ -60,6 +60,79 @@ fn macos_file_preview_menu_rejects_a_filtered_group_without_touching_files() {
 }
 
 #[test]
+fn macos_hover_files_reject_filters_stale_cards_menus_and_mask_transitions() {
+    let (root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let mut paths = (0..11)
+        .map(|i| path_str(&root.path().join(format!("missing-{i}.txt"))))
+        .collect::<Vec<_>>();
+    let selected = root.path().join("last.txt");
+    paths.push(path_str(&selected));
+    let row = files(&host, paths.clone());
+    let capture = |count, shown: &[String]| {
+        host.macos_hover_files(&row.id, false, count, shown, false, &ticket)
+    };
+    assert!(capture(1, &paths[11..]).is_err());
+    assert!(capture(12, &paths[..9]).is_err());
+    assert!(capture(12, &paths[1..11]).is_err());
+    // Names resolve without even one of the files present.
+    let group = capture(12, &paths[..10]).unwrap();
+    assert_eq!(group.paths(), paths);
+    fs::write(&selected, "chosen only").unwrap();
+    assert!(
+        matches!(host.preview_group_member(&group, 11), Ok(FileContents::Text(t)) if t == "chosen only")
+    );
+    assert!(host.macos_preview_hover_file(&group, 11).is_err()); // isolation still wins
+    group.retire_hover();
+    assert!(host.preview_group_member(&group, 11).is_err());
+    let group = capture(12, &paths[..10]).unwrap();
+    assert!(host.acquire_native_context_menu(7001, "clipboard"));
+    assert!(host.preview_group_member(&group, 11).is_err());
+    assert!(capture(12, &paths[..10]).is_err());
+    assert!(host.release_native_context_menu(7001));
+    let group = capture(12, &paths[..10]).unwrap();
+    host.inner.lock().config.mask_sensitive_text = true;
+    assert!(host.preview_group_member(&group, 11).is_err());
+    assert!(capture(12, &paths[..10]).is_err());
+}
+
+#[test]
+fn macos_hover_files_bind_single_and_favorite_rows_before_explicit_read() {
+    let (root, host) = fixture();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let note = root.path().join("clicked.md");
+    fs::write(&note, "local note").unwrap();
+    let paths = vec![path_str(&note)];
+    let row = files(&host, paths.clone());
+    let single = host
+        .macos_hover_files(&row.id, false, 1, &paths, false, &ticket)
+        .unwrap();
+    assert!(host.preview_group_member(&single, 1).is_err());
+    assert!(
+        matches!(host.preview_group_member(&single, 0), Ok(FileContents::Text(t)) if t == "local note")
+    );
+    let mut item = FavorRecord::from_clip(&row, None);
+    item.file_paths.push(path_str(&root.path().join("gone.md")));
+    host.store().lock().insert_favor(&item).unwrap();
+    let group = host
+        .macos_hover_files(&item.id, true, 2, &item.file_paths, false, &ticket)
+        .unwrap();
+    assert!(host
+        .macos_hover_files(&item.id, true, 2, &paths, false, &ticket)
+        .is_err());
+    item.file_paths.swap(0, 1);
+    host.store().lock().save_favor(&item).unwrap();
+    assert!(host.preview_group_member(&group, 0).is_err());
+    fs::remove_file(&note).unwrap();
+    symlink(root.path().join("hidden.md"), &note).unwrap();
+    assert!(host.preview_group_member(&single, 0).is_err());
+    host.window_hide();
+    assert!(host
+        .macos_hover_files(&row.id, false, 1, &paths, false, &ticket)
+        .is_err());
+}
+
+#[test]
 fn macos_file_preview_group_checks_full_history_prefix_and_reads_only_clicked_member() {
     let (root, host) = fixture();
     let lease = 1001;

@@ -122,6 +122,8 @@ unsafe extern "C" {
     fn rustshot_batch_test(planner: Planner) -> i32;
     #[cfg(test)]
     fn rustshot_batch_sharpen_test() -> i32;
+    #[cfg(test)]
+    fn rustshot_batch_edits_test() -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -233,5 +235,11 @@ mod tests {
     #[test]
     fn macos_sharpen_single_and_batch_previews_match_encoded_pixels() {
         assert_eq!(unsafe { rustshot_batch_sharpen_test() }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_batch_rotations_flips_and_color_match_preview_before_watermark() {
+        assert_eq!(unsafe { rustshot_batch_edits_test() }, 0);
     }
 }

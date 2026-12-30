@@ -6,6 +6,24 @@
 
 typedef struct { size_t items; uint64_t pixels; uint32_t side; } ToolLimits;
 typedef struct { uint32_t width, height; } ToolSize;
+// The zero value is the identity for every field. Color scales are expressed
+// as signed percentage-point offsets from 100%, with brightness centered at 0.
+typedef struct {
+    int turns; // clockwise quarter turns, then flips on the output axes
+    BOOL mirrorX, mirrorY, grayscale, invert;
+    int brightness, contrast, saturation;
+} RSImageEdits;
+
+static inline ToolSize rsOrientedSize(ToolSize input, int turns) {
+    return turns & 1 ? (ToolSize){input.height,input.width} : input;
+}
+
+static inline BOOL rsEditsValid(RSImageEdits e) {
+    return e.turns >= 0 && e.turns < 4 &&
+        e.brightness >= -100 && e.brightness <= 100 &&
+        e.contrast >= -100 && e.contrast <= 100 &&
+        e.saturation >= -100 && e.saturation <= 100;
+}
 enum { ToolOK, ToolCount, ToolInput, ToolSizeError, ToolExists, ToolSave, ToolCancel,
        ToolPdfCount, ToolPdfSize, ToolOutputLimit };
 
@@ -16,7 +34,10 @@ int rsToolLoadStill(id input, ToolLimits limits, uint64_t *remaining, CGImageRef
 void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished);
 NSString *rsImageToolError(int status);
 typedef bool (*RSImageCancelled)(void *);
-int rsFinishPixels(CGContextRef context, uint16_t amount, BOOL jpeg, void *job, RSImageCancelled cancelled);
+// Render into a new, untransformed bitmap. Discard the entire surface on any
+// error. The caller draws watermarks only after a successful render.
+int rsRenderAdjusted(CGContextRef context, CGImageRef input, RSImageEdits edits, uint16_t sharpen,
+                     BOOL jpeg, void *job, RSImageCancelled cancelled);
 NSPopUpButton *rsSharpenControl(NSRect frame, id target, SEL changed);
 
 static inline CGContextRef newBitmap(ToolSize size) {

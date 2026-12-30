@@ -13,10 +13,19 @@ pub enum Kind {
 pub const MAX_GROUP_FILES: usize = 128;
 
 #[cfg(target_os = "macos")]
+pub(crate) enum FileOrigin {
+    Menu(u64),
+    Hover {
+        masked: bool,
+        retired: std::sync::atomic::AtomicBool,
+    },
+}
+
+#[cfg(target_os = "macos")]
 pub struct FileGroup {
     pub(crate) id: String,
     pub(crate) favorite: bool,
-    pub(crate) lease: u64,
+    pub(crate) origin: FileOrigin,
     pub(crate) request: crate::host::NativeClipboardActionRequest,
     pub(crate) files: Vec<String>,
     pub(crate) updated: chrono::DateTime<chrono::Utc>,
@@ -27,6 +36,13 @@ pub struct FileGroup {
 impl FileGroup {
     pub fn paths(&self) -> &[String] {
         &self.files
+    }
+
+    /// Drop the card's read permission even if a worker still owns the group.
+    pub fn retire_hover(&self) {
+        if let FileOrigin::Hover { retired, .. } = &self.origin {
+            retired.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

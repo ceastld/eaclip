@@ -112,6 +112,9 @@ fn chooser_rows(paths: &[String]) -> Vec<(usize, String)> {
 }
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use ui::Loaded;
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
 mod ui {
     use super::*;
     use cliphost_core::{
@@ -252,13 +255,7 @@ mod ui {
                             .spawn(async move {
                                 let _hold = hold;
                                 host.macos_preview_group_member(group, index)
-                                    .map(|content| match content {
-                                        FileContents::Video(file) => Loaded::Video(path, file),
-                                        FileContents::Image(bytes) => Loaded::Image(bytes),
-                                        FileContents::Text(text) => {
-                                            Loaded::Text(Preview::file(&path, text))
-                                        }
-                                    })
+                                    .map(|content| Loaded::member(path, content))
                             })
                             .await,
                     )
@@ -274,6 +271,14 @@ mod ui {
     }
 
     impl Loaded {
+        pub(crate) fn member(path: String, content: FileContents) -> Self {
+            match content {
+                FileContents::Video(file) => Self::Video(path, file),
+                FileContents::Image(bytes) => Self::Image(bytes),
+                FileContents::Text(text) => Self::Text(Preview::file(&path, text)),
+            }
+        }
+
         pub(crate) fn open(self) -> Result<(), String> {
             match self {
                 Self::Video(path, file) => {
