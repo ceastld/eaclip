@@ -20,7 +20,7 @@ static NSArray<NSNumber *> *rseDefaultTools(void) {
     return @[@(RSEPen),@(RSEHighlight),@(RSEPixelEraser),@(RSEEraser),@(RSELine),
              @(RSEArrow),@(RSEBox),@(RSEOval),@(RSESpotlight),@(RSELens),@(RSEText),
              @(RSENumber),@(RSEMosaic),@(RSEMosaicBrush),@(RSEBlur),@(RSEBlurBrush),
-             @(RSECover),@(RSELocalFill),@(RSEPicker)];
+             @(RSECover),@(RSELocalFill),@(RSEFillBrush),@(RSEPicker)];
 }
 
 static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
@@ -51,6 +51,7 @@ static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
             @(RSEBlurBrush):@[@"blur-brush", @"模糊笔", @"Blur brush", @"drop.fill"],
             @(RSECover):@[@"cover", @"实心遮盖", @"Solid cover"],
             @(RSELocalFill):@[@"local-fill", @"局部填充", @"Local fill"],
+            @(RSEFillBrush):@[@"fill-brush", @"填充笔", @"Fill brush"],
             @(RSEPicker):@[@"picker", @"取色", @"Color picker"]
         };
     });
@@ -73,7 +74,7 @@ static NSArray<NSArray<NSNumber *> *> *rseDrawingGroups(void) {
             @[@(RSEArrow),@(RSELine),@(RSEPolyline)],
             @[@(RSEPen),@(RSEHighlight),@(RSEHighlightBox),@(RSESpotlight)],
             @[@(RSEText),@(RSENumber)],
-            @[@(RSEMosaic),@(RSEBlur),@(RSEMosaicBrush),@(RSEBlurBrush),@(RSECover),@(RSELocalFill)],
+            @[@(RSEMosaic),@(RSEBlur),@(RSEMosaicBrush),@(RSEBlurBrush),@(RSECover),@(RSELocalFill),@(RSEFillBrush)],
             @[@(RSEPixelEraser),@(RSEEraser)],
             @[@(RSELens)], @[@(RSEPicker)]];
     });

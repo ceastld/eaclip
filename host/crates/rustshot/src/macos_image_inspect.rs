@@ -21,6 +21,8 @@ unsafe extern "C" {
     fn rustshot_inspect_geometry_fixture() -> i32;
     #[cfg(all(test, target_os = "macos"))]
     fn rustshot_inspect_image_fixture() -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn rustshot_inspect_compare_fixture() -> i32;
 }
 
 fn valid_sizes(lengths: impl ExactSizeIterator<Item = usize>) -> bool {
@@ -53,8 +55,8 @@ pub fn open(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
     open_result(unsafe { rustshot_inspect_open(parts.as_ptr(), parts.len()) })
 }
 
-/// Open the same inspector with the color picker active. A comparison has
-/// separate toolbar semantics and cannot enter this mode.
+/// Open one image with the color picker active. A pair opened with `open`
+/// can use the same picker on either image.
 pub fn pick_color(image: &[u8]) -> Result<(), ImageToolsError> {
     if !valid_sizes([image.len()].into_iter()) {
         return Err(ImageToolsError::Selection);
@@ -212,5 +214,11 @@ mod tests {
     #[test]
     fn macos_inspect_decodes_samples_and_compares() {
         assert_eq!(unsafe { rustshot_inspect_image_fixture() }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_inspect_sync_zoom_swap_and_source_hit_testing() {
+        assert_eq!(unsafe { rustshot_inspect_compare_fixture() }, 0);
     }
 }

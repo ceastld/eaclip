@@ -57,6 +57,60 @@ fn can_return<T: Eq>(shown: &T, current: Option<T>, mode: Mode, plain: bool) -> 
     current.as_ref() == Some(shown) && mode.permits(plain)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryHit {
+    target: u64,
+    session: u64,
+    generation: u64,
+    index: usize,
+    id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClickStep<T> {
+    Ordinary,
+    Select,
+    Paste(T),
+}
+
+// A native double-click count by itself does not tell us which row was
+// clicked first. Keep the first frame's version until the matching mouse-up.
+fn click_step<T>(
+    armed: &mut Option<(HistoryHit, T)>,
+    shown: Option<(HistoryHit, T)>,
+    count: usize,
+    unmodified: bool,
+) -> ClickStep<T> {
+    let before = armed.take();
+    let Some((hit, stamp)) = shown else {
+        return if count == 2 && before.is_some() {
+            ClickStep::Select
+        } else {
+            ClickStep::Ordinary
+        };
+    };
+    if unmodified {
+        if count == 1 {
+            *armed = Some((hit, stamp));
+        } else if count == 2 {
+            if let Some((first, stamp)) = before {
+                if first == hit {
+                    return ClickStep::Paste(stamp);
+                }
+            }
+        }
+    }
+    ClickStep::Select
+}
+
+fn digit_matches(shown: &[String], index: usize, current: &str) -> bool {
+    index < 10 && !current.is_empty() && shown.get(index).is_some_and(|id| id == current)
+}
+
+fn continues_double_click(down: &gpui::MouseDownEvent) -> bool {
+    down.button == gpui::MouseButton::Left && !down.modifiers.modified() && down.click_count == 2
+}
+
 fn favorite_id<'a>(list: ListEditTarget, sidebar: &'a str, selected: &'a str) -> Option<&'a str> {
     match list {
         ListEditTarget::Favorites => Some(selected),
@@ -68,14 +122,41 @@ fn favorite_id<'a>(list: ListEditTarget, sidebar: &'a str, selected: &'a str) ->
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) use native::Selection;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(super) use native::{FirstClick, HistoryOffer};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
     use super::super::{color, tr, ClipboardPreview, HostState};
     use super::*;
     use crate::macos_return::{self, Destination};
-    use gpui::{div, prelude::*, px, App, Context, Div, KeyDownEvent, Window};
-    use std::sync::Arc;
+    use cliphost_core::host::MacHistoryShortcut;
+    use gpui::{
+        div, prelude::*, px, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton, Window,
+    };
+    use std::{rc::Rc, sync::Arc};
+
+    // One frame supplies both the visible hint and the event handlers.
+    pub(in crate::view) struct HistoryOffer {
+        target: Destination,
+        generation: u64,
+        session: u64,
+        numbers: Vec<String>,
+        stamp: Option<MacHistoryShortcut>,
+    }
+
+    #[derive(Default)]
+    pub(in crate::view) struct FirstClick(Option<(HistoryHit, Option<MacHistoryShortcut>)>);
+
+    impl FirstClick {
+        pub(in crate::view) fn mouse_down(&mut self, down: &gpui::MouseDownEvent) {
+            // A child control or a drag can swallow the eventual click. Clear
+            // the old pair at the start of every new pointer sequence.
+            if !continues_double_click(down) {
+                self.0 = None;
+            }
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct Selection {
@@ -113,6 +194,18 @@ mod native {
             batch: Option<cliphost_core::host::MacListPaste>,
             cx: &mut App,
         ) -> Result<(), String> {
+            self.paste_checked(host, target, plain, batch, None, cx)
+        }
+
+        fn paste_checked(
+            self,
+            host: Arc<HostState>,
+            target: Destination,
+            plain: bool,
+            batch: Option<cliphost_core::host::MacListPaste>,
+            shortcut: Option<MacHistoryShortcut>,
+            cx: &mut App,
+        ) -> Result<(), String> {
             if cx.has_active_drag()
                 || crate::editor::has_active_input_windows()
                 || !host.macos_list_action_ready(batch.as_ref())
@@ -124,11 +217,179 @@ mod native {
                 )
                 .into());
             }
-            macos_return::paste(host, target, self.ids, self.favorite, plain, batch, cx)
+            macos_return::paste(
+                host,
+                target,
+                self.ids,
+                self.favorite,
+                plain,
+                batch,
+                shortcut,
+                cx,
+            )
         }
     }
 
     impl ClipboardPreview {
+        pub(in crate::view) fn history_offer(
+            &self,
+            target: &Destination,
+            window: &Window,
+            cx: &App,
+        ) -> Option<Rc<HistoryOffer>> {
+            let keys = target.shortcuts;
+            if self.favorites_active
+                || self.lan_companion_is_open(cx)
+                || (!keys.numbers && !keys.double_click)
+            {
+                return None;
+            }
+            let numbers = if keys.numbers
+                && self
+                    .macos_digit_copy(window, cx)
+                    .inactive_reason()
+                    .is_none()
+            {
+                self.page
+                    .rows
+                    .iter()
+                    .take(10)
+                    .map(|row| row.item.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(Rc::new(HistoryOffer {
+                target: target.clone(),
+                generation: self.page_generation,
+                session: self.native_session,
+                numbers,
+                stamp: self.history_shortcut_stamp.clone(),
+            }))
+        }
+
+        fn return_history_item(
+            &mut self,
+            offer: &HistoryOffer,
+            stamp: Option<MacHistoryShortcut>,
+            index: usize,
+            id: &str,
+            window: &Window,
+            cx: &mut Context<Self>,
+        ) {
+            let stale = || {
+                tr(
+                    "列表或目标已变化，请重新打开历史。",
+                    "History or the destination changed. Reopen history.",
+                )
+                .to_owned()
+            };
+            let result = (|| {
+                let host = self.model.host().ok_or_else(stale)?;
+                if self.generation != offer.generation
+                    || self.native_session != offer.session
+                    || self.lan_companion_is_open(cx)
+                    || self
+                        .page
+                        .rows
+                        .get(index)
+                        .is_none_or(|row| row.item.id != id)
+                {
+                    return Err(stale());
+                }
+                let selected = self
+                    .return_selection(window, cx)
+                    .filter(|s| !s.favorite && s.ids.len() == 1 && s.ids[0] == id)
+                    .ok_or_else(stale)?;
+                let Some(stamp) = stamp.filter(|stamp| stamp.current(&host)) else {
+                    self.refresh_with_delay(std::time::Duration::ZERO, cx);
+                    return Err(stale());
+                };
+                selected.paste_checked(host, offer.target.clone(), false, None, Some(stamp), cx)
+            })();
+            if let Err(message) = result {
+                self.error = Some(message);
+            }
+        }
+
+        pub(in crate::view) fn history_click_return(
+            &mut self,
+            offer: Option<&HistoryOffer>,
+            index: usize,
+            id: &str,
+            event: &ClickEvent,
+            window: &Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            let bare = matches!(event, ClickEvent::Mouse(mouse)
+                if mouse.down.button == MouseButton::Left && mouse.up.button == MouseButton::Left
+                    && !mouse.down.modifiers.modified() && !mouse.up.modifiers.modified());
+            let shown = offer.filter(|s| s.target.shortcuts.double_click);
+            let hit = shown.map(|s| {
+                (
+                    HistoryHit {
+                        target: s.target.token(),
+                        session: s.session,
+                        generation: s.generation,
+                        index,
+                        id: id.into(),
+                    },
+                    s.stamp.clone(),
+                )
+            });
+            let ready = bare
+                && shown.is_some()
+                && self
+                    .return_selection(window, cx)
+                    .is_some_and(|s| !s.favorite && s.ids.len() == 1 && s.ids[0] == id);
+            match click_step(
+                &mut self.first_history_click.0,
+                hit,
+                event.click_count(),
+                ready,
+            ) {
+                ClickStep::Ordinary => return false,
+                ClickStep::Select => {}
+                ClickStep::Paste(stamp) => {
+                    if let Some(offer) = shown {
+                        self.return_history_item(offer, stamp, index, id, window, cx);
+                    }
+                }
+            }
+            true
+        }
+
+        pub(in crate::view) fn history_number_return(
+            &mut self,
+            offer: Option<&HistoryOffer>,
+            index: usize,
+            window: &Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            let Some(offer) = offer.filter(|s| s.target.shortcuts.numbers) else {
+                return false;
+            };
+            if digit_matches(&offer.numbers, index, &self.selected_id) {
+                self.return_history_item(
+                    offer,
+                    offer.stamp.clone(),
+                    index,
+                    &offer.numbers[index],
+                    window,
+                    cx,
+                );
+            } else {
+                self.error = Some(
+                    tr(
+                        "历史顺序已变化，请重新选择。",
+                        "History changed. Select the item again.",
+                    )
+                    .into(),
+                );
+            }
+            true
+        }
+
         fn return_selection(&self, window: &Window, cx: &App) -> Option<Selection> {
             let list = self.macos_list_edit_target(window, cx)?;
             if !self.macos_history_drag_ready(cx)
@@ -203,7 +464,16 @@ mod native {
             let tokens = self.clipboard_tokens();
             let theme = tokens.theme(self.dark);
             let selection = self.return_selection(window, cx);
-            let title = if selection.is_some() {
+            let numbers = target.shortcuts.numbers
+                && !self.lan_companion_is_open(cx)
+                && self
+                    .macos_digit_copy(window, cx)
+                    .inactive_reason()
+                    .is_none();
+            let double = target.shortcuts.double_click
+                && !self.favorites_active
+                && !self.lan_companion_is_open(cx);
+            let title = if selection.is_some() || numbers || double {
                 tr("粘贴到", "Paste to")
             } else {
                 tr("选中列表项后粘贴到", "Select an item to paste to")
@@ -226,6 +496,22 @@ mod native {
                         .text_ellipsis()
                         .child(format!("{title} {}", target.name)),
                 )
+                .when(numbers, |bar| {
+                    bar.child(
+                        div()
+                            .flex_none()
+                            .text_color(color(&theme.accent))
+                            .child("1–9 / 0"),
+                    )
+                })
+                .when(double, |bar| {
+                    bar.child(
+                        div()
+                            .flex_none()
+                            .text_color(color(&theme.accent))
+                            .child(tr("双击", "Double-click")),
+                    )
+                })
                 .when_some(selection, |bar, selection| {
                     bar.child(
                         div()
@@ -233,9 +519,12 @@ mod native {
                             .text_color(color(&theme.accent))
                             .child("⌘↩"),
                     )
-                    .when(selection.mode.permits(true), |bar| {
-                        bar.child(div().flex_none().child(tr("纯文本 ⇧⌘↩", "Plain text ⇧⌘↩")))
-                    })
+                    .when(
+                        selection.mode.permits(true) && !numbers && !double,
+                        |bar| {
+                            bar.child(div().flex_none().child(tr("纯文本 ⇧⌘↩", "Plain text ⇧⌘↩")))
+                        },
+                    )
                 })
         }
     }
@@ -244,6 +533,105 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_return_unrelated_mouse_down_retires_the_first_click_before_bubbling() {
+        let mut event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        };
+        assert!(continues_double_click(&event));
+        event.click_count = 1;
+        assert!(!continues_double_click(&event));
+        event.click_count = 2;
+        event.modifiers.platform = true;
+        assert!(!continues_double_click(&event));
+        event.modifiers = Default::default();
+        event.button = gpui::MouseButton::Right;
+        assert!(!continues_double_click(&event));
+    }
+
+    #[test]
+    fn macos_return_double_click_needs_the_same_visible_history_row_twice() {
+        let item = HistoryHit {
+            target: 20,
+            session: 7,
+            generation: 8,
+            index: 4,
+            id: "row".into(),
+        };
+        let mut first = None;
+        let current = || Some((item.clone(), 10));
+        assert_eq!(click_step(&mut first, None, 1, true), ClickStep::Ordinary);
+        assert_eq!(
+            click_step(&mut first, current(), 2, true),
+            ClickStep::Select
+        );
+        assert_eq!(
+            click_step(&mut first, current(), 1, true),
+            ClickStep::Select
+        );
+        assert_eq!(
+            click_step(&mut first, Some((item.clone(), 12)), 2, true),
+            ClickStep::Paste(10)
+        );
+        assert_eq!(
+            click_step(&mut first, current(), 2, true),
+            ClickStep::Select
+        );
+        assert_eq!(
+            click_step(&mut first, current(), 3, true),
+            ClickStep::Select
+        );
+        for stale in [
+            HistoryHit {
+                target: 21,
+                ..item.clone()
+            },
+            HistoryHit {
+                session: 9,
+                ..item.clone()
+            },
+            HistoryHit {
+                generation: 10,
+                ..item.clone()
+            },
+            HistoryHit {
+                index: 3,
+                ..item.clone()
+            },
+            HistoryHit {
+                id: "other".into(),
+                ..item.clone()
+            },
+        ] {
+            click_step(&mut first, current(), 1, true);
+            assert_eq!(
+                click_step(&mut first, Some((stale, 11)), 2, true),
+                ClickStep::Select
+            );
+        }
+        click_step(&mut first, current(), 1, true);
+        assert_eq!(click_step(&mut first, None, 2, true), ClickStep::Select);
+        for (down, up) in [(false, true), (true, false), (false, false)] {
+            click_step(&mut first, current(), 1, down);
+            assert_eq!(click_step(&mut first, current(), 2, up), ClickStep::Select);
+        }
+    }
+
+    #[test]
+    fn macos_return_number_shortcuts_require_the_rendered_order() {
+        let mut rows = (0..12).map(|i| format!("record-{i}")).collect::<Vec<_>>();
+        assert!(digit_matches(&rows, 0, "record-0"));
+        assert!(digit_matches(&rows, 9, "record-9"));
+        assert!(!digit_matches(&rows, 10, "record-10"));
+        assert!(!digit_matches(&[], 0, "record-0"));
+        rows.swap(0, 1);
+        assert!(!digit_matches(&rows, 0, "record-0"));
+        rows[1].clear();
+        assert!(!digit_matches(&rows, 1, ""));
+    }
 
     #[test]
     fn macos_return_shortcut_is_explicit_and_ignores_repeats() {

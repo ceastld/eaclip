@@ -11,6 +11,7 @@
 #import "macos_watermark.h"
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #import "macos_editor_lasso.h"
 #include <sys/stat.h>
@@ -36,7 +37,7 @@ extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
 extern CGPoint rustshot_editor_snap(RSEFrame, CGPoint, CGPoint, uint32_t);
 extern uint32_t rustshot_local_fill_padding(uint32_t, uint32_t);
-extern int rustshot_local_fill_color(uint8_t *, size_t, uint32_t, uint32_t, uint32_t *);
+extern int rustshot_local_fill_color(uint8_t *, size_t, uint32_t, uint32_t, const uint8_t *, size_t, uint32_t *);
 static NSRect rseRect(RSEFrame f) { return NSMakeRect(f.x, f.y, f.width, f.height); }
 static const NSUInteger rseLimit = 64 * 1024 * 1024;
 typedef NS_ENUM(NSInteger, RSETool) {
@@ -45,7 +46,7 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSERecognize, RSECode, RSEScroll, RSEMovie, RSEPin, RSESave, RSEQuickSave, RSECopy, RSECancel,
     RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle,
     RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures, RSESmart,
-    RSEEraser, RSEPixelEraser, RSELasso, RSETable, RSEFinish,
+    RSEEraser, RSEPixelEraser, RSELasso, RSETable, RSEFinish, RSEFillBrush,
     RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline
 };
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
@@ -116,7 +117,8 @@ static RSETool rseSaveShortcut(NSEventModifierFlags flags) {
 static const CGFloat rseWeights[] = {2, 4, 8, 14};
 enum { RSEWeightCount = sizeof(rseWeights)/sizeof(rseWeights[0]) };
 
-static BOOL rseBrush(RSETool tool) { return tool == RSEMosaicBrush || tool == RSEBlurBrush; }
+static BOOL rseFillTool(RSETool tool) { return tool == RSELocalFill || tool == RSEFillBrush; }
+static BOOL rseBrush(RSETool tool) { return tool == RSEMosaicBrush || tool == RSEBlurBrush || tool == RSEFillBrush; }
 static BOOL rseBlur(RSETool tool) { return tool == RSEBlur || tool == RSEBlurBrush; }
 static BOOL rseFilter(RSETool tool) { return tool == RSEMosaic || tool == RSEMosaicBrush || rseBlur(tool); }
 static CGFloat rseDiameter(CGFloat weight) { return MAX(16,weight*8); }
@@ -132,7 +134,7 @@ static NSString *rseFigureName(RSETool tool) {
 enum { RSESnapPen = 1, RSESnapDirection, RSESnapSquare };
 static uint32_t rseShiftConstraint(RSETool tool) {
     switch (tool) {
-        case RSEMosaicBrush: case RSEBlurBrush: return RSESnapPen;
+        case RSEMosaicBrush: case RSEBlurBrush: case RSEFillBrush: return RSESnapPen;
         case RSELine: case RSEArrow: case RSEPolyline: return RSESnapDirection;
         case RSETriangle: case RSEDiamond: case RSEStar: case RSEHighlightBox:
         case RSESpotlight: case RSELens:
@@ -277,10 +279,16 @@ static CGRect rseDab(CGPoint p, CGFloat width) {
     return CGRectMake(p.x-width/2,p.y-width/2,width,width);
 }
 
+static CGFloat rseInkWidth(RSEMark *m) {
+    if (m.tool == RSEFillBrush) return m.weight;
+    if (rseBrush(m.tool)) return rseDiameter(m.weight);
+    return m.tool == RSEHighlight ? 5*m.weight : m.weight;
+}
+
 static CGRect rseBounds(RSEMark *mark) {
     if (!CGRectIsEmpty(mark.filterFrame)) return mark.filterFrame;
     if (rseBrush(mark.tool)) {
-        CGFloat d = rseDiameter(mark.weight);
+        CGFloat d = rseInkWidth(mark);
         CGRect box = CGRectUnion(rseDab(mark.start,d),rseDab(mark.end,d));
         return CGRectIsEmpty(mark.brushBox) ? box : CGRectUnion(box,mark.brushBox);
     }
@@ -289,7 +297,7 @@ static CGRect rseBounds(RSEMark *mark) {
 }
 
 static BOOL rseProtected(RSEMark *mark) {
-    return mark.tool == RSECover || rseFilter(mark.tool) || mark.tool == RSELocalFill;
+    return mark.tool == RSECover || rseFilter(mark.tool) || rseFillTool(mark.tool);
 }
 
 // A lens samples only its own current frame. Nothing copied into a history
@@ -336,7 +344,7 @@ static void rseCheckBoundary(void *context, const CGPathElement *item) {
 static BOOL rseMaskTouches(RSEMark *mask, CGRect box) {
     if (!rseProtected(mask) || !CGRectIntersectsRect(box,rseFrame(mask))) return NO;
     if (!rseBrush(mask.tool) || mask.brushOverflow) return YES;
-    CGFloat pad = rseDiameter(mask.weight)/2+1;
+    CGFloat pad = rseInkWidth(mask)/2+1;
     box = CGRectOffset(box,-mask.offset.x,-mask.offset.y);
     RSELensCheck check = {.box=CGRectInset(box,-pad,-pad),.last=mask.start};
     CGPoint p;
@@ -513,11 +521,6 @@ static CGPathRef rseCreateFigure(RSEMark *m) {
     }
     CGPathCloseSubpath(path);
     return path;
-}
-
-static CGFloat rseInkWidth(RSEMark *m) {
-    if (rseBrush(m.tool)) return rseDiameter(m.weight);
-    return m.tool == RSEHighlight ? 5*m.weight : m.weight;
 }
 
 static CGRect rseInkBounds(RSEMark *m) {
@@ -758,9 +761,9 @@ static BOOL rseFilterSafe(RSEMark *m, CGRect crop, RSShape *shape,
                           NSArray<RSEMark *> *marks, RSEMark *draft) {
     CGRect box = CGRectIsEmpty(m.filterFootprint) ? rseFrame(m) : m.filterFootprint;
     if (!rseSampleInside(box,crop,shape)) return NO;
-    if ((draft.tool == RSECover || draft.tool == RSELocalFill) && rseMaskTouches(draft,box)) return NO;
+    if ((draft.tool == RSECover || rseFillTool(draft.tool)) && rseMaskTouches(draft,box)) return NO;
     for (RSEMark *other in marks) {
-        if ((other.tool == RSECover || other.tool == RSELocalFill) && rseMaskTouches(other,box)) return NO;
+        if ((other.tool == RSECover || rseFillTool(other.tool)) && rseMaskTouches(other,box)) return NO;
     }
     return YES;
 }
@@ -777,6 +780,18 @@ static void rseClipBrush(CGContextRef c, RSEMark *m) {
         CGContextReplacePathWithStrokedPath(c);
     }
     CGContextClip(c);
+}
+
+// All three draws (preview, worker mask, committed mark) use the exact same
+// round stroke. A truncated trace must never turn into a filled rectangle.
+static void rsePaintFillStroke(CGContextRef c, RSEMark *m) {
+    if (m.brushOverflow || !(m.weight > 0)) return;
+    CGContextSetShouldAntialias(c,false);
+    CGContextSetLineCap(c,kCGLineCapRound);
+    CGContextSetLineJoin(c,kCGLineJoinRound);
+    CGContextSetLineWidth(c,rseInkWidth(m));
+    rseClipBrush(c,m);
+    CGContextFillRect(c,CGRectIntegral(rseBounds(m)));
 }
 
 static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
@@ -822,6 +837,9 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
                 CGContextSetRGBFillColor(c,0,0,0,1);
                 CGContextFillRect(c,box);
             }
+            break;
+        case RSEFillBrush:
+            rsePaintFillStroke(c,m);
             break;
         case RSECover:
         case RSELocalFill:
@@ -995,7 +1013,13 @@ static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks
     if (isolate) CGContextEndTransparencyLayer(c);
     for (RSEMark *mark in marks) if (mark.tool != RSECover && rseLayer(mark) == 2)
         rseMark(c,mark,mark.mosaic && rseFilterSafe(mark,crop,shape,marks,draft));
-    if (draft.tool == RSELocalFill) {
+    if (draft.tool == RSEFillBrush) {
+        CGContextSaveGState(c);
+        CGContextClipToRect(c,crop);
+        CGContextSetRGBFillColor(c,.05,.88,.86,.6);
+        rsePaintFillStroke(c,draft);
+        CGContextRestoreGState(c);
+    } else if (draft.tool == RSELocalFill) {
         CGContextSaveGState(c);
         CGContextSetRGBStrokeColor(c,.05,.88,.86,1);
         CGContextSetLineWidth(c,2);
@@ -1115,10 +1139,11 @@ static id rseDecode(NSData *bytes) {
     return CFBridgingRelease(image);
 }
 
-// Only a validated uniform color reaches history. The worker never mutates
-// the original CGImage or receives editable AppKit objects.
+// Only a validated uniform color and frozen geometry reach history. No
+// scratch bitmap or mask survives the worker call.
 @interface RSEFillJob : NSObject
 @property(nonatomic,strong) id source;
+@property(nonatomic,strong) RSEMark *stroke;
 @property(nonatomic) CGRect selection, target, sample;
 @property(nonatomic) BOOL knownOpaque;
 @property(atomic) BOOL cancelled;
@@ -1128,7 +1153,7 @@ static id rseDecode(NSData *bytes) {
 
 // Values 1–4 are shared with macos_local_fill.rs.
 enum { RSEFillOK, RSEFillSize, RSEFillAlpha, RSEFillIncomplete, RSEFillSame,
-       RSEFillBorder, RSEFillOverlap, RSEFillShape, RSEFillCancelled };
+       RSEFillBorder, RSEFillOverlap, RSEFillShape, RSEFillCancelled, RSEFillLong };
 
 static NSString *rseFillMessage(int code) {
     switch (code) {
@@ -1142,6 +1167,8 @@ static NSString *rseFillMessage(int code) {
             @"Keep the fill and its sampling border clear of annotations, covers, mosaics and blurs.");
         case RSEFillShape: return rseBarText(@"局部填充仅支持矩形选区",@"Local fill requires a rectangular selection.");
         case RSEFillCancelled: return rseBarText(@"已取消局部填充",@"Local fill canceled.");
+        case RSEFillLong: return rseBarText(@"笔迹过长，未填充。请分成较短的笔画。",
+            @"Stroke too long. Nothing was filled. Try shorter strokes.");
         default: return rseBarText(@"局部填充失败，请缩小范围（含采样圈最多 3200 万像素）",
             @"Local fill failed. Keep the area and sampling border under 32 megapixels.");
     }
@@ -1256,12 +1283,37 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
     if (job.cancelled) return RSEFillCancelled;
     CGContextRef ctx = rseFillBitmap((__bridge CGImageRef)job.source,job.sample);
     if (!ctx) return RSEFillSize;
+    CGContextRef gray = NULL;
     @try {
         if (job.cancelled) return RSEFillCancelled;
         size_t w = CGBitmapContextGetWidth(ctx), h = CGBitmapContextGetHeight(ctx);
         if (CGBitmapContextGetBytesPerRow(ctx) != w*4) return RSEFillSize;
-        return rustshot_local_fill_color(CGBitmapContextGetData(ctx),w*h*4,(uint32_t)w,(uint32_t)h,rgb);
-    } @finally { CGContextRelease(ctx); }
+        uint8_t *mask = NULL;
+        if (job.stroke) {
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceGray();
+            if (!space) return RSEFillSize;
+            gray = CGBitmapContextCreate(NULL,w,h,8,w,space,kCGImageAlphaNone);
+            CGColorSpaceRelease(space);
+            if (!gray || CGBitmapContextGetBytesPerRow(gray) != w) return RSEFillSize;
+            mask = CGBitmapContextGetData(gray);
+            if (!mask) return RSEFillSize;
+            memset(mask,0,w*h);
+            // Same top-left image coordinates as rseComposite, translated
+            // into the sample crop. The two-pixel ring stays entirely black.
+            CGContextTranslateCTM(gray,-job.sample.origin.x,CGRectGetMaxY(job.sample));
+            CGContextScaleCTM(gray,1,-1);
+            CGContextSetAllowsAntialiasing(gray,false);
+            CGContextSetGrayFillColor(gray,1,1);
+            rsePaintFillStroke(gray,job.stroke);
+            CGContextFlush(gray);
+        }
+        if (job.cancelled) return RSEFillCancelled;
+        return rustshot_local_fill_color(CGBitmapContextGetData(ctx),w*h*4,(uint32_t)w,(uint32_t)h,
+                                         mask,mask ? w*h : 0,rgb);
+    } @finally {
+        if (gray) CGContextRelease(gray);
+        CGContextRelease(ctx);
+    }
 }
 
 @class RSECanvas;
@@ -1541,7 +1593,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSTrackingArea *vertexTracking;
 @property(strong) NSTrackingArea *eraseTracking;
 @property(strong) RSEEraseJob *eraseJob;
-@property CGFloat objectSize, pixelSize;
+@property CGFloat objectSize, pixelSize, fillSize;
 @property CGPoint erasePointer;
 @property BOOL erasePointerVisible;
 @property(strong) RSEMark *draft;
@@ -1747,6 +1799,7 @@ static BOOL rseCopyString(NSString *text) {
         [self refresh];
     }
     if (self.lasso && self.regionDragging) [self invoke:RSECancel];
+    if (self.draft.tool == RSEFillBrush) [self invoke:RSECancel];
     if (self.eraseJob) [self finishErase:NO];
     if (self.erasePointerVisible) { self.erasePointerVisible = NO; self.needsDisplay = YES; }
     if (self.resizeGrip) [self finishDrag:NO];
@@ -2047,8 +2100,8 @@ static BOOL rseCopyString(NSString *text) {
           rseBarText(@"马赛克 M · ⇧ 画正方形（隐私内容请用实心遮盖）",@"Mosaic M · Hold ⇧ for a square. Use Solid cover for sensitive content")],
         @[@"rectangle.fill", rseBarText(@"遮盖",@"Solid cover"), rseBarText(@"实心遮盖",@"Solid cover")],
         @[@"paintbrush.fill", rseBarText(@"填充",@"Local fill"),
-          rseBarText(@"局部颜色填充 · 从四周取背景主色。敏感内容请用实心遮盖",
-              @"Local fill · Sample nearby background colors. Use Solid cover for sensitive content")],
+          rseBarText(@"局部填充 · 拖出矩形取周围背景主色。敏感内容请用实心遮盖",
+              @"Local fill · Drag a rectangle to sample nearby background colors. Use Solid cover for sensitive content")],
         @[@"eyedropper", rseBarText(@"取色",@"Color picker"),
           rseBarText(@"取原图像素，双击复制色值",@"Color picker · Sample the original image. Double-click to copy the color")],
         @[@"circle.fill", rseBarText(@"颜色",@"Color"),
@@ -2114,7 +2167,10 @@ static BOOL rseCopyString(NSString *text) {
         @[@"tablecells", rseBarText(@"表格",@"Table"),
           rseBarText(@"识别并校对选区内的表格",@"Recognize and review the selected table")],
         @[rseBarText(@"",@"rectangle.inset.filled"), rseBarText(@"外观",@"Appearance"),
-          rseBarText(@"截图外观 · 预览圆角、边框和阴影",@"Screenshot appearance · Preview corners, border and shadow")]
+          rseBarText(@"截图外观 · 预览圆角、边框和阴影",@"Screenshot appearance · Preview corners, border and shadow")],
+        @[@"paintbrush.pointed.fill", rseBarText(@"填充笔",@"Fill brush"),
+          rseBarText(@"填充笔 F · 涂抹取周围背景主色，按住 ⇧ 起笔画直线。敏感内容请用实心遮盖",
+              @"Fill brush F · Sample the surrounding color. Start with ⇧ for a line. Use Solid cover for sensitive content.")]
     ];
 }
 // Keep the same buttons and tags when switching languages. The selected
@@ -2163,6 +2219,7 @@ static BOOL rseCopyString(NSString *text) {
     self.weightIndex = 1;
     self.objectSize = 48;
     self.pixelSize = 16;
+    self.fillSize = 16;
     self.tool = self.overlay ? RSESelect : RSEArrow;
     if (!self.overlay) self.selection = self.full;
     self.bar = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -2205,6 +2262,8 @@ static BOOL rseCopyString(NSString *text) {
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEArrow]];
         else if (button.tag == RSEWatermark)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEText]];
+        else if (button.tag == RSEFillBrush)
+            [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSELocalFill]];
         else if (button.tag == RSEFinish)
             [self.bar addSubview:button positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSEWatermark]];
         else if (button.tag == RSEObjects)
@@ -2286,7 +2345,7 @@ static BOOL rseCopyString(NSString *text) {
                 rseBarText(@"套索裁剪 ⇧L · 按住拖动，松开预览，回车应用",
                     @"Lasso ⇧L · Drag to draw, release to preview, then press Return to apply.");
         }
-        if (i == RSELocalFill) button.enabled &= !self.shape;
+        if (rseFillTool(i)) button.enabled &= !self.shape;
         if (i == RSESmart) button.enabled &= !self.editingDrag && !self.draft && !self.selecting;
         if (i == RSEArrowStyle) button.enabled &= self.canStyleArrows;
         if (i == RSEFigures) button.enabled &= !self.editingDrag && !self.selecting && !self.draft;
@@ -2352,7 +2411,7 @@ static BOOL rseCopyString(NSString *text) {
             button.enabled = i == RSECancel;
             if (i == RSECancel) button.toolTip = rseBarText(@"取消本次擦除 Esc",@"Cancel erasing Esc");
         }
-        if (rseEraser(self.tool) && i == RSEColour) button.enabled = NO;
+        if ((rseEraser(self.tool) || self.tool == RSEFillBrush) && i == RSEColour) button.enabled = NO;
         if (self.draft.tool == RSEPolyline) {
             button.enabled = !self.working && (i == RSECancel || i == RSEUndo || i == RSEFigures ||
                 i == RSEColour || i == RSEWeight || (i == RSERedo && self.vertexRedo.count));
@@ -2377,7 +2436,11 @@ static BOOL rseCopyString(NSString *text) {
                     rseBarText(@"切换预设字号（像素），在编辑模式下双击文字可自定义字号",
                         @"Cycle font sizes in pixels. In Edit mode, double-click the text for a custom size.") :
                 rseBarText(@"切换粗细或字号，选中时修改所选标注",@"Change stroke width or font size for the tool or selected annotations");
-            if (rseEraser(self.tool)) {
+            if (self.tool == RSEFillBrush) {
+                button.title = [NSString stringWithFormat:@"%.0f",self.fillSize];
+                button.toolTip = rseBarText(@"切换填充笔直径（4–80 原图像素） · [ ] 微调，⌥滚轮调整",
+                    @"Change fill diameter (4–80 original pixels). Fine-tune with [ ] or ⌥-scroll.");
+            } else if (rseEraser(self.tool)) {
                 button.title = [NSString stringWithFormat:@"%.0f",self.eraseSize];
                 button.toolTip = rseBarText(@"切换橡皮擦直径（原图像素） · [ ] 微调，⌥滚轮调整",
                     @"Change eraser size in original pixels. Fine-tune with [ ] or ⌥-scroll.");
@@ -2435,7 +2498,7 @@ static BOOL rseCopyString(NSString *text) {
                 rseBarText(@"多边形",@"Polygon") :
                 rseBarText(@"自动拼接",@"Auto stitch"),s.outputWidth,s.outputHeight];
     }
-    if (self.applyToPin && valid && !draft && !self.picked && self.tool != RSELocalFill)
+    if (self.applyToPin && valid && !draft && !self.picked && !rseFillTool(self.tool))
         self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f × %.0f px    ⌘↩ 应用到原贴图    ⌘P 新贴图    ↩ 复制    Esc 取消",
             @"%.0f × %.0f px    ⌘↩ Apply to pin    ⌘P New pin    ↩ Copy    Esc Cancel"),
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
@@ -2513,22 +2576,27 @@ static BOOL rseCopyString(NSString *text) {
         rseBarText(@"正在取消拼接…",@"Canceling stitch…") :
             rseBarText(@"正在拼接选区和标注…    Esc 取消",@"Stitching regions and annotations…    Esc Cancel");
     else if (self.stitchBase && !draft && !self.picked && !self.shape &&
-             !self.applyToPin && self.tool != RSELocalFill && !rseFigure(self.tool) && self.effectTool == RSESelect)
+             !self.applyToPin && !rseFillTool(self.tool) && !rseFigure(self.tool) && self.effectTool == RSESelect)
         self.hint.stringValue = valid ? [NSString stringWithFormat:
             rseBarText(@"拼接成品 · %.0f × %.0f px    ⌘J 返回原图    ↩ 复制    ⌘S 另存",
                 @"Stitched image · %.0f × %.0f px    ⌘J Original    ↩ Copy    ⌘S Save As"),
             NSWidth(self.selection),NSHeight(self.selection)] :
                 rseBarText(@"拼接成品    拖选范围或 ⌘A 全选    ⌘J 返回原图",
                     @"Stitched image    Drag to select or press ⌘A for all    ⌘J Original");
-    BOOL erase = valid && rseEraser(self.tool) && !self.working && !draft && !self.selecting;
-    if (erase) {
+    BOOL trackBrush = valid && (rseEraser(self.tool) || self.tool == RSEFillBrush) &&
+        !self.working && !draft && !self.selecting;
+    if (trackBrush) {
         if (!self.eraseTracking) {
             self.eraseTracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:
                 NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
                 owner:self userInfo:nil];
             [self addTrackingArea:self.eraseTracking];
         }
-        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%@ · %.0f px    [ ] 或 ⌥滚轮调直径    保护层已锁定    Esc 取消",
+        if (self.tool == RSEFillBrush)
+            self.hint.stringValue = [NSString stringWithFormat:rseBarText(
+                @"填充笔 F · %.0f px    不用于脱敏    留 2 px 背景    [ ] 或 ⌥滚轮调直径    ⇧ 直线",
+                @"Fill brush F · %.0f px    Not for redaction    Leave 2 px    [ ] or ⌥-scroll    ⇧ Line"),self.fillSize];
+        else self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%@ · %.0f px    [ ] 或 ⌥滚轮调直径    保护层已锁定    Esc 取消",
             @"%@ · %.0f px    [ ] or ⌥-scroll to resize    Protected layers locked    Esc Cancel"),
             self.tool == RSEEraser ?
                 rseBarText(@"对象橡皮擦 ⇧E · 擦除整项",@"Object eraser ⇧E · Whole objects") :
@@ -2729,7 +2797,7 @@ static BOOL rseCopyString(NSString *text) {
         self.copiedMarks = nil;
         self.shape = forward ? change.nextShape : change.oldShape;
         self.selection = forward ? change.nextCrop : change.oldCrop;
-        if (self.shape && (self.tool == RSESelect || self.tool == RSELocalFill)) self.tool = RSEEdit;
+        if (self.shape && (self.tool == RSESelect || rseFillTool(self.tool))) self.tool = RSEEdit;
         if (NSIsEmptyRect(self.selection)) self.tool = RSESelect;
         [self.window invalidateCursorRectsForView:self];
         return;
@@ -3446,10 +3514,15 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (RSEFillJob *)prepareFill:(CGRect)bounds {
     if (self.working || self.fillJob) return nil;
+    RSEMark *stroke = self.draft.tool == RSEFillBrush ? self.draft : nil;
     self.draft = nil;
     self.bar.hidden = self.hint.hidden = NO;
+    if (stroke) bounds = rseBounds(stroke);
     CGRect target = CGRectIntegral(bounds), sample = CGRectZero;
-    int code = CGRectIsEmpty(bounds) ? RSEFillBorder : [self checkFill:target sample:&sample];
+    int code;
+    if (self.tool == RSEFillBrush && !stroke) code = RSEFillIncomplete;
+    else if (stroke.brushOverflow) code = RSEFillLong;
+    else code = CGRectIsEmpty(bounds) ? RSEFillBorder : [self checkFill:target sample:&sample];
     if (code) {
         [self refresh];
         self.hint.stringValue = rseFillMessage(code);
@@ -3457,6 +3530,18 @@ static BOOL rseCopyString(NSString *text) {
     }
     RSEFillJob *job = [RSEFillJob new];
     job.source = self.source;
+    if (stroke) {
+        // The gesture is over. Pass a frozen trace and no dynamic AppKit
+        // color to the worker. Its bounds were checked including both caps.
+        job.stroke = [stroke copy];
+        job.stroke.path = [stroke.path mutableCopy];
+        job.stroke.colour = nil;
+        if (!job.stroke || job.stroke.path.count != stroke.path.count) {
+            [self refresh];
+            self.hint.stringValue = rseFillMessage(RSEFillSize);
+            return nil;
+        }
+    }
     job.knownOpaque = self.opaqueSource == self.source;
     job.selection = self.selection;
     job.target = target;
@@ -3484,10 +3569,12 @@ static BOOL rseCopyString(NSString *text) {
         return;
     }
     self.opaqueSource = job.source;
-    RSEMark *patch = [RSEMark new];
-    patch.tool = RSELocalFill;
-    patch.start = job.target.origin;
-    patch.end = CGPointMake(CGRectGetMaxX(job.target),CGRectGetMaxY(job.target));
+    RSEMark *patch = job.stroke ?: [RSEMark new];
+    if (!job.stroke) {
+        patch.tool = RSELocalFill;
+        patch.start = job.target.origin;
+        patch.end = CGPointMake(CGRectGetMaxX(job.target),CGRectGetMaxY(job.target));
+    }
     patch.colour = [NSColor colorWithSRGBRed:((rgb>>16)&255)/255.0 green:((rgb>>8)&255)/255.0
                                          blue:(rgb&255)/255.0 alpha:1];
     [self commit:patch];
@@ -3779,12 +3866,13 @@ static BOOL rseCopyString(NSString *text) {
     [self refresh];
 }
 - (CGFloat)eraseSize {
+    if (self.tool == RSEFillBrush) return self.fillSize;
     return self.tool == RSEEraser ? self.objectSize : self.pixelSize;
 }
 - (void)adjustEraser:(NSInteger)step {
-    if (!rseEraser(self.tool) || self.working || self.editingDrag || self.selecting ||
+    if ((!rseEraser(self.tool) && self.tool != RSEFillBrush) || self.working || self.editingDrag || self.selecting ||
         self.draft || self.shapeDraft || self.window.attachedSheet) return;
-    BOOL local = self.tool == RSEPixelEraser;
+    BOOL local = self.tool != RSEEraser;
     CGFloat size = self.eraseSize;
     if (step) size = local ? MAX(4,MIN(80,size+step)) : MAX(12,MIN(200,size+2*step));
     else {
@@ -3794,7 +3882,9 @@ static BOOL rseCopyString(NSString *text) {
         for (NSNumber *value in presets) if (value.doubleValue > size) { next = value.doubleValue; break; }
         size = next;
     }
-    if (local) self.pixelSize = size; else self.objectSize = size;
+    if (self.tool == RSEFillBrush) self.fillSize = size;
+    else if (local) self.pixelSize = size;
+    else self.objectSize = size;
     [self refresh];
 }
 - (void)drawEraserCursor:(CGContextRef)c {
@@ -3881,6 +3971,12 @@ static BOOL rseCopyString(NSString *text) {
     else [super mouseExited:event];
 }
 - (void)beginMark:(RSEMark *)mark shift:(BOOL)shift {
+    if (mark.tool == RSEFillBrush) {
+        mark.weight = self.fillSize;
+        self.erasePointerVisible = YES;
+        self.erasePointer = mark.start;
+        self.needsDisplay = YES;
+    }
     if (rseFigure(mark.tool)) mark.filled = self.figureFilled && mark.tool != RSEHighlightBox;
     if (mark.tool == RSEPolyline) {
         mark.path = [NSMutableArray array];
@@ -3928,6 +4024,10 @@ static BOOL rseCopyString(NSString *text) {
         else mark.brushOverflow = YES;
     } else if (mark.path && mark.path.count < 8192) [mark.path addObject:[NSValue valueWithPoint:p]];
     mark.end = p;
+    if (mark.tool == RSEFillBrush) {
+        self.erasePointer = p;
+        if (mark.brushOverflow) self.hint.stringValue = rseFillMessage(RSEFillLong);
+    }
     self.needsDisplay = YES;
 }
 - (void)flagsChanged:(NSEvent *)event {
@@ -4113,7 +4213,7 @@ static BOOL rseCopyString(NSString *text) {
             [self refresh];
             return;
         }
-        if (self.draft.tool == RSELocalFill) {
+        if (rseFillTool(self.draft.tool)) {
             [self fillArea:rseBounds(self.draft)];
             return;
         }
@@ -4126,7 +4226,7 @@ static BOOL rseCopyString(NSString *text) {
 - (void)rightMouseDown:(NSEvent *)event {
     if (self.eraseJob) { [self finishErase:NO]; return; }
     if (rseFigure(self.draft.tool)) { [self invoke:RSECancel]; return; }
-    if (self.fillJob || self.draft.tool == RSELocalFill || rseFilter(self.draft.tool)) { [self invoke:RSECancel]; return; }
+    if (self.fillJob || rseFillTool(self.draft.tool) || rseFilter(self.draft.tool)) { [self invoke:RSECancel]; return; }
     if (self.working || self.selecting || self.draft || self.window.attachedSheet) return;
     if (self.shapeDraft) {
         RSShapeInfo info = self.shapeDraft.info;
@@ -4560,7 +4660,7 @@ static BOOL rseCopyString(NSString *text) {
         [self refresh];
         return;
     }
-    if (tool == RSECancel && (self.fillJob || self.draft.tool == RSELocalFill)) {
+    if (tool == RSECancel && (self.fillJob || rseFillTool(self.draft.tool))) {
         self.fillJob.cancelled = YES;
         self.draft = nil;
         [self refresh];
@@ -4668,7 +4768,7 @@ static BOOL rseCopyString(NSString *text) {
         self.hint.stringValue = rseBarText(@"尚未修改贴图，请先标注或调整选区",@"Annotate the pin or change the selection before applying.");
         return;
     }
-    if (tool == RSELocalFill && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
+    if (rseFillTool(tool) && self.shape) { self.hint.stringValue = rseFillMessage(RSEFillShape); return; }
     if ((tool == RSEScroll || tool == RSEMovie) &&
         (!self.displayID || self.marks.count || self.shape || self.watermark || rsfEnabled(self.finishStyle))) return;
     // Recognition exposes source pixels too. Copying its text closes the
@@ -4715,7 +4815,7 @@ static BOOL rseCopyString(NSString *text) {
             self.colourIndex = (self.colourIndex + 1) % self.palette.count;
             break;
         case RSEWeight:
-            if (rseEraser(self.tool)) { [self adjustEraser:0]; return; }
+            if (rseEraser(self.tool) || self.tool == RSEFillBrush) { [self adjustEraser:0]; return; }
             self.weightIndex = (self.weightIndex + 1) % RSEWeightCount;
             break;
         case RSECopy: case RSESave: case RSEQuickSave: case RSEPin: case RSEApplyPin:
@@ -4974,6 +5074,7 @@ static BOOL rseCopyString(NSString *text) {
     else if (event.modifierFlags & NSEventModifierFlagShift) return NO;
     else if ([key isEqual:@"0"]) tool = self.tool == RSEEdit ? RSESelect : RSEEdit;
     else if ([key isEqual:@"x"]) tool = RSEText;
+    else if ([key isEqual:@"f"]) tool = RSEFillBrush;
     else if ([key isEqual:@"n"]) tool = RSENumber;
     else if ([key isEqual:@"h"]) tool = RSEHighlight;
     else if ([key isEqual:@"s"]) tool = RSESpotlight;
@@ -5576,8 +5677,7 @@ static id rseFillFixture(BOOL transparent) {
     return image;
 }
 
-static BOOL rseFillPixels(RSECanvas *canvas, BOOL filled) {
-    id output = rseRenderSelection((__bridge CGImageRef)canvas.source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
+static BOOL rseMatchFillPixels(id output, size_t firstBlueRow) {
     if (!output) return NO;
     CGImageRef image = (__bridge CGImageRef)output;
     size_t stride = CGImageGetBytesPerRow(image);
@@ -5586,11 +5686,131 @@ static BOOL rseFillPixels(RSECanvas *canvas, BOOL filled) {
     for (size_t y=0; y<22; ++y) {
         for (size_t x=0; x<24; ++x) {
             const uint8_t *p = (const uint8_t *)bytes.bytes+y*stride+4*x;
-            BOOL blue = !filled && x>=5 && x<10 && y>=4 && y<8;
+            BOOL blue = x>=5 && x<10 && y>=firstBlueRow && y<8;
             if (p[3]!=255 || p[1]>5 || p[blue?2:0]<250 || p[blue?0:2]>5) return NO;
         }
     }
     return YES;
+}
+
+static BOOL rseFillPixels(RSECanvas *canvas, BOOL filled) {
+    id output = rseRenderSelection((__bridge CGImageRef)canvas.source,canvas.selection,canvas.marks,canvas.shape,canvas.watermark);
+    return rseMatchFillPixels(output,filled ? 8 : 4);
+}
+
+static NSEvent *rseLassoEvent(RSECanvas *, NSEventType, CGFloat, CGFloat);
+static NSEvent *rseSmokeDigit(NSString *, NSEventModifierFlags, BOOL);
+
+// Drive the real mouse-up path and hold the worker reply for explicit tests
+// of cancellation, stale results and revalidation without a run loop.
+@interface RSEFillProbe : RSECanvas
+@end
+@implementation RSEFillProbe
+- (void)fillArea:(CGRect)bounds { [self prepareFill:bounds]; }
+@end
+
+static int rseSmokeFillBrush(void) {
+    RSEFillProbe *v = [[RSEFillProbe alloc] initWithFrame:NSMakeRect(0,0,640,480)];
+    v.source = rseFillFixture(NO);
+    if (!v.source) return 580;
+    [v configure];
+    NSButton *button = (NSButton *)[v.bar viewWithTag:RSEFillBrush];
+    if (!button.enabled || button.hidden) return 581;
+    [v press:button];
+    if (v.tool != RSEFillBrush || !v.eraseTracking || v.fillSize != 16) return 582;
+    [v invoke:RSEWeight];
+    if (v.fillSize != 24 || v.pixelSize != 16 || v.weight != 4) return 583;
+    [v adjustEraser:-100];
+    [v keyDown:rseSmokeDigit(@"]",0,NO)];
+    if (v.fillSize != 5) return 584;
+    [v keyDown:rseSmokeDigit(@"[",0,NO)];
+    [v invoke:RSEEdit];
+    [v keyDown:rseSmokeDigit(@"f",0,NO)];
+    if (v.tool != RSEFillBrush || v.fillSize != 4) return 585;
+
+    // A bent trace covers the top two rows of the blue block only. A
+    // vertically mirrored mask would miss the block entirely. A bounding-box
+    // replacement would also erase the lower two rows.
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,5,4.2)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,13,4.2)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,13,12.2)];
+    if (!v.erasePointerVisible || v.draft.path.count != 2 || v.draft.weight != 4) return 586;
+    CGContextRef preview = rseBitmap(24,22);
+    if (!preview) return 587;
+    CGContextTranslateCTM(preview,0,22);
+    CGContextScaleCTM(preview,1,-1);
+    rseDraw(preview,(__bridge CGImageRef)v.source,@[],v.draft,v.full,nil,nil,YES);
+    CGContextFlush(preview);
+    const uint8_t *rgba = CGBitmapContextGetData(preview);
+    BOOL visible = rgba && rgba[(11*24+13)*4+1] > 80 && rgba[(11*24+6)*4+1] < 5;
+    CGContextRelease(preview);
+    if (!visible) return 588;
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,13,12.2)];
+    RSEFillJob *job = v.fillJob;
+    uint32_t rgb = 0;
+    if (!job.stroke || !v.working || v.draft || rseFillColor(job,&rgb) || rgb != 0xff0000) return 589;
+    [v finishFill:job code:RSEFillOK rgb:rgb];
+    RSEMark *patch = v.marks.lastObject;
+    if (v.working || v.history.count != 1 || patch.tool != RSEFillBrush || !rseProtected(patch) ||
+        !rseMaskTouches(patch,CGRectMake(13,11,1,1)) || rseMaskTouches(patch,CGRectMake(6,11,1,1)) ||
+        rsePick(v.marks,CGPointMake(6,4),1)) return 590;
+    id output = rseRenderSelection((__bridge CGImageRef)v.source,v.selection,v.marks,nil,nil);
+    if (!rseMatchFillPixels(output,6)) return 591;
+    id decoded = rseDecode(rseEncode(output));
+    if (!decoded || !rseMatchFillPixels(rseComposite((__bridge CGImageRef)decoded,v.full,@[],nil),6)) return 592;
+    [v invoke:RSEUndo];
+    if (!rseFillPixels(v,NO) || v.marks.count) return 593;
+    [v invoke:RSERedo];
+    if (!rseMatchFillPixels(rseRender((__bridge CGImageRef)v.source,v.selection,v.marks),6)) return 594;
+    [v invoke:RSEUndo];
+
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,5)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,7,5)];
+    job = v.fillJob;
+    if (!job.stroke || job.stroke.path.count || rseFillColor(job,&rgb)) return 595;
+    [v invoke:RSECancel];
+    [v finishFill:job code:RSEFillOK rgb:rgb];
+    if (v.working || v.history.count || v.undone.count != 1 || !rseFillPixels(v,NO)) return 596;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,5)];
+    [v windowDidResignKey:nil];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,7,5)];
+    if (v.draft || v.fillJob || v.history.count) return 597;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,5)];
+    v.draft.brushOverflow = YES;
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,7,5)];
+    if (v.draft || v.fillJob || v.history.count) return 598;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,3)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,7,3)];
+    if (v.fillJob || v.history.count) return 599;
+    // A replacement source invalidates even an already computed result.
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,5)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,7,5)];
+    job = v.fillJob;
+    if (!job.stroke || rseFillColor(job,&rgb)) return 604;
+    v.source = rseFillFixture(NO);
+    [v finishFill:job code:RSEFillOK rgb:rgb];
+    if (v.working || v.history.count || !rseFillPixels(v,NO)) return 605;
+    // Only the sampling ring intersects this solid cover.
+    RSEMark *cover = [RSEMark new];
+    cover.tool = RSECover;
+    cover.colour = NSColor.blackColor;
+    cover.start = CGPointMake(3,5);
+    cover.end = CGPointMake(4,6);
+    [v commit:cover];
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,7,5)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,7,5)];
+    if (v.fillJob || v.marks.count != 1 || v.marks.firstObject != cover) return 600;
+    [v invoke:RSEUndo];
+    v.source = rseFillFixture(YES);
+    RSEMark *line = [RSEMark new];
+    line.tool = RSEFillBrush;
+    line.start = line.end = CGPointMake(5,5);
+    [v beginMark:line shift:YES];
+    [v dragMarkTo:CGPointMake(12,5) shift:NO];
+    job = [v prepareFill:rseBounds(line)];
+    if (!job.stroke || job.stroke.path || job.knownOpaque || rseFillColor(job,&rgb) != RSEFillAlpha) return 601;
+    [v finishFill:job code:RSEFillAlpha rgb:rgb];
+    return v.working || v.marks.count || v.history.count ? 602 : 0;
 }
 
 static int rseSmokeLocalFill(void) {
@@ -5649,6 +5869,8 @@ static int rseSmokeLocalFill(void) {
     if (![canvas finishShape] || !canvas.shape) return 76;
     [canvas invoke:RSELocalFill];
     if (canvas.tool == RSELocalFill || [canvas prepareFill:target] || canvas.working) return 77;
+    [canvas invoke:RSEFillBrush];
+    if (canvas.tool == RSEFillBrush || [(NSButton *)[canvas.bar viewWithTag:RSEFillBrush] isEnabled]) return 603;
     [canvas invoke:RSEUndo];
     canvas.source = rseFillFixture(YES);
     if (!canvas.source) return 78;
@@ -5656,7 +5878,7 @@ static int rseSmokeLocalFill(void) {
     if (!job || job.knownOpaque || rseFillColor(job,&rgb) != RSEFillAlpha) return 79;
     [canvas finishFill:job code:RSEFillAlpha rgb:rgb];
     if (canvas.working || canvas.marks.count || canvas.history.count) return 80;
-    return 0;
+    return rseSmokeFillBrush();
 }
 
 static int rseSmokeShift(id source) {
@@ -6567,6 +6789,8 @@ static int rseSmokeToolbar(id source) {
             if (!rseSmokeToolbarFit(view)) return 449;
             if (![[view.bar viewWithTag:RSELocalFill].toolTip containsString:lang ? @"实心遮盖" : @"Solid cover"])
                 return 467;
+            if (![[view.bar viewWithTag:RSEFillBrush].toolTip containsString:lang ? @"填充笔 F" : @"Fill brush F"])
+                return 606;
             NSMenu *more = [view drawingMenuForSlot:nil];
             NSMenuItem *star = [more itemWithTag:RSEStar];
             if (!star.enabled || ![star.title isEqual:lang ? @"五角星" : @"Star"] ||

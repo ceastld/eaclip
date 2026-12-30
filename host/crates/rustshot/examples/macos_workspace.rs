@@ -45,7 +45,10 @@ fn main() {
     assert_eq!(rustshot::macos_pin::check_offscreen_pin_shortcuts(), 0);
     unsafe extern "C" {
         fn rustshot_movie_countdown_smoke() -> i32;
+        fn rustshot_inspect_controls_smoke() -> i32;
     }
+    assert_eq!(unsafe { rustshot_inspect_controls_smoke() }, 0);
+    println!("Offscreen image comparison controls and swap passed");
     assert_eq!(unsafe { rustshot_movie_countdown_smoke() }, 0);
     println!("Offscreen recording countdown, cancellation and resume passed");
     println!("Image pin adjustments, OCR find and highlight checks passed");

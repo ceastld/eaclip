@@ -38,6 +38,9 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic, strong) NSData *pendingImage;
 @property(nonatomic, strong) NSImage *preview;
 @property(nonatomic, strong) NSAttributedString *richText;
+@property(nonatomic, copy) NSArray<NSArray<NSDictionary *> *> *previewTable;
+@property(nonatomic, copy) NSArray<NSNumber *> *rowHeights;
+@property(nonatomic) CGFloat measuredColumnWidth;
 @property(nonatomic) BOOL unavailable;
 - (void)selectRow:(NSInteger)index;
 - (void)resetPointer;
@@ -124,10 +127,58 @@ static NSColor *richColor(NSNumber *number) {
         green:((color >> 8) & 255) / 255. blue:(color & 255) / 255. alpha:1];
 }
 
-static NSAttributedString *richPreview(const uint8_t *bytes, size_t length) {
+static id richJSON(const uint8_t *bytes, size_t length) {
     if (!bytes || !length || length > 64 * 1024) return nil;
     NSData *data = [NSData dataWithBytes:bytes length:length];
-    NSArray *runs = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+}
+
+// Recheck the wire against the actual displayed TSV, including quotes and
+// empty fields. No source markup, fonts, links or object attachments cross
+// this boundary. Keep these limits in sync with macos_rich_preview.rs.
+static NSArray *richTable(NSDictionary *data, NSString *body) {
+    if (![data isKindOfClass:NSDictionary.class] || data.count != 1 ||
+        !validString(body,4096) || !body.length) return nil;
+    NSArray *rows = data[@"rows"];
+    if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 64 ||
+        ![rows.firstObject isKindOfClass:NSArray.class]) return nil;
+    NSUInteger columns = [rows.firstObject count];
+    if (!columns || columns > 8 || rows.count * columns < 2 || rows.count * columns > 128) return nil;
+    NSString *source = [[body stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+        stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    NSUInteger offset = 0;
+    for (NSUInteger y = 0; y < rows.count; ++y) {
+        NSArray *row = rows[y];
+        if (![row isKindOfClass:NSArray.class] || row.count != columns) return nil;
+        for (NSUInteger x = 0; x < columns; ++x) {
+            NSDictionary *cell = row[x];
+            if (![cell isKindOfClass:NSDictionary.class] || cell.count != 2 ||
+                !isFlag(cell[@"header"]) || !validString(cell[@"text"],512)) return nil;
+            NSString *text = cell[@"text"];
+            for (NSUInteger i = 0; i < text.length; ++i) {
+                unichar ch = [text characterAtIndex:i];
+                if ((ch < 32 && ch != '\n') || (ch >= 127 && ch <= 159) ||
+                    (ch >= 0x2028 && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069)) return nil;
+            }
+            if (offset < source.length && [source characterAtIndex:offset] == '"') {
+                text = [NSString stringWithFormat:@"\"%@\"",
+                    [text stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""]];
+            } else if ([text containsString:@"\n"]) return nil;
+            if (offset + text.length > source.length ||
+                [source compare:text options:NSLiteralSearch range:NSMakeRange(offset,text.length)] != NSOrderedSame)
+                return nil;
+            offset += text.length;
+            if (x + 1 < columns || y + 1 < rows.count) {
+                unichar separator = x + 1 < columns ? '\t' : '\n';
+                if (offset >= source.length || [source characterAtIndex:offset++] != separator) return nil;
+            }
+        }
+    }
+    if (offset < source.length && [source characterAtIndex:offset] == '\n') ++offset;
+    return offset == source.length ? rows : nil;
+}
+
+static NSAttributedString *richPreview(NSArray *runs) {
     if (![runs isKindOfClass:NSArray.class] || !runs.count || runs.count > 256) return nil;
     NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
     paragraph.lineSpacing = 3;
@@ -327,6 +378,8 @@ static NSString *kindSymbol(NSString *type) {
     _pendingImage = nil;
     _preview = nil;
     _richText = nil;
+    _previewTable = nil;
+    _rowHeights = nil;
     _previewStorage = nil;
     _previewOffset = _previewMaximum = 0;
     _previewMomentum = NO;
@@ -541,6 +594,73 @@ static NSString *kindSymbol(NSString *type) {
     return ceil(NSHeight(used)) <= NSHeight(inside) && ceil(NSWidth(used)) <= NSWidth(inside) ? link : nil;
 }
 
+- (void)clampPreview:(NSRect)inside height:(CGFloat)height {
+    _previewMaximum = MAX(0, height - NSHeight(inside));
+    _previewOffset = MIN(_previewOffset, _previewMaximum);
+    if (_previewMaximum > 0) {
+        CGFloat page = NSHeight(inside), thumb = MIN(page, MAX(16, floor(page * page / height)));
+        CGFloat y = NSMinY(inside) + (page - thumb) * _previewOffset / _previewMaximum;
+        fillRound(NSMakeRect(NSMaxX(inside) + 6, floor(y), 3, thumb), 1.5, NSColor.tertiaryLabelColor);
+    }
+}
+
+- (BOOL)tableFits {
+    return _previewTable.count && NSWidth(self.previewRect) - 28 >= 28 * _previewTable.firstObject.count;
+}
+
+- (void)drawTableInside:(NSRect)inside {
+    CGFloat column = NSWidth(inside) / _previewTable.firstObject.count;
+    NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+    style.lineBreakMode = NSLineBreakByCharWrapping;
+    NSDictionary *normal = @{NSFontAttributeName:[NSFont systemFontOfSize:12],
+        NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style};
+    NSDictionary *header = @{NSFontAttributeName:[NSFont boldSystemFontOfSize:12],
+        NSForegroundColorAttributeName:NSColor.labelColor, NSParagraphStyleAttributeName:style};
+    NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
+    if (!_rowHeights || column != _measuredColumnWidth) {
+        NSMutableArray *heights = [NSMutableArray arrayWithCapacity:_previewTable.count];
+        for (NSArray *row in _previewTable) {
+            CGFloat height = 24;
+            for (NSDictionary *cell in row) {
+                NSDictionary *attributes = [cell[@"header"] boolValue] ? header : normal;
+                NSRect used = [cell[@"text"] boundingRectWithSize:NSMakeSize(column-8, CGFLOAT_MAX)
+                    options:options attributes:attributes context:nil];
+                height = MAX(height, ceil(NSHeight(used))+8);
+            }
+            [heights addObject:@(height)];
+        }
+        _rowHeights = heights;
+        _measuredColumnWidth = column;
+    }
+    CGFloat height = 0;
+    for (NSNumber *value in _rowHeights) height += value.doubleValue;
+    [self clampPreview:inside height:height];
+    CGFloat y = NSMinY(inside) - _previewOffset;
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(inside);
+    for (NSUInteger i = 0; i < _previewTable.count && y < NSMaxY(inside); ++i) {
+        CGFloat h = _rowHeights[i].doubleValue;
+        if (y + h > NSMinY(inside)) {
+            CGFloat x = NSMinX(inside);
+            for (NSDictionary *cell in _previewTable[i]) {
+                NSRect box = NSMakeRect(x,y,column,h);
+                BOOL bold = [cell[@"header"] boolValue];
+                if (bold) {
+                    [[NSColor.controlAccentColor colorWithAlphaComponent:.09] setFill];
+                    NSRectFillUsingOperation(box, NSCompositingOperationSourceOver);
+                }
+                [NSColor.separatorColor setFill];
+                NSFrameRectWithWidth(box,.5);
+                [cell[@"text"] drawWithRect:NSInsetRect(box,4,4) options:options
+                    attributes:bold ? header : normal context:nil];
+                x += column;
+            }
+        }
+        y += h;
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+
 // The bounded preview is inert text. Keep one layout for this selection and
 // draw just the visible glyphs, even for thousands of short lines. No text
 // view, responder, data detector or HTML importer participates in scrolling.
@@ -569,19 +689,13 @@ static NSString *kindSymbol(NSString *type) {
         container.containerSize = NSMakeSize(NSWidth(inside), CGFLOAT_MAX);
     [layout ensureLayoutForTextContainer:container];
     CGFloat height = ceil(NSMaxY([layout usedRectForTextContainer:container]));
-    _previewMaximum = MAX(0, height - NSHeight(inside));
-    _previewOffset = MIN(_previewOffset, _previewMaximum);
+    [self clampPreview:inside height:height];
     NSRect viewport = NSMakeRect(0, _previewOffset, NSWidth(inside), NSHeight(inside));
     NSRange visible = [layout glyphRangeForBoundingRect:viewport inTextContainer:container];
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(inside);
     [layout drawGlyphsForGlyphRange:visible atPoint:NSMakePoint(NSMinX(inside), NSMinY(inside) - _previewOffset)];
     [NSGraphicsContext restoreGraphicsState];
-    if (_previewMaximum > 0) {
-        CGFloat page = NSHeight(inside), thumb = MIN(page, MAX(16, floor(page * page / height)));
-        CGFloat y = NSMinY(inside) + (page - thumb) * _previewOffset / _previewMaximum;
-        fillRound(NSMakeRect(NSMaxX(inside) + 6, floor(y), 3, thumb), 1.5, NSColor.tertiaryLabelColor);
-    }
 }
 
 - (void)drawPreview:(NSRect)area link:(NSAttributedString *)link {
@@ -617,7 +731,8 @@ static NSString *kindSymbol(NSString *type) {
         [NSGraphicsContext restoreGraphicsState];
         return;
     }
-    [self drawTextPreview:item inside:inside];
+    if (self.tableFits) [self drawTableInside:inside];
+    else [self drawTextPreview:item inside:inside];
 }
 
 - (void)drawFooter:(NSRect)area {
@@ -666,7 +781,7 @@ static NSString *kindSymbol(NSString *type) {
     NSRect area = self.previewRect;
     NSAttributedString *link = [self linkFitting:area];
     NSString *kind = link ? @"link" : _items[_selected][@"kind"];
-    drawSymbol(kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
+    drawSymbol(self.tableFits ? @"tablecells" : kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
     CGFloat titleWidth = width - split - 84;
     if (self.canPin || link) {
         NSRect pin = self.pinRect;
@@ -678,7 +793,10 @@ static NSString *kindSymbol(NSString *type) {
         drawLine(action, NSMakeRect(pin.origin.x + 22, 9, 34, 26),
                  [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
     }
-    drawLine(previewHeading(_items[_selected], link != nil, _english), NSMakeRect(split + 40, 0, titleWidth, 44),
+    NSString *heading = self.tableFits ? [NSString stringWithFormat:@"%@ · %lu × %lu",
+        _english ? @"Table" : @"表格", (unsigned long)_previewTable.count,
+        (unsigned long)_previewTable.firstObject.count] : previewHeading(_items[_selected], link != nil, _english);
+    drawLine(heading, NSMakeRect(split + 40, 0, titleWidth, 44),
              [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     NSRect close = self.closeRect;
     fillRound(close, 13, [NSColor.labelColor colorWithAlphaComponent:_closeHovered ? .15 : .07]);
@@ -793,8 +911,12 @@ void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, 
     if (!NSThread.isMainThread) return;
     ECQuickSurface *view = surface();
     if (!view || session != view.session || index != view.selected ||
-        ![view.items[index][@"kind"] isEqual:@"html"]) return;
-    view.richText = richPreview(runs, len);
+        ![view.items[index][@"kind"] isEqual:@"html"] ||
+        [view.items[index][@"previewTruncated"] boolValue]) return;
+    id data = richJSON(runs, len);
+    view.richText = richPreview(data);
+    view.previewTable = richTable(data, view.items[index][@"preview"]);
+    view.rowHeights = nil;
     view.previewStorage = nil;
     view.needsDisplay = YES;
 }
@@ -824,6 +946,8 @@ void ec_quick_panel_close(uint64_t session) {
     view.pendingImage = nil;
     view.preview = nil;
     view.richText = nil;
+    view.previewTable = nil;
+    view.rowHeights = nil;
     view.previewStorage = nil;
     [retired orderOut:nil];
     [retired close];
@@ -950,6 +1074,68 @@ static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
 }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Quick panel failure on line %d\n",__LINE__); return 1; } } while (0)
+
+static int checkTablePreviews(void) {
+    NSMutableArray *rows = [NSMutableArray arrayWithObject:@[
+        @{@"text":@"编号", @"header":@YES}, @{@"text":@"", @"header":@YES},
+        @{@"text":@"备注", @"header":@YES}]];
+    NSMutableString *body = [NSMutableString stringWithString:@"编号\t\t备注\r\n"];
+    for (int i = 0; i < 18; ++i) {
+        [rows addObject:@[@{@"text":@"001", @"header":@NO}, @{@"text":@"", @"header":@NO},
+            @{@"text":@"中🦀\n\"甲\"", @"header":@NO}]];
+        [body appendString:@"001\t\t\"中🦀\n\"\"甲\"\"\"\r\n"];
+    }
+    NSDictionary *data = @{@"rows":rows};
+    NSData *wire = [NSJSONSerialization dataWithJSONObject:data options:0 error:NULL];
+    CHECK([richTable(data,body) isEqual:rows]);
+    CHECK(!richTable(data,[body stringByReplacingOccurrencesOfString:@"\t\t" withString:@"\t"]));
+    CHECK(!richTable(data,[body stringByAppendingString:@"tail"]));
+    for (id invalid in @[@{@"rows":@[]}, @{@"rows":@[@[]]}, @{@"rows":@[[NSNull null]]},
+                         @{@"rows":rows, @"link":@"file:///never-read"}]) {
+        CHECK(!richTable(invalid,body));
+    }
+    for (id invalid in @[@{@"text":@"甲",@"header":@1},
+                         @{@"text":@"甲",@"header":@NO,@"url":@"https://example.invalid/"},
+                         @{@"text":@"甲",@"header":NSNull.null}]) {
+        NSDictionary *malformed = @{@"rows":@[@[invalid,invalid]]};
+        CHECK(!richTable(malformed,@"甲\t甲"));
+    }
+    NSArray *items = @[
+        @{@"kind":@"html", @"title":@"table", @"preview":body, @"pinned":@NO},
+        @{@"kind":@"html", @"title":@"different", @"preview":@"A\tB", @"pinned":@YES},
+        @{@"kind":@"masked", @"title":@"", @"preview":@"", @"pinned":@NO},
+        @{@"kind":@"html", @"title":@"cut", @"preview":body, @"pinned":@NO, @"previewTruncated":@YES}
+    ];
+    NSData *model = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":items} options:0 error:NULL];
+    NSWindow *key = NSApp.keyWindow;
+    uint32_t calls = testCount;
+    for (int mode = 0; mode < 2; ++mode) {
+        uint64_t session = 63 + mode;
+        CHECK(ec_quick_panel_show(session, model.bytes, model.length, mode == 0, mode != 0, fixtureEvent));
+        ECQuickSurface *view = surface();
+        ec_quick_panel_rich(session+1, 0, wire.bytes, wire.length);
+        ec_quick_panel_rich(session, 1, wire.bytes, wire.length);
+        CHECK(!view.previewTable && !view.richText);
+        ec_quick_panel_rich(session, 0, wire.bytes, wire.length);
+        CHECK(view.tableFits && !view.richText && paintFixture(view, NSAppearanceNameAqua));
+        CHECK(view.previewTable.count == rows.count && view.rowHeights.count == rows.count);
+        CHECK([view.previewTable[0][0][@"header"] boolValue] && [view.previewTable[1][1][@"text"] isEqual:@""]);
+        CHECK(view.rowHeights[1].doubleValue > view.rowHeights[0].doubleValue && view.previewMaximum > 0);
+        [view wheel:-1e6 precise:YES point:fixturePoint(view.previewRect)];
+        ec_quick_panel_language(session, mode != 0);
+        CHECK(paintFixture(view, NSAppearanceNameDarkAqua) && view.previewOffset == view.previewMaximum);
+        CHECK(!view.linkPainted && !view.canPin && !view.previewStorage && view.selected == 0);
+        for (uint32_t i = 1; i < items.count; ++i) {
+            CHECK(ec_quick_panel_select(session, i) && !view.previewTable && !view.rowHeights);
+            ec_quick_panel_rich(session, i, wire.bytes, wire.length);
+            CHECK(!view.tableFits && view.previewOffset == 0 && paintFixture(view, NSAppearanceNameAqua));
+            CHECK([view.previewStorage.string isEqual:rowPreview(items[i],view.english)]);
+        }
+        CHECK(!activePanel.visible && NSApp.keyWindow == key && testCount == calls);
+        ec_quick_panel_close(session);
+    }
+    return 0;
+}
 
 static int checkPreviewScrolling(void) {
     NSString *body = [@"头\n" stringByPaddingToLength:3000 withString:@"A. 中 English\n" startingAtIndex:0];
@@ -1084,7 +1270,7 @@ int main(void) {
         CHECK(!view.richText && ec_quick_panel_select(51,3));
         ec_quick_panel_rich(52, 3, wire.bytes, wire.length);
         ec_quick_panel_rich(51, 2, wire.bytes, wire.length);
-        CHECK(!view.richText && !richPreview(wire.bytes, 65537));
+        CHECK(!view.richText && !richJSON(wire.bytes, 65537));
         ec_quick_panel_rich(51, 3, wire.bytes, wire.length);
         CHECK([view.richText.string isEqual:@"1. 甲🦀\n二\n2. Blue"] && !view.canPin);
         NSFont *bold = [view.richText attribute:NSFontAttributeName atIndex:3 effectiveRange:NULL];
@@ -1098,7 +1284,7 @@ int main(void) {
                                @{@"text":@"bad",@"flags":@0,@"colors":@[@1,@(-1)]},
                                @{@"text":@"bad",@"flags":@0,@"url":@"file:///never-read"}]) {
             NSData *bytes = [NSJSONSerialization dataWithJSONObject:@[malformed] options:0 error:NULL];
-            CHECK(!richPreview(bytes.bytes,bytes.length));
+            CHECK(!richPreview(richJSON(bytes.bytes,bytes.length)));
         }
         CHECK(!ec_quick_panel_select(50, 1) && !ec_quick_panel_select(51, 15));
         CHECK(ec_quick_panel_select(51, 14) && view.first + view.visibleRows == 15);
@@ -1241,6 +1427,8 @@ int main(void) {
         [stale pressAt:fixturePoint(stale.pinRect)];
         CHECK(!activePanel && testCount == 14 && testAction == ECQuickPanelCancel);
         CHECK(checkPreviewScrolling() == 0);
+        CHECK(checkTablePreviews() == 0);
+        puts("Quick Copy and Paste table previews preserved cells, scrolling and masked fallbacks.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");
         puts("Quick Paste web links required a complete painted address and one explicit click.");
         puts("Quick Paste panel interactions passed");

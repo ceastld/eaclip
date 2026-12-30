@@ -6,6 +6,25 @@ use std::cell::Cell;
 pub(crate) struct Destination {
     token: u64,
     pub(crate) name: String,
+    pub(crate) shortcuts: HistoryShortcuts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistoryShortcuts {
+    pub(crate) numbers: bool,
+    pub(crate) double_click: bool,
+}
+
+impl HistoryShortcuts {
+    fn from_menu(bits: u32, favorites_page: bool) -> Self {
+        if favorites_page || bits > 3 {
+            return Self::default();
+        }
+        Self {
+            numbers: bits & 1 != 0,
+            double_click: bits & 2 != 0,
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -21,6 +40,7 @@ impl Destination {
         Self {
             token,
             name: "Notes".into(),
+            shortcuts: HistoryShortcuts::default(),
         }
     }
 }
@@ -100,7 +120,7 @@ mod native {
     use super::*;
     use crate::view::ClipboardPreview;
     use cliphost_core::{
-        host::{MacListPaste, MacPasteTarget},
+        host::{MacHistoryShortcut, MacListPaste, MacPasteTarget},
         i18n::tr,
         HostState,
     };
@@ -118,6 +138,7 @@ mod native {
     };
 
     unsafe extern "C" {
+        fn ec_history_return_shortcuts() -> u32;
         fn ec_return_bind(
             token: u64,
             view: *mut c_void,
@@ -190,7 +211,14 @@ mod native {
             )
         };
         let name = destination_name(bytes.get(..len)?)?;
-        (version >= 0).then_some((Destination { token, name }, version))
+        (version >= 0).then_some((
+            Destination {
+                token,
+                name,
+                shortcuts: HistoryShortcuts::default(),
+            },
+            version,
+        ))
     }
 
     fn stale() -> String {
@@ -398,10 +426,14 @@ mod native {
             "/clipboard"
         });
         cx.activate(true);
-        let Some((destination, version)) = binding else {
+        let Some((mut destination, version)) = binding else {
             unsafe { ec_return_end(token) };
             return;
         };
+        // The menu invalidates the native token on every change. Favorites
+        // and the separate search panel never inherit history gestures.
+        destination.shortcuts =
+            HistoryShortcuts::from_menu(unsafe { ec_history_return_shortcuts() }, favorites_page);
         let offer = Offer {
             destination,
             activation: host.native_clipboard_activation_stamp(),
@@ -488,6 +520,7 @@ mod native {
         favorite: bool,
         plain: bool,
         prepared: Option<MacListPaste>,
+        shortcut: Option<MacHistoryShortcut>,
         cx: &mut App,
     ) -> Result<(), String> {
         let s = active().ok_or_else(stale)?;
@@ -496,6 +529,14 @@ mod native {
             || !Arc::ptr_eq(&host, &s.host)
             || !s.current()
             || s.stage() != CHOOSING
+            || shortcut.as_ref().is_some_and(|seen| {
+                favorite
+                    || plain
+                    || prepared.is_some()
+                    || ids.len() != 1
+                    || target.shortcuts == HistoryShortcuts::default()
+                    || !seen.current(&host)
+            })
             || prepared.as_ref().is_some_and(|batch| {
                 let matches = if plain {
                     batch.matches_text_result(&ids, favorite, s.version)
@@ -518,7 +559,15 @@ mod native {
                 let version = s.version;
                 cx.background_executor()
                     .spawn(async move {
-                        worker.macos_prepare_list_paste(&ids, favorite, plain, version, &request)
+                        let plan = worker
+                            .macos_prepare_list_paste(&ids, favorite, plain, version, &request)?;
+                        if shortcut
+                            .as_ref()
+                            .is_some_and(|seen| !plan.matches_history_shortcut(seen))
+                        {
+                            return Err(stale());
+                        }
+                        Ok(plan)
                     })
                     .await
             };
@@ -562,6 +611,7 @@ mod tests {
             destination: Destination {
                 token: 18,
                 name: "Notes".into(),
+                shortcuts: HistoryShortcuts::default(),
             },
             activation: (31, 5),
             favorites_page,
@@ -595,6 +645,29 @@ mod tests {
         next.generation += 1;
         assert!(!search_binding(4, first, next));
         assert!(!search_binding(5, shown, next));
+    }
+
+    #[test]
+    fn macos_return_shortcuts_bind_only_opted_in_history_invocations() {
+        for bits in 0..=3 {
+            let mode = HistoryShortcuts::from_menu(bits, false);
+            assert_eq!(mode.numbers, bits == 1 || bits == 3);
+            assert_eq!(mode.double_click, bits >= 2);
+            assert_eq!(
+                HistoryShortcuts::from_menu(bits, true),
+                HistoryShortcuts::default()
+            );
+        }
+        assert_eq!(
+            HistoryShortcuts::from_menu(5, false),
+            HistoryShortcuts::default()
+        );
+        let mut session = sample(false);
+        let old = session.destination.clone();
+        session.destination.shortcuts = HistoryShortcuts::from_menu(3, false);
+        assert!(!session.claim(&old, 1, false));
+        assert!(session.claim(&session.destination, 1, false));
+        assert!(!session.claim(&session.destination, 1, false));
     }
 
     #[test]

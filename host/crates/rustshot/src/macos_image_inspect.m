@@ -1,6 +1,7 @@
 // Nonmodal image inspection. Only the explicit Copy action writes to a
 // pasteboard. Input images never leave memory and are never modified.
 #import <AppKit/AppKit.h>
+#import "macos_language.h"
 #import <ImageIO/ImageIO.h>
 #import <Vision/Vision.h>
 #include <math.h>
@@ -12,11 +13,11 @@ extern int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *
 
 typedef struct { const uint8_t *bytes; size_t len; } InspectPart;
 enum { InspectPan, InspectPick, InspectMeasure };
-enum { InspectSplit, InspectOnlyA, InspectOnlyB };
+enum { InspectSideBySide, InspectOnlyA, InspectOnlyB, InspectSplit };
 enum { InspectIdle, InspectMoving, InspectSliding, InspectSampling, InspectMeasuring };
 
 // AppKit view coordinates are in points, origin bottom left. The document
-// uses oriented image pixels, origin top left. Both images share one map.
+// uses oriented image pixels, origin top left.
 typedef struct {
     CGRect stage;
     CGSize size;
@@ -123,31 +124,139 @@ static NSString *sampleHex(CGImageRef image, CGPoint pixel) {
     return a == 255 ? hex : [hex stringByAppendingFormat:@"%02X", a];
 }
 
-// Clip each half independently. Transparency and the padding outside a
-// smaller B must show the background, not pixels from A.
-static void paintFrames(CGContextRef ctx, InspectMap map, NSArray *frames, NSInteger mode,
-                        CGFloat divider, CGFloat backing) {
-    CGContextSaveGState(ctx);
-    CGContextClipToRect(ctx, map.stage);
-    CGContextSetInterpolationQuality(ctx, map.scale * backing >= 1 ? kCGInterpolationNone : kCGInterpolationHigh);
-    CGPoint origin = position(map, CGPointZero);
-    for (NSUInteger index = 0; index < frames.count; index++) {
-        if (frames.count == 2 && ((mode == InspectOnlyA && index) || (mode == InspectOnlyB && !index))) continue;
-        CGImageRef image = (__bridge CGImageRef)frames[index];
-        CGSize extent = dimensions(image);
-        CGFloat width = extent.width * map.scale, height = extent.height * map.scale;
-        CGRect rect = CGRectMake(origin.x, origin.y - height, width, height);
-        CGContextSaveGState(ctx);
-        if (frames.count == 2 && mode == InspectSplit) {
-            CGRect cut = map.stage;
-            if (index) cut.origin.x = divider;
-            cut.size.width = index ? CGRectGetMaxX(map.stage) - divider : divider - cut.origin.x;
-            CGContextClipToRect(ctx, cut);
+// The array order is always the original A/B order, never the visual order.
+// A split compares top-left-aligned pixels on one common canvas. Independent
+// panes share the relative center and fit multiplier of CompareViewport.
+typedef struct {
+    InspectMap maps[2];
+    CGRect clips[2];
+    CGSize sizes[2];
+} InspectLayout;
+
+typedef struct {
+    CGPoint center; // normalized source coordinates; y increases downwards
+    CGFloat zoom;
+} InspectViewport;
+
+static InspectViewport fittedView(void) {
+    return (InspectViewport){CGPointMake(.5,.5),1};
+}
+
+static InspectLayout pairLayout(CGRect stage, CGSize a, CGSize b, NSInteger mode, BOOL swapped,
+                                CGFloat divider, CGFloat backing, InspectViewport view) {
+    InspectLayout layout = {.sizes = {a,b}};
+    CGSize common = CGSizeMake(MAX(a.width,b.width),MAX(a.height,b.height));
+    CGFloat half = floor(stage.size.width * backing / 2) / backing;
+    for (NSInteger i=0; i<2; ++i) {
+        BOOL right = (i == 1) != swapped;
+        CGRect pane = stage;
+        if (mode == InspectSideBySide) {
+            pane.size.width = half;
+            if (right) pane.origin.x = CGRectGetMaxX(stage) - half;
         }
-        CGContextDrawImage(ctx, rect, image);
-        CGContextRestoreGState(ctx);
+        CGRect clip = pane;
+        if (mode == InspectSplit) {
+            CGFloat cut = clamp(divider,CGRectGetMinX(stage),CGRectGetMaxX(stage));
+            if (right) clip.origin.x = cut;
+            clip.size.width = right ? CGRectGetMaxX(stage)-cut : cut-clip.origin.x;
+        } else if ((mode == InspectOnlyA && i) || (mode == InspectOnlyB && !i)) {
+            clip = CGRectZero;
+        }
+        CGSize size = mode == InspectSplit ? common : layout.sizes[i];
+        CGFloat pad = MIN(pane.size.width,pane.size.height) > 32 ? 32 : 0;
+        CGFloat fit = MIN((pane.size.width-pad)/size.width,(pane.size.height-pad)/size.height);
+        CGPoint center = CGPointMake(view.center.x*size.width,view.center.y*size.height);
+        layout.maps[i] = (InspectMap){pane,size,center,fit*view.zoom};
+        layout.clips[i] = clip;
     }
-    CGContextRestoreGState(ctx);
+    return layout;
+}
+
+static NSInteger sideAt(InspectLayout layout, CGPoint point) {
+    for (NSInteger i=0; i<2; ++i)
+        if (CGRectContainsPoint(layout.clips[i],point)) return i;
+    return -1;
+}
+
+static BOOL sourcePixel(InspectLayout layout, NSInteger side, CGPoint point, BOOL drag, CGPoint *out) {
+    if (side < 0 || side > 1 || CGRectIsEmpty(layout.clips[side])) return NO;
+    CGRect clip = layout.clips[side];
+    if (!CGRectContainsPoint(clip,point)) {
+        if (!drag || !isfinite(point.x) || !isfinite(point.y)) return NO;
+        // A drag stays on its starting image, even after crossing the divider.
+        point.x = clamp(point.x,CGRectGetMinX(clip),nextafter(CGRectGetMaxX(clip),-INFINITY));
+        point.y = clamp(point.y,CGRectGetMinY(clip),nextafter(CGRectGetMaxY(clip),-INFINITY));
+    }
+    InspectMap map = layout.maps[side];
+    map.size = layout.sizes[side]; // the other image may be larger
+    return hitPixel(map,point,drag,out);
+}
+
+static InspectViewport panPair(InspectViewport view, InspectMap map, CGFloat dx, CGFloat dy) {
+    if (!isfinite(dx) || !isfinite(dy) || !(map.scale > 0)) return view;
+    view.center.x = clamp(view.center.x-dx/(map.size.width*map.scale),0,1);
+    view.center.y = clamp(view.center.y+dy/(map.size.height*map.scale),0,1);
+    return view;
+}
+
+static InspectViewport zoomPair(InspectViewport view, InspectMap map, CGPoint anchor, CGFloat factor) {
+    if (!isfinite(factor) || factor <= 0 || !CGRectContainsPoint(map.stage,anchor)) return view;
+    CGFloat old = view.zoom;
+    view.zoom = clamp(old*factor,1.0/65536,65536);
+    // Hold the original pixel under the pointer, using the pane where the
+    // event began. Both images then inherit the resulting normalized center.
+    CGFloat shift = old/view.zoom - 1;
+    return panPair(view,map,(anchor.x-CGRectGetMidX(map.stage))*shift,
+                            (anchor.y-CGRectGetMidY(map.stage))*shift);
+}
+
+// Zoom applies to the whole scene, but only hand Quartz the visible source
+// pixels. At high magnification a full transformed image can span millions of
+// points. Keep one extra source pixel on each side for resampling.
+static CGRect visiblePixels(InspectMap map, CGRect clip, CGSize size) {
+    CGPoint top = sourcePoint(map,CGPointMake(CGRectGetMinX(clip),CGRectGetMaxY(clip)));
+    CGPoint bottom = sourcePoint(map,CGPointMake(CGRectGetMaxX(clip),CGRectGetMinY(clip)));
+    CGRect area = CGRectMake(top.x,top.y,bottom.x-top.x,bottom.y-top.y);
+    return CGRectIntersection(CGRectIntegral(CGRectInset(area,-1,-1)),(CGRect){CGPointZero,size});
+}
+
+static void paintFrames(CGContextRef ctx, InspectLayout layout, NSArray *frames, CGFloat backing) {
+    for (NSUInteger index=0; index<frames.count; ++index) {
+        if (CGRectIsEmpty(layout.clips[index])) continue;
+        InspectMap map = layout.maps[index];
+        CGSize extent = layout.sizes[index];
+        CGRect source = visiblePixels(map,layout.clips[index],extent);
+        if (CGRectIsEmpty(source)) continue;
+        CGImageRef image = (__bridge CGImageRef)frames[index], crop = NULL;
+        if (!CGSizeEqualToSize(source.size,extent)) {
+            crop = CGImageCreateWithImageInRect(image,source);
+            if (!crop) continue;
+            image = crop;
+        }
+        CGPoint origin = position(map,source.origin);
+        CGFloat width = source.size.width * map.scale, height = source.size.height * map.scale;
+        CGContextSaveGState(ctx);
+        CGContextClipToRect(ctx,layout.clips[index]);
+        CGContextSetInterpolationQuality(ctx,map.scale*backing >= 1 ? kCGInterpolationNone : kCGInterpolationHigh);
+        CGContextDrawImage(ctx,CGRectMake(origin.x,origin.y-height,width,height),image);
+        CGContextRestoreGState(ctx);
+        if (crop) CGImageRelease(crop);
+    }
+}
+
+static NSString *inspectText(NSString *zh, NSString *en) {
+    return rsUIIsChinese() ? zh : en;
+}
+
+static NSString *inspectTitle(BOOL pair, BOOL pick) {
+    return pair ? inspectText(@"EaClip · 图片对比",@"EaClip · Compare Images") :
+        pick ? inspectText(@"EaClip · 取色与测量",@"EaClip · Color and Distance") :
+               inspectText(@"EaClip · 大图预览",@"EaClip · Image Preview");
+}
+
+static NSString *inspectPercent(CGFloat percent) {
+    if (percent > 0 && percent < .01) return @"<0.01%";
+    return [NSString stringWithFormat:percent < 10 ? @"%.2f%%" : @"%.0f%%",percent];
 }
 
 static bool copyColor(NSString *color) {
@@ -162,28 +271,46 @@ static bool copyColor(NSString *color) {
 }
 
 @interface RSInspectView : NSView
+- (void)prepareForPair:(BOOL)pair pick:(BOOL)pick;
 - (void)showImages:(NSArray *)images startPicking:(BOOL)pick;
 @end
 
 @implementation RSInspectView {
     NSArray *_images;
-    NSSegmentedControl *_tools;
-    NSButton *_copyButton;
+    NSSegmentedControl *_tools, *_modes;
+    NSButton *_copyButton, *_swapButton, *_fitButton, *_actualButton;
     NSTextField *_status, *_sizeLabel, *_zoomLabel;
-    CGSize _size;
+    CGSize _sizes[2];
+    InspectViewport _viewport;
     CGPoint _center, _last, _start, _end;
     CGFloat _scale, _split;
-    NSInteger _gesture;
-    BOOL _marked;
+    NSInteger _gesture, _active, _gestureSide, _markedSide;
+    BOOL _marked, _swapped, _requestedPair, _requestedPick, _failed;
     NSString *_color;
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
-- (CGRect)stage { return CGRectMake(0, 38, self.bounds.size.width, MAX(1, self.bounds.size.height - 84)); }
-- (CGFloat)backing { return MAX(1, self.window.backingScaleFactor); }
-- (InspectMap)map { return makeMap(self.stage, _size, _center, _scale, self.backing); }
 - (BOOL)pair { return _images.count == 2; }
+- (NSInteger)mode { return self.pair ? _modes.selectedSegment : InspectOnlyA; }
+- (BOOL)twoVisible { return self.mode == InspectSideBySide || self.mode == InspectSplit; }
+- (CGRect)stage {
+    return CGRectMake(0,38,self.bounds.size.width,MAX(1,self.bounds.size.height-(self.pair ? 120 : 84)));
+}
+- (CGFloat)backing { return MAX(1,self.window.backingScaleFactor); }
 - (CGFloat)divider { return round(self.bounds.size.width * _split * self.backing) / self.backing; }
+- (InspectLayout)inspectLayout {
+    if (self.pair)
+        return pairLayout(self.stage,_sizes[0],_sizes[1],self.mode,_swapped,self.divider,self.backing,_viewport);
+    InspectLayout layout = {0};
+    layout.sizes[0] = _sizes[0];
+    layout.maps[0] = makeMap(self.stage,_sizes[0],_center,_scale,self.backing);
+    layout.clips[0] = self.stage;
+    return layout;
+}
+- (InspectMap)mapForSide:(NSInteger)side {
+    InspectLayout layout = self.inspectLayout;
+    return layout.maps[side];
+}
 
 - (NSTextField *)labelAt:(NSRect)frame {
     NSTextField *label = [NSTextField labelWithString:@""];
@@ -204,58 +331,150 @@ static bool copyColor(NSString *color) {
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        _status = [self labelAt:NSMakeRect(14, 10, frame.size.width - 28, 19)];
+        _status = [self labelAt:NSMakeRect(14,10,frame.size.width-28,19)];
         _status.autoresizingMask = NSViewWidthSizable;
-        _status.stringValue = @"正在解码图片…";
-        _split = 0.5;
+        _split = .5;
+        _viewport = fittedView();
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
+            name:RSUILanguageDidChange object:nil];
     }
     return self;
 }
 
+- (void)prepareForPair:(BOOL)pair pick:(BOOL)pick {
+    _requestedPair = pair;
+    _requestedPick = pick;
+    [self languageChanged:nil];
+}
+
+- (void)languageChanged:(NSNotification *)notification {
+    self.window.title = inspectTitle(_requestedPair,_requestedPick);
+    if (!_images.count) {
+        _status.stringValue = _failed ? inspectText(@"无法查看。请选择静态图片，每张最多 3200 万像素。按 Esc 关闭。",
+            @"Choose still images up to 32 megapixels each. Press Esc to close.") :
+            inspectText(@"正在解码图片…",@"Decoding images…");
+        return;
+    }
+    [_tools setLabel:inspectText(@"平移",@"Pan") forSegment:InspectPan];
+    [_tools setLabel:inspectText(@"取色",@"Pick") forSegment:InspectPick];
+    [_tools setLabel:inspectText(@"测距",@"Measure") forSegment:InspectMeasure];
+    [_modes setLabel:inspectText(@"并排",@"Side by side") forSegment:InspectSideBySide];
+    [_modes setLabel:inspectText(@"图 A",@"A") forSegment:InspectOnlyA];
+    [_modes setLabel:inspectText(@"图 B",@"B") forSegment:InspectOnlyB];
+    [_modes setLabel:inspectText(@"分界",@"Split") forSegment:InspectSplit];
+    _modes.toolTip = inspectText(@"1 并排 · 2 图 A · 3 图 B · 4 分界 · 空格切换 A/B",
+        @"1 Side by side · 2 A · 3 B · 4 Split · Space switches A/B");
+    _swapButton.title = inspectText(@"交换左右",@"Swap");
+    _swapButton.toolTip = inspectText(@"交换左右位置，A/B 标识不变 (X)",@"Swap positions and keep A/B identities (X)");
+    _fitButton.title = inspectText(@"适应",@"Fit");
+    _fitButton.toolTip = inspectText(@"适应窗口 (F / ⌘0)",@"Fit to window (F / ⌘0)");
+    _actualButton.toolTip = inspectText(@"当前图片按原始像素显示 (0 / ⌘1)",
+                                         @"Show the active image at actual size (0 / ⌘1)");
+    _copyButton.title = inspectText(@"复制色值",@"Copy HEX");
+    [self refresh];
+}
+
 - (void)showImages:(NSArray *)images startPicking:(BOOL)pick {
     if (!images.count) {
-        _status.stringValue = @"无法查看。请选择静态图片，每张最多 3200 万像素。按 Esc 关闭。";
+        _failed = YES;
+        [self languageChanged:nil];
         return;
     }
     _images = images;
-    CGSize a = dimensions((__bridge CGImageRef)images[0]);
-    CGSize b = self.pair ? dimensions((__bridge CGImageRef)images[1]) : CGSizeZero;
-    _size = CGSizeMake(MAX(a.width, b.width), MAX(a.height, b.height));
-    _center = CGPointMake(_size.width / 2, _size.height / 2);
-    CGFloat w = self.bounds.size.width, y = self.bounds.size.height - 37;
-    _tools = [NSSegmentedControl segmentedControlWithLabels:(self.pair ? @[@"分界", @"图 A", @"图 B"]
-        : @[@"平移", @"取色", @"测距"]) trackingMode:NSSegmentSwitchTrackingSelectOne
-        target:self action:@selector(changeTool:)];
-    _tools.frame = NSMakeRect(12, y, 192, 27);
-    _tools.autoresizingMask = NSViewMinYMargin;
-    _tools.selectedSegment = pick && !self.pair ? InspectPick : 0;
-    [self addSubview:_tools];
-    [self button:@"−" frame:NSMakeRect(216, y, 36, 27) action:@selector(smaller:)];
-    [self button:@"＋" frame:NSMakeRect(252, y, 36, 27) action:@selector(larger:)];
-    [self button:@"适应" frame:NSMakeRect(292, y, 60, 27) action:@selector(fit:)];
-    [self button:@"1:1" frame:NSMakeRect(352, y, 55, 27) action:@selector(actual:)];
-    _zoomLabel = [self labelAt:NSMakeRect(414, y + 4, 76, 19)];
-    _zoomLabel.autoresizingMask = NSViewMinYMargin;
-    _sizeLabel = [self labelAt:NSMakeRect(490, y + 4, w - 504, 19)];
+    _requestedPair = self.pair;
+    _requestedPick = pick;
+    _sizes[0] = dimensions((__bridge CGImageRef)images[0]);
+    if (self.pair) _sizes[1] = dimensions((__bridge CGImageRef)images[1]);
+    _center = CGPointMake(_sizes[0].width/2,_sizes[0].height/2);
+    CGFloat w = self.bounds.size.width, y = self.bounds.size.height-37;
+    if (self.pair) {
+        _modes = [NSSegmentedControl segmentedControlWithLabels:@[@"",@"",@"",@""]
+            trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeMode:)];
+        _modes.frame = NSMakeRect(12,y,290,27);
+        [_modes setWidth:102 forSegment:InspectSideBySide];
+        [_modes setWidth:52 forSegment:InspectOnlyA];
+        [_modes setWidth:52 forSegment:InspectOnlyB];
+        [_modes setWidth:64 forSegment:InspectSplit];
+        _modes.selectedSegment = InspectSplit;
+        _modes.autoresizingMask = NSViewMinYMargin;
+        [self addSubview:_modes];
+        _swapButton = [self button:@"" frame:NSMakeRect(309,y,94,27) action:@selector(swap:)];
+    }
+    CGFloat labelX = self.pair ? 414 : 508;
+    _sizeLabel = [self labelAt:NSMakeRect(labelX,y+4,w-labelX-14,19)];
     _sizeLabel.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
     _sizeLabel.alignment = NSTextAlignmentRight;
-    _sizeLabel.stringValue = self.pair ?
-        [NSString stringWithFormat:@"A %.0f×%.0f   B %.0f×%.0f", a.width, a.height, b.width, b.height] :
-        [NSString stringWithFormat:@"%.0f × %.0f px", a.width, a.height];
-    if (!self.pair) {
-        _copyButton = [self button:@"复制色值" frame:NSMakeRect(w - 104, 5, 96, 28)
-                            action:@selector(copy:)];
-        _copyButton.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
-    }
+    if (self.pair) y -= 36;
+    _tools = [NSSegmentedControl segmentedControlWithLabels:@[@"",@"",@""]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeTool:)];
+    _tools.frame = NSMakeRect(12,y,205,27);
+    [_tools setWidth:53 forSegment:InspectPan];
+    [_tools setWidth:55 forSegment:InspectPick];
+    [_tools setWidth:79 forSegment:InspectMeasure];
+    _tools.autoresizingMask = NSViewMinYMargin;
+    _tools.selectedSegment = pick && !self.pair ? InspectPick : InspectPan;
+    [self addSubview:_tools];
+    [self button:@"−" frame:NSMakeRect(224,y,36,27) action:@selector(smaller:)];
+    [self button:@"＋" frame:NSMakeRect(260,y,36,27) action:@selector(larger:)];
+    _fitButton = [self button:@"" frame:NSMakeRect(300,y,60,27) action:@selector(fit:)];
+    _actualButton = [self button:@"1:1" frame:NSMakeRect(360,y,self.pair ? 74 : 55,27) action:@selector(actual:)];
+    _zoomLabel = [self labelAt:NSMakeRect(self.pair ? 444 : 422,y+4,self.pair ? w-458 : 80,19)];
+    _zoomLabel.autoresizingMask = NSViewMinYMargin | (self.pair ? NSViewWidthSizable : 0);
+    _copyButton = [self button:@"" frame:NSMakeRect(w-104,5,96,28) action:@selector(copy:)];
+    _copyButton.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    [self languageChanged:nil];
     [self changeTool:nil];
+}
+
+- (NSString *)statusText {
+    NSInteger tool = _tools.selectedSegment;
+    NSString *prefix = self.pair ? (_markedSide ? @"B   " : @"A   ") : @"";
+    if (_marked && tool == InspectPick)
+        return _color ? [NSString stringWithFormat:inspectText(
+            @"%@%@    sRGB    X %.0f    Y %.0f px    ⌘C 复制",@"%@%@    sRGB    X %.0f    Y %.0f px    ⌘C Copy"),
+            prefix,_color,_end.x,_end.y] : inspectText(@"取色失败",@"Could not sample this color");
+    if (_marked && tool == InspectMeasure)
+        return [NSString stringWithFormat:inspectText(@"%@距离 %.2f px    Δx %+.0f px    Δy %+.0f px",
+            @"%@Distance %.2f px    Δx %+.0f px    Δy %+.0f px"),
+            prefix,distanceBetween(_start,_end),_end.x-_start.x,_end.y-_start.y];
+    if (tool == InspectPick)
+        return inspectText(@"单击或拖动取色，⌘C 复制 sRGB 色值。",@"Click or drag to sample. ⌘C copies the sRGB value.");
+    if (tool == InspectMeasure)
+        return inspectText(@"在同一张图内拖动，测量两点间的原图像素距离。",@"Drag within an image to measure the distance in source pixels.");
+    if (self.mode == InspectSplit)
+        return inspectText(@"拖动分界线或图片 · 1 并排 · 2 图 A · 3 图 B · 4 分界 · X 交换 · 空格切图",
+                           @"Drag the divider or image · 1 Side by side · 2 A · 3 B · 4 Split · X Swap · Space A/B");
+    if (self.mode == InspectSideBySide)
+        return inspectText(@"滚轮同步缩放 · 拖动同步平移 · F 适应 · 0 原始大小 · X 交换 · 空格切图 · 4 分界",
+                           @"Wheel to zoom both · Drag to pan · F Fit · 0 Actual · X Swap · Space A/B · 4 Split");
+    if (self.pair)
+        return inspectText(@"空格切换 A/B · 1 并排 · 4 分界 · F 适应 · 0 原始大小",
+                           @"Space switches A/B · 1 Side by side · 4 Split · F Fit · 0 Actual");
+    return inspectText(@"拖动平移，滚轮或双指捏合缩放。按 Esc 关闭。",@"Drag to pan, scroll or pinch to zoom. Esc closes.");
 }
 
 - (void)refresh {
     if (!_images.count) return;
-    InspectMap map = self.map;
-    _center = map.center;
-    CGFloat percent = map.scale * self.backing * 100;
-    _zoomLabel.stringValue = [NSString stringWithFormat:(percent < 10 ? @"%.2f%%" : @"%.0f%%"), percent];
+    InspectLayout layout = self.inspectLayout;
+    if (!self.pair) _center = layout.maps[0].center;
+    CGFloat backing = self.backing;
+    if (self.twoVisible) {
+        NSInteger l = _swapped ? 1 : 0, r = 1-l;
+        _sizeLabel.stringValue = [NSString stringWithFormat:inspectText(
+            @"左 %c %.0f×%.0f    右 %c %.0f×%.0f",@"Left %c %.0f×%.0f    Right %c %.0f×%.0f"),
+            (int)('A'+l),_sizes[l].width,_sizes[l].height,(int)('A'+r),_sizes[r].width,_sizes[r].height];
+        _zoomLabel.stringValue = [NSString stringWithFormat:@"%c %@    %c %@",
+            (int)('A'+l),inspectPercent(layout.maps[l].scale*backing*100),
+            (int)('A'+r),inspectPercent(layout.maps[r].scale*backing*100)];
+    } else {
+        _sizeLabel.stringValue = [NSString stringWithFormat:@"%@%.0f × %.0f px",
+            self.pair ? (_active ? @"B   " : @"A   ") : @"",_sizes[_active].width,_sizes[_active].height];
+        _zoomLabel.stringValue = inspectPercent(layout.maps[_active].scale*backing*100);
+    }
+    _actualButton.title = self.pair ? (_active ? @"B 1:1" : @"A 1:1") : @"1:1";
+    _swapButton.enabled = self.twoVisible;
+    _copyButton.enabled = _color != nil;
+    _status.stringValue = self.statusText;
     self.needsDisplay = YES;
     [self.window invalidateCursorRectsForView:self];
 }
@@ -270,32 +489,39 @@ static bool copyColor(NSString *color) {
     [self refresh];
 }
 
-- (void)changeTool:(id)sender {
+- (void)clearMark {
     _gesture = InspectIdle;
     _marked = NO;
     _color = nil;
-    NSInteger tool = _tools.selectedSegment;
-    _copyButton.hidden = tool != InspectPick;
-    _copyButton.enabled = NO;
-    _status.frame = NSMakeRect(14, 10, self.bounds.size.width - (_copyButton && !_copyButton.hidden ? 125 : 28), 19);
-    if (self.pair) {
-        _status.stringValue = tool == InspectSplit ? @"左 A  ·  右 B      拖动分界线对比，拖动图片同步平移。空格切换。"
-                                           : @"两图左上角对齐，同步缩放。空格切换 A / B，按分界恢复对比。";
-    } else {
-        _status.stringValue = tool == InspectPick ? @"单击或拖动取色，⌘C 复制 sRGB 色值。" :
-            tool == InspectMeasure ? @"拖动测量两点间的原图像素距离。" : @"拖动平移，滚轮或双指捏合缩放。按 Esc 关闭。";
-    }
+}
+
+- (void)changeTool:(id)sender {
+    [self clearMark];
+    _copyButton.hidden = _tools.selectedSegment != InspectPick;
+    _status.frame = NSMakeRect(14,10,self.bounds.size.width-(_copyButton.hidden ? 28 : 125),19);
     [self.window makeFirstResponder:self];
     [self refresh];
+}
+
+- (void)changeMode:(id)sender {
+    if (self.mode == InspectOnlyA) _active = 0;
+    if (self.mode == InspectOnlyB) _active = 1;
+    [self changeTool:nil];
+}
+
+- (void)swap:(id)sender {
+    if (!self.twoVisible) return;
+    _swapped = !_swapped;
+    [self changeTool:nil]; // retire the old sample and any outstanding drag
 }
 
 - (void)resetCursorRects {
     [super resetCursorRects];
     if (!_images.count) return;
-    [self addCursorRect:self.stage cursor:(self.pair || _tools.selectedSegment == InspectPan) ?
-        NSCursor.openHandCursor : NSCursor.crosshairCursor];
-    if (self.pair && _tools.selectedSegment == InspectSplit) {
-        [self addCursorRect:NSMakeRect(self.divider - 10, self.stage.origin.y, 20, self.stage.size.height)
+    BOOL moving = _tools.selectedSegment == InspectPan;
+    [self addCursorRect:self.stage cursor:moving ? NSCursor.openHandCursor : NSCursor.crosshairCursor];
+    if (moving && self.mode == InspectSplit) {
+        [self addCursorRect:NSMakeRect(self.divider-10,self.stage.origin.y,20,self.stage.size.height)
                      cursor:NSCursor.resizeLeftRightCursor];
     }
 }
@@ -308,19 +534,25 @@ static bool copyColor(NSString *color) {
     CGContextSetRGBFillColor(ctx, 0.13, 0.14, 0.16, 1);
     CGContextFillRect(ctx, stage);
     if (_images.count) {
-        InspectMap map = self.map;
-        paintFrames(ctx, map, _images, self.pair ? _tools.selectedSegment : InspectOnlyA, self.divider, self.backing);
-        if (self.pair && _tools.selectedSegment == InspectSplit) {
-            CGFloat x = self.divider;
-            CGContextSetRGBFillColor(ctx, 0, 0, 0, 0.65);
-            CGContextFillRect(ctx, CGRectMake(x - 2, stage.origin.y, 4, stage.size.height));
-            CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-            CGContextFillRect(ctx, CGRectMake(x - 1, stage.origin.y, 2, stage.size.height));
-            CGContextFillEllipseInRect(ctx, CGRectMake(x - 10, CGRectGetMidY(stage) - 10, 20, 20));
-            CGContextSetRGBFillColor(ctx, 0.12, 0.24, 0.37, 1);
-            for (int d = -1; d <= 1; d += 2)
-                CGContextFillRect(ctx, CGRectMake(x + d * 2 - 1, CGRectGetMidY(stage) - 5, 2, 10));
-        } else if (_marked) {
+        InspectLayout layout = self.inspectLayout;
+        paintFrames(ctx,layout,_images,self.backing);
+        if (self.twoVisible) {
+            BOOL split = self.mode == InspectSplit;
+            CGFloat x = split ? self.divider : CGRectGetMidX(stage);
+            CGContextSetRGBFillColor(ctx,0,0,0,.65);
+            CGContextFillRect(ctx,CGRectMake(x-2,stage.origin.y,4,stage.size.height));
+            CGContextSetRGBFillColor(ctx,1,1,1,split ? 1 : .38);
+            CGContextFillRect(ctx,CGRectMake(x-1,stage.origin.y,2,stage.size.height));
+            if (split && _tools.selectedSegment == InspectPan) {
+                CGContextFillEllipseInRect(ctx,CGRectMake(x-10,CGRectGetMidY(stage)-10,20,20));
+                CGContextSetRGBFillColor(ctx,.12,.24,.37,1);
+                for (int d=-1; d<=1; d+=2)
+                    CGContextFillRect(ctx,CGRectMake(x+d*2-1,CGRectGetMidY(stage)-5,2,10));
+            }
+        }
+        if (_marked) {
+            InspectMap map = layout.maps[_markedSide];
+            CGContextClipToRect(ctx,layout.clips[_markedSide]);
             CGPoint a = position(map, CGPointMake(_start.x + 0.5, _start.y + 0.5));
             CGPoint b = position(map, CGPointMake(_end.x + 0.5, _end.y + 0.5));
             for (int pass = 0; pass < 2; pass++) {
@@ -339,34 +571,47 @@ static bool copyColor(NSString *color) {
     CGContextRestoreGState(ctx);
 }
 
-- (void)zoom:(CGFloat)factor at:(CGPoint)point {
-    if (!_images.count || !isfinite(factor)) return;
-    InspectMap map = self.map;
-    map = zoomMap(map, point, map.scale * factor, self.backing);
-    _scale = map.scale;
-    _center = map.center;
+- (void)zoom:(CGFloat)factor at:(CGPoint)point side:(NSInteger)side {
+    if (!_images.count || !isfinite(factor) || factor <= 0 || side < 0 || side >= (NSInteger)_images.count) return;
+    InspectMap map = [self mapForSide:side];
+    if (self.pair) {
+        _active = side;
+        _viewport = zoomPair(_viewport,map,point,factor);
+    } else {
+        map = zoomMap(map,point,map.scale*factor,self.backing);
+        _scale = map.scale;
+        _center = map.center;
+    }
     [self refresh];
 }
 
+- (void)zoom:(CGFloat)factor at:(CGPoint)point {
+    if (!_images.count) return;
+    [self zoom:factor at:point side:sideAt(self.inspectLayout,point)];
+}
+
 - (void)zoomCenter:(CGFloat)factor {
-    [self zoom:factor at:CGPointMake(CGRectGetMidX(self.stage), CGRectGetMidY(self.stage))];
+    CGRect pane = [self mapForSide:_active].stage;
+    [self zoom:factor at:CGPointMake(CGRectGetMidX(pane),CGRectGetMidY(pane)) side:_active];
     [self.window makeFirstResponder:self];
 }
 
 - (void)larger:(id)sender { [self zoomCenter:1.25]; }
-- (void)smaller:(id)sender { [self zoomCenter:0.8]; }
-- (void)actual:(id)sender { [self zoomCenter:1 / (self.backing * self.map.scale)]; }
+- (void)smaller:(id)sender { [self zoomCenter:.8]; }
+- (void)actual:(id)sender { [self zoomCenter:1/(self.backing*[self mapForSide:_active].scale)]; }
 - (void)fit:(id)sender {
     _scale = 0;
-    _center = CGPointMake(_size.width / 2, _size.height / 2);
+    _center = CGPointMake(_sizes[0].width/2,_sizes[0].height/2);
+    _viewport = fittedView();
     [self refresh];
     [self.window makeFirstResponder:self];
 }
 
 - (void)copy:(id)sender {
-    if (!_color) { NSBeep(); return; }
+    if (!_color || !_marked || _tools.selectedSegment != InspectPick) { NSBeep(); return; }
     BOOL ok = copyColor(_color);
-    _status.stringValue = [NSString stringWithFormat:@"%@    %@", _color, ok ? @"色值已复制" : @"复制失败，请重试"];
+    _status.stringValue = [NSString stringWithFormat:@"%@    %@",_color,
+        ok ? inspectText(@"色值已复制",@"Color copied") : inspectText(@"复制失败，请重试",@"Copy failed. Try again.")];
     [self.window makeFirstResponder:self];
 }
 
@@ -381,43 +626,60 @@ static bool copyColor(NSString *color) {
     if (CGRectContainsPoint(self.stage, point)) [self zoom:1 + clamp(event.magnification, -0.5, 0.5) at:point];
 }
 
+- (void)panSide:(NSInteger)side dx:(CGFloat)dx dy:(CGFloat)dy {
+    InspectMap map = [self mapForSide:side];
+    if (self.pair) _viewport = panPair(_viewport,map,dx,dy);
+    else {
+        _center.x -= dx/map.scale;
+        _center.y += dy/map.scale;
+    }
+}
+
 - (void)updateGesture:(CGPoint)p {
-    InspectMap map = self.map;
+    if (!isfinite(p.x) || !isfinite(p.y)) return;
     if (_gesture == InspectMoving) {
-        _center.x -= (p.x - _last.x) / map.scale;
-        _center.y += (p.y - _last.y) / map.scale;
+        [self panSide:_gestureSide dx:p.x-_last.x dy:p.y-_last.y];
     } else if (_gesture == InspectSliding) {
-        _split = clamp(p.x, 10, self.bounds.size.width - 10) / self.bounds.size.width;
+        _split = clamp(p.x,10,self.bounds.size.width-10)/self.bounds.size.width;
     } else if (_gesture == InspectSampling || _gesture == InspectMeasuring) {
-        if (!hitPixel(map, p, true, &_end)) return;
-        _marked = YES;
-        if (_gesture == InspectSampling) {
-            _color = sampleHex((__bridge CGImageRef)_images[0], _end);
-            _copyButton.enabled = _color != nil;
-            _status.stringValue = _color ? [NSString stringWithFormat:
-                @"%@     sRGB     X %.0f    Y %.0f px     ⌘C 复制", _color, _end.x, _end.y] : @"取色失败";
-        } else {
-            _status.stringValue = [NSString stringWithFormat:@"距离 %.2f px      Δx %+.0f px      Δy %+.0f px",
-                distanceBetween(_start, _end), _end.x - _start.x, _end.y - _start.y];
+        BOOL clampDrag = !self.pair || _gesture == InspectMeasuring;
+        if (!sourcePixel(self.inspectLayout,_gestureSide,p,clampDrag,&_end)) {
+            _marked = NO;
+            _color = nil;
+            [self refresh];
+            return;
         }
+        _marked = YES;
+        _markedSide = _gestureSide;
+        if (_gesture == InspectSampling)
+            _color = sampleHex((__bridge CGImageRef)_images[_markedSide],_end);
     }
     _last = p;
     [self refresh];
 }
 
-- (void)mouseDown:(NSEvent *)event {
+- (void)beginGesture:(CGPoint)p {
     _gesture = InspectIdle;
-    CGPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!_images.count || !CGRectContainsPoint(self.stage, p)) return;
+    if (!_images.count || !CGRectContainsPoint(self.stage,p)) return;
     [self.window makeFirstResponder:self];
+    InspectLayout layout = self.inspectLayout;
+    NSInteger side = sideAt(layout,p);
+    if (side < 0) { [self clearMark]; [self refresh]; return; }
     NSInteger tool = _tools.selectedSegment;
-    if (self.pair || tool == InspectPan) {
-        _gesture = self.pair && tool == InspectSplit && fabs(p.x - self.divider) <= 10 ? InspectSliding : InspectMoving;
-    } else if (hitPixel(self.map, p, false, &_start)) {
+    if (tool == InspectPan) {
+        _gesture = self.mode == InspectSplit && fabs(p.x-self.divider) <= 10 ? InspectSliding : InspectMoving;
+    } else {
+        [self clearMark];
+        if (!sourcePixel(layout,side,p,NO,&_start)) { [self refresh]; return; }
         _gesture = tool == InspectPick ? InspectSampling : InspectMeasuring;
     }
+    _active = _gestureSide = side;
     _last = p;
-    if (_gesture != InspectIdle) [self updateGesture:p];
+    [self updateGesture:p];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    [self beginGesture:[self convertPoint:event.locationInWindow fromView:nil]];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -445,15 +707,114 @@ static bool copyColor(NSString *color) {
 
 - (void)keyDown:(NSEvent *)event {
     if (event.keyCode == 53) { [self cancelOperation:self]; return; }
-    if (self.pair && [event.charactersIgnoringModifiers isEqualToString:@" "]) {
+    NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
+        NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if (!_images.count || (flags && !(flags == NSEventModifierFlagShift &&
+        ([key isEqual:@"+"] || [key isEqual:@"="])))) { [super keyDown:event]; return; }
+    if (self.pair && ([key isEqual:@" "] || [@[@"1",@"2",@"3",@"4"] containsObject:key])) {
         if (!event.isARepeat) {
-            _tools.selectedSegment = _tools.selectedSegment == InspectOnlyA ? InspectOnlyB : InspectOnlyA;
-            [self changeTool:nil];
+            _modes.selectedSegment = [key isEqual:@" "] ?
+                (self.mode == InspectOnlyA ? InspectOnlyB : InspectOnlyA) : key.integerValue-1;
+            [self changeMode:nil];
         }
+        return;
+    }
+    if (self.pair && [key isEqual:@"x"]) { if (!event.isARepeat) [self swap:nil]; return; }
+    if ([key isEqual:@"f"]) { [self fit:nil]; return; }
+    if ([key isEqual:@"0"]) { [self actual:nil]; return; }
+    if ([key isEqual:@"+"] || [key isEqual:@"="]) { [self larger:nil]; return; }
+    if ([key isEqual:@"-"]) { [self smaller:nil]; return; }
+    if (event.keyCode >= 123 && event.keyCode <= 126) {
+        [self panSide:_active dx:event.keyCode == 123 ? 40 : event.keyCode == 124 ? -40 : 0
+                          dy:event.keyCode == 125 ? 40 : event.keyCode == 126 ? -40 : 0];
+        [self refresh];
         return;
     }
     [super keyDown:event];
 }
+
+#ifdef RUSTSHOT_SMOKE
+// Exercise the real AppKit controls and responder paths without showing a
+// window, synthesizing system input or touching the user's pasteboard.
++ (int)checkControls:(NSArray *)images {
+    if (images.count != 2) return 1;
+    NSRect frame = NSMakeRect(0,0,760,300);
+    RSInspectView *view = [[self alloc] initWithFrame:frame];
+    [view prepareForPair:YES pick:NO];
+    [view showImages:images startPicking:NO];
+    if (view.mode != InspectSplit || !view->_swapButton.enabled ||
+        ![[view->_modes labelForSegment:InspectSideBySide] isEqual:inspectText(@"并排",@"Side by side")] ||
+        NSIntersectsRect(view->_modes.frame,view->_swapButton.frame) ||
+        NSIntersectsRect(view->_tools.frame,view.stage) ||
+        NSIntersectsRect(view->_swapButton.frame,view->_sizeLabel.frame)) return 2;
+    void (^key)(NSString *,unsigned short,BOOL) = ^(NSString *value,unsigned short code,BOOL repeat) {
+        [view keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:1 windowNumber:0 context:nil characters:value
+            charactersIgnoringModifiers:value isARepeat:repeat keyCode:code]];
+    };
+    [view beginGesture:CGPointMake(view.divider,100)];
+    [view updateGesture:CGPointMake(190,100)];
+    if (view->_gesture != InspectSliding || view.divider != 190) return 3;
+    key(@"1",18,NO);
+    if (view.mode != InspectSideBySide || view->_gesture != InspectIdle) return 4;
+    InspectLayout layout = view.inspectLayout;
+    CGPoint b = position(layout.maps[1],CGPointMake(1.5,.5));
+    view->_tools.selectedSegment = InspectPick;
+    [view changeTool:nil];
+    [view beginGesture:b];
+    if (![view->_color isEqual:@"#FFFF00"] || !view->_copyButton.enabled ||
+        ![view->_status.stringValue hasPrefix:@"B "]) return 5;
+    [view updateGesture:position(layout.maps[0],CGPointMake(.5,.5))];
+    if (view->_color || view->_copyButton.enabled || view->_marked) return 6;
+    [view beginGesture:b];
+    key(@"x",7,NO);
+    key(@"x",7,YES);
+    if (!view->_swapped || view->_color || view->_copyButton.enabled ||
+        ![view->_sizeLabel.stringValue hasPrefix:inspectText(@"左 B",@"Left B")]) return 7;
+    layout = view.inspectLayout;
+    [view beginGesture:position(layout.maps[0],CGPointMake(.5,.5))];
+    if (![view->_color isEqual:@"#FF0000"] || ![view->_status.stringValue hasPrefix:@"A "]) return 8;
+    [view beginGesture:CGPointMake(1,CGRectGetMidY(view.stage))];
+    if (view->_color || view->_marked || view->_copyButton.enabled) return 9;
+    view->_tools.selectedSegment = InspectMeasure;
+    [view changeTool:nil];
+    [view beginGesture:position(layout.maps[0],CGPointMake(.5,.5))];
+    [view updateGesture:position(layout.maps[0],CGPointMake(1.5,1.5))];
+    if (!view->_marked || view->_markedSide || ![view->_status.stringValue containsString:@"1.41 px"]) return 10;
+    b = position(layout.maps[1],CGPointMake(1.5,.5));
+    [view zoom:2 at:b];
+    if (view->_active != 1 || view->_markedSide || view->_viewport.zoom != 2 ||
+        distanceBetween(sourcePoint([view mapForSide:1],b),CGPointMake(1.5,.5)) > 1e-8) return 11;
+    key(@"0",29,NO);
+    if (fabs([view mapForSide:1].scale*view.backing-1) > 1e-8) return 12;
+    key(@"f",3,NO);
+    if (view->_viewport.zoom != 1 || !CGPointEqualToPoint(view->_viewport.center,CGPointMake(.5,.5))) return 13;
+    key(@"2",19,NO);
+    key(@"x",7,NO);
+    if (view.mode != InspectOnlyA || view->_swapButton.enabled || !view->_swapped || view->_active) return 14;
+    key(@" ",49,NO);
+    if (view.mode != InspectOnlyB || view->_active != 1) return 15;
+    key(@"4",21,NO);
+    if (view.mode != InspectSplit || !view->_swapped || view.divider != 190) return 16;
+    key(@"1",18,NO);
+    view->_tools.selectedSegment = InspectPan;
+    [view changeTool:nil];
+    [view beginGesture:b];
+    [view updateGesture:CGPointMake(b.x+20,b.y+10)];
+    InspectViewport saved = view->_viewport;
+    if (saved.center.x >= .5 || saved.center.y <= .5) return 17;
+    [view setFrameSize:NSMakeSize(991,520)];
+    [view languageChanged:nil];
+    if (!CGPointEqualToPoint(view->_viewport.center,saved.center) || view.mode != InspectSideBySide ||
+        !view->_swapped || NSIntersectsRect(view->_modes.frame,view->_tools.frame)) return 18;
+    RSInspectView *single = [[self alloc] initWithFrame:frame];
+    [single showImages:@[images.firstObject] startPicking:YES];
+    [single beginGesture:position([single mapForSide:0],CGPointMake(.5,1.5))];
+    if (single->_modes || single->_swapButton || ![single->_color isEqual:@"#0000FF80"]) return 19;
+    return 0;
+}
+#endif
 @end
 
 @interface RSInspectController : NSWindowController <NSWindowDelegate>
@@ -545,9 +906,8 @@ static int openInspector(const InspectPart *parts, size_t count, bool pick) {
             window.releasedWhenClosed = NO;
             window.restorable = NO;
             window.contentMinSize = NSMakeSize(760, 300);
-            window.title = count == 2 ? @"EaClip · 图片对比" :
-                pick ? @"EaClip · 取色与测量" : @"EaClip · 大图预览";
             window.contentView = view;
+            [view prepareForPair:count == 2 pick:pick];
             window.delegate = owner;
             [window center];
             [inspector close];
@@ -643,21 +1003,118 @@ int rustshot_inspect_image_fixture(void) {
             ![sampleHex(image, CGPointMake(1, 0)) isEqualToString:@"#00FF00"] ||
             ![sampleHex(image, CGPointMake(0, 1)) isEqualToString:@"#0000FF80"] ||
             sampleHex(image, CGPointMake(2, 0))) return 4;
-        InspectMap map = makeMap(CGRectMake(0, 0, 2, 2), CGSizeMake(2, 2), CGPointMake(1, 1), 1, 1);
+        CGRect stage = CGRectMake(0,0,2,2);
+        CGSize aSize = CGSizeMake(2,2), bSize = CGSizeMake(2,1);
         uint8_t rgba[16] = {0};
         CGContextRef ctx = bitmap(rgba, 2, 2);
         if (!ctx) return 5;
-        paintFrames(ctx, map, frames, InspectSplit, 1, 1);
+        paintFrames(ctx,pairLayout(stage,aSize,bSize,InspectSplit,NO,1,1,fittedView()),frames,1);
         CGContextFlush(ctx);
         // Left is A, top right is B. B does not cover the bottom right.
         BOOL split = rgba[0] == 255 && rgba[1] == 0 && rgba[4] == 255 &&
             rgba[5] == 255 && rgba[7] == 255 && rgba[11] == 128 && rgba[15] == 0;
-        CGContextClearRect(ctx, map.stage);
-        paintFrames(ctx, map, frames, InspectOnlyA, 1, 1);
+        CGContextClearRect(ctx,stage);
+        paintFrames(ctx,pairLayout(stage,aSize,bSize,InspectOnlyA,NO,1,1,fittedView()),frames,1);
         CGContextFlush(ctx);
         BOOL single = rgba[4] == 0 && rgba[5] == 255 && rgba[15] == 255;
         CGContextRelease(ctx);
         if (!split || !single) return 6;
+        uint8_t pairPixels[4][8][4] = {0};
+        ctx = bitmap(pairPixels,8,4);
+        if (!ctx) return 8;
+        @try {
+            for (int swap=0; swap<=1; ++swap) {
+                stage = CGRectMake(0,0,8,4);
+                CGContextClearRect(ctx,stage);
+                paintFrames(ctx,pairLayout(stage,aSize,bSize,InspectSideBySide,swap,4,1,fittedView()),frames,1);
+                CGContextFlush(ctx);
+                // In its own pane B is centered with one empty row on each side.
+                int x = swap ? 4 : 0, other = 4-x;
+                if (pairPixels[0][x][0] != 255 || pairPixels[2][x][3] != 128 ||
+                    pairPixels[0][other][3] || pairPixels[3][other][3] ||
+                    pairPixels[1][other+3][0] != 255 || pairPixels[1][other+3][1] != 255 ||
+                    pairPixels[2][other][3] != 255 || pairPixels[2][other][0]) return 9;
+            }
+            CGContextClearRect(ctx,stage);
+            paintFrames(ctx,pairLayout(stage,aSize,bSize,InspectSplit,YES,4,1,fittedView()),frames,1);
+            CGContextFlush(ctx);
+            // Left is now B, clipped at the divider. Its second row is blank.
+            if (pairPixels[0][2][0] || pairPixels[0][2][3] != 255 ||
+                pairPixels[2][2][3] || pairPixels[0][5][1] != 255 ||
+                pairPixels[0][5][0] || pairPixels[3][5][0] != 255) return 10;
+        } @finally { CGContextRelease(ctx); }
         return [sampleHex(image, CGPointMake(1, 1)) isEqualToString:@"#FFFFFF"] ? 0 : 7;
     }
 }
+
+int rustshot_inspect_compare_fixture(void) {
+    CGRect stage = CGRectMake(-17,38,864,432);
+    CGSize a = CGSizeMake(1600,800), b = CGSizeMake(300,1200);
+    InspectViewport view = fittedView();
+    InspectLayout layout = pairLayout(stage,a,b,InspectSideBySide,NO,0,2,view);
+    InspectMap left = layout.maps[0], right = layout.maps[1];
+    if (left.scale != .25 || fabs(right.scale-1./3) > 1e-8 ||
+        CGRectIntersectsRect(left.stage,right.stage)) return 1;
+    CGPoint pixel, anchor = position(right,CGPointMake(240,450));
+    if (sideAt(layout,anchor) != 1 || sourcePixel(layout,0,anchor,NO,&pixel) ||
+        !sourcePixel(layout,1,anchor,NO,&pixel) || pixel.x != 240 || pixel.y != 450) return 2;
+    CGPoint blank = CGPointMake(CGRectGetMinX(right.stage)+1,CGRectGetMidY(right.stage));
+    if (sourcePixel(layout,1,blank,NO,&pixel)) return 3;
+    view = zoomPair(view,right,anchor,2);
+    layout = pairLayout(stage,a,b,InspectSideBySide,NO,0,2,view);
+    if (distanceBetween(sourcePoint(layout.maps[1],anchor),sourcePoint(right,anchor)) > 1e-8 ||
+        fabs(layout.maps[0].center.x/1600-layout.maps[1].center.x/300) > 1e-8 ||
+        fabs(layout.maps[0].center.y/800-layout.maps[1].center.y/1200) > 1e-8 ||
+        layout.maps[0].scale != 2*left.scale || layout.maps[1].scale != 2*right.scale) return 4;
+    CGPoint saved = view.center;
+    view = panPair(view,layout.maps[0],40,20);
+    if (distanceBetween(view.center,CGPointMake(saved.x-.05,saved.y+.05)) > 1e-8) return 5;
+    layout = pairLayout(stage,a,b,InspectSideBySide,YES,0,2,view);
+    if (!CGRectEqualToRect(layout.maps[1].stage,left.stage) ||
+        !CGRectEqualToRect(layout.maps[0].stage,right.stage) ||
+        fabs(layout.maps[1].center.x/b.width-view.center.x) > 1e-8 ||
+        sideAt(layout,anchor) != 0) return 6;
+    CGPoint center = CGPointMake(CGRectGetMidX(left.stage),CGRectGetMidY(left.stage));
+    InspectViewport actual = zoomPair(view,layout.maps[1],center,1/(layout.maps[1].scale*2));
+    layout = pairLayout(stage,a,b,InspectSideBySide,YES,0,2,actual);
+    if (fabs(layout.maps[1].scale*2-1) > 1e-8 || !CGPointEqualToPoint(view.center,actual.center)) return 7;
+    if (zoomPair(actual,layout.maps[1],center,NAN).zoom != actual.zoom ||
+        zoomPair(actual,layout.maps[1],anchor,2).zoom != actual.zoom ||
+        !CGPointEqualToPoint(panPair(actual,layout.maps[1],INFINITY,2).center,actual.center)) return 8;
+    view = zoomPair(actual,layout.maps[1],center,1e100);
+    layout = pairLayout(stage,a,b,InspectSideBySide,YES,0,2,view);
+    CGRect crop = visiblePixels(layout.maps[1],layout.clips[1],b);
+    if (view.zoom != 65536 || CGRectIsEmpty(crop) || crop.size.width > 4 || crop.size.height > 4) return 9;
+    view = panPair(view,layout.maps[1],1e12,-1e12);
+    if (!CGPointEqualToPoint(view.center,CGPointZero)) return 10;
+    layout = pairLayout(stage,a,b,InspectSplit,YES,CGRectGetMidX(stage),2,fittedView());
+    CGPoint first = position(layout.maps[1],CGPointMake(10.5,10.5));
+    CGPoint shortEdge = position(layout.maps[1],CGPointMake(300.5,40.5));
+    if (sideAt(layout,first) != 1 || !sourcePixel(layout,1,first,NO,&pixel) ||
+        pixel.x != 10 || pixel.y != 10 || sourcePixel(layout,1,shortEdge,NO,&pixel) ||
+        sourcePixel(layout,0,shortEdge,NO,&pixel)) return 11;
+    layout = pairLayout(stage,a,b,InspectOnlyB,YES,0,2,fittedView());
+    if (!CGRectIsEmpty(layout.clips[0]) || !CGRectEqualToRect(layout.clips[1],stage) ||
+        sideAt(layout,center) != 1) return 12;
+    // An odd physical width at 2x leaves a one-pixel gutter. It cannot
+    // select a source or make either pane wider than its peer.
+    stage.size.width += .5;
+    layout = pairLayout(stage,a,b,InspectSideBySide,YES,0,2,fittedView());
+    if (sideAt(layout,CGPointMake(CGRectGetMidX(stage),100)) >= 0 ||
+        layout.clips[0].size.width != layout.clips[1].size.width ||
+        CGRectGetMinX(layout.clips[0])-CGRectGetMaxX(layout.clips[1]) != .5) return 13;
+    return 0;
+}
+
+#ifdef RUSTSHOT_SMOKE
+int rustshot_inspect_controls_smoke(void) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !NSApp) return 20;
+        const uint8_t a[] = {255,0,0,255, 0,255,0,255, 0,0,255,128, 255,255,255,255};
+        const uint8_t b[] = {0,0,0,255, 255,255,0,255};
+        NSData *first = syntheticPng(a,2,2), *second = syntheticPng(b,2,1);
+        if (!first || !second) return 21;
+        return [RSInspectView checkControls:decodeFrames(@[first,second])];
+    }
+}
+#endif
