@@ -2164,28 +2164,32 @@ impl Render for CaptureView {
             let monitor_width = work.width;
             let monitor_height = work.height;
             // 截图/图片沿已投影的 OCR 面板位置；无可停靠选区时退回客户区。
-            let (panel_x, panel_y, panel_width, panel_height) =
-                self.ocr_panel_frame(window).map_or_else(
-                    || {
-                        let left = 24_f32.min(monitor_width / 4.);
-                        let top = 60_f32.min(monitor_height / 4.);
-                        (
-                            work.x + left,
-                            work.y + top,
-                            (monitor_width - left * 2.).clamp(1., 520.),
-                            (monitor_height - top - 24_f32.min(monitor_height / 4.))
-                                .clamp(1., 600.),
-                        )
-                    },
-                    |layout| {
-                        let r = layout.panel;
-                        (r.x, r.y, r.width, r.height)
-                    },
-                );
+            let panel_frame = self.ocr_panel_frame(window);
+            let (panel_x, panel_y, panel_width, panel_height) = panel_frame.map_or_else(
+                || {
+                    let left = 24_f32.min(monitor_width / 4.);
+                    let top = 60_f32.min(monitor_height / 4.);
+                    (
+                        work.x + left,
+                        work.y + top,
+                        (monitor_width - left * 2.).clamp(1., 520.),
+                        (monitor_height - top - 24_f32.min(monitor_height / 4.)).clamp(1., 600.),
+                    )
+                },
+                |layout| {
+                    let r = layout.panel;
+                    (r.x, r.y, r.width, r.height)
+                },
+            );
             // 保留标题、编辑提示与按钮空间；高 DPI 下正文滚动，不把操作行挤出屏幕。
-            let body_height = (panel_height - if editing { 120. } else { 112. }).clamp(1., 460.);
+            let docked = panel_frame.is_some();
+            let available = (panel_height - if editing { 120. } else { 112. }).max(1.);
+            let body_height = if docked {
+                available
+            } else {
+                available.min(460.)
+            };
             // 停靠在选区旁时与 OCR 结果面板同一外观：标题栏、正文、底部操作栏。
-            let docked = self.ocr_panel_frame(window).is_some();
             let chip = move |button: gpui::Stateful<gpui::Div>| {
                 button
                     .h(px(28.))

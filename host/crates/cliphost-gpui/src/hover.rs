@@ -25,6 +25,12 @@ pub use content::{
 mod native_popup;
 
 #[cfg(windows)]
+pub(crate) use native_popup::placement;
+#[cfg(not(windows))]
+#[path = "../../../shared/windows/src/hover_placement.rs"]
+pub(crate) mod placement;
+
+#[cfg(windows)]
 pub(crate) use native_popup::ImageActions as PreviewActions;
 
 #[cfg(windows)]
@@ -126,10 +132,12 @@ pub struct Request {
 /// The sink runs on a runtime thread; it must only queue to the UI thread.
 #[derive(Clone, Debug)]
 pub enum CardCommand {
+    /// One outstanding wake-up at most. Sample the live cursor on delivery.
+    Track,
     Show {
         owner: isize,
         ticket: u64,
-        /// Physical screen rectangle of the hovered row or chip.
+        /// Physical screen rectangle of the hovered row, also for file chips.
         anchor: [i32; 4],
         /// Physical bounds to avoid for transparent owners such as menus.
         beside: Option<[i32; 4]>,
@@ -163,6 +171,8 @@ struct State {
     errors: VecDeque<ErrorEntry>,
     #[cfg(windows)]
     travel: hover_state::PointerTravel,
+    card_position: Option<(isize, bool, i32)>,
+    card_move_pending: bool,
 }
 struct Inner {
     state: Mutex<State>,
@@ -176,6 +186,54 @@ struct Inner {
 /// Dropping the service closes the retained surface and cancels every owner.
 pub struct HoverService {
     inner: Arc<Inner>,
+}
+
+/// Let the two retained windows hand over the visible center only when the
+/// replacement is ready. The card outlives individual owner leases.
+#[derive(Clone)]
+pub(crate) struct CardTracker(std::sync::Weak<Inner>);
+
+impl CardTracker {
+    pub fn previous(&self, owner: isize) -> Option<(bool, i32)> {
+        let inner = self.0.upgrade()?;
+        #[cfg(windows)]
+        if let Some(position) = inner.native.item_position(owner) {
+            return Some(position);
+        }
+        let card = inner.state.lock().unwrap().card_position;
+        card.filter(|p| p.0 == owner).map(|(_, right, y)| (right, y))
+    }
+
+    pub fn shown(&self, owner: isize, ticket: u64, right: bool, center_y: i32) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.state.lock().unwrap().card_position = Some((owner, right, center_y));
+            inner.send_native_hide(owner, ticket, true);
+        }
+    }
+
+    pub fn moved(&self, owner: isize, right: bool, center_y: i32) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut state = inner.state.lock().unwrap();
+            if state.card_position.is_some_and(|p| p.0 == owner) {
+                state.card_position = Some((owner, right, center_y));
+            }
+        }
+    }
+
+    pub fn hidden(&self, owner: isize) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut state = inner.state.lock().unwrap();
+            if state.card_position.is_some_and(|p| p.0 == owner) {
+                state.card_position = None;
+            }
+        }
+    }
+
+    pub fn ack_move(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.state.lock().unwrap().card_move_pending = false;
+        }
+    }
 }
 
 /// Hold in an `Arc` when GPUI callbacks need shared access; dropping its last
@@ -244,6 +302,10 @@ impl HoverService {
     /// back to the plain row tooltip.
     pub fn set_card_sink(&self, sink: Option<CardSink>) {
         *self.inner.card.lock().unwrap() = sink;
+    }
+
+    pub(crate) fn card_tracker(&self) -> CardTracker {
+        CardTracker(Arc::downgrade(&self.inner))
     }
 
     /// Recheck at actual UI presentation, after the worker's queued Show may
@@ -415,9 +477,11 @@ impl HoverOwner {
                     return;
                 }
                 if let Content::Rich(_) | Content::Files(_) = &content {
-                    // Exactly one hover surface per owner: retire the native
-                    // popup, then hand the card to the GPUI thread.
-                    inner.send_native_hide(binding.owner.hwnd, ticket.id(), true);
+                    // Warm list cards retire the old popup after UI admission
+                    // and placement (including any pending aim delay).
+                    if !warm || beside.is_some() {
+                        inner.send_native_hide(binding.owner.hwnd, ticket.id(), true);
+                    }
                     if let Some(sink) = inner.card.lock().unwrap().clone() {
                         sink(CardCommand::Show {
                             owner: binding.owner.hwnd,
@@ -427,16 +491,32 @@ impl HoverOwner {
                             preferred_right,
                             scale: request.scale,
                             dark: request.dark,
-                            // The crossing delay already covered the card's
-                            // aim hold. Do not start a second one after it.
-                            warm: warm && !crossing,
+                            warm,
                             content,
                         });
                     }
                     return;
                 }
+                let owner = binding.owner.hwnd;
+                let mut item = beside.is_none().then(|| native_popup::ItemPlacement {
+                    preferred_right, ..Default::default()
+                });
                 if let Some(sink) = inner.card.lock().unwrap().clone() {
-                    sink(CardCommand::Hide { owner: binding.owner.hwnd, ticket: ticket.id(), force: true });
+                    let hide = move |force| sink(CardCommand::Hide { owner, ticket: ticket.id(), force });
+                    if let Some(item) = item.as_mut().filter(|_| warm) {
+                        // Also cover a missing old-row leave or a failed native
+                        // layout. A successful presentation ends the grace early.
+                        hide(false);
+                        // Decoding may outlast the old card or its transition.
+                        let weak = Arc::downgrade(&inner);
+                        item.previous = Some(Arc::new(move || {
+                            weak.upgrade()?.state.lock().unwrap().card_position
+                                .filter(|p| p.0 == owner).map(|(_, right, y)| (right, y))
+                        }));
+                        item.presented = Some(Arc::new(move || hide(true)));
+                    } else {
+                        hide(true);
+                    }
                 }
                 let (action, image_src, text, meta_line) = match content {
                     Content::Text(text) => ("text", None, Some(text), None),
@@ -471,7 +551,11 @@ impl HoverOwner {
                         native,
                         inner.host.clone(),
                         Some(anchor),
-                        native_popup::ScreenOptions { beside, preferred_right, actions },
+                        native_popup::ScreenOptions {
+                            beside,
+                            item,
+                            actions,
+                        },
                     )
                     .await;
                 if let Err(message) = result {
@@ -825,7 +909,20 @@ unsafe extern "system" fn owner_proc(
             WM_MOUSEMOVE => {
                 let x = lp.0 as i16 as i32;
                 let y = (lp.0 >> 16) as i16 as i32;
-                inner.state.lock().unwrap().travel.record(hwnd.0 as isize, x, y, Instant::now());
+                let owner = hwnd.0 as isize;
+                let track_card = {
+                    let mut state = inner.state.lock().unwrap();
+                    state.travel.record(owner, x, y, Instant::now());
+                    let wake = !state.card_move_pending && state.card_position.is_some_and(|p| p.0 == owner);
+                    state.card_move_pending |= wake;
+                    wake
+                };
+                if track_card {
+                    if let Some(sink) = inner.card.lock().unwrap().clone() {
+                        sink(CardCommand::Track);
+                    }
+                }
+                inner.native.track_pointer(owner);
             }
             WM_NCDESTROY => inner.owner_event(hwnd.0 as isize, true),
             WM_SHOWWINDOW if wp.0 == 0 => inner.owner_event(hwnd.0 as isize, true),

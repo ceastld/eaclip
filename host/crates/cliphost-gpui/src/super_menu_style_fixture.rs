@@ -81,6 +81,28 @@ fn sample() -> Value {
     json!({"status":"Ready", "items":items})
 }
 
+fn similar_files() -> Value {
+    let folder = |id, path: &str| json!({
+        "id": format!("folder-{id}"), "kind":"Folder", "role":"file",
+        "title":path.rsplit('\\').next().unwrap(), "description":path,
+        "payload":{"path":path,"isDirectory":true}, "icon":"fa:Light_FolderOpen",
+        "isEnabled":true, "hasChildren":true, "invokeMode":"InvokeAndExpand",
+    });
+    json!({"status":"Ready", "items":[
+        folder(1, r"D:\项目\网站\新版\设计稿"),
+        folder(2, r"D:\项目\桌面端\新版\设计稿"),
+        folder(3, r"D:\项目\图片素材"),
+        {"id":"file-divider","kind":"Separator"},
+        folder(4, r"D:\视频\教程\2026\成片\Video"),
+        folder(5, r"D:\视频\产品演示\2026\成片\Video"),
+        folder(6, r"D:\项目\备份"),
+        folder(7, r"E:\项目\备份"),
+        {"id":"file-divider-2","kind":"Separator"},
+        folder(8, r"D:\项目\年度项目交付与验收资料汇总表（华东区）"),
+        folder(9, r"D:\项目\年度项目交付与验收资料汇总表（华北区）"),
+    ]})
+}
+
 /// Same node shape as `menu_api::window_node` / `window_ops` / `window_context_from_info`.
 fn window_samples(similar: bool) -> (Value, Value, Value) {
     let window = |hwnd: i64, id: &str, title: &str, app: &str, exe: &str, icon: &str, state: Value| {
@@ -272,7 +294,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "--help" | "-h") {
-            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-similar|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
+            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|file-similar|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-similar|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
             return Ok(());
         }
         let value = args
@@ -287,7 +309,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             }
             "--scenario" => {
                 ensure!([
-                    "file", "favor", "bookmarks", "text", "clipboard",
+                    "file", "file-similar", "favor", "bookmarks", "text", "clipboard",
                     "window-root", "window-info", "window-management", "window-similar", "window-opacity", "window-kill-confirm",
                     "window-settings", "file-settings", "window-general-settings",
                 ].contains(&value.as_str()), "Invalid scenario");
@@ -323,7 +345,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         serde_json::to_vec_pretty(&*report.lock().unwrap())?,
     )?;
     // Window rows carry real app and command icons (2026-10-23 design).
-    let window_icons = scenario.starts_with("window-");
+    let has_icons = scenario.starts_with("window-") || scenario == "file-similar";
     let similar = scenario == "window-similar";
     let check_info_header = scenario == "window-info";
     Application::new().with_assets(DesignAssets).run(move |cx| {
@@ -373,6 +395,11 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
             }
             if scenario == "file" {
                 menu.columns.push(Column::from_page("style-root".into(), "children", 240., &sample()));
+            }
+            if scenario == "file-similar" {
+                menu.state["anchorScreenY"] = json!(76.);
+                menu.state["style"]["menuFontSize"] = json!(14.);
+                menu.columns.push(Column::from_page("style-root".into(), "children", 76., &similar_files()));
             }
             if scenario.starts_with("window-") {
                 let (root, info, management) = window_samples(similar);
@@ -463,7 +490,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 ensure!(after != hwnd.0 as usize && no_activate, "Fixture activated or lost no-activate");
                 ensure!(menu.keyboard_request.is_none() && menu.native_key_request.is_none()
                     && menu.column_tasks.is_empty() && menu.action_task.is_none()
-                    && (window_icons || menu.node_icons.is_empty()), "Unexpected menu host work");
+                    && (has_icons || menu.node_icons.is_empty()), "Unexpected menu host work");
                 ensure!(cliphost_core::is_headless() && host.lan_status()["enabled"] == false
                     && host.lan_listener_port().is_none(), "Core isolation failed");
                 if similar || check_info_header {

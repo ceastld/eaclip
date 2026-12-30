@@ -1,5 +1,5 @@
 //! Floating commands at the image corner nearest the pointer in the list.
-use super::style::{blend_rounded_rect, rounded_distance};
+use super::{placement::CursorAnchor, style::{blend_rounded_rect, rounded_distance}};
 use crate::windows_api::Win32::Foundation::{POINT, RECT};
 
 // Retain the clipboard toolbar's button size and corner radius.
@@ -86,35 +86,41 @@ impl ActionStrip {
         })
     }
 
-    /// Align the first button to the trigger once, before the window appears.
-    /// Prefer the upper edge unless putting the image above the pointer saves
-    /// more than half a button of travel. Never move targets during expansion.
+    /// Place the buttons on the edge facing the list, once per new preview.
     pub fn position(&mut self, right: bool, bounds: RECT, image_width: i32,
-                    aim_y: i32, work: RECT) -> i32 {
-        let size = self.buttons[0].rect.bottom;
-        let height = bounds.bottom + bounds.top; // symmetric popup padding
-        let fit = |center: i32| (aim_y - center).clamp(work.top, (work.bottom - height).max(work.top));
-        let upper = bounds.top + size / 2;
-        let lower = bounds.bottom - size + size / 2;
-        let miss = |center| (fit(center) + center - aim_y).abs();
-        let below = miss(lower) + size / 2 < miss(upper);
-        let row_top = if below { bounds.bottom - size } else { bounds.top };
+                    point: CursorAnchor) -> i32 {
         for button in &mut self.buttons {
             let r = button.rect;
-            button.rect = RECT {
-                left: if right { bounds.left + r.left } else { bounds.right - r.right },
-                right: if right { bounds.left + r.right } else { bounds.right - r.left },
-                top: row_top,
-                bottom: row_top + size,
-            };
+            button.rect.left = if right { bounds.left + r.left } else { bounds.right - r.right };
+            button.rect.right = if right { bounds.left + r.right } else { bounds.right - r.left };
         }
-        self.image = RECT {
-            left: if right { bounds.left } else { bounds.right - image_width },
-            right: if right { bounds.left + image_width } else { bounds.right },
-            top: if below { bounds.top } else { bounds.top + self.height },
-            bottom: if below { bounds.bottom - self.height } else { bounds.bottom },
+        self.image.left = if right { bounds.left } else { bounds.right - image_width };
+        self.image.right = self.image.left + image_width;
+        self.align_y(point, bounds.bottom + bounds.top, bounds.top).0
+    }
+
+    /// Center the image and caption. Flip the strip only when doing so
+    /// improves alignment. A flip requires a repaint, a simple move does not.
+    pub fn align_y(&mut self, point: CursorAnchor, height: i32, pad: i32) -> (i32, bool) {
+        let center = (height - self.height) / 2;
+        let miss = |c| (point.top_for_center(height, c) + c - point.y).abs();
+        let below = match miss(center).cmp(&miss(center + self.height)) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => self.image.top == pad,
         };
-        fit(if below { lower } else { upper })
+        let top = if below { pad } else { pad + self.height };
+        let changed = self.image.top != top;
+        if changed {
+            self.image.top = top;
+            self.image.bottom = if below { height - pad - self.height } else { height - pad };
+            for button in &mut self.buttons {
+                let size = button.rect.bottom - button.rect.top;
+                button.rect.top = if below { height - pad - size } else { pad };
+                button.rect.bottom = button.rect.top + size;
+            }
+        }
+        (point.top_for_center(height, (self.image.top + self.image.bottom) / 2), changed)
     }
 
     pub fn command(&self, key: &'static str, popup: RECT, size: (i32, i32)) -> ImageCommand {
@@ -203,20 +209,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hover_toolbar_meets_pointer_and_flips_at_bottom_without_moving_the_pin_on_expand() {
+    fn hover_toolbar_does_not_offset_the_image_center_or_move_the_pin_on_expand() {
         let (reply, _rx) = tokio::sync::mpsc::channel(1);
         let actions = ImageActions {
             pin: true, edit: true, reply, icon: |_, s| Some(vec![0; (s * s) as usize]),
         };
-        let work = RECT { left: -1600, top: -120, right: 0, bottom: 780 };
-        for (aim, below) in [(10, false), (330, false), (728, true)] {
+        let work = (-1600, -120, 0, 780);
+        for (aim, below) in [(10, true), (70, true), (330, false), (728, false)] {
             for right in [true, false] {
                 let mut strip = ActionStrip::new(&actions, 1.25, (900, 800)).unwrap();
                 let bounds = RECT { left: 14, top: 14, right: 414, bottom: 314 + strip.height };
-                let y = strip.position(right, bounds, 400, aim, work);
-                assert!(y >= work.top && y + bounds.bottom + 14 <= work.bottom);
+                let point = CursorAnchor::new((-200, aim), work, 1.25);
+                let y = strip.position(right, bounds, 400, point);
+                assert!(y >= work.1 && y + bounds.bottom + 14 <= work.3);
                 let r = strip.buttons[0].rect;
-                assert_eq!(y + (r.top + r.bottom) / 2, aim);
+                assert_eq!(y + (strip.image.top + strip.image.bottom) / 2, aim.clamp(work.1 + 164, work.3 - 164));
                 assert_eq!(r.top >= strip.image.bottom, below);
                 assert_eq!(strip.image.bottom - strip.image.top, 300);
                 let gap_y = if below { r.top - 6 } else { r.bottom + 6 };
@@ -232,6 +239,28 @@ mod tests {
     }
 
     #[test]
+    fn moving_within_a_row_can_flip_the_strip_without_moving_it_horizontally() {
+        let (reply, _rx) = tokio::sync::mpsc::channel(1);
+        let actions = ImageActions {
+            pin: true, edit: true, reply, icon: |_, s| Some(vec![0; (s * s) as usize]),
+        };
+        let point = |y| CursorAnchor::new((400, y), (0, 0, 1200, 800), 1.0);
+        let mut strip = ActionStrip::new(&actions, 1., (600, 500)).unwrap();
+        let height = 222 + strip.height;
+        let bounds = RECT { left: 11, top: 11, right: 331, bottom: height - 11 };
+        strip.position(false, bounds, 320, point(160));
+        let pin = strip.buttons[0].rect;
+        assert_eq!(pin.top, 11);
+        let (y, flipped) = strip.align_y(point(120), height, 11);
+        assert!(flipped && strip.buttons[0].rect.top > strip.image.bottom);
+        assert_eq!(pin.left, strip.buttons[0].rect.left);
+        assert_eq!(y + (strip.image.top + strip.image.bottom) / 2, 120);
+        assert!(!strip.align_y(point(160), height, 11).1);
+        assert!(strip.align_y(point(680), height, 11).1);
+        assert_eq!(strip.buttons[0].rect, pin);
+    }
+
+    #[test]
     fn hover_controls_fit_tiny_images_without_extending_the_image_frame() {
         let (reply, _receiver) = tokio::sync::mpsc::channel(1);
         let actions = ImageActions {
@@ -241,7 +270,7 @@ mod tests {
         for (scale, right) in [(1., true), (1.25, false), (1.5, true), (2., false)] {
             let mut strip = ActionStrip::new(&actions, scale, (800, 500)).unwrap();
             let bounds = RECT { left: 24, top: 24, right: 24 + strip.width, bottom: 24 + strip.height + 6 };
-            strip.position(right, bounds, 8, 60, RECT { bottom: 800, ..Default::default() });
+            strip.position(right, bounds, 8, CursorAnchor::new((100, 350), (0, 0, 1200, 800), scale));
             let frame = strip.image;
             assert_eq!((frame.right - frame.left, frame.bottom - frame.top), (8, 6));
             assert!(if right { frame.left == bounds.left } else { frame.right == bounds.right });

@@ -25,6 +25,7 @@ cc = "1"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 png = "=0.18.1"
+pulldown-cmark = { version = "=0.13.0", default-features = false }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # The shared sharpening kernel uses only imageops, with no codec features.

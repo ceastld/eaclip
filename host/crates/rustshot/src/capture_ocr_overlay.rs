@@ -67,14 +67,23 @@ pub(crate) struct OcrOverlay {
 }
 
 impl OcrOverlay {
+    #[cfg(test)]
     fn new(recognized: &RecognizedText, target: OcrTarget) -> Option<Self> {
+        Self::with_region(recognized, target, None)
+    }
+
+    fn with_region(
+        recognized: &RecognizedText,
+        target: OcrTarget,
+        region: Option<&[usize]>,
+    ) -> Option<Self> {
         let mut text = SelectionText::from_recognized(recognized);
         if !text.has_geometry() || text.text.is_empty() {
             return None;
         }
         text.translate(target.selected.x as f32, target.selected.y as f32);
         let copy_layout = recognized.copy_layout();
-        let panel = panel_host::PanelState::new(&text, &copy_layout);
+        let panel = panel_host::PanelState::new(&text, &copy_layout, region);
         Some(Self {
             filter: filter_host::FilterState::new(recognized, &text),
             sensitive: sensitive_host::SensitiveState::new(recognized),
@@ -151,6 +160,7 @@ impl OcrOverlay {
     fn end_drag(&mut self) {
         self.filter.cancel();
         self.anchor = None;
+        self.panel.resize = None;
         if let Some(own) = self.capture.take() {
             unsafe {
                 if GetCapture() == own {
@@ -391,6 +401,7 @@ fn inline_copy_status(scope: InlineCopyScope, result: crate::Result<bool>) -> St
 enum Operation {
     CopyFull,
     CopyFullParagraphs,
+    CopyMarkdown,
     CopyText,
     CopyParagraphs,
     Mark(TextMark),
@@ -411,8 +422,8 @@ impl CaptureView {
         {
             return;
         }
-        self.ocr_overlay = OcrOverlay::new(recognized, target);
-        // 只有用户主动指定表格的回执默认打开表格页，普通 OCR 一律按文字展示。
+        self.ocr_overlay = OcrOverlay::with_region(recognized, target, self.cached_table_region());
+        // 普通 OCR 在段落中嵌表，主动表格识别默认定位到独立表格页。
         let view = if self.table_forced() {
             crate::ocr_panel::PanelView::Table
         } else {
@@ -517,9 +528,9 @@ impl CaptureView {
     }
 
     pub(crate) fn ocr_overlay_dragging(&self) -> bool {
-        self.ocr_overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.anchor.is_some() || overlay.filter.dragging())
+        self.ocr_overlay.as_ref().is_some_and(|overlay| {
+            overlay.anchor.is_some() || overlay.filter.dragging() || overlay.panel.resize.is_some()
+        })
     }
 
     pub(crate) fn ocr_overlay_has_selection(&self) -> bool {
@@ -656,6 +667,41 @@ impl CaptureView {
             })
     }
 
+    /// 沿用选字层的鼠标捕获和失焦清理，但仅用窗口 DIP 移动面板，不修改截图选区。
+    fn begin_ocr_panel_resize(
+        &mut self,
+        layout: crate::ocr_panel::PanelLayout,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_ocr_panel_click();
+        if event.first_mouse
+            || !window.is_window_active()
+            || !self.ocr_inline_projection_ready(window)
+            || self.ocr_panel_frame(window) != Some(layout)
+        {
+            return;
+        }
+        let Some(overlay) = self.ocr_overlay.as_mut() else {
+            return;
+        };
+        overlay.end_drag();
+        overlay.panel.begin_resize(layout, event);
+        if overlay.panel.resize.is_some() {
+            let own = hwnd(window);
+            unsafe {
+                let _ = SetCapture(own);
+                if GetCapture() == own {
+                    overlay.capture = Some(own);
+                } else {
+                    overlay.panel.resize = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn ocr_overlay_down(
         &mut self,
         event: &MouseDownEvent,
@@ -751,6 +797,23 @@ impl CaptureView {
             self.end_ocr_overlay_drag();
             return true;
         }
+        let overlay = self.ocr_overlay.as_mut().expect("原位文字层已核验");
+        if let Some(resize) = overlay.panel.resize {
+            if window.is_window_active()
+                && event.pressed_button == Some(MouseButton::Left)
+                && overlay
+                    .capture
+                    .is_some_and(|own| unsafe { GetCapture() == own })
+            {
+                overlay.panel.custom_size =
+                    Some(resize.size_at(event.position.x.into(), event.position.y.into()));
+            } else {
+                overlay.end_drag();
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         let Some(p) = self.ocr_overlay_point(event.position, window) else {
             return true;
         };
@@ -813,10 +876,7 @@ impl CaptureView {
             cx.stop_propagation();
             return true;
         }
-        let Some(p) = self.ocr_overlay_point(event.position, window) else {
-            self.end_ocr_overlay_drag();
-            return true;
-        };
+        let point = self.ocr_overlay_point(event.position, window);
         let own = hwnd(window);
         let current = unsafe { GetCapture() };
         let overlay = self.ocr_overlay.as_mut().expect("原位文字层已核验");
@@ -824,6 +884,20 @@ impl CaptureView {
         let accepted = window.is_window_active()
             && overlay.capture == Some(own)
             && (current.0.is_null() || current == own);
+        if let Some(resize) = overlay.panel.resize {
+            if accepted {
+                overlay.panel.custom_size =
+                    Some(resize.size_at(event.position.x.into(), event.position.y.into()));
+            }
+            overlay.end_drag();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        let Some(p) = point else {
+            overlay.end_drag();
+            return true;
+        };
         if overlay.filter.dragging() {
             if accepted {
                 overlay.filter.update(p, true);
@@ -931,10 +1005,12 @@ impl CaptureView {
             "escape" if plain => {
                 self.clear_find_preview();
                 let overlay = self.ocr_overlay.as_mut().expect("原位文字层已核验");
-                if overlay.filter.dragging() {
+                if overlay.filter.dragging() || overlay.panel.resize.is_some() {
                     overlay.end_drag();
                 } else if overlay.panel.filter_open() || overlay.panel.menu_open() {
                     overlay.panel.close_menu();
+                } else if overlay.panel.expanded {
+                    overlay.panel.set_expanded(false);
                 } else if overlay.nonempty_selection() {
                     overlay.end_drag();
                     overlay.clear_selection();
@@ -1069,6 +1145,17 @@ impl CaptureView {
         match operation {
             Operation::CopyFull => {
                 copied = self.copy_ocr_overlay_text(InlineCopyScope::Full, window);
+            }
+            Operation::CopyMarkdown => {
+                if let Some(text) = self.ocr_markdown() {
+                    self.status = match crate::export::copy_text(&text, hwnd(window)) {
+                        Ok(()) => {
+                            copied = true;
+                            tr!("已复制 Markdown", "Markdown copied").into()
+                        }
+                        Err(error) => trf!("复制失败：{}", "Copy failed: {}", error),
+                    };
+                }
             }
             Operation::CopyFullParagraphs => match self.ocr_mixed_text().filter(|_| {
                 !self

@@ -7,7 +7,10 @@ pub(super) struct Section {
     hint: Option<[String; 2]>,
     pub(super) anchor: Option<String>,
     pub(super) aliases: Option<String>,
-    keys: Vec<String>,
+    pub(super) keys: Vec<String>,
+    #[cfg(all(windows, feature = "fusion"))]
+    #[serde(default)]
+    pub(super) flows: Vec<String>,
 }
 
 impl Section {
@@ -96,7 +99,7 @@ fn layout() -> &'static Layout {
     })
 }
 
-fn sections(page: &str) -> &'static [Section] {
+pub(super) fn sections(page: &str) -> &'static [Section] {
     layout()
         .sections
         .get(page)
@@ -240,10 +243,6 @@ impl SettingsForm {
         }
         if self.show_trigger_tabs() {
             groups.retain(|group| self.trigger_tab.includes(group.anchor));
-            #[cfg(all(windows, feature = "fusion"))]
-            if self.trigger_tab.actions() {
-                groups.sort_by_key(|group| group.anchor != Some("capture"));
-            }
         }
         groups
     }

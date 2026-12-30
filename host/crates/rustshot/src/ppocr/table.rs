@@ -6,7 +6,7 @@ use crate::{
         task::{is_cancelled, wait_for_lock, TaskToken},
         RecognizedText,
     },
-    table_grid::{TableGrid, TableSource},
+    table_grid::{TableCell, TableGrid, TableSource},
     Result,
 };
 use parking_lot::Mutex;
@@ -116,6 +116,110 @@ type Candidate = (TableGrid, Option<Vec<usize>>);
 enum RulePreference {
     MoreText,
     VisibleGrid,
+    TextAlignment,
+}
+
+/// 跨行、跨列的非空格覆盖整个跨度，不能把其余位置算成模型凭空增加的空行列。
+fn occupied_axes(grid: &TableGrid) -> (usize, usize) {
+    let mut rows = vec![false; grid.rows()];
+    let mut columns = vec![false; grid.columns()];
+    for cell in grid
+        .cells
+        .iter()
+        .filter(|cell| !cell.text.trim().is_empty())
+    {
+        rows[cell.row..cell.row + cell.rowspan].fill(true);
+        columns[cell.column..cell.column + cell.colspan].fill(true);
+    }
+    (
+        rows.iter().filter(|r| **r).count(),
+        columns.iter().filter(|c| **c).count(),
+    )
+}
+
+/// 只有不同列的文本能按顺序拼回模型中的整行或整格，才把它算作丢列证据。
+/// 保留词边界，避免把同一串数字拆成多列；不拆模型给出的合并格。
+fn confirmed_column_split(model: &TableGrid, rules: &TableGrid) -> bool {
+    if rules.rows() < 3
+        || rules.columns() <= model.columns()
+        || (model.columns() > 1
+            && (model.rows() != rules.rows() || model.columns() + 1 != rules.columns()))
+        || model.cells.iter().any(|c| c.rowspan != 1 || c.colspan != 1)
+    {
+        return false;
+    }
+    let matches = |text: &str, cells: &[TableCell]| {
+        text.split_whitespace()
+            .eq(cells.iter().flat_map(|cell| cell.text.split_whitespace()))
+    };
+    let mut lines = model.cells.iter().flat_map(|cell| cell.text.lines());
+    let mut split = None;
+    let mut support = 0;
+    for row in rules.cells.chunk_by(|a, b| a.row == b.row) {
+        if row.len() != rules.columns()
+            || row
+                .iter()
+                .any(|c| c.rowspan != 1 || c.text.trim().is_empty())
+        {
+            continue;
+        }
+        if model.columns() == 1 {
+            // 单列模型可能把标题、说明和表格塞在同一格，逐视觉行核对。
+            if !lines.any(|line| matches(line, row)) {
+                return false;
+            }
+        } else {
+            // 多列只纠正各行在相同位置粘连的相邻两格，其他格也要逐一对应。
+            let start = row[0].row * model.columns();
+            let original = &model.cells[start..start + model.columns()];
+            let Some(index) = original.iter().zip(row).position(|(a, b)| a.text != b.text) else {
+                return false;
+            };
+            if split.is_some_and(|previous| previous != index)
+                || !matches(&original[index].text, &row[index..index + 2])
+                || original[index + 1..]
+                    .iter()
+                    .zip(&row[index + 2..])
+                    .any(|(a, b)| a.text != b.text)
+            {
+                return false;
+            }
+            split = Some(index);
+        }
+        support += 1;
+    }
+    support >= 2 && support * 2 >= rules.rows()
+}
+
+/// 同样的文字可能被高置信模型压进一列，或整体下移一行。只在多行都有独立列证据、
+/// 且规则表能解释每个行列时，才用文字对齐纠正结构错误。
+fn alignment_corrects_model(model: &TableGrid, rules: &TableGrid) -> bool {
+    if rules.rows() < 3
+        || rules.columns() < 2
+        || !matches!(rules.source, TableSource::Alignment | TableSource::Legacy)
+    {
+        return false;
+    }
+    let (rows, columns) = occupied_axes(model);
+    if rows > rules.rows() || columns > rules.columns() {
+        return false;
+    }
+    let collapsed = rows <= 1 || columns <= 1;
+    let extra_blank = (model.rows() > rules.rows() && rows < model.rows())
+        || (model.columns() > rules.columns() && columns < model.columns());
+    if occupied_axes(rules) != (rules.rows(), rules.columns()) {
+        return false;
+    }
+    if !(collapsed || extra_blank) {
+        return confirmed_column_split(model, rules);
+    }
+    let mut counts = vec![0usize; rules.rows()];
+    for cell in &rules.cells {
+        if cell.colspan == 1 && !cell.text.trim().is_empty() {
+            counts[cell.row] += 1;
+        }
+    }
+    counts.iter().filter(|&&count| count >= 2).count() >= 2
 }
 
 /// 只比较可信规则候选。强制单列表是失败兜底，不能用来压过模型结果。
@@ -139,12 +243,22 @@ fn prefer_rules(
     };
     let model_lines = coverage(&model.1)?;
     let rule_lines = coverage(&rules.1)?;
-    // 两个候选各自包含不同正文时没有充分证据替换模型；规则必须完整包含模型来源。
+    // 两个候选各自包含不同正文时没有充分证据替换模型。
     if model_lines
         .iter()
         .zip(&rule_lines)
         .any(|(model, rules)| *model && !rules)
     {
+        // 唯一例外是模型把整页正文和表格压成一列。核实规则区域内的多列文字后，
+        // 保留该区域的原始行号，标题和注释仍作为正文显示。
+        if model.1.is_none() && model.0.columns() == 1 && confirmed_column_split(&model.0, &rules.0)
+        {
+            return match rules.0.source {
+                TableSource::Lines if wired => Some(RulePreference::VisibleGrid),
+                TableSource::Alignment | TableSource::Legacy => Some(RulePreference::TextAlignment),
+                _ => None,
+            };
+        }
         return None;
     }
     if model_lines
@@ -155,7 +269,10 @@ fn prefer_rules(
         return Some(RulePreference::MoreText);
     }
     // 相同文字覆盖且有完整真实线网格时，以像素边界及缺线跨度为准。
-    (wired && rules.0.source == TableSource::Lines).then_some(RulePreference::VisibleGrid)
+    if wired && rules.0.source == TableSource::Lines {
+        return Some(RulePreference::VisibleGrid);
+    }
+    alignment_corrects_model(&model.0, &rules.0).then_some(RulePreference::TextAlignment)
 }
 
 /// 仅显式表格入口调用；模型失败保留 OCR 和可信规则结果，取消仍为有类型的取消错误。
@@ -168,12 +285,7 @@ pub(crate) fn recognize_cancellable(
     let recognized = super::recognize_profile_cancellable(image, profile, task)?;
     let detected = crate::table_lines::detect(image);
     task.checkpoint()?;
-    let trusted = crate::table_layout::recognize_detected(&recognized, detected.as_ref())
-        .map(|grid| (grid, None))
-        .or_else(|| {
-            crate::table_layout::recognize_region(&recognized, detected.as_ref())
-                .map(|(grid, lines)| (grid, Some(lines)))
-        });
+    let trusted = crate::table_layout::recognize_candidate(&recognized, detected.as_ref());
     task.checkpoint()?;
     let model = structure(image, task).and_then(|grid| {
         crate::table_layout::fill_structure(&recognized, grid, detected.as_ref()).ok_or_else(|| {
@@ -209,6 +321,11 @@ pub(crate) fn recognize_cancellable(
                         RulePreference::VisibleGrid => tr!(
                             "已按原图表格线保留行列及合并单元格",
                             "Kept rows, columns and merged cells from visible table lines"
+                        )
+                        .to_owned(),
+                        RulePreference::TextAlignment => tr!(
+                            "已按文字对齐位置修正表格行列",
+                            "Adjusted rows and columns using text alignment"
                         )
                         .to_owned(),
                     }),
@@ -274,6 +391,120 @@ mod tests {
             },
             region,
         )
+    }
+
+    fn filled(source: TableSource, rows: usize, columns: usize) -> Candidate {
+        let (mut grid, _) = candidate(source, None);
+        grid.row_edges = (0..=rows as u32).map(|y| y * 30).collect();
+        grid.column_edges = (0..=columns as u32).map(|x| x * 100).collect();
+        let cell = grid.cells.pop().unwrap();
+        for row in 0..rows {
+            for column in 0..columns {
+                grid.cells.push(TableCell {
+                    row,
+                    column,
+                    text: "内容".into(),
+                    rect: grid.cell_rect(row, column, 1, 1).unwrap(),
+                    ..cell.clone()
+                });
+            }
+        }
+        assert!(grid.validate());
+        (grid, None)
+    }
+
+    #[test]
+    fn table_model_single_column_page_keeps_aligned_region_and_surrounding_prose() {
+        let mut rules = filled(TableSource::Alignment, 4, 3);
+        rules.1 = Some((2..14).collect());
+        let mut model = filled(TableSource::Model, 6, 1);
+        let rows = [
+            ["指标", "优化前", "优化后"],
+            ["自动识别", "11/14", "14/14"],
+            ["行列正确", "8/14", "14/14"],
+            ["文本匹配", "7/14", "13/14"],
+        ];
+        model.0.cells[0].text = "标题\n说明".into();
+        model.0.cells[5].text = "表后备注".into();
+        for (index, row) in rows.into_iter().enumerate() {
+            model.0.cells[index + 1].text = row.join(" ");
+            for (cell, text) in rules.0.cells[index * 3..].iter_mut().zip(row) {
+                cell.text = text.into();
+            }
+        }
+        assert_eq!(
+            prefer_rules(&model, &rules, 15, false),
+            Some(RulePreference::TextAlignment)
+        );
+        model.1 = Some((0..14).collect());
+        assert_eq!(prefer_rules(&model, &rules, 15, false), None);
+        model.1 = None;
+        model.0.cells[2].text = "自动识别 11/1414/14".into();
+        assert_eq!(prefer_rules(&model, &rules, 15, false), None);
+    }
+
+    #[test]
+    fn table_model_split_needs_consistent_column_and_preserves_spans() {
+        let rules = filled(TableSource::Alignment, 3, 3);
+        let mut model = filled(TableSource::Model, 3, 2);
+        for row in model.0.cells.chunks_exact_mut(2) {
+            row[1].text = "内容 内容".into();
+        }
+        assert_eq!(
+            prefer_rules(&model, &rules, 9, false),
+            Some(RulePreference::TextAlignment)
+        );
+        model.0.cells[2].text = "内容 内容".into();
+        model.0.cells[3].text = "内容".into();
+        assert_eq!(prefer_rules(&model, &rules, 9, false), None);
+        model.0.cells[2].text = "内容".into();
+        model.0.cells[3].text = "内容 内容".into();
+        model.0.cells.remove(1);
+        model.0.cells[0].colspan = 2;
+        model.0.cells[0].rect.width = 200;
+        model.0.cells[0].text = "内容 内容 内容".into();
+        assert!(model.0.validate());
+        assert_eq!(prefer_rules(&model, &rules, 9, false), None);
+    }
+
+    #[test]
+    fn table_model_uses_repeated_alignment_for_collapsed_or_extra_blank_axes_only() {
+        let rules = filled(TableSource::Alignment, 3, 3);
+        let collapsed = filled(TableSource::Model, 3, 1);
+        let mut extra = filled(TableSource::Model, 4, 3);
+        assert_eq!(prefer_rules(&extra, &rules, 9, false), None);
+        for cell in &mut extra.0.cells[..3] {
+            cell.text.clear();
+        }
+        for model in [&collapsed, &extra] {
+            assert_eq!(
+                prefer_rules(model, &rules, 9, false),
+                Some(RulePreference::TextAlignment)
+            );
+        }
+        let narrower = filled(TableSource::Alignment, 3, 2);
+        assert_eq!(prefer_rules(&extra, &narrower, 9, false), None);
+        let single_row = filled(TableSource::Model, 1, 4);
+        assert_eq!(prefer_rules(&single_row, &rules, 9, false), None);
+        // 不忽略模型覆盖的正文，不用同样稀疏的候选去掉空行。
+        let mut partial = rules.clone();
+        partial.1 = Some(vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(prefer_rules(&collapsed, &partial, 9, false), None);
+        partial.1 = None;
+        for cell in &mut partial.0.cells[..3] {
+            cell.text.clear();
+        }
+        assert_eq!(prefer_rules(&extra, &partial, 9, false), None);
+        // 横跨两行的文字不产生空行。
+        extra.0.cells.drain(..3);
+        for cell in &mut extra.0.cells[..3] {
+            cell.row = 0;
+            cell.rowspan = 2;
+            cell.rect.y = 0;
+            cell.rect.height = 60;
+        }
+        assert!(extra.0.validate());
+        assert_eq!(prefer_rules(&extra, &rules, 9, false), None);
     }
 
     #[test]

@@ -1378,7 +1378,7 @@ impl HostState {
             return;
         };
         let dismiss = {
-            if !inner.super_menu.visible {
+            if !inner.super_menu.visible || inner.super_menu.file_drag_generation == Some(inner.super_menu.generation) {
                 return;
             }
             let armed = inner

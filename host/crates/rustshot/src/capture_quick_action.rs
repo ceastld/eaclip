@@ -507,8 +507,17 @@ impl CaptureView {
                         }
                         match result {
                             Ok((image, report)) => {
-                                v.quick_completion_message =
-                                    crate::save_workflow::message(&report.path, &[]);
+                                v.quick_completion_message = match v.quick_action.recipe {
+                                    Some(QuickRecipe {
+                                        steps: [Some(Step::CopyImage), Some(Step::QuickSave), None],
+                                        ..
+                                    }) => trf!(
+                                        "图片已复制并保存到 {}",
+                                        "Image copied and saved to {}",
+                                        report.path.display()
+                                    ),
+                                    _ => crate::save_workflow::message(&report.path, &[]),
+                                };
                                 // 保存已经成功；记录错误不使重试重复保存。
                                 v.quick_action.succeeded();
                                 if let Err(error) = v.record_session_history(&image) {

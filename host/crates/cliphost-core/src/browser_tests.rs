@@ -1,13 +1,12 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncWriteExt;
 
+#[cfg(windows)]
+#[path = "browser_tests/current.rs"]
+mod current;
+
 struct Peer {
-    mode: AtomicUsize,
     calls: Mutex<Vec<String>>,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    cancelled: tokio::sync::Notify,
 }
 
 async fn fixture() -> (tempfile::TempDir, HostState, Arc<Peer>, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<Result<(), String>>) {
@@ -15,16 +14,13 @@ async fn fixture() -> (tempfile::TempDir, HostState, Arc<Peer>, tokio::task::Joi
     let dir = tempfile::tempdir().unwrap();
     let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
     host.favor_folder_create(&json!({"name":"Protected home"})).unwrap();
-    let peer = Arc::new(Peer { mode: AtomicUsize::new(0), calls: Mutex::new(Vec::new()),
-        entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(),
-        cancelled: tokio::sync::Notify::new() });
+    let peer = Arc::new(Peer { calls: Mutex::new(Vec::new()) });
     let (server, mut client) = tokio::io::duplex(65536);
     let serving = tokio::spawn(crate::quicker_rpc::serve(server, host.quicker_rpc(), "fixture",
         Arc::new(crate::pipe_rpc::StopSignal::default()), Arc::new(|_| None)));
     let control = peer.clone();
     let responding = tokio::spawn(async move {
         while let Ok(Some(request)) = crate::quicker_rpc::read_message(&mut client).await {
-            if request.type_name == "cancel" { control.cancelled.notify_one(); continue; }
             if request.type_name != "request" { continue; }
             let method = request.method.as_deref().unwrap();
             let mut reply = request.clone();
@@ -33,19 +29,7 @@ async fn fixture() -> (tempfile::TempDir, HostState, Arc<Peer>, tokio::task::Joi
             if method == "quicker.ping" { reply.payload = Some(json!("pong")); }
             else {
                 control.calls.lock().push(method.into());
-                let mode = control.mode.load(Ordering::SeqCst);
-                if mode == 3 { control.entered.notify_one(); control.release.notified().await; }
-                // Withhold the response while still reading the caller's cancellation.
-                if mode == 4 { continue; }
-                if mode == 2 { reply = crate::pipe_rpc::PipeRpcMessage::error(request.id, "fixture", "browser failed"); }
-                else { reply.payload = Some(match method {
-                    "quicker.evaluateExpression" => json!("true"),
-                    "quicker.getCurrentBrowserTab" if mode == 1 => Value::Null,
-                    "quicker.getCurrentBrowserTab" => json!({"Title":" 页面中文 ", "Url":" https://example.test/?x=1&y=中文 ", "Icon":" icon-data "}),
-                    "quicker.getAllBrowserTabs" if mode == 1 => json!([]),
-                    "quicker.getAllBrowserTabs" => json!((0..12).map(|i| json!({"Title":format!("Tab {i}"),"Url":format!("https://example.test/{i}"),"Icon":"tab-icon"})).chain([json!({"Url":" "})]).collect::<Vec<_>>()),
-                    _ => panic!("unexpected callback: {method}"),
-                }); }
+                reply.payload = Some(Value::Null);
             }
             if client.write_all(&crate::pipe_rpc::encode_frame(&reply).unwrap()).await.is_err() { break; }
         }
@@ -56,15 +40,29 @@ async fn fixture() -> (tempfile::TempDir, HostState, Arc<Peer>, tokio::task::Joi
     (dir, host, peer, responding, serving)
 }
 
+#[cfg(windows)]
 fn tabs_menu(host: &HostState, parent: &str) -> (String, String) {
+    tabs_menu_for_target(host, parent, 42)
+}
+
+#[cfg(windows)]
+fn tabs_menu_for_target(host: &HostState, parent: &str, target: i64) -> (String, String) {
     {
         let mut inner = host.inner.lock();
         inner.extras.favor_menu.default_favorite1 = parent.into();
         inner.extras.menu_global.show_adder_menu_item = true;
+        inner.extras.menu_global.show_book_marks_menu = false;
         inner.extras.menu_global.quick_load_submenu = false;
         inner.extras.menu_global.max_single_load_count = 5;
     }
-    let created = host.menu_create_session("favor");
+    let created = if target == 0 {
+        // Never resolve an unspecified test receiver from the real desktop.
+        let generation = host.inner.lock().super_menu.generation;
+        host.menu_create_session_for_target_at_generation("favor", "", 79, target, generation,
+            None, |h, files| h.menu_build_context("favor", files))
+    } else {
+        host.menu_create_session_ex("favor", "", 79, target)
+    };
     let session = created["sessionId"].as_str().unwrap().to_string();
     let adder = created["root"]["items"].as_array().unwrap().iter().find(|n| n["role"] == "favor-add").unwrap();
     assert_eq!(adder["payload"]["parentId"], parent);
@@ -73,138 +71,188 @@ fn tabs_menu(host: &HostState, parent: &str) -> (String, String) {
     (session, node["id"].as_str().unwrap().to_string())
 }
 
+#[cfg(windows)]
 #[tokio::test]
-async fn collect_link_uses_current_browser_page_and_rejects_unavailable_results() {
-    let (_dir, host, peer, responding, serving) = fixture().await;
-    // A slow browser must not prevent window-state changes.
-    peer.mode.store(3, Ordering::SeqCst);
-    let testing = host.clone();
-    let collect = tokio::task::spawn_blocking(move || testing.execute_verb("collect link --title ignored --data ignored"));
-    tokio::time::timeout(Duration::from_secs(2), peer.entered.notified()).await.unwrap();
-    let testing = host.clone();
-    let responsive = tokio::time::timeout(Duration::from_secs(1), tokio::task::spawn_blocking(move || {
-        testing.apply_window_action("setPinned", true);
-    })).await;
-    peer.release.notify_one();
-    responsive.unwrap().unwrap();
-    let result = collect.await.unwrap().unwrap();
-    let draft_id = result["draftId"].as_str().unwrap();
-    let draft = host.collect_get(&json!({"draftId": draft_id})).unwrap();
-    assert_eq!(draft["detail"]["kind"], "LinkClipItem");
-    assert_eq!(draft["detail"]["title"], "页面中文");
-    assert_eq!(draft["detail"]["linkUrl"], "https://example.test/?x=1&y=中文");
-    let store = host.inner.lock().store.clone();
-    let parent = store.lock().list_favors().unwrap()[0].id.clone();
-    assert!(store.lock().list_clips().unwrap().is_empty());
-    host.collect_commit(&json!({"draftId": draft_id, "parentId": parent, "title": "Saved page", "content": "must not replace URL"})).unwrap();
-    let saved = store.lock().get_favor(draft["detail"]["id"].as_str().unwrap()).unwrap();
-    assert_eq!(saved.body_text.as_deref(), Some("https://example.test/?x=1&y=中文"));
-    assert_eq!(saved.icon, "icon-data");
-    assert_eq!(saved.name, "Saved page");
+async fn open_tabs_use_the_selected_connector_and_keep_the_menu_snapshot() {
+    use omnitrigger_browser::{broker, client::BrowserClient, framing, platform};
+    use tokio::time::timeout;
 
-    let navigation = host.inner.lock().ui.pending_nav.clone();
-    for (mode, expected) in [(1, crate::browser::UNAVAILABLE), (2, "browser failed")] {
-        peer.mode.store(mode, Ordering::SeqCst);
-        let testing = host.clone();
-        let error = tokio::task::spawn_blocking(move || testing.execute_verb("collect link")).await.unwrap().unwrap_err();
-        assert!(error.contains(expected), "{error}");
-        assert!(host.collect_drafts.lock().is_empty());
-        assert_eq!(host.inner.lock().ui.pending_nav, navigation);
-        assert_eq!(store.lock().list_favors().unwrap().len(), 2);
+    async fn extension(pipe: &str, profile: &str) -> platform::Client {
+        timeout(Duration::from_secs(5), async {
+            let mut stream = loop {
+                if let Ok(stream) = platform::connect(pipe).await { break stream; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let hello = json!({
+                "v":1, "type":"hello", "role":"extension", "name":"Browser",
+                "browser_instance_id":profile, "session_id":format!("{profile}-session"),
+                "capabilities":{"methods":["windows.getAll", "tabs.query"]}
+            });
+            framing::write(&mut stream, &hello).await.unwrap();
+            assert_eq!(framing::read(&mut stream).await.unwrap()["ok"], true);
+            stream
+        }).await.unwrap()
     }
-    assert_eq!(*peer.calls.lock(), ["quicker.getCurrentBrowserTab"; 3]);
-    responding.abort();
-    let _ = responding.await;
-    serving.await.unwrap().unwrap();
-}
 
-#[tokio::test]
-async fn browser_callbacks_populate_favorites_and_tabs() {
-    let (_dir, host, peer, responding, serving) = fixture().await;
-    let testing = host.clone();
-    let control = peer.clone();
-    tokio::task::spawn_blocking(move || {
-        let folder = testing.favor_folder_create(&json!({"name":"Browser fixture"})).unwrap();
-        let parent = folder["id"].as_str().unwrap();
-        let item = testing.favor_add_link(&json!({"parentId":parent})).unwrap();
-        assert_eq!(item["title"], "页面中文");
-        assert_eq!(item["linkUrl"], "https://example.test/?x=1&y=中文");
-        let store = testing.inner.lock().store.clone();
-        assert_eq!(store.lock().get_favor(item["id"].as_str().unwrap()).unwrap().icon, "icon-data");
-        let (session, node) = tabs_menu(&testing, parent);
-        let first = testing.menu_nodes(&session, &node).unwrap();
-        assert_eq!(first["items"].as_array().unwrap().len(), 5);
-        assert_eq!(first["items"][0]["icon"], "tab-icon");
-        assert_eq!(first["items"][0]["payload"]["parentId"], parent);
-        let calls = control.calls.lock().len();
-        let second = testing.menu_nodes_ex(&session, &node, "children", Some("more")).unwrap();
-        assert_eq!(second["items"][0]["title"], "Tab 5");
-        assert_eq!(control.calls.lock().len(), calls, "pagination reuses the same tab snapshot");
-        testing.menu_invoke(&session, first["items"][0]["id"].as_str().unwrap(), &json!({})).unwrap();
-        let saved = store.lock().get_favor(parent).unwrap();
-        assert_eq!(saved.children.len(), 2);
-        let links = saved.children.iter().map(|id| store.lock().get_favor(id).unwrap()).collect::<Vec<_>>();
-        let saved_tab = links.iter().find(|item| item.body_text.as_deref()==Some("https://example.test/0")).unwrap();
-        assert_eq!(saved_tab.icon, "tab-icon", "invoking a browser tab must persist its displayed favicon");
-        control.mode.store(1, Ordering::SeqCst);
-        assert!(testing.favor_add_link(&json!({"parentId":parent})).is_err());
-        assert_eq!(store.lock().get_favor(parent).unwrap().children.len(), 2);
-        let empty = testing.menu_nodes(&session, &node).unwrap();
-        assert_eq!(empty["items"][0]["role"], "favor-add-open-tabs-empty");
-        control.mode.store(2, Ordering::SeqCst);
-        let failed = testing.menu_nodes(&session, &node).unwrap();
-        assert!(failed["items"][0]["description"].as_str().unwrap().contains("browser failed"));
-        assert!(testing.favor_add_link(&json!({"parentId":parent})).unwrap_err().contains("browser failed"));
-        let calls = control.calls.lock().len();
-        testing.favor_add_link(&json!({"parentId":parent,"url":"https://manual.test"})).unwrap();
-        assert_eq!(control.calls.lock().len(), calls, "explicit link needs no extension");
-    }).await.unwrap();
-    responding.abort();
-    let _ = responding.await;
-    serving.await.unwrap().unwrap();
-}
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case { Choose, First, More, Empty, Denied, Switch, Close, Picker }
 
-#[tokio::test]
-async fn browser_wait_does_not_lock_host_and_closed_menu_discards_response() {
-    let (_dir, host, peer, responding, serving) = fixture().await;
-    let testing = host.clone();
-    let (session, node, parent) = tokio::task::spawn_blocking(move || {
-        let folder = testing.favor_folder_create(&json!({"name":"Waiting browser"})).unwrap();
-        let parent = folder["id"].as_str().unwrap().to_string();
-        let (session, node) = tabs_menu(&testing, &parent);
-        (session, node, parent)
+    async fn page(host: &HostState, menu: &(String, String), work: &mut platform::Client,
+        other: &mut platform::Client, case: Case) -> Result<Value, String> {
+        let reading = host.clone();
+        let (session, node) = menu.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            if case == Case::Picker {
+                let folder = reading.favor_folder_create(&json!({"name":"Picker"}))?;
+                let id = folder["id"].as_str().unwrap();
+                let params = json!({"parentId":id, "url":"https://untrusted.invalid", "title":"ignore"});
+                let pages = reading.favorite_open_pages()?;
+                assert_eq!(pages.pages().len(), 12);
+                assert!(!format!("{pages:?}").contains("example.test"));
+                assert!(reading.favor_add_open_page(&pages, 12, &params).is_err());
+                assert!(reading.store().lock().get_favor(id).unwrap().children.is_empty());
+                let picked = reading.favor_add_open_page(&pages, 8, &params)?;
+                reading.inner.lock().extras.menu_global.bookmark_browser_instance_id = "personal".into();
+                assert!(reading.favor_add_open_page(&pages, 0, &params).is_err());
+                assert_eq!(reading.store().lock().get_favor(id).unwrap().children.len(), 1);
+                return Ok(picked);
+            }
+            let cursor = (case == Case::More).then_some("more");
+            reading.menu_nodes_ex(&session, &node, "children", cursor)
+        });
+        timeout(Duration::from_secs(8), async {
+            let mut queries = 0;
+            let result = loop {
+                let call = tokio::select! {
+                    done = &mut worker => break done.unwrap(),
+                    wrong = framing::read(&mut *other) => panic!("other profile queried: {wrong:?}"),
+                    message = framing::read(&mut *work) => message.unwrap(),
+                };
+                assert!(!matches!(case, Case::Choose | Case::More), "unexpected query for {case:?}");
+                assert_eq!(call["browser_instance_id"], "work");
+                assert_eq!(call["session_id"], "work-session");
+                let mut reply = json!({"v":1,"type":"result","id":call["id"],"session_id":"work-session",
+                    "ok":true, "has_value":true});
+                match call["method"].as_str().unwrap() {
+                    "windows.getAll" => {
+                        assert_eq!(call["args"], json!([{"windowTypes":["normal"]}]));
+                        reply["value"] = json!([{"id":42,"type":"normal","incognito":false,"focused":true}]);
+                    }
+                    "tabs.query" => {
+                        assert_eq!(call["args"], json!([{"windowId":42}]));
+                        queries += 1;
+                        if case == Case::Switch {
+                            host.inner.lock().extras.menu_global.bookmark_browser_instance_id = "personal".into();
+                        }
+                        if case == Case::Close {
+                            // The host, menu and store must remain responsive while waiting for the browser.
+                            let checking = host.clone();
+                            let session = menu.0.clone();
+                            timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || {
+                                checking.apply_window_action("setPinned", true);
+                                assert!(checking.menu_nodes(&session, "root").is_ok());
+                                let store = checking.inner.lock().store.clone();
+                                assert!(!store.lock().list_favors().unwrap().is_empty());
+                                assert!(checking.menu_close_session(&session));
+                            })).await.unwrap().unwrap();
+                        }
+                        if case == Case::Denied {
+                            reply["ok"] = json!(false);
+                            reply["has_value"] = json!(false);
+                            reply["error"] = json!({"code":"permission_required","message":"private fixture",
+                                "effect_state":"not_started"});
+                        } else {
+                            let count = if case == Case::Empty { 0 } else { 12 };
+                            reply["value"] = json!((0..count).map(|i| json!({
+                                "id":i+1,"index":i,"windowId":42,"active":i==0,"incognito":false,
+                                "title":format!("Tab {i}"),"url":format!("https://example.test/{i}")
+                            })).collect::<Vec<_>>());
+                        }
+                    }
+                    method => panic!("unexpected extension request: {method}"),
+                }
+                framing::write(&mut *work, &reply).await.unwrap();
+            };
+            assert_eq!(queries, usize::from(!matches!(case, Case::Choose | Case::More)), "{case:?}");
+            result
+        }).await.unwrap()
+    }
+
+    // Keep a responsive Quicker peer connected to catch any accidental fallback.
+    let (_dir, mut host, peer, responding, serving) = fixture().await;
+    let pipe = format!(r"\\.\pipe\cliphost-open-tabs-test-{}", uuid::Uuid::new_v4());
+    host.bookmark_test_pipe = Some(pipe.clone());
+    let endpoint = pipe.clone();
+    let server = tokio::spawn(async move { broker::serve(&endpoint).await });
+    let mut work = extension(&pipe, "work").await;
+    let mut other = extension(&pipe, "personal").await;
+    let folder = host.favor_folder_create(&json!({"name":"Browser fixture"})).unwrap();
+    let parent = folder["id"].as_str().unwrap();
+    let menu = tabs_menu(&host, parent);
+    let unavailable = |page: &Value| {
+        assert_eq!(page["items"][0]["role"], "favor-add-open-tabs-empty");
+        let hint = page["items"][0]["description"].as_str().unwrap();
+        assert!(!hint.is_empty() && !hint.contains("Quicker") && !hint.contains("private fixture"));
+    };
+    unavailable(&page(&host, &menu, &mut work, &mut other, Case::Choose).await.unwrap());
+    host.inner.lock().extras.menu_global.bookmark_browser_instance_id = "work".into();
+    let first = page(&host, &menu, &mut work, &mut other, Case::First).await.unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 5);
+    let item = &first["items"][0];
+    assert_eq!(item["title"], "Tab 0");
+    assert_eq!(item["icon"], "fa:Light_Globe");
+    assert_eq!(item["payload"]["parentId"], parent);
+    let next = page(&host, &menu, &mut work, &mut other, Case::More).await.unwrap();
+    assert_eq!(next["items"][0]["title"], "Tab 5");
+    host.inner.lock().extras.menu_global.bookmark_browser_instance_id = "personal".into();
+    for old in [item, &next["items"][0]] {
+        assert!(host.menu_invoke(&menu.0, old["id"].as_str().unwrap(), &json!({})).is_err());
+    }
+    host.inner.lock().extras.menu_global.bookmark_browser_instance_id = "work".into();
+    host.menu_invoke(&menu.0, item["id"].as_str().unwrap(), &json!({})).unwrap();
+    let store = host.inner.lock().store.clone();
+    let saved = store.lock().get_favor(parent).unwrap();
+    assert_eq!(saved.children.len(), 1);
+    let link = store.lock().get_favor(&saved.children[0]).unwrap();
+    assert_eq!(link.body_text.as_deref(), Some("https://example.test/0"));
+    assert_eq!(link.name, "Tab 0");
+    assert!(link.icon.is_empty());
+    for case in [Case::Empty, Case::Denied, Case::Switch] {
+        unavailable(&page(&host, &menu, &mut work, &mut other, case).await.unwrap());
+    }
+    // Refresh retires stale commands, including the second page.
+    for old in [item, &next["items"][0]] {
+        assert!(host.menu_invoke(&menu.0, old["id"].as_str().unwrap(), &json!({})).is_err());
+    }
+    host.inner.lock().extras.menu_global.bookmark_browser_instance_id = "work".into();
+    let closed = page(&host, &menu, &mut work, &mut other, Case::Close).await;
+    assert_eq!(closed.unwrap_err(), "Session not found");
+    let selected = page(&host, &menu, &mut work, &mut other, Case::Picker).await.unwrap();
+    assert_eq!(selected["title"], "Tab 8");
+    assert_eq!(selected["linkUrl"], "https://example.test/8");
+    host.inner.lock().extras.menu_global.bookmark_browser_instance_id = "work".into();
+
+    drop(work);
+    timeout(Duration::from_secs(5), async {
+        let mut client = BrowserClient::connect(&pipe, None).await.unwrap();
+        while client.profiles().await.unwrap().as_array().unwrap().len() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (session, node) = tabs_menu(&host, parent);
+        let checking = host.clone();
+        let mut worker = tokio::task::spawn_blocking(move || checking.menu_nodes(&session, &node));
+        tokio::select! {
+            done = &mut worker => unavailable(&done.unwrap().unwrap()),
+            wrong = framing::read(&mut other) => panic!("switched to personal profile: {wrong:?}"),
+        }
     }).await.unwrap();
-    peer.mode.store(3, Ordering::SeqCst);
-    let testing = host.clone();
-    let menu_id = session.clone();
-    let load = tokio::task::spawn_blocking(move || testing.menu_nodes(&menu_id, &node));
-    peer.entered.notified().await;
-    let testing = host.clone();
-    let responsive = tokio::time::timeout(Duration::from_secs(1), tokio::task::spawn_blocking(move || {
-        testing.apply_window_action("setPinned", true);
-        assert!(testing.menu_nodes(&session, "root").is_ok());
-        testing.menu_close_session(&session)
-    })).await;
-    peer.release.notify_one();
-    assert!(responsive.unwrap().unwrap());
-    assert_eq!(load.await.unwrap().unwrap_err(), "Session not found");
-    let testing = host.clone();
-    let old_parent = parent.clone();
-    let add = tokio::task::spawn_blocking(move || testing.favor_add_link(&json!({"parentId":old_parent})));
-    peer.entered.notified().await;
-    host.favor_delete(&json!({"id":parent})).unwrap();
-    peer.release.notify_one();
-    assert!(add.await.unwrap().unwrap_err().contains("Favorite folder not found"));
-    peer.mode.store(4, Ordering::SeqCst);
-    let testing = host.clone();
-    let failure = tokio::task::spawn_blocking(move || testing.favor_add_link(&json!({}))).await.unwrap().unwrap_err();
-    assert!(failure.contains("超时"));
-    // Do not drop the peer while the timeout's cancellation is still queued:
-    // that races read EOF against a broken-pipe write during fixture teardown.
-    tokio::time::timeout(Duration::from_secs(2), peer.cancelled.notified()).await.unwrap();
+    assert!(peer.calls.lock().is_empty(), "tab menus must never query Quicker");
+    assert_eq!(store.lock().get_favor(parent).unwrap().children.len(), 1);
+    drop(other);
+    server.abort();
     responding.abort();
     let _ = responding.await;
-    serving.await.unwrap().unwrap();
+    timeout(Duration::from_secs(3), serving).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]

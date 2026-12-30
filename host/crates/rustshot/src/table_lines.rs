@@ -7,6 +7,7 @@ use crate::{
 const MAX_PIXELS: usize = 32_000_000;
 const MAX_SIDE: usize = 16_384;
 const MAX_SEGMENTS: usize = 4_096;
+const MAX_LINE_WIDTH: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -62,7 +63,8 @@ pub(crate) fn detect_bgra(width: usize, height: usize, bgra: &[u8]) -> Option<De
     if contrast < 24 {
         return Some(empty());
     }
-    let threshold = (contrast as i16 / 8).max(12);
+    // 全图对比度常由文字决定；黑字白底时也要看见 #eee 这样的浅灰细线。
+    let threshold = (contrast as i16 / 8).clamp(12, 16);
     // 竖线在转置副本上按行扫描，两轴都顺序访问内存并各占一个线程；全屏约快数倍。
     let mut transposed = vec![0u8; pixels];
     for (y, row) in gray.chunks_exact(width).enumerate() {
@@ -154,6 +156,23 @@ fn percentile(histogram: &[usize; 256], rank: usize) -> u8 {
     255
 }
 
+/// 截图裁到外框时只能向内取样。要求内侧同向对比的像素数超过一条粗线的宽度，
+/// 避免把「边缘留白 + 邻近一条线」误判为贴边外框。只在首尾两行调用。
+fn edge_ridge(sample: impl Fn(usize) -> i16, across: usize, threshold: i16) -> bool {
+    let edge = sample(0);
+    let Some(start) = (1..across.min(MAX_LINE_WIDTH + 1))
+        .find(|&offset| (sample(offset) - edge).abs() >= threshold)
+    else {
+        return false;
+    };
+    let direction = (sample(start) - edge).signum();
+    // 给文字笔画等局部干扰留出余量。
+    (start..across.min(start + MAX_LINE_WIDTH + 5))
+        .filter(|&offset| (sample(offset) - edge) * direction >= threshold)
+        .count()
+        > MAX_LINE_WIDTH
+}
+
 /// 逐行找水平脊线；`gray` 按行存储，竖线由调用方传入转置副本。
 fn scan(gray: &[u8], along: usize, across: usize, threshold: i16) -> Option<Vec<LineSegment>> {
     let minimum_length = (along / 8).max(24);
@@ -161,20 +180,31 @@ fn scan(gray: &[u8], along: usize, across: usize, threshold: i16) -> Option<Vec<
     let row = |index: usize| &gray[index * along..(index + 1) * along];
     let mut raw = Vec::new();
     let mut ridge = vec![false; along];
-    for coordinate in 1..across.saturating_sub(1) {
-        // 先按半径整行求掩码（编译器可向量化），再在掩码上找连续段。
-        ridge.fill(false);
-        let center = row(coordinate);
-        for radius in [1usize, 3, 6, 12] {
-            if coordinate < radius || coordinate + radius >= across {
-                continue;
+    for coordinate in 0..across {
+        if coordinate == 0 || coordinate + 1 == across {
+            for (position, hit) in ridge.iter_mut().enumerate() {
+                *hit = edge_ridge(
+                    |offset| at(position, coordinate.abs_diff(offset)),
+                    across,
+                    threshold,
+                );
             }
-            let before = row(coordinate - radius);
-            let after = row(coordinate + radius);
-            for (((hit, &c), &a), &b) in ridge.iter_mut().zip(center).zip(before).zip(after) {
-                let a = a as i16 - c as i16;
-                let b = b as i16 - c as i16;
-                *hit |= (a >= threshold && b >= threshold) || (a <= -threshold && b <= -threshold);
+        } else {
+            // 先按半径整行求掩码（编译器可向量化），再在掩码上找连续段。
+            ridge.fill(false);
+            let center = row(coordinate);
+            for radius in [1usize, 3, 6, 12] {
+                if coordinate < radius || coordinate + radius >= across {
+                    continue;
+                }
+                let before = row(coordinate - radius);
+                let after = row(coordinate + radius);
+                for (((hit, &c), &a), &b) in ridge.iter_mut().zip(center).zip(before).zip(after) {
+                    let a = a as i16 - c as i16;
+                    let b = b as i16 - c as i16;
+                    *hit |=
+                        (a >= threshold && b >= threshold) || (a <= -threshold && b <= -threshold);
+                }
             }
         }
         let mut begin = None;
@@ -219,7 +249,7 @@ fn scan(gray: &[u8], along: usize, across: usize, threshold: i16) -> Option<Vec<
         let first = group.first()?.coordinate;
         let last = group.last()?.coordinate;
         // 大块色带不是细网格线。
-        if last - first > 12 {
+        if (last - first) as usize >= MAX_LINE_WIDTH {
             continue;
         }
         let coordinate = first + (last - first) / 2;
@@ -261,7 +291,7 @@ fn scan(gray: &[u8], along: usize, across: usize, threshold: i16) -> Option<Vec<
                 {
                     high += 1;
                 }
-                if high - low <= 12 {
+                if high - low < MAX_LINE_WIDTH {
                     centers.push((low + (high - low) / 2) as u32);
                 }
             }

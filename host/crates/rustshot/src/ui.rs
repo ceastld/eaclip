@@ -1,4 +1,4 @@
-use crate::{capture::memory_mib, hotkey::HotkeyTarget, tray, Result};
+use crate::{capture::memory_mib, hotkey::HotkeyTarget, quick_action::MAX_ACTIONS, tray, Result};
 #[path = "resident_pin_restore.rs"]
 mod resident_pin_restore;
 use std::{
@@ -2260,7 +2260,7 @@ fn run_impl(idle_probe: bool, smoke: bool) -> Result<()> {
                         }
                         Some(tray::Action::Menu(anchor)) => match tray::show_menu(hwnd, anchor)? {
                             id if id >= tray::QUICK_ACTION_BASE
-                                && id < tray::QUICK_ACTION_BASE + 64 =>
+                                && id < tray::QUICK_ACTION_BASE + MAX_ACTIONS as u32 =>
                             {
                                 let store = crate::quick_action_store::QuickActionStore::load();
                                 if let Some(action) = store

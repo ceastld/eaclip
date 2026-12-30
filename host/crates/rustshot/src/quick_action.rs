@@ -2,7 +2,8 @@
 use crate::{hotkey::HotkeySpec, i18n::Text};
 use std::fmt;
 
-pub const MAX_ACTIONS: usize = 64;
+// 旧版 64 项中有 13 个内置动作。新增预设时保留全部 51 个自定义位置。
+pub const MAX_ACTIONS: usize = BUILTIN_PRESETS.len() + 51;
 pub const MAX_ACTION_HOTKEYS: usize = 16;
 pub const MAX_ID_BYTES: usize = 64;
 pub const MAX_NAME_BYTES: usize = 256;
@@ -312,9 +313,9 @@ impl fmt::Display for ActionError {
             Self::DuplicateId(id) => {
                 write!(f, "{}: {id}", tr!("动作 ID 重复", "Duplicate action ID"))
             }
-            Self::TooManyActions => f.write_str(tr!(
-                "最多保存 64 个快捷动作",
-                "At most 64 quick actions can be saved"
+            Self::TooManyActions => f.write_str(&trf!(
+                "最多保存 {MAX_ACTIONS} 个快捷动作",
+                "At most {MAX_ACTIONS} quick actions can be saved"
             )),
             Self::TooManyHotkeys => f.write_str(tr!(
                 "最多绑定 16 个快捷动作热键",
@@ -403,7 +404,7 @@ const fn preset(
         },
     }
 }
-pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
+pub const BUILTIN_PRESETS: [BuiltinPreset; 14] = [
     preset(
         "capture",
         "截图",
@@ -416,7 +417,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "copy",
-        "框选即复制",
+        "截图+复制",
         "Select & copy",
         Source::Region,
         false,
@@ -426,7 +427,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "pin",
-        "框选即贴图",
+        "截图+贴图",
         "Select & pin",
         Source::Region,
         false,
@@ -436,7 +437,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "copy-pin",
-        "复制并贴图",
+        "截图+复制+贴图",
         "Copy & pin",
         Source::Region,
         false,
@@ -446,7 +447,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "quick-save",
-        "框选即保存",
+        "截图+保存",
         "Select & save",
         Source::Region,
         false,
@@ -456,7 +457,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "ocr-copy",
-        "识别并复制文字",
+        "截图+识别+复制",
         "OCR → copy",
         Source::Region,
         false,
@@ -466,7 +467,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "table-copy",
-        "识别表格并复制",
+        "截图+表格识别+复制",
         "Table → copy",
         Source::Region,
         false,
@@ -476,7 +477,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "translate-pin",
-        "图片翻译贴图",
+        "截图+翻译+贴图",
         "Translate → pin",
         Source::Region,
         false,
@@ -486,7 +487,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "qr-copy",
-        "扫码复制",
+        "截图+扫码+复制",
         "QR → copy",
         Source::Region,
         false,
@@ -496,7 +497,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "qr-open",
-        "扫码打开",
+        "截图+扫码+打开",
         "QR → open",
         Source::Region,
         false,
@@ -506,7 +507,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "last-copy",
-        "上次区域复制",
+        "上次区域+复制",
         "Repeat last → copy",
         Source::LastRegion,
         false,
@@ -516,7 +517,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "screen-save",
-        "当前屏保存",
+        "当前屏幕+保存",
         "Screen → save",
         Source::CurrentScreen,
         false,
@@ -526,12 +527,22 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 13] = [
     ),
     preset(
         "window-save",
-        "当前窗口保存",
+        "当前窗口+保存",
         "Window → save",
         Source::ActiveWindow,
         false,
         Step::QuickSave,
         None,
+        HistoryPolicy::Inherit,
+    ),
+    preset(
+        "copy-save",
+        "截图+复制+保存",
+        "Select, copy & save",
+        Source::Region,
+        false,
+        Step::CopyImage,
+        Some(Step::QuickSave),
         HistoryPolicy::Inherit,
     ),
 ];

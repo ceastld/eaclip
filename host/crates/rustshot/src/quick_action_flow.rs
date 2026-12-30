@@ -68,6 +68,14 @@ impl QuickActionFlow {
     pub fn running(&self) -> bool {
         self.running
     }
+    /// 框选结束的首帧先绘制、再启动流程。自动保存从这一帧起就跳过工具栏，
+    /// 失败或取消后交还选区，允许用户调整并重试。
+    pub fn hides_toolbar(&self) -> bool {
+        (!self.automatic_started || self.running || self.complete)
+            && self
+                .recipe
+                .is_some_and(|recipe| !recipe.edit && recipe.steps.contains(&Some(Step::QuickSave)))
+    }
     pub fn completed_steps(&self) -> usize {
         self.index
     }
@@ -105,6 +113,39 @@ mod tests {
         flow.fail();
         assert!(!flow.start(true, true));
         assert!(flow.start(false, true));
+    }
+    #[test]
+    fn quick_action_flow_skips_toolbar_before_auto_save_and_restores_it_on_failure() {
+        let mut flow = QuickActionFlow::default();
+        assert!(!flow.hides_toolbar());
+        for id in ["quick-save", "copy-save"] {
+            let recipe = crate::quick_action::builtin_action(id).unwrap().recipe;
+            flow.install(recipe);
+            assert!(flow.hides_toolbar());
+            assert!(flow.start(true, true));
+            if flow.current() == Some(Step::CopyImage) {
+                flow.succeeded();
+            }
+            assert_eq!(flow.current(), Some(Step::QuickSave));
+            assert!(flow.hides_toolbar());
+            flow.fail();
+            assert!(!flow.hides_toolbar());
+            assert!(!flow.start(true, true));
+            assert!(flow.start(false, true));
+            assert_eq!(flow.current(), Some(Step::QuickSave));
+            assert!(flow.hides_toolbar());
+            flow.succeeded();
+            flow.complete();
+            assert!(flow.hides_toolbar());
+
+            flow.install(QuickRecipe {
+                edit: true,
+                ..recipe
+            });
+            assert!(!flow.hides_toolbar());
+            assert!(flow.start(false, true));
+            assert!(!flow.hides_toolbar());
+        }
     }
     #[test]
     fn quick_action_flow_retry_retains_successful_side_effects_and_history() {

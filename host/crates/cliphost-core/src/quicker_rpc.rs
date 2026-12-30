@@ -19,7 +19,6 @@ mod manual;
 pub(crate) use manual::DispatchResult;
 
 pub(crate) const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(2);
-pub(crate) const BROWSER_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PENDING: usize = 64;
 const MAX_INBOUND: usize = 16;

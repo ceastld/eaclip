@@ -278,6 +278,29 @@ fn recognize_lines(
     recognize_lines_with_task(rgb, detected, cls, rec, dictionary, None)
 }
 
+/// 表头等短框的方向分类容易误翻转。只在近方形框同时有同行和同列的邻格时
+/// 尝试原方向，不用页面的多数方向覆盖单行判定。
+fn compact_table_cell(rect: Rect, detected: &[DetectedLine]) -> bool {
+    if detected.len() < 6 || rect.width * 2 > rect.height * 3 || rect.height * 2 > rect.width * 3 {
+        return false;
+    }
+    let (cx, cy) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
+    let (mut row, mut column) = (false, false);
+    for other in detected {
+        let r = other.rect;
+        let (dx, dy) = (
+            cx.abs_diff(r.x + r.width / 2),
+            cy.abs_diff(r.y + r.height / 2),
+        );
+        row |= dy <= rect.height / 2 && dx > (r.width + rect.width) / 2;
+        column |= dx <= rect.width / 2 && dy > (r.height + rect.height) / 2;
+        if row && column {
+            return true;
+        }
+    }
+    false
+}
+
 fn recognize_lines_with_task(
     rgb: &RgbImage,
     detected: &[DetectedLine],
@@ -299,6 +322,7 @@ fn recognize_lines_with_task(
     let mut line_quality = Vec::new();
     let mut sampling_budget = GraphemeEvidenceBudget::default();
     let mut sampling_source_bytes = Some(0usize);
+    let mut orientation_retries = 0;
     for (detected_index, line) in detected.iter().enumerate() {
         checkpoint(task)?;
         let Ok(mut crop) = Crop::new(line.quad) else {
@@ -310,12 +334,31 @@ fn recognize_lines_with_task(
         // 先保留Run与输出验证的真实错误，再检查成功阶段后的取消。
         crop.rotated_180 = classify_180(cls.run(classification)?, windows)?;
         checkpoint(task)?;
-        let horizontal_direction = crop.horizontal_direction();
         let (input, content_width, tensor_width) = recognition_input(rgb, &crop)?;
         checkpoint(task)?;
         let output = rec.run(input)?;
-        let decoded = decode_ctc(output, dictionary)?;
+        let mut decoded = decode_ctc(output, dictionary)?;
         checkpoint(task)?;
+        if crop.rotated_180
+            && decoded.confidence < 0.8
+            && orientation_retries < 4
+            && compact_table_cell(line.rect, detected)
+        {
+            orientation_retries += 1;
+            // 两种方向共用同一裁框尺寸，只有明显更可靠时才连同字素投影一起换回原方向。
+            crop.rotated_180 = false;
+            let upright = recognition_input(rgb, &crop)
+                .and_then(|(input, _, _)| rec.run(input))
+                .and_then(|output| decode_ctc(output, dictionary));
+            match upright {
+                Ok(other) if other.confidence >= 0.9 => decoded = other,
+                Err(error) if is_cancelled(error.as_ref()) => return Err(error),
+                Err(error) if task.is_some_and(TaskToken::is_cancelled) => return Err(error),
+                _ => crop.rotated_180 = true,
+            }
+            checkpoint(task)?;
+        }
+        let horizontal_direction = crop.horizontal_direction();
         if decoded.tokens.is_empty() || decoded.confidence < 0.5 {
             retryable_missed.push(detected_index);
             continue;
@@ -2211,6 +2254,89 @@ mod tests {
         assert!((wide_input.values[159] - (10. / 127.5 - 1.)).abs() < 1e-6);
         assert_eq!(source.bgra, saved);
     }
+    #[test]
+    fn table_cell_orientation_retry_requires_neighbors_and_strong_upright_text() {
+        struct Sequence(std::collections::VecDeque<Tensor>);
+        impl ModelRunner for Sequence {
+            fn run(&mut self, _: Tensor) -> Result<Tensor> {
+                self.0
+                    .pop_front()
+                    .ok_or_else(|| "unexpected inference".into())
+            }
+        }
+        let rgb = RgbImage::from_bgra(&image(240, 160)).unwrap();
+        let cells: Vec<_> = (0..6)
+            .map(|i| {
+                let x = 10 + i % 3 * 70;
+                let y = 10 + i / 3 * 60;
+                let rect = Rect {
+                    x,
+                    y,
+                    width: 35,
+                    height: 34,
+                };
+                let (x, y) = (x as f32, y as f32);
+                DetectedLine {
+                    rect,
+                    quad: [[x, y], [x + 35., y], [x + 35., y + 34.], [x, y + 34.]],
+                    confidence: 1.,
+                }
+            })
+            .collect();
+        assert!(!compact_table_cell(cells[0].rect, &cells[..3]));
+        assert!(!compact_table_cell(
+            Rect {
+                width: 100,
+                ..cells[0].rect
+            },
+            &cells
+        ));
+        for (flipped, upright, expected) in [(0.6, 0.98, "A"), (0.6, 0.84, "B"), (0.98, 1., "B")] {
+            let mut cls = Sequence(
+                (0..6)
+                    .map(|i| Tensor {
+                        shape: vec![1, 2],
+                        values: if i == 0 { vec![0., 1.] } else { vec![1., 0.] },
+                    })
+                    .collect(),
+            );
+            let mut rec = Sequence(
+                (0..6)
+                    .map(|i| Tensor {
+                        shape: vec![1, 1, 4],
+                        values: if i == 0 {
+                            vec![0., 0., flipped, 0.]
+                        } else {
+                            vec![0., 1., 0., 0.]
+                        },
+                    })
+                    .collect(),
+            );
+            if flipped < 0.8 {
+                rec.0.insert(
+                    1,
+                    Tensor {
+                        shape: vec![1, 1, 4],
+                        values: vec![0., upright, 0., 0.],
+                    },
+                );
+            }
+            let result =
+                recognize_lines(&rgb, &cells, &mut cls, &mut rec, &["A".into(), "B".into()])
+                    .unwrap()
+                    .result;
+            assert_eq!(result.lines.len(), 6);
+            assert!(rec.0.is_empty());
+            assert_eq!(result.lines[0].text, expected);
+            let quad = result.lines[0].geometry.unwrap().quad;
+            assert_eq!(quad[1].x > quad[0].x, expected == "A");
+            assert_eq!(
+                result.words[0].horizontal_direction,
+                result.lines[0].horizontal_direction
+            );
+        }
+    }
+
     #[test]
     fn classifier_requires_confident_180_and_rejects_invalid_model_outputs() {
         let decision = |values: Vec<f32>| {

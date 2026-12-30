@@ -10,7 +10,10 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context as _};
-use cliphost_core::{AppPaths, HostState};
+use cliphost_core::{
+    menu_api::{MenuBuildContext, MenuRegistry},
+    AppPaths, HostState,
+};
 use gpui::{
     point, prelude::*, px, size, AnyWindowHandle, App, Application, Bounds, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Timer, Window, WindowBounds,
@@ -149,6 +152,7 @@ fn configure(
     menu.host
         .menu_create_session_ex("text", "", hwnd.0 as i64, hwnd.0 as i64);
     menu.retire(cx);
+    menu.status.clear();
     menu.state = menu.host.super_menu_state_detail();
     menu.session = SessionKey::from_state(&menu.state);
     // Keep the harmless text registry, but render the generic tree. The text
@@ -252,6 +256,20 @@ fn move_and_count(
     })?
 }
 
+// Wait past both the ordinary dwell and the longer diagonal grace period.
+const HOVER_SETTLE: Duration = Duration::from_millis(260);
+
+async fn settled_move_count(
+    handle: WindowHandle<SuperMenuWindow>,
+    at: (f32, f32),
+    depth: usize,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<usize> {
+    ensure!(move_and_count(handle, at, cx)? == depth, "Hover changed the tree without a dwell");
+    Timer::after(HOVER_SETTLE).await;
+    Ok(handle.update(cx, |menu, _, _| menu.columns.len())?)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RowGesture {
     Hover,
@@ -294,6 +312,13 @@ const ROW_CASES: [RowCase; 20] = [
     RowCase { name: "window-second-click-count-ignored", row: 0, gesture: RowGesture::RepeatedLeft, invokes: false, collection: None },
 ];
 
+const FAVORITE_CASES: [RowCase; 4] = [
+    RowCase { name: "selection-left-saves", row: 0, gesture: RowGesture::Left, invokes: true, collection: None },
+    RowCase { name: "selection-hover-expands", row: 0, gesture: RowGesture::Hover, invokes: false, collection: Some("children") },
+    RowCase { name: "selection-disclosure-expands", row: 0, gesture: RowGesture::Disclosure, invokes: false, collection: Some("children") },
+    RowCase { name: "selection-right-context", row: 0, gesture: RowGesture::Right, invokes: false, collection: Some("context-menu") },
+];
+
 fn interaction_page() -> Value {
     let window = json!({"id":"handler-fixture-window", "title":"Fixture window", "role":"window",
         "kind":"Folder", "hasChildren":true, "hasContextMenu":true, "isEnabled":true,
@@ -326,16 +351,32 @@ fn interaction_page() -> Value {
             "invokeMode":"None", "description":"D:\\handler-fixture\\opened"}]})
 }
 
-fn row_case(
+async fn row_case(
     handle: WindowHandle<SuperMenuWindow>,
+    category: Category,
     case: RowCase,
-    cx: &mut impl gpui::AppContext,
+    cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<Value> {
     handle.update(cx, |menu, window, cx| -> anyhow::Result<()> {
         configure(menu, window, Scenario {
             name: "handler-routing", width: 900., anchor_x: 12., depth: 1,
         }, cx)?;
-        menu.columns = vec![Column::from_page(String::new(), "children", 0., &interaction_page())];
+        menu.category = category;
+        let page = if category == Category::Favor {
+            // Use the actual split-button DTO, but from a separate registry.
+            // These IDs cannot reach clipboard capture or external windows.
+            let mut context = MenuBuildContext::default();
+            context.menu_cfg.show_window_menu_item = false;
+            context.menu_cfg.show_book_marks_menu = false;
+            context.menu_cfg.show_adder_menu_item = true;
+            let mut registry = MenuRegistry::default();
+            let root = registry.create_from_context("favor", json!({}), &context)["root"].take();
+            ensure!(root["items"][case.row]["role"] == "favor-add", "Missing selection row");
+            root
+        } else {
+            interaction_page()
+        };
+        menu.columns = vec![Column::from_page(String::new(), "children", 0., &page)];
         cx.notify();
         Ok(())
     })??;
@@ -343,7 +384,7 @@ fn row_case(
     // Stable row IDs retain hover state between cases. Leave all rows before
     // dispatching the next gesture, while they still have no pending work.
     move_and_count(handle, (1., 1.), cx)?;
-    let observation = AnyWindowHandle::from(handle).update(cx, |root, window, cx| {
+    let at = AnyWindowHandle::from(handle).update(cx, |root, window, cx| {
         let entity = root.downcast::<SuperMenuWindow>()
             .map_err(|_| anyhow!("Fixture root changed"))?;
         let bounds = entity.read(cx).row_bounds.borrow().get(&(0, case.row)).copied()
@@ -357,6 +398,9 @@ fn row_case(
             window.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                 position: at, ..Default::default()
             }), cx);
+            let menu = entity.read(cx);
+            ensure!(menu.columns.len() == 1 && !menu.busy && menu.action_task.is_none(),
+                "{} bypassed hover dwell", case.name);
         } else {
             let button = if matches!(case.gesture, RowGesture::Right) {
                 MouseButton::Right
@@ -371,7 +415,12 @@ fn row_case(
                 position: at, button, click_count, ..Default::default()
             }), cx);
         }
-        let menu = entity.read(cx);
+        Ok::<_, anyhow::Error>(at)
+    })??;
+    if matches!(case.gesture, RowGesture::Hover) {
+        Timer::after(HOVER_SETTLE).await;
+    }
+    let observation = handle.update(cx, |menu, _, cx| {
         let observation = json!({"name":case.name,"gesture":format!("{:?}", case.gesture),
             "row":case.row,"point":[f32::from(at.x), f32::from(at.y)],
             "busy":menu.busy,"actionPending":menu.action_task.is_some(),
@@ -382,11 +431,11 @@ fn row_case(
             "realRegistrySession":menu.session.as_ref().is_some_and(|key| menu.current(key)),
             "sourceHwnd":menu.source_hwnd,
             "scope":"UI handler routing only; fake registry IDs; OS activation not tested"});
-        // Retire before returning to the event loop, including failed cases.
-        // Even a worker that starts early can only reject our unregistered IDs.
-        entity.update(cx, |menu, cx| { menu.retire(cx); cx.notify(); });
-        Ok::<_, anyhow::Error>(observation)
-    })??;
+        // Explicit clicks are still observed and retired without yielding.
+        menu.retire(cx);
+        cx.notify();
+        observation
+    })?;
     let invokes = observation["busy"] == true && observation["actionPending"] == true;
     ensure!(observation["realRegistrySession"] == true, "{} lost its real core session", case.name);
     ensure!(invokes == case.invokes, "{} invoked={invokes}, expected {}: {observation}", case.name, case.invokes);
@@ -399,6 +448,271 @@ fn row_case(
             "{} accidentally scheduled a command: {observation}", case.name);
     }
     Ok(observation)
+}
+
+/// Use real, locally registered groups so both pages resolve through load_column.
+/// No item is invoked. The hidden window needs explicit draws for animation frames.
+async fn hover_switch_case(
+    handle: WindowHandle<SuperMenuWindow>,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<Value> {
+    const HINT_SETTLE: Duration = Duration::from_millis(1100);
+    handle.update(cx, |menu, window, cx| -> anyhow::Result<()> {
+        for group in ["First", "Second"] {
+            menu.host.text_action_upsert(&json!({
+                "title":format!("{group} child"), "group":group, "type":"SingleReplace"
+            })).map_err(|error| anyhow!(error))?;
+        }
+        configure(menu, window, Scenario {
+            name: "hover-switch", width: 900., anchor_x: 410., depth: 1,
+        }, cx)?;
+        menu.category = Category::Favor;
+        // Leave room for a left-hand hint and two menu columns on the right.
+        menu.state["style"]["showMenuLocation"] = json!(0);
+        menu.state["style"]["menuMaxWidth"] = json!(220.);
+        let mut root = Column::from_page(String::new(), "children", 0., &menu.state["root"]);
+        ensure!(root.items.len() == 2 && root.items[0]["title"] == "First"
+            && root.items[1]["title"] == "Second", "Expected two local fixture groups");
+        root.items[0]["description"] = json!("/local/full/path/fixture");
+        root.items[1]["description"] = json!("Second");
+        menu.columns = vec![root];
+        Ok(())
+    })??;
+    draw(handle, cx)?;
+    move_and_count(handle, (1., 1.), cx)?;
+    let [first, second] = handle.update(cx, |menu, _, _| {
+        [0, 1].map(|row| {
+            let center = menu.row_bounds.borrow()[&(0, row)].center();
+            (f32::from(center.x), f32::from(center.y))
+        })
+    })?;
+    // A sweep across both rows and out of the card must not leave a late popup.
+    for at in [first, second, (1., 1.)] {
+        ensure!(move_and_count(handle, at, cx)? == 1, "Fast sweep opened a child");
+    }
+    Timer::after(HOVER_SETTLE).await;
+    ensure!(handle.update(cx, |menu, _, _| menu.columns.len() == 1 && menu.column_tasks.is_empty())?,
+        "A stale hover opened a child after leaving the card");
+
+    move_and_count(handle, first, cx)?;
+    Timer::after(HOVER_SETTLE).await;
+    draw(handle, cx)?;
+    let (popup, entry, start_y, inside) = handle.update(cx, |menu, _, _| -> anyhow::Result<_> {
+        let child = menu.columns.get(1).context("First group did not expand")?;
+        ensure!(child.items.first().is_some_and(|item| item["title"] == "First child"),
+            "First group did not load its registered child");
+        ensure!(menu.hint_rect.get().is_none(), "Hint appeared as soon as the submenu opened");
+        let center = menu.row_bounds.borrow()[&(1, 0)].center();
+        Ok((child.popup, child.entry, menu.column_rects.borrow()[&1].y,
+            (f32::from(center.x), f32::from(center.y))))
+    })??;
+    Timer::after(HINT_SETTLE).await;
+    draw(handle, cx)?;
+    let hint = handle.update(cx, |menu, _, _| -> anyhow::Result<_> {
+        let hint = menu.hint_rect.get().context("No hint after resting on the path")?;
+        let columns = menu.column_rects.borrow();
+        ensure!(hint.width > 0. && hint.height > 0. && hint.x >= 0. && hint.y >= 0.
+            && hint.y + hint.height <= 640. && columns.len() == 2
+            && columns.values().all(|column| hint.x + hint.width <= column.x),
+            "Hint was not clear of the entire cascade on its left: {hint:?}, {columns:?}");
+        Ok(json!({"bounds":[hint.x,hint.y,hint.width,hint.height],
+            "columnLefts":[columns[&0].x,columns[&1].x]}))
+    })??;
+    AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+        window.dispatch_input(PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+            position: point(px(first.0), px(first.1)),
+            delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        }), cx);
+    })?;
+    draw(handle, cx)?;
+    ensure!(handle.update(cx, |menu, _, _| menu.hint_rect.get().is_none())?,
+        "Wheel input left a stale hint visible");
+    move_and_count(handle, (1., 1.), cx)?;
+    move_and_count(handle, first, cx)?;
+    Timer::after(HINT_SETTLE).await;
+    draw(handle, cx)?;
+    ensure!(handle.update(cx, |menu, _, _| menu.hint_rect.get().is_some())?,
+        "Resting on the same row after re-entry did not show its hint");
+    // Crossing a sibling on the way into the child must not replace it.
+    move_and_count(handle, second, cx)?;
+    ensure!(handle.update(cx, |menu, _, _| menu.hint_rect.get().is_none())?,
+        "Changing rows left the previous hint visible");
+    move_and_count(handle, inside, cx)?;
+    Timer::after(HOVER_SETTLE).await;
+    ensure!(handle.update(cx, |menu, _, _| menu.columns.get(1).is_some_and(|col| col.entry == entry))?,
+        "Entering the open child failed to cancel the sibling hover");
+
+    ensure!(move_and_count(handle, second, cx)? == 2, "Switch removed the visible popup");
+    let mut samples = vec![start_y];
+    for _ in 0..80 {
+        Timer::after(Duration::from_millis(16)).await;
+        draw(handle, cx)?;
+        let arrived = handle.update(cx, |menu, _, _| -> anyhow::Result<bool> {
+            let child = menu.columns.get(1).context("Popup disappeared during the switch")?;
+            ensure!(child.popup == popup && !child.items.is_empty(),
+                "Popup was rebuilt or emptied during the switch");
+            let y = menu.column_rects.borrow().get(&1).context("Popup was not painted")?.y;
+            ensure!(samples.last().is_none_or(|last| y >= *last), "Popup jumped backwards");
+            samples.push(y);
+            Ok(child.items[0]["title"] == "Second child" && y == child.anchor_y)
+        })??;
+        if arrived { break; }
+    }
+    Timer::after(HINT_SETTLE).await;
+    draw(handle, cx)?;
+    handle.update(cx, |menu, _, cx| {
+        ensure!(menu.hint_rect.get().is_none(), "A repeated short title produced a redundant hint");
+        let child = menu.columns.get(1).context("Second group did not expand")?;
+        let end_y = menu.column_rects.borrow()[&1].y;
+        ensure!(child.popup == popup && child.entry != entry
+            && menu.columns[0].items[1]["id"] == child.parent
+            && child.items.first().is_some_and(|item| item["title"] == "Second child"),
+            "Switch did not replace the page in the same popup");
+        ensure!(end_y > start_y && (end_y - child.anchor_y).abs() < 1.,
+            "Popup missed its second row: {start_y} -> {end_y}, expected {}", child.anchor_y);
+        ensure!(!menu.busy && menu.action_task.is_none(), "Hover dispatched a command");
+        let result = json!({"name":"hover-sweep-cancel-and-switch","passed":true,
+            "popup":popup,"firstEntry":entry,"secondEntry":child.entry,
+            "fromY":start_y,"toY":end_y,"sampledY":samples,"delayedHint":hint});
+        menu.retire(cx);
+        cx.notify();
+        Ok(result)
+    })?
+}
+
+/// Exercise the window-row hover path without enumerating or activating desktop
+/// windows. Two registered text groups supply comparable local 11-row pages.
+/// Times cover in-process input and manual GPUI draws, not native presentation.
+async fn window_switch_case(
+    handle: WindowHandle<SuperMenuWindow>,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<Value> {
+    const ROWS: usize = 40;
+    const COMMANDS: [&str; 11] = [
+        "置顶", "鼠标穿透", "窗口状态", "最小化", "最大化", "居中",
+        "窗口操作", "关闭窗口", "结束进程", "显示", "不透明度",
+    ];
+    handle.update(cx, |menu, window, cx| -> anyhow::Result<()> {
+        let groups = ["Window A", "Window B"];
+        for group in groups {
+            for command in COMMANDS {
+                menu.host.text_action_upsert(&json!({
+                    "group":group, "title":command, "type":"SingleReplace",
+                })).map_err(|error| anyhow!(error))?;
+            }
+        }
+        configure(menu, window, Scenario {
+            name: "window-hover-latency", width: 900., anchor_x: 12., depth: 1,
+        }, cx)?;
+        menu.state["anchorScreenY"] = json!(130.);
+        menu.state["style"]["showMenuLocation"] = json!(0);
+        let mut root = Column::from_page(String::new(), "children", 0., &menu.state["root"]);
+        let ids: Vec<_> = groups.iter().map(|name| {
+            root.items.iter().find(|item| item["title"] == *name)
+                .map(|item| item["id"].clone()).context("Missing registered command group")
+        }).collect::<anyhow::Result<_>>()?;
+        root.items = (0..ROWS).map(|row| {
+            let id = ids.get(row).cloned().unwrap_or_else(|| json!(format!("window-only-{row}")));
+            let title = format!("年度项目交付与验收资料汇总表 · 第 {row:02} 版 — 示例编辑器");
+            json!({"id":id,"kind":"Folder","role":"window","title":title,"description":title,
+                "icon":"fa:Light_Code","invokeMode":"InvokeAndExpand","isEnabled":true,
+                "hasChildren":true,"hasContextMenu":true,"payload":{"windowHandle":4208+row},
+                "visual":{"window":{"title":title,"app":"示例编辑器","exe":"Fixture.exe",
+                    "pid":4208+row,"foreground":row==0,"topmost":row%7==1,"minimized":row%4==3,
+                    "maximized":false,"opacity":100,"penetrate":false}}})
+        }).collect();
+        menu.columns = vec![root];
+        Ok(())
+    })??;
+    draw(handle, cx)?;
+    Timer::after(HOVER_SETTLE).await;
+    move_and_count(handle, (1., 1.), cx)?;
+    let targets = handle.update(cx, |menu, _, _| [0, 1].map(|row| {
+        let center = menu.row_bounds.borrow()[&(0, row)].center();
+        ((f32::from(center.x), f32::from(center.y)), menu.columns[0].items[row]["id"].clone())
+    }))?;
+    let mut popup = None;
+    let mut previous_entry = None;
+    let mut measurements = Vec::new();
+    let ms = |duration: Duration| duration.as_secs_f64() * 1000.;
+    for row in [0, 1, 0, 1, 0, 1] {
+        let (at, target) = &targets[row];
+        let start = std::time::Instant::now();
+        move_and_count(handle, *at, cx)?;
+        let move_and_draw_ms = ms(start.elapsed());
+        let mut ready_ms = None;
+        let mut frames = Vec::new();
+        loop {
+            Timer::after(Duration::from_millis(8)).await;
+            let draw_start = std::time::Instant::now();
+            draw(handle, cx)?;
+            let draw_ms = ms(draw_start.elapsed());
+            let elapsed = ms(start.elapsed());
+            let frame = handle.update(cx, |menu, _, _| -> anyhow::Result<_> {
+                ensure!(!menu.busy && menu.action_task.is_none(), "Window hover ran a command");
+                let Some(child) = menu.columns.get(1) else { return Ok(None) };
+                ensure!(child.status != "Error", "Window hover failed: {}", child.message);
+                let rect = menu.column_rects.borrow().get(&1).copied();
+                if popup.is_some() {
+                    ensure!(popup == Some(child.popup) && child.items.len() == COMMANDS.len(),
+                        "Window switch replaced or emptied its popup");
+                }
+                let ready = !child.loading && child.parent == *target
+                    && child.items.len() == COMMANDS.len();
+                Ok(rect.map(|r| (child.popup, child.entry, r.y, child.anchor_y, ready)))
+            })??;
+            ensure!(popup.is_none() || frame.is_some(), "Visible window popup disappeared");
+            frames.push(json!({"atMs":elapsed,"drawMs":draw_ms,"y":frame.map(|f| f.2)}));
+            if let Some((visible, entry, y, anchor, true)) = frame {
+                ready_ms.get_or_insert(elapsed);
+                ensure!(Some(entry) != previous_entry, "Window switch retained stale input handlers");
+                if (y - anchor).abs() < 0.01 {
+                    measurements.push(json!({"row":row,"popup":visible,"entry":entry,
+                        "moveAndDrawMs":move_and_draw_ms,"readyMs":ready_ms,"settledMs":elapsed,
+                        "anchorY":anchor,"frames":frames}));
+                    popup = Some(visible);
+                    previous_entry = Some(entry);
+                    break;
+                }
+            }
+            // A missing result must not hang the fixture. Latencies are only reported.
+            ensure!(frames.len() < 240, "Window hover never settled on row {row}");
+        }
+    }
+    // Offscreen rows should still occupy their original scroll slots. Restore
+    // the first row and confirm that it opens its own commands, not a stale page.
+    move_and_count(handle, (1., 1.), cx)?;
+    let scroll = handle.update(cx, |menu, _, cx| {
+        crate::smooth_wheel::scroll_handle(("super-column", menu.columns[0].entry), cx)
+    })?;
+    ensure!(scroll.max_offset().height > px(0.), "Expected a scrollable window list");
+    scroll.set_offset(point(px(0.), -scroll.max_offset().height));
+    draw(handle, cx)?;
+    handle.update(cx, |menu, _, _| -> anyhow::Result<()> {
+        let rows = menu.row_bounds.borrow();
+        let last = rows.get(&(0, ROWS - 1)).context("Last window did not render after scrolling")?;
+        ensure!(last.size.height > px(0.) && last.bottom() <= px(640.), "Last window is clipped");
+        ensure!(!rows.contains_key(&(0, 0)), "First window retained stale bounds after scrolling");
+        Ok(())
+    })??;
+    scroll.set_offset(point(px(0.), px(0.)));
+    draw(handle, cx)?;
+    move_and_count(handle, targets[0].0, cx)?;
+    Timer::after(HOVER_SETTLE).await;
+    draw(handle, cx)?;
+    handle.update(cx, |menu, _, cx| -> anyhow::Result<()> {
+        ensure!(menu.columns.get(1).is_some_and(|col| col.parent == targets[0].1
+            && col.items.len() == COMMANDS.len() && Some(col.popup) == popup),
+            "Scrolling back failed to restore the correct window commands");
+        menu.retire(cx);
+        cx.notify();
+        Ok(())
+    })??;
+    Ok(json!({"name":"window-hover-latency","passed":true,"windowRows":ROWS,
+        "scrollRoundTrip":true,
+        "scope":"Synthetic window rows, local text-group pages, manual GPUI draws",
+        "commandsPerPage":COMMANDS.len(),"measurements":measurements}))
 }
 
 fn start_setting_click(
@@ -811,9 +1125,9 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     let row_point = (x, top.y + 14.);
                     let padding_point = (x, top.y + 2.);
                     let visible_parent_point = (ancestor.x + 20., ancestor.y + 14.);
-                    let row_count = move_and_count(handle, row_point, cx)?;
-                    let padding_count = move_and_count(handle, padding_point, cx)?;
-                    let parent_count = move_and_count(handle, visible_parent_point, cx)?;
+                    let row_count = settled_move_count(handle, row_point, scenario.depth, cx).await?;
+                    let padding_count = settled_move_count(handle, padding_point, scenario.depth, cx).await?;
+                    let parent_count = settled_move_count(handle, visible_parent_point, scenario.depth, cx).await?;
                     let checked = cx.update(|cx| -> anyhow::Result<Value> {
                         AnyWindowHandle::from(handle).update(cx, |_, window, _| -> anyhow::Result<()> {
                             let hwnd = platform::hwnd(window).map_err(|error| anyhow!(error))?;
@@ -843,13 +1157,29 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     Some((900., 640.))).map_err(|error| anyhow!(error)))??;
                 Timer::after(Duration::from_millis(100)).await;
                 let mut interaction_cases = Vec::new();
-                for case in ROW_CASES {
-                    let mut checked = row_case(handle, case, cx)?;
+                let gestures = ROW_CASES.into_iter().map(|case| (Category::Window, case))
+                    .chain(FAVORITE_CASES.into_iter().map(|case| (Category::Favor, case)));
+                for (category, case) in gestures {
+                    let mut checked = row_case(handle, category, case, cx).await?;
                     checked["isolation"] = cx.update(|cx| isolation(&host, handle, before, cx))??;
                     checked["passed"] = json!(true);
                     interaction_cases.push(checked);
                     let mut report = result.lock().unwrap();
                     report["interactionCases"] = json!(interaction_cases);
+                    write_report(&report_path, &report)?;
+                }
+                let mut switching = hover_switch_case(handle, cx).await?;
+                switching["isolation"] = cx.update(|cx| isolation(&host, handle, before, cx))??;
+                {
+                    let mut report = result.lock().unwrap();
+                    report["hoverSwitchCase"] = switching;
+                    write_report(&report_path, &report)?;
+                }
+                let mut windows = window_switch_case(handle, cx).await?;
+                windows["isolation"] = cx.update(|cx| isolation(&host, handle, before, cx))??;
+                {
+                    let mut report = result.lock().unwrap();
+                    report["windowSwitchCase"] = windows;
                     write_report(&report_path, &report)?;
                 }
                 let mut deletion = clip_delete_acceptance_case(handle, cx)?;
@@ -956,7 +1286,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         report["error"]
     );
     println!(
-        "4 collision/hover, 20 UI handler routing, 1 delete acceptance, 2 successful replies and 3 persisted menu-setting cases passed (OS activation not tested): {}",
+        "4 collision/hover, 24 UI handler routing, 2 popup switches, 1 delete acceptance, 2 successful replies and 3 persisted menu-setting cases passed (OS activation not tested): {}",
         locations.report.display()
     );
     Ok(())

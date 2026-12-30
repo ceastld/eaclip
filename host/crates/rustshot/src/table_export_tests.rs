@@ -2,6 +2,14 @@ use super::*;
 use crate::table_grid::{TableCell, TableSource};
 
 fn grid() -> TableGrid {
+    grid_with(&[
+        (0, 0, 1, 2, "表头<&>"),
+        (1, 0, 1, 1, "0012"),
+        (1, 1, 1, 1, "a\"b\t中\n文"),
+    ])
+}
+
+fn grid_with(cells: &[(usize, usize, usize, usize, &str)]) -> TableGrid {
     let mut grid = TableGrid {
         row_edges: vec![0, 20, 40],
         column_edges: vec![0, 30, 60],
@@ -9,11 +17,7 @@ fn grid() -> TableGrid {
         confidence: 1.,
         source: TableSource::Lines,
     };
-    for (row, column, rowspan, colspan, text) in [
-        (0, 0, 1, 2, "表头<&>"),
-        (1, 0, 1, 1, "0012"),
-        (1, 1, 1, 1, "a\"b\t中\n文"),
-    ] {
+    for &(row, column, rowspan, colspan, text) in cells {
         grid.cells.push(TableCell {
             row,
             column,
@@ -25,6 +29,63 @@ fn grid() -> TableGrid {
         });
     }
     grid
+}
+
+#[test]
+fn table_export_markdown_keeps_cell_order_blanks_and_literal_text() {
+    let grid = grid_with(&[
+        (1, 1, 1, 1, ""),
+        (0, 1, 1, 1, "A|B"),
+        (1, 0, 1, 1, " 0012  项 \r\n次行\t<&>\r末行"),
+        (0, 0, 1, 1, "Item ID"),
+    ]);
+    assert_eq!(
+        markdown(&grid).unwrap(),
+        "| Item ID | A\\|B |\n| --- | --- |\n| &nbsp;0012 &nbsp;项&nbsp;<br>次行&#9;&lt;&amp;&gt;<br>末行 |  |"
+    );
+}
+
+#[test]
+fn table_export_markdown_roundtrips_pipes_backslashes_and_inline_syntax() {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let values = [
+        r"C:\目录\|列",
+        "`代码` *强调* ~~删除~~ _词_ $x$",
+        "![图](url) [链接](url)",
+        "<img src=x> &amp;",
+    ];
+    let grid = grid_with(&[
+        (0, 0, 1, 1, values[0]),
+        (0, 1, 1, 1, values[1]),
+        (1, 0, 1, 1, values[2]),
+        (1, 1, 1, 1, values[3]),
+    ]);
+    let source = markdown(&grid).unwrap();
+    let mut cells = Vec::new();
+    for event in Parser::new_ext(
+        &source,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+    ) {
+        match event {
+            Event::Start(Tag::TableCell) => cells.push(String::new()),
+            Event::Text(text) => cells.last_mut().unwrap().push_str(&text),
+            Event::Start(Tag::Table(_) | Tag::TableHead | Tag::TableRow) | Event::End(_) => {}
+            other => panic!("unexpected Markdown event {other:?}"),
+        }
+    }
+    assert_eq!(cells, values);
+}
+
+#[test]
+fn table_export_markdown_keeps_merged_cells_as_safe_html() {
+    let grid = grid_with(&[(0, 0, 2, 2, " 0012\n</td><script>\"&\"</script>")]);
+    assert_eq!(
+        markdown(&grid).unwrap(),
+        concat!(
+            "<table><tbody>\n<tr><td rowspan=\"2\" colspan=\"2\">&nbsp;0012<br>",
+            "&lt;/td&gt;&lt;script&gt;&quot;&amp;&quot;&lt;/script&gt;</td></tr>\n<tr></tr></tbody></table>"
+        )
+    );
 }
 
 #[test]
@@ -91,6 +152,8 @@ fn table_export_validation_rejects_holes_overlap_and_overflow() {
     rect.cells[0].rect.width += 1;
     assert!(!rect.validate());
     assert!(tsv(&hole).is_none());
+    assert!(markdown(&hole).is_none());
+    assert!(markdown(&overflow).is_none());
     assert!(html(&overlap).is_none());
 }
 

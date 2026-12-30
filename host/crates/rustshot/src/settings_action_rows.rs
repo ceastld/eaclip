@@ -1,15 +1,17 @@
 //! 嵌入式动作列表。宿主提供内置分组，流程行直接复用录入、冲突检查和保存逻辑。
 use super::*;
 use crate::{
+    embedded_view::{ActionList, ActionListHost},
     quick_action::QuickRecipe,
     settings_widgets::hint as tip,
     toolbar_icons::{self, Icon},
 };
-use gpui::{AnyView, Div, ScrollHandle, Stateful};
+use gpui::{Div, ScrollHandle, Stateful};
 
 #[derive(Default)]
 pub(crate) struct ActionRows {
-    pub(crate) header: Option<AnyView>,
+    pub(crate) header: Option<gpui::AnyView>,
+    pub(crate) host: Option<ActionListHost>,
     flows_only: bool,
     show_shared: bool,
     expanded: Option<String>,
@@ -85,6 +87,13 @@ fn flow_caption(recipe: QuickRecipe) -> (Icon, SharedString) {
                 "Release to save in the default folder"
             ),
         ),
+        (Region, false, [Some(CopyImage), Some(QuickSave), None]) => (
+            Icon::Save,
+            tr!(
+                "松开鼠标，复制图片并存入默认文件夹",
+                "Release to copy the image and save it in the default folder"
+            ),
+        ),
         (Region, true, [Some(QuickSave), None, None]) => (
             Icon::Save,
             tr!(
@@ -150,68 +159,107 @@ fn flow_caption(recipe: QuickRecipe) -> (Icon, SharedString) {
     (icon, description.into())
 }
 
-// 组合键使用文本，长键位可悬停查看全名，右侧始终留出清除按钮。
-pub(super) fn shortcut_field(
-    id: SharedString,
-    keys: Option<Vec<String>>,
-    recording: bool,
-    width: f32,
-    cx: &gpui::App,
-) -> Stateful<Div> {
-    let palette = widgets::palette(cx);
-    let surface = widgets::surface(cx);
-    let assigned = keys.is_some();
-    let label = if let Some(parts) = keys {
-        parts.join("+")
-    } else if recording {
-        tr!("请按键…", "Press keys…").to_owned()
-    } else {
-        tr!("设置快捷键", "Set shortcut").to_owned()
-    };
-    div()
-        .id(id)
-        .w(px(width))
-        .h(px(30.))
-        .px_1()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .rounded_md()
-        .cursor_pointer()
-        .text_size(px(13.))
-        .border_1()
-        .border_color(rgb(if recording {
-            palette.accent
+// 主命令与流程的外观和尺寸保持一致，按钮事件由各自的录入和保存逻辑处理。
+impl ActionList {
+    pub fn shortcut_field(
+        id: SharedString,
+        keys: Option<Vec<String>>,
+        recording: bool,
+        cx: &gpui::App,
+    ) -> Stateful<Div> {
+        let palette = widgets::palette(cx);
+        let surface = widgets::surface(cx);
+        let assigned = keys.is_some();
+        let label = if let Some(parts) = keys {
+            parts.join("+")
+        } else if recording {
+            tr!("请按键…", "Press keys…").to_owned()
         } else {
-            surface.line
-        }))
-        .bg(rgb(if recording {
-            palette.selected
-        } else {
-            surface.track
-        }))
-        .text_color(rgb(if recording {
-            palette.accent
-        } else if assigned {
-            palette.foreground
-        } else {
-            palette.muted
-        }))
-        .hover(move |style| style.border_color(rgb(palette.accent)))
-        .when(assigned, |field| field.tooltip(tip(label.clone())))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .when(!assigned && !recording, |field| {
-                    field.child(toolbar_icons::action(Icon::Keyboard, palette.muted).size(px(16.)))
-                })
-                .child(div().min_w(px(0.)).truncate().child(label)),
+            tr!("设置快捷键", "Set shortcut").to_owned()
+        };
+        div()
+            .id(id)
+            .h(px(30.))
+            .px_1()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .border_1()
+            .border_color(rgb(if recording {
+                palette.accent
+            } else {
+                surface.line
+            }))
+            .bg(rgb(if recording {
+                palette.selected
+            } else {
+                surface.track
+            }))
+            .text_color(rgb(if recording {
+                palette.accent
+            } else if assigned {
+                palette.foreground
+            } else {
+                palette.muted
+            }))
+            .hover(move |style| style.border_color(rgb(palette.accent)))
+            .when(assigned, |field| field.tooltip(tip(label.clone())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .when(!assigned && !recording, |field| {
+                        field.child(
+                            toolbar_icons::action(Icon::Keyboard, palette.muted).size(px(16.)),
+                        )
+                    })
+                    .child(div().min_w(px(0.)).truncate().child(label)),
+            )
+    }
+
+    pub fn tray_button(id: SharedString, visible: bool, cx: &gpui::App) -> Stateful<Div> {
+        widgets::chip(
+            id,
+            tr!("托盘", "Tray"),
+            visible,
+            widgets::palette(cx),
+            widgets::surface(cx),
         )
+        .w(px(56.))
+        .h(px(30.))
+        .justify_center()
+        .tooltip(tip(if visible {
+            tr!("从托盘菜单隐藏", "Hide from tray menu")
+        } else {
+            tr!("在托盘菜单显示", "Show in tray menu")
+        }))
+    }
+
+    pub fn more_button(id: SharedString, expanded: bool, cx: &gpui::App) -> Stateful<Div> {
+        widgets::icon_button(
+            id,
+            if expanded {
+                Icon::ChevronUp
+            } else {
+                Icon::More
+            },
+            true,
+            widgets::palette(cx),
+        )
+        .size(px(30.))
+        .tooltip(tip(if expanded {
+            tr!("收起", "Collapse")
+        } else {
+            tr!("更多", "More")
+        }))
+    }
 }
 
 impl SettingsView {
@@ -225,7 +273,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(crate) fn embedded_action_rows(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn embedded_action_rows(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.quick_actions.editing() {
             return self.quick_action_editor(cx);
         }
@@ -239,7 +292,7 @@ impl SettingsView {
             .gap_2()
             .justify_between()
             .items_center();
-        if state.header.is_some() {
+        if state.host.is_some() || state.header.is_some() {
             let mut filters = widgets::segmented(surface);
             for (id, label, flows) in [
                 ("quick-all", tr!("全部动作", "All actions"), false),
@@ -276,41 +329,47 @@ impl SettingsView {
             .flex_shrink_0()
             .pt_2()
             .child(toolbar);
-        if let Some(header) = state.header.as_ref().filter(|_| !state.flows_only) {
-            // 宿主录入框会消费按下事件，必须在捕获阶段先释放当前流程的输入钩子。
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .capture_any_mouse_down(cx.listener(|view, _, _, cx| {
-                        if view.recording_hotkey {
-                            view.stop_recording_hotkey();
-                            view.status.clear();
-                            cx.notify();
-                        }
-                    }))
-                    .child(header.clone()),
-            );
-        }
-        let mut actions = Vec::new();
+        let mut flows = Vec::new();
         let mut shared = Vec::new();
         for action in &self.quick_actions.store.actions {
             if action.uses_main_entry() {
                 shared.push(action);
             } else {
-                actions.push(self.action_row(action, width, cx));
+                flows.push((action.id.clone(), self.action_row(action, width, cx)));
             }
         }
-        let mut section = widgets::section(tr!("动作流程", "Action flows"), palette)
+        body = body
             .track_focus(&self.hotkey_focus)
             .on_key_down(cx.listener(Self::record_hotkey))
-            .when(!actions.is_empty(), |section| {
-                section.child(widgets::card(surface, actions))
-            });
+            // 宿主录入框会消费按下事件，必须在捕获阶段先释放当前流程的输入钩子。
+            .capture_any_mouse_down(cx.listener(|view, _, _, cx| {
+                if view.recording_hotkey {
+                    view.stop_recording_hotkey();
+                    view.status.clear();
+                    cx.notify();
+                }
+            }));
+        if let Some(header) = state.header.as_ref().filter(|_| !state.flows_only) {
+            body = body.child(header.clone());
+        }
+        if let Some(host) = &state.host {
+            let list = ActionList {
+                flows,
+                flows_only: state.flows_only,
+                width,
+            };
+            body = body.child((host.render)(list, window, cx));
+        } else if !flows.is_empty() {
+            body = body.child(
+                widgets::section(tr!("动作流程", "Action flows"), palette).child(widgets::card(
+                    surface,
+                    flows.into_iter().map(|(_, row)| row),
+                )),
+            );
+        }
         if !shared.is_empty() {
             let expanded = state.show_shared;
-            section = section.child(
+            body = body.child(
                 div().flex().child(
                     widgets::chip(
                         "quick-shared",
@@ -333,7 +392,7 @@ impl SettingsView {
             );
             if expanded {
                 // 主命令已经由宿主管理，不能在这里创建一个不生效的托盘开关。
-                section = section.child(widgets::card(
+                body = body.child(widgets::card(
                     surface,
                     shared.into_iter().map(|action| {
                         let id = action.id.clone();
@@ -362,7 +421,7 @@ impl SettingsView {
                 ));
             }
         }
-        body.child(section).into_any_element()
+        body.into_any_element()
     }
 
     fn action_row(&self, action: &QuickAction, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -385,7 +444,7 @@ impl SettingsView {
             .items_center()
             .gap(px(9.))
             .tooltip(tip(format!("{} · {description}", action.label())))
-            .child(toolbar_icons::action(icon, palette.muted).size(px(18.)))
+            .child(toolbar_icons::action(icon, palette.muted).size(px(16.)))
             .child(
                 div()
                     .flex_1()
@@ -411,59 +470,37 @@ impl SettingsView {
                                 s.child(widgets::badge(tr!("已停用", "Disabled"), palette, surface))
                             }),
                     )
-                    .child(
-                        div()
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(rgb(palette.muted))
-                            .child(description),
-                    ),
+                    .when(self.quick_actions.rows.flows_only || expanded, |s| {
+                        s.child(
+                            div()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgb(palette.muted))
+                                .child(description),
+                        )
+                    }),
             );
         let key = self
             .quick_key_control(action, if compact { 120. } else { 160. }, cx)
             .when(narrow, |s| s.flex_1().min_w(px(0.)));
-        let tray = widgets::chip(
+        let tray = ActionList::tray_button(
             SharedString::from(format!("quick-tray-{tray_id}")),
-            tr!("托盘", "Tray"),
             action.in_tray,
-            palette,
-            surface,
+            cx,
         )
-        .w(px(56.))
-        .h(px(30.))
-        .justify_center()
-        .tooltip(tip(if action.in_tray {
-            tr!("从托盘菜单隐藏", "Hide from tray menu")
-        } else {
-            tr!("在托盘菜单显示", "Show in tray menu")
-        }))
         .on_click(cx.listener(move |view, _, _, cx| {
             view.toggle_quick_action(&tray_id, true, cx);
         }));
-        let more = widgets::icon_button(
-            SharedString::from(format!("quick-more-{id}")),
-            if expanded {
-                Icon::ChevronUp
-            } else {
-                Icon::More
-            },
-            true,
-            palette,
-        )
-        .size(px(30.))
-        .tooltip(tip(if expanded {
-            tr!("收起", "Collapse")
-        } else {
-            tr!("更多", "More")
-        }))
-        .on_click(cx.listener(move |view, _, _, cx| {
-            view.quick_actions
-                .rows
-                .expand((!expanded).then(|| id.clone()));
-            cx.notify();
-        }));
+        let more =
+            ActionList::more_button(SharedString::from(format!("quick-more-{id}")), expanded, cx)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.quick_actions
+                        .rows
+                        .expand((!expanded).then(|| id.clone()));
+                    cx.notify();
+                }));
         let controls = div()
             .flex()
             .items_center()
@@ -486,13 +523,15 @@ impl SettingsView {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .px(px(7.))
+            .px(px(8.))
             .child(row)
-            .when(expanded, |row| row.child(self.action_details(action, cx)))
+            .when(expanded, |row| {
+                row.child(self.action_details(action, width, cx))
+            })
             .into_any_element()
     }
 
-    fn action_details(&self, action: &QuickAction, cx: &mut Context<Self>) -> Div {
+    fn action_details(&self, action: &QuickAction, width: f32, cx: &mut Context<Self>) -> Div {
         let palette = widgets::palette(cx);
         let surface = widgets::surface(cx);
         let id = action.id.clone();
@@ -577,6 +616,15 @@ impl SettingsView {
             .gap_2()
             .pb_3()
             .child(widgets::note(action.recipe.summary(), palette))
+            .when(
+                !confirming && action.recipe.steps.contains(&Some(Step::QuickSave)),
+                |d| {
+                    d.child(
+                        self.save_settings
+                            .update(cx, |save, cx| save.quick_folder_row(width, cx)),
+                    )
+                },
+            )
             .child(options)
     }
 }

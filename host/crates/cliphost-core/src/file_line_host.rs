@@ -52,9 +52,32 @@ fn directory_path(path: &str) -> Result<&str, String> {
 }
 
 impl HostState {
+    /// Resolve the accepted menu node on the preparation worker. Recent files already
+    /// contain the resolved target, never pass a shortcut or a stale path to OLE.
+    pub fn super_menu_drag_file(&self, session: &str, generation: i32, id: &str) -> Result<Value, String> {
+        if !self.super_menu_session_is_current(session, generation) {
+            return Err("Menu session has ended.".into());
+        }
+        let node = self.menus.node(session, id)?;
+        let path = node.payload["path"].as_str().unwrap_or_default();
+        let file = std::path::Path::new(path);
+        if node.role.as_deref() != Some("file") || !node.is_enabled || node.has_children
+            || node.payload["isDirectory"] != false || !file.is_absolute() || path.contains('\0')
+            || file.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            || !crate::file_menu_extract::context_menu_is_file(path)
+        {
+            return Err(crate::i18n::tr("只能拖出可用的文件。", "Only available files can be dragged.").into());
+        }
+        self.drag_menu_files(vec![path.to_owned()], Some((session, generation)))
+    }
+
     /// Drag the file menu's original paths as COPY data without reading or
     /// replacing the clipboard. GPUI supplies the source-window UI runner.
     pub fn file_line_drag_files(&self, files: Vec<String>) -> Result<Value, String> {
+        self.drag_menu_files(files, None)
+    }
+
+    fn drag_menu_files(&self, files: Vec<String>, menu: Option<(&str, i32)>) -> Result<Value, String> {
         self.require_external_effects("start external OLE drag")?;
         if files.is_empty() {
             return Ok(serde_json::json!({ "ok": true, "started": false }));
@@ -64,6 +87,14 @@ impl HostState {
             if inner.ole_drag_active {
                 return Err("A clipboard drag is already in progress.".into());
             }
+            if let Some((session, generation)) = menu {
+                if !inner.super_menu.visible || inner.super_menu.generation != generation
+                    || inner.super_menu.session_id.as_deref() != Some(session)
+                {
+                    return Err("Menu session has ended.".into());
+                }
+                inner.super_menu.file_drag_generation = Some(generation);
+            }
             inner.super_menu.native_keyboard.retire_binding();
             inner.native_fifo_keyboard.retire_binding();
             inner.native_context_menu_keyboard.retire();
@@ -72,7 +103,11 @@ impl HostState {
         }
         struct DragSession<'a>(&'a HostState);
         impl Drop for DragSession<'_> {
-            fn drop(&mut self) { self.0.inner.lock().ole_drag_active = false; }
+            fn drop(&mut self) {
+                let mut inner = self.0.inner.lock();
+                inner.super_menu.file_drag_generation = None;
+                inner.ole_drag_active = false;
+            }
         }
         let _drag = DragSession(self);
         let count = files.len();
@@ -229,6 +264,58 @@ mod tests {
         let dir = tempfile::Builder::new().prefix("file-line-host-").tempdir_in(root).unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 29065).unwrap();
         (dir, host)
+    }
+
+    #[test]
+    fn super_menu_drag_file_owns_outside_release_and_rejects_stale_or_shortcut_targets() {
+        use crate::menu_api::{command, MenuBuildContext};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let (dir, host) = fixture();
+        let path = dir.path().join("文档 1.txt");
+        let shortcut = dir.path().join("shortcut.LnK");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::write(&shortcut, "not a target").unwrap();
+        let file = command("title", "file", json!({"path":path,"isDirectory":false}));
+        let link = command("title", "file", json!({"path":shortcut,"isDirectory":false}));
+        let folder = command("title", "file", json!({"path":dir.path(),"isDirectory":true}));
+        let id = file.id.clone();
+        let link_id = link.id.clone();
+        let folder_id = folder.id.clone();
+        let created = host.menus.create_fixture_session(
+            &MenuBuildContext::default(), vec![file, link, folder],
+        );
+        let session = created["sessionId"].as_str().unwrap();
+        let now = Instant::now();
+        {
+            let mut inner = host.inner.lock();
+            inner.super_menu.visible = true;
+            inner.super_menu.session_id = Some(session.to_owned());
+            inner.super_menu.generation = 11;
+            inner.super_menu.shown_at = Some(now - Duration::from_secs(5));
+        }
+        let observed = host.clone();
+        let expected = path.to_str().unwrap().to_owned();
+        let source = host.with_ole_drag_ui_runner(move |payload| {
+            assert_eq!(payload.files, [expected.as_str()]);
+            assert!(payload.text.is_empty() && payload.internal_drag_token.is_none());
+            observed.dispatch_super_menu_mouse_at(0x0202, 9000, 9000, now);
+            let mut inner = observed.inner.lock();
+            observed.input_dispatch_super_menu_mouse_at(&mut inner, 0x0202, 9000, 9000, now);
+            assert!(inner.super_menu.visible && inner.ole_drag_active);
+            Ok(())
+        });
+        assert!(source.super_menu_drag_file(session, 10, &id).is_err());
+        assert!(source.super_menu_drag_file(session, 11, &link_id).is_err());
+        assert!(source.super_menu_drag_file(session, 11, &folder_id).is_err());
+        assert_eq!(source.super_menu_drag_file(session, 11, &id).unwrap()["started"], true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        std::fs::remove_file(&path).unwrap();
+        assert!(source.super_menu_drag_file(session, 11, &id).is_err());
+        assert!(host.inner.lock().super_menu.file_drag_generation.is_none());
+        host.dispatch_super_menu_mouse_at(0x0202, 9000, 9000, now);
+        assert!(!host.inner.lock().super_menu.visible);
     }
 
     #[test]

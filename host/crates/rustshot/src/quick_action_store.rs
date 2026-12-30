@@ -500,6 +500,37 @@ mod tests {
     }
 
     #[test]
+    fn quick_action_copy_save_keeps_old_bindings_and_all_custom_actions() {
+        let mut file = ActionsFile::default();
+        file.actions.push(serde_json::json!({
+            "id": "quick-save", "hotkey": "1,51", "tray": false, "enabled": false
+        }));
+        for index in 1..=51 {
+            file.actions.push(serde_json::json!({
+                "id": format!("custom-{index}"), "recipe": "0xA5000010"
+            }));
+        }
+        let mut store = QuickActionStore::from_file(file);
+        assert!(store.find("custom-51").is_some());
+        let original = store.find("quick-save").unwrap();
+        assert_eq!(
+            original.hotkey,
+            Some(HotkeySpec {
+                modifiers: CTRL,
+                key: 51,
+            })
+        );
+        assert!(!original.enabled && !original.in_tray);
+        let copy_save = store.find_mut("copy-save").unwrap();
+        assert!(copy_save.enabled && copy_save.hotkey.is_none());
+        copy_save.hotkey = Some(HotkeySpec {
+            modifiers: CTRL,
+            key: 52,
+        });
+        assert_eq!(QuickActionStore::from_file(store.file().unwrap()), store);
+    }
+
+    #[test]
     fn quick_action_store_json_skips_damaged_entries_and_fields() {
         let dir = crate::config_json::TestDir::new("quick-actions");
         let path = dir.join("quick_actions.json");

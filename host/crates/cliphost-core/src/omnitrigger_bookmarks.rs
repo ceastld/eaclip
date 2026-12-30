@@ -1,4 +1,6 @@
-//! Bookmark requests over the shared Reflex Browser broker.
+//! Bookmark and open-page requests over the shared Reflex Browser broker.
+
+mod tabs;
 
 use crate::bookmarks::{BookmarkConnection, BookmarkError, BookmarkNode, BookmarkProvider};
 #[cfg(windows)]
@@ -47,6 +49,16 @@ impl OmniTriggerBookmarks {
         profile: Option<String>,
         work: impl AsyncFnOnce(BrowserClient) -> T + Send,
     ) -> Result<T, BookmarkError> {
+        self.with_client_deadline(profile, None, work)
+    }
+
+    #[cfg(windows)]
+    fn with_client_deadline<T: Send>(
+        &self,
+        profile: Option<String>,
+        deadline: Option<std::time::Instant>,
+        work: impl AsyncFnOnce(BrowserClient) -> T + Send,
+    ) -> Result<T, BookmarkError> {
         use std::time::Duration;
 
         let pipe = self.pipe.as_deref().map_err(|error| *error)?;
@@ -59,7 +71,7 @@ impl OmniTriggerBookmarks {
                         .enable_all()
                         .build()
                         .map_err(|_| CONNECTOR_OFFLINE)?;
-                    runtime.block_on(async {
+                    let request = async {
                         let client = match tokio::time::timeout(
                             Duration::from_secs(4),
                             BrowserClient::connect(pipe, profile.clone()),
@@ -73,6 +85,15 @@ impl OmniTriggerBookmarks {
                             }
                         };
                         Ok(work(client).await)
+                    };
+                    runtime.block_on(async {
+                        if let Some(end) = deadline {
+                            tokio::time::timeout_at(end.into(), request)
+                                .await
+                                .map_err(|_| BookmarkError::Status("读取当前网页超时，请重试。"))?
+                        } else {
+                            request.await
+                        }
                     })
                 })
                 .map_err(|_| CONNECTOR_OFFLINE)?

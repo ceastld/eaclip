@@ -1,4 +1,4 @@
-//! Browser metadata supplied by the optional Quicker extension bridge.
+//! Browser metadata for favorite links and the open-pages menu.
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -20,7 +20,7 @@ impl BrowserTab {
     }
 }
 
-pub const UNAVAILABLE: &str = "无法获取浏览器标签，请确认 Quicker 插件与浏览器扩展已连接";
+pub const UNAVAILABLE: &str = "请在浏览器普通窗口中触发，确认 Reflex Browser 浏览器扩展已连接。";
 
 #[cfg(test)]
 mod tests {

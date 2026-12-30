@@ -48,7 +48,11 @@ fn selection_capture_entrypoints_reject_activation_and_copy_failures_without_usi
             let error = match entry {
                 "draft" => host.execute_verb("collect clip").unwrap_err(),
                 "favorite" => host
-                    .favor_collect_from_clipboard_menu(&json!({"parentId": parent}), 0)
+                    .collect_menu_favorite(
+                        &json!({"parentId": parent}),
+                        MenuFavoriteSource::Selection { source: 200, target: 42 },
+                        None,
+                    )
                     .unwrap_err(),
                 _ => host
                     .file_menu_move_selected_into(destination.to_str().unwrap(), 0)
@@ -66,6 +70,46 @@ fn selection_capture_entrypoints_reject_activation_and_copy_failures_without_usi
             assert!(host.clipboard_operation.try_lock().is_some());
         }
     }
+}
+
+#[test]
+fn selection_capture_samples_the_sequence_when_the_input_job_runs() {
+    use std::sync::atomic::AtomicU32;
+    let (_dir, host, _parent) = fixture();
+    let sequence = Arc::new(AtomicU32::new(7));
+    let _guard = crate::selection_capture::install_test_sequence(sequence.clone());
+    host.set_input_runner(move |job| {
+        sequence.store(8, Ordering::SeqCst);
+        job()?;
+        sequence.store(9, Ordering::SeqCst);
+        Ok(())
+    });
+    let target = InputTarget::capture(42).unwrap();
+    assert_eq!(host.send_selection_copy(target, || Ok(())).unwrap(), 8);
+}
+
+#[test]
+fn selection_capture_menu_reports_partial_file_batch() {
+    let (dir, host, parent) = fixture();
+    let files = (1..=52).map(|index| {
+        let path = dir.path().join(format!("{index}.txt"));
+        std::fs::write(&path, "").unwrap();
+        path.to_string_lossy().into_owned()
+    }).collect();
+    let _clipboard = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+        files,
+        ..Default::default()
+    });
+    host.collect_menu_favorite(
+        &json!({"parentId": parent}),
+        MenuFavoriteSource::Clipboard,
+        None,
+    ).unwrap();
+    let folder = host.store().lock().get_favor(&parent).unwrap();
+    assert_eq!(folder.children.len(), 50);
+    let toast = host.take_toast_push().unwrap();
+    assert_eq!(toast["kind"], "warning");
+    assert_eq!(toast["message"], "已收藏前 50 项到「Selection」，剩余 2 项请分批收藏。");
 }
 
 #[test]

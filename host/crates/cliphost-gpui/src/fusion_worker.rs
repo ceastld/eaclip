@@ -161,6 +161,7 @@ fn fusion_resident_round_trip() {
     .unwrap();
     let recipes = resident::quick_actions();
     assert!(recipes.iter().any(|(id, _)| id == "pin"));
+    assert!(recipes.iter().any(|(id, _)| id == "copy-save"));
     assert!(recipes.iter().any(|(id, _)| id == "table-copy"));
     assert!(!recipes.iter().any(|(id, _)| matches!(id.as_str(), "ocr-copy" | "capture")));
     assert!(resident::dispatch("quick:missing").is_err());
@@ -179,8 +180,9 @@ fn fusion_resident_round_trip() {
     // 收起重复菜单后，固定命令与旧动作 ID 仍可分别执行。
     resident::dispatch("ocr").unwrap();
     resident::dispatch("quick:ocr-copy").unwrap();
+    resident::dispatch("quick:copy-save").unwrap();
     resident::dispatch_from_workspace("record").unwrap();
-    for expected in [false, true, false, false, true] {
+    for expected in [false, true, false, false, false, true] {
         assert_eq!(
             capture_rx.recv_timeout(Duration::from_secs(4)).unwrap(),
             expected

@@ -20,7 +20,7 @@ fn quick_icon(id: &str) -> &'static str {
         "capture" => "region-rect",
         "copy" => "copy",
         "pin" | "copy-pin" => "pin",
-        "quick-save" | "window-save" => "save",
+        "quick-save" | "copy-save" | "window-save" => "save",
         "ocr-copy" => "ocr",
         "table-copy" => "table",
         "translate-pin" => "translate",

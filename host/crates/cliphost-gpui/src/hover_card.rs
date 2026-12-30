@@ -1,7 +1,8 @@
 //! GPUI hover card (2026-10-24). Mixed QQ text/images show as one card; file
 //! items show a file list with a cascade preview (images and bounded text or
-//! code). It sits beside the owner window like the native image preview,
-//! never takes focus, and follows the hover ledger's tickets and leave grace.
+//! code). List previews stay outside the window, centered at the pointer's
+//! height. Menu previews align with the top of their row beside the menu.
+//! Neither takes focus. Both follow the hover ledger's tickets and leave grace.
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -21,7 +22,10 @@ use serde_json::json;
 
 use crate::{
     crisp_svg::svg,
-    hover::{CardAdmission, CardCommand, Content, FileCard, RichCard, RichPart},
+    hover::{
+        placement::{CenterMotion, CursorAnchor},
+        CardAdmission, CardCommand, CardTracker, Content, FileCard, RichCard, RichPart,
+    },
     motion,
     native_content::{self, ContentImage, ContentImageHolderLease},
     platform,
@@ -45,7 +49,7 @@ const VISIBLE_ROWS: usize = 10;
 const LEAVE_GRACE: Duration = Duration::from_millis(180);
 /// Same session side rule as the native image preview (2026-10-24).
 const COMFORT: f32 = 480.0;
-/// Moving off an interactive file list may cross other rows; hold briefly.
+/// Keep menu file cascades open while moving across neighboring menu rows.
 const AIM_HOLD: Duration = Duration::from_millis(140);
 const FIRST_FILE_HOVER: Duration = Duration::from_millis(120);
 const GLIDE_STEPS: u32 = 8;
@@ -103,9 +107,15 @@ impl CardCache {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
+enum CardAnchor {
+    Cursor(CursorAnchor),
+    Menu { top: i32, work: (i32, i32, i32, i32), scale: f64 },
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CardLayout {
-    /// The card is right of the owner.
+    /// The card is right of its anchor.
     pub right: bool,
     /// Physical screen rectangle of the popup window.
     pub window: (i32, i32, i32, i32),
@@ -115,14 +125,65 @@ pub(crate) struct CardLayout {
     pub preview_x: f32,
     pub preview_width: f32,
     pub height: f32,
-    /// Logical top of the hovered row inside the window. The card starts
-    /// there and moves up only as far as it would overflow the window.
-    pub card_top: f32,
+    anchor: CardAnchor,
     /// Physical pixels per logical pixel on the card's monitor.
     pub scale: f32,
 }
 
 impl CardLayout {
+    /// Distance from the top of the transparent window to the target line.
+    fn anchor_y(self) -> f32 {
+        let y = match self.anchor {
+            CardAnchor::Cursor(cursor) => cursor.y,
+            CardAnchor::Menu { top, .. } => top,
+        };
+        ((y - self.window.1) as f32 / self.scale).clamp(MARGIN, MARGIN + self.height)
+    }
+
+    fn center_column(self) -> (bool, f32) {
+        let above = self.anchor_y() - MARGIN;
+        let below = self.height - above;
+        (above <= below, 2.0 * above.min(below).max(0.0))
+    }
+
+    fn set_center(&mut self, next: CursorAnchor) {
+        self.window.1 = next.center_top(self.window.3);
+        self.anchor = CardAnchor::Cursor(next);
+    }
+
+    /// The new width and side are effective immediately, so even a growing
+    /// left card never sweeps over its owner. Only the center can animate.
+    fn start_motion(&mut self, previous: Option<(bool, i32)>, now: Instant) -> Option<CenterMotion> {
+        let CardAnchor::Cursor(cursor) = self.anchor else { return None; };
+        let (right, y) = previous?;
+        if right != self.right || !(cursor.work.1..cursor.work.3).contains(&y) {
+            return None;
+        }
+        let motion = CenterMotion::new(y, cursor.y, now)?;
+        self.set_center(CursorAnchor { y, ..cursor });
+        Some(motion)
+    }
+
+    fn track(
+        &mut self,
+        row: [i32; 4],
+        point: (i32, i32),
+        motion: &mut Option<CenterMotion>,
+        now: Instant,
+    ) -> bool {
+        let CardAnchor::Cursor(cursor) = self.anchor else { return false; };
+        let Some(mut next) = cursor.tracking(row, point) else {
+            *motion = None;
+            return false;
+        };
+        next.y = CenterMotion::step(motion, next.y, now);
+        if next.y == cursor.y {
+            return false;
+        }
+        self.set_center(next);
+        true
+    }
+
     fn can_glide_to(&self, next: &Self) -> bool {
         // glide_to resizes at the old origin before moving. Growing a left
         // card there would briefly put its right edge over the source list.
@@ -130,61 +191,90 @@ impl CardLayout {
     }
 }
 
-/// Beside the owner, never over it; the cascade preview sits on the outer
-/// side. The source column or a warm session can request a side, with a
-/// fallback to the opposite side if only that side fits the card.
-pub(crate) fn place(
-    owner: (i32, i32, i32, i32),
-    anchor_top: i32,
-    work: (i32, i32, i32, i32),
-    scale: f64,
+/// Fit the cascade in the remaining width of the chosen side.
+fn column_widths(room: f32, card: f32, preview: f32) -> (f32, f32) {
+    let preview = preview.min(room - 2.0 * MARGIN - card - CASCADE_GAP);
+    let preview = if preview < 160.0 { 0.0 } else { preview };
+    let extra = if preview > 0.0 { CASCADE_GAP + preview } else { 0.0 };
+    (preview, 2.0 * MARGIN + card + extra)
+}
+
+/// Keep the interactive list nearest the pointer, with the preview outside it.
+fn column_offsets(right: bool, card: f32, preview: f32) -> (f32, f32) {
+    if right {
+        (MARGIN, MARGIN + card + CASCADE_GAP)
+    } else if preview > 0.0 {
+        (MARGIN + preview + CASCADE_GAP, MARGIN)
+    } else {
+        (MARGIN, MARGIN)
+    }
+}
+
+fn card_placement(
+    owner: isize,
+    anchor: [i32; 4],
+    beside: Option<[i32; 4]>,
     card_width: f32,
     preview_width: f32,
     preferred_right: Option<bool>,
 ) -> Option<CardLayout> {
-    let s = scale as f32;
-    let (owner_left, _, owner_right, _) = owner;
+    let (edges, target) = if let Some([left, _, right, _]) = beside {
+        let area = cliphost_core::window_place::overlay_work_area_from_point(anchor[0], anchor[1])?;
+        let w = area.work;
+        let work = (w.left as i32, w.top as i32, w.right() as i32, w.bottom() as i32);
+        ((left, right), CardAnchor::Menu { top: anchor[1], work, scale: area.dpi_scale_y })
+    } else {
+        let bounds = cliphost_core::window_place::window_screen_rect(owner)?;
+        ((bounds.left as i32, bounds.right() as i32), CardAnchor::Cursor(CursorAnchor::sample(anchor)?))
+    };
+    layout_beside(edges, target, card_width, preview_width, preferred_right)
+}
+
+/// The whole list window (or the painted menu columns) is off limits.
+fn layout_beside(
+    (owner_left, owner_right): (i32, i32),
+    anchor: CardAnchor,
+    card_width: f32,
+    preview_width: f32,
+    preferred_right: Option<bool>,
+) -> Option<CardLayout> {
+    let (work, s, gap, min_width) = match anchor {
+        CardAnchor::Cursor(c) => (c.work, c.scale as f32, c.gap, 160.0),
+        CardAnchor::Menu { work, scale, .. } =>
+            (work, scale as f32, (GAP * scale as f32).round() as i32, 240.0),
+    };
     let (work_left, work_top, work_right, work_bottom) = work;
-    let gap = (GAP * s).round() as i32;
     let right_room = (work_right - owner_right - gap) as f32 / s;
     let left_room = (owner_left - gap - work_left) as f32 / s;
-    // Room from the gap to the screen edge; the inner margin overlaps the gap.
-    let need = |preview: f32| {
-        card_width + MARGIN + if preview > 0.0 { CASCADE_GAP + preview } else { 0.0 }
-    };
+    // Flip before shrinking the main card. The optional cascade yields first.
+    let card_width = card_width.min(right_room.max(left_room) - MARGIN);
+    let height = MAX_HEIGHT.min((work_bottom - work_top) as f32 / s - 2.0 * MARGIN);
+    if card_width < min_width || height < FILES_HEAD + FILE_ROW + 32.0 {
+        return None;
+    }
     let mut right = preferred_right.unwrap_or(right_room >= COMFORT || right_room >= left_room);
-    let fits = |room: f32| room >= need(0.0);
+    let fits = |room: f32| room >= card_width + MARGIN;
     if !fits(if right { right_room } else { left_room }) && fits(if right { left_room } else { right_room }) {
         right = !right;
     }
     let room = if right { right_room } else { left_room };
-    if room < need(0.0) {
+    if !fits(room) {
         return None;
     }
-    let preview_width = if room >= need(preview_width) {
-        preview_width
-    } else {
-        (room - need(0.0) - CASCADE_GAP).max(0.0).min(preview_width)
-    };
-    let preview_width = if preview_width < 160.0 { 0.0 } else { preview_width };
-    let width = MARGIN + need(preview_width);
-    let height = MAX_HEIGHT + 2.0 * MARGIN;
-    let (card_x, preview_x) = if right {
-        (MARGIN, MARGIN + card_width + CASCADE_GAP)
-    } else if preview_width > 0.0 {
-        (MARGIN + preview_width + CASCADE_GAP, MARGIN)
-    } else {
-        (MARGIN, MARGIN)
-    };
+    let (preview_width, width) = column_widths(room + MARGIN, card_width, preview_width);
+    let (card_x, preview_x) = column_offsets(right, card_width, preview_width);
     let physical_width = (width * s).round() as i32;
-    let physical_height = (height * s).round() as i32;
+    let physical_height = ((height + 2.0 * MARGIN) * s).round() as i32;
     let margin = (MARGIN * s).round() as i32;
     let x = if right {
         owner_right + gap - margin
     } else {
         owner_left - gap + margin - physical_width
     };
-    let y = (anchor_top - margin).clamp(work_top, (work_bottom - physical_height).max(work_top));
+    let y = match anchor {
+        CardAnchor::Cursor(c) => c.center_top(physical_height),
+        CardAnchor::Menu { top, .. } => (top - margin).clamp(work_top, (work_bottom - physical_height).max(work_top)),
+    };
     Some(CardLayout {
         right,
         window: (x, y, physical_width, physical_height),
@@ -192,9 +282,8 @@ pub(crate) fn place(
         card_width,
         preview_x,
         preview_width,
-        height: MAX_HEIGHT,
-        // The window is clamped to the work area; the card still follows the row.
-        card_top: ((anchor_top - y) as f32 / s).clamp(MARGIN, MARGIN + MAX_HEIGHT),
+        height,
+        anchor,
         scale: s,
     })
 }
@@ -215,6 +304,7 @@ struct PendingShow {
 
 pub struct HoverCard {
     admission: Option<CardAdmission>,
+    tracker: Option<CardTracker>,
     host: HostState,
     tokens: DesignTokens,
     dark: bool,
@@ -223,6 +313,7 @@ pub struct HoverCard {
     epoch: u64,
     content: Option<Content>,
     layout: Option<CardLayout>,
+    list_anchor: Option<[i32; 4]>,
     preferred_right: Option<bool>,
     visible: bool,
     pointer: Pointer,
@@ -238,6 +329,10 @@ pub struct HoverCard {
     last_regions: Rc<RefCell<Vec<Rect>>>,
     watch: Option<Task<()>>,
     glide: Option<Task<()>>,
+    center_motion: Option<CenterMotion>,
+    frame_queued: bool,
+    publish_pending: bool,
+    fade_in: bool,
     /// Fixture captures paint a desktop-like backdrop behind the cards.
     backdrop: bool,
 }
@@ -260,6 +355,7 @@ pub(crate) fn install_service(
     cx: &mut App,
 ) {
     let admission = hover.card_admission();
+    let tracker = hover.card_tracker();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<CardCommand>();
     hover.set_card_sink(Some(Arc::new(move |command| {
         let _ = sender.send(command);
@@ -267,7 +363,12 @@ pub(crate) fn install_service(
     cx.spawn(async move |cx| {
         let mut card: Option<WindowHandle<HoverCard>> = None;
         while let Some(command) = receiver.recv().await {
-            let result = cx.update(|cx| HoverCard::dispatch(&mut card, &host, &tokens, &admission, command, cx));
+            if matches!(command, CardCommand::Track) {
+                tracker.ack_move();
+            }
+            let result = cx.update(|cx| {
+                HoverCard::dispatch(&mut card, &host, &tokens, &admission, &tracker, command, cx)
+            });
             if result.is_err() {
                 break;
             }
@@ -282,6 +383,7 @@ impl HoverCard {
         host: &HostState,
         tokens: &DesignTokens,
         admission: &CardAdmission,
+        tracker: &CardTracker,
         command: CardCommand,
         cx: &mut App,
     ) {
@@ -291,7 +393,7 @@ impl HoverCard {
             }
         }
         if card.is_none() {
-            if matches!(command, CardCommand::Hide { .. }) {
+            if !matches!(command, CardCommand::Show { .. }) {
                 return;
             }
             native_content::ensure_image_retirement_scheduler(cx);
@@ -308,7 +410,12 @@ impl HoverCard {
                 },
                 |window, cx| {
                     window.set_window_title(tr("EaClip · 悬浮预览", "EaClip · Hover preview"));
-                    cx.new(|_| Self::new(host, tokens))
+                    cx.new(|_| {
+                        let mut card = Self::new(host, tokens);
+                        card.admission = Some(admission.clone());
+                        card.tracker = Some(tracker.clone());
+                        card
+                    })
                 },
             ) {
                 Ok(handle) => *card = Some(handle),
@@ -321,7 +428,6 @@ impl HoverCard {
         let Some(handle) = *card else { return };
         if handle
             .update(cx, |this, window, cx| {
-                this.admission = Some(admission.clone());
                 this.apply(command, window, cx);
             })
             .is_err()
@@ -333,6 +439,7 @@ impl HoverCard {
     fn new(host: HostState, tokens: DesignTokens) -> Self {
         Self {
             admission: None,
+            tracker: None,
             host,
             tokens,
             dark: false,
@@ -341,6 +448,7 @@ impl HoverCard {
             epoch: 0,
             content: None,
             layout: None,
+            list_anchor: None,
             preferred_right: None,
             visible: false,
             pointer: Pointer::Anchored,
@@ -356,18 +464,29 @@ impl HoverCard {
             last_regions: Rc::default(),
             watch: None,
             glide: None,
+            center_motion: None,
+            frame_queued: false,
+            publish_pending: false,
+            fade_in: true,
             backdrop: false,
         }
     }
 
     fn apply(&mut self, command: CardCommand, window: &mut Window, cx: &mut Context<Self>) {
         match command {
+            CardCommand::Track => {
+                if let Some(point) = platform::cursor_position() {
+                    self.track_point(point, window, cx);
+                }
+            }
             CardCommand::Hide { owner, ticket, force } => {
                 if ticket < self.ticket || (owner != self.owner && self.owner != 0) {
                     return;
                 }
                 self.ticket = ticket;
                 self.pending = None;
+                self.publish_pending = false;
+                self.center_motion = None;
                 if !self.visible {
                     return;
                 }
@@ -378,10 +497,12 @@ impl HoverCard {
                 }
             }
             CardCommand::Show { ticket, .. } if ticket < self.ticket => {}
-            CardCommand::Show { ref content, warm, ticket, owner, .. } => {
-                let interactive = matches!(&self.content, Some(Content::Files(card)) if card.entries().count() > 1);
-                let same_item = self.same_item(content);
-                let hold = self.visible && warm && interactive && !same_item && owner == self.owner;
+            CardCommand::Show { ref content, warm, ticket, owner, anchor, beside, .. } => {
+                // The owner already delays diagonal crossings in a list.
+                // Keep the interactive menu's aim grace independent of that.
+                let hold = beside.is_some() && self.list_anchor.is_none() && self.visible && warm
+                    && owner == self.owner && !self.same_item(content, anchor)
+                    && matches!(&self.content, Some(Content::Files(card)) if card.entries().count() > 1);
                 if hold {
                     self.ticket = ticket;
                     self.pending = Some(PendingShow { command, at: Instant::now() + AIM_HOLD });
@@ -392,8 +513,12 @@ impl HoverCard {
         }
     }
 
-    /// The same file card with another focused file updates in place.
-    fn same_item(&self, content: &Content) -> bool {
+    /// File chips in one row share a card. Identical content in another row
+    /// must still open at the new pointer location.
+    fn same_item(&self, content: &Content, anchor: [i32; 4]) -> bool {
+        if self.list_anchor.is_some_and(|row| row != anchor) {
+            return false;
+        }
         match (&self.content, content) {
             (Some(Content::Files(old)), Content::Files(new)) => old.paths == new.paths,
             (Some(old), new) => old == new,
@@ -403,7 +528,7 @@ impl HoverCard {
 
     fn show(&mut self, command: CardCommand, window: &mut Window, cx: &mut Context<Self>) {
         let CardCommand::Show {
-            owner, ticket, anchor, beside, preferred_right, scale, dark, warm, content,
+            owner, ticket, anchor, beside, preferred_right, dark, warm, content, ..
         } = command else {
             return;
         };
@@ -414,33 +539,31 @@ impl HoverCard {
         }
         self.ticket = ticket;
         self.pending = None;
-        self.pointer = Pointer::Anchored;
-        if beside.is_none() && self.visible && owner == self.owner
-            && self.preferred_right == preferred_right && self.same_item(&content)
-        {
+        if !window_visible(owner) {
+            self.hide(window, cx);
+            return;
+        }
+        let active_list = beside.is_none() && self.list_anchor.is_some() && self.visible && owner == self.owner;
+        let previous_center = if beside.is_none() {
+            self.tracker.as_ref().and_then(|tracker| tracker.previous(owner)).or_else(|| {
+                if active_list { self.list_position() } else { None }
+            })
+        } else {
+            None
+        };
+        if active_list && self.preferred_right == preferred_right && self.same_item(&content, anchor) {
+            self.pointer = Pointer::Anchored;
             if let Content::Files(card) = &content {
                 if card.focus.is_some() {
                     self.set_focus(card.focus, Duration::ZERO, cx);
                 }
             }
+            self.publish_pending = true;
+            self.request_tracking_frame(window, cx);
             cx.notify();
             return;
         }
-        let Some(owner_rect) = beside.map(|r| (r[0], r[1], r[2], r[3])).or_else(|| window_rect(owner)) else {
-            self.hide(window, cx);
-            return;
-        };
-        let Some(area) = cliphost_core::window_place::overlay_work_area_from_point(anchor[0], anchor[1]) else {
-            self.hide(window, cx);
-            return;
-        };
-        let work = (
-            area.work.left.round() as i32,
-            area.work.top.round() as i32,
-            (area.work.left + area.work.width).round() as i32,
-            (area.work.top + area.work.height).round() as i32,
-        );
-        let (mut card_width, preview_width) = match &content {
+        let (card_width, preview_width) = match &content {
             Content::Rich(_) => (RICH_WIDTH, 0.0),
             Content::Files(card) if card.entries().count() == 1 && card.focus.is_some() => (TEXT_CARD_WIDTH, 0.0),
             Content::Files(card) if card.entries().count() == 1 => (FILES_WIDTH, 0.0),
@@ -454,25 +577,43 @@ impl HoverCard {
             ),
             _ => return,
         };
-        if beside.is_some() || preferred_right.is_some() {
-            let room = ((work.2 - owner_rect.2).max(owner_rect.0 - work.0) as f32
-                / area.dpi_scale_y as f32 - GAP - MARGIN).max(240.0);
-            card_width = card_width.min(room);
-        }
-        let _ = scale;
-        let locked = self.layout.filter(|_| warm && owner == self.owner).map(|layout| layout.right);
-        let Some(layout) = place(
-            owner_rect, anchor[1], work, area.dpi_scale_y, card_width, preview_width, preferred_right.or(locked),
+        let previous_menu = self.layout.filter(|_| beside.is_some() && self.list_anchor.is_none()
+            && self.visible && warm && owner == self.owner);
+        let side = preferred_right.or(previous_center.map(|p| p.0)).or(previous_menu.map(|old| old.right));
+        let Some(mut layout) = card_placement(
+            owner, anchor, beside, card_width, preview_width, side,
         ) else {
+            // A fast sweep can leave the row after admission but before
+            // placement. Keep the last card for the ordinary leave grace.
+            let [l, t, r, b] = anchor;
+            if active_list && platform::cursor_position().is_some_and(|(x, y)| {
+                !(l..r).contains(&x) || !(t..b).contains(&y)
+            }) {
+                self.publish_pending = false;
+                self.center_motion = None;
+                if self.pointer == Pointer::Anchored {
+                    self.pointer = Pointer::Leaving(Instant::now());
+                }
+                return;
+            }
             self.hide(window, cx);
             return;
         };
-        let previous = self.layout.filter(|old| self.visible && warm && owner == self.owner
-            && ((beside.is_none() && preferred_right.is_none()) || old.can_glide_to(&layout)));
+        if self.list_anchor.is_some() && (owner != self.owner || beside.is_some()) {
+            if let Some(tracker) = &self.tracker {
+                tracker.hidden(self.owner);
+            }
+        }
+        let animate = !motion::reduced_motion();
+        self.center_motion = layout.start_motion(previous_center.filter(|_| animate), Instant::now());
+        self.publish_pending = beside.is_none();
+        self.fade_in = animate && (beside.is_some() || (!warm && previous_center.is_none()));
+        self.pointer = Pointer::Anchored;
         self.owner = owner;
         self.dark = dark;
         self.epoch += 1;
         self.layout = Some(layout);
+        self.list_anchor = beside.is_none().then_some(anchor);
         self.preferred_right = preferred_right;
         self.focus = None;
         self.focus_task = None;
@@ -495,16 +636,108 @@ impl HoverCard {
         self.load(cx);
         self.visible = true;
         cx.notify();
-        if let Some(from) = previous.map(|previous| previous.window) {
-            if from != layout.window && !motion::reduced_motion() {
+        if let Some(from) = previous_menu.filter(|old| old.can_glide_to(&layout)).map(|old| old.window) {
+            if from != layout.window && animate {
                 self.glide_to(from, layout.window, owner, window, cx);
                 self.watch(window, cx);
                 return;
             }
         }
         self.glide = None;
-        let _ = platform::overlay_show(window, owner, layout.window);
+        if platform::overlay_show(window, owner, layout.window).is_err() {
+            self.hide(window, cx);
+            return;
+        }
+        // The main region probe schedules publication after the first paint.
         self.watch(window, cx);
+    }
+
+    fn list_position(&self) -> Option<(bool, i32)> {
+        let layout = self.layout?;
+        let CardAnchor::Cursor(cursor) = layout.anchor else { return None; };
+        // The first probe covers the main card (or the single text preview).
+        // Its symmetric hit padding leaves the measured center unchanged.
+        let y = self.last_regions.borrow().first().map_or(cursor.y, |&(_, top, _, h)| {
+            layout.window.1 + ((top + h * 0.5) * layout.scale).round() as i32
+        });
+        Some((layout.right, y))
+    }
+
+    fn report_move(&self) {
+        if self.visible && !self.publish_pending {
+            if let (Some(tracker), Some((right, y))) = (&self.tracker, self.list_position()) {
+                tracker.moved(self.owner, right, y);
+            }
+        }
+    }
+
+    /// Keep one frame in flight and read live state on delivery. A retarget
+    /// never replays a previous ticket's coordinates or hides its successor.
+    fn request_tracking_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frame_queued {
+            return;
+        }
+        self.frame_queued = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.frame_queued = false;
+            if !this.visible || this.list_anchor.is_none() || this.last_regions.borrow().is_empty() {
+                return;
+            }
+            // overlay_show and moves are posted to the HWND thread. Wait for
+            // the show to finish before retiring a previous native preview.
+            if platform::has_pending(window).unwrap_or(false) {
+                this.request_tracking_frame(window, cx);
+                return;
+            }
+            if this.publish_pending {
+                if platform::take_error(window).ok().flatten().is_some() {
+                    this.hide(window, cx);
+                    return;
+                }
+                this.publish_pending = false;
+                if let (Some(tracker), Some((right, y))) = (&this.tracker, this.list_position()) {
+                    tracker.shown(this.owner, this.ticket, right, y);
+                }
+            }
+            if let Some(point) = platform::cursor_position() {
+                this.track_point(point, window, cx);
+            }
+        });
+    }
+
+    fn track_point(&mut self, point: (i32, i32), window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible || self.publish_pending || self.frame_queued
+            || self.pointer != Pointer::Anchored || self.pending.is_some()
+        {
+            return;
+        }
+        let (Some(row), Some(mut layout)) = (self.list_anchor, self.layout) else { return; };
+        let old_y = layout.window.1;
+        let old_anchor = layout.anchor_y();
+        if layout.track(row, point, &mut self.center_motion, Instant::now()) {
+            // A horizontal move takes no HWND calls. Under load discard
+            // intermediate samples and pick up the latest point next frame.
+            if platform::has_pending(window).unwrap_or(false) {
+                self.request_tracking_frame(window, cx);
+                return;
+            }
+            let (x, y, _, _) = layout.window;
+            if old_y != y && platform::set_geometry(window, Some((x, y)), None).is_err() {
+                return;
+            }
+            self.layout = Some(layout);
+            if old_y != y {
+                self.report_move();
+            }
+            // At a work-area edge a short card moves inside the clamped HWND.
+            // Otherwise moving the HWND alone needs no GPUI layout or paint.
+            if layout.anchor_y() != old_anchor {
+                cx.notify();
+            }
+        }
+        if self.center_motion.is_some() {
+            self.request_tracking_frame(window, cx);
+        }
     }
 
     fn glide_to(
@@ -539,6 +772,11 @@ impl HoverCard {
     }
 
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tracker) = &self.tracker {
+            tracker.hidden(self.owner);
+        }
+        self.publish_pending = false;
+        self.center_motion = None;
         self.visible = false;
         self.pending = None;
         self.content = None;
@@ -569,7 +807,8 @@ impl HoverCard {
                     this.hide(window, cx);
                     return false;
                 }
-                let inside = this.cursor_inside();
+                let point = platform::cursor_position();
+                let inside = point.is_some_and(|point| this.cursor_inside(point));
                 this.pointer = match (this.pointer, inside) {
                     (_, true) => Pointer::Inside,
                     (Pointer::Inside, false) => Pointer::Leaving(Instant::now()),
@@ -577,6 +816,8 @@ impl HoverCard {
                 };
                 if inside {
                     this.pending = None;
+                } else if let Some(point) = point {
+                    this.track_point(point, window, cx);
                 }
                 if let Some(pending) = this.pending.take() {
                     if Instant::now() >= pending.at {
@@ -597,8 +838,8 @@ impl HoverCard {
         }));
     }
 
-    fn cursor_inside(&self) -> bool {
-        let (Some(layout), Some((x, y))) = (self.layout, platform::cursor_position()) else {
+    fn cursor_inside(&self, (x, y): (i32, i32)) -> bool {
+        let Some(layout) = self.layout else {
             return false;
         };
         let scale = layout.scale;
@@ -798,21 +1039,29 @@ impl HoverCard {
         .into_any_element()
     }
 
-    /// The main card in a column below a spacer as tall as the row offset.
-    /// The spacer shrinks when the card would overflow, so the card's top is
-    /// the row's top clamped to the window like the native preview.
+    /// Center the measured child in a column extending twice the distance
+    /// from the nearest edge to the pointer. A taller child grows the column
+    /// away from that edge, so it clamps only once it can no longer center.
+    /// This works on the first paint and again as text or images arrive.
     fn anchored(&self, layout: CardLayout, card: gpui::Div) -> AnyElement {
-        div()
+        let column = div()
             .absolute()
             .left(px(layout.card_x))
-            .top(px(MARGIN))
             .w(px(layout.card_width))
-            .h(px(layout.height))
             .flex()
-            .flex_col()
-            .child(div().flex_shrink().min_h_0().h(px(layout.card_top - MARGIN)))
-            .child(card.flex_none())
-            .into_any_element()
+            .flex_col();
+        let column = match layout.anchor {
+            CardAnchor::Cursor(_) => {
+                let (top, min_height) = layout.center_column();
+                let column = if top { column.top(px(MARGIN)) } else { column.bottom(px(MARGIN)) };
+                column.min_h(px(min_height)).max_h(px(layout.height)).justify_center()
+            }
+            CardAnchor::Menu { .. } => column
+                .top(px(MARGIN))
+                .h(px(layout.height))
+                .child(div().flex_shrink().min_h_0().h(px(layout.anchor_y() - MARGIN))),
+        };
+        column.child(card.flex_none()).into_any_element()
     }
 
     fn surface(&self, width: f32) -> gpui::Div {
@@ -912,6 +1161,7 @@ impl HoverCard {
         let images = entries.iter().filter(|(_, path)| crate::hover::content::local_raster_path(path)).count();
         let mut list = div()
             .id("hover-card-files")
+            .min_h_0()
             .max_h(px(FILE_ROW * VISIBLE_ROWS as f32))
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll)
@@ -1034,13 +1284,14 @@ impl HoverCard {
         let size = self.cache.sizes.get(path).copied().flatten().map(format_size);
         let mut panel = self.surface(width);
         if crate::hover::content::local_raster_path(path) {
+            let max_height = self.layout.map_or(300.0, |layout| (layout.height - 70.0).clamp(1.0, 300.0));
             let caption = match self.cache.images.get(path) {
                 Some(Slot::Ready(image)) => format!("{} × {}{}", image.bitmap.width as u32, image.bitmap.height as u32,
                     size.map(|size| format!(" · {size}")).unwrap_or_default()),
                 _ => size.unwrap_or_default(),
             };
             panel = panel
-                .child(div().p(px(8.0)).flex().justify_center().child(self.image_block(path, width - 16.0, 300.0)))
+                .child(div().p(px(8.0)).flex().justify_center().child(self.image_block(path, width - 16.0, max_height)))
                 .child(caption_block(&t, name, caption));
         } else if crate::hover::content::local_text_path(path) {
             panel = panel.child(self.text_block(path, name, size, &t));
@@ -1089,6 +1340,7 @@ impl HoverCard {
                 let highlights = text_preview::highlight(preview.language, &preview.lines);
                 let mut body = div()
                     .id("hover-card-text")
+                    .min_h_0()
                     .max_h(px(360.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.text_scroll)
@@ -1111,7 +1363,7 @@ impl HoverCard {
                 if preview.encoding != "UTF-8" {
                     label.push_str(&format!(" · {}", preview.encoding));
                 }
-                let mut block = div().flex().flex_col().child(header(label)).child(body);
+                let mut block = div().flex().flex_col().min_h_0().child(header(label)).child(body);
                 if preview.truncated {
                     block = block.child(
                         div()
@@ -1169,20 +1421,34 @@ impl Render for HoverCard {
                 root = root.child(self.files_card(card, layout, cx));
                 if let (Some(focus), true) = (self.focus, layout.preview_width > 0.0) {
                     if let Some(path) = card.paths.get(focus).map(|path| path.trim().to_owned()) {
-                        let row_top = self.row_tops.borrow().get(&focus).copied()
-                            .unwrap_or(layout.card_top + FILES_HEAD + focus as f32 * FILE_ROW);
-                        let estimate = if crate::hover::content::local_text_path(&path) { 420.0 } else { 340.0 };
-                        let top = (row_top - 8.0).clamp(MARGIN, (MARGIN + layout.height - estimate).max(MARGIN));
-                        root = root.child(
-                            div()
-                                .child(self.file_preview(&path, layout.preview_width).absolute()
-                                    .left(px(layout.preview_x)).top(px(top)))
-                                .with_animation(
-                                    SharedString::from(format!("hover-card-preview-{epoch}-{focus}")),
-                                    motion::enter(motion::POPUP_ENTER, motion::EASE_OUT),
-                                    |element, value| element.opacity(value),
-                                ),
-                        );
+                        let anchor = match layout.anchor {
+                            CardAnchor::Cursor(_) => layout.anchor,
+                            CardAnchor::Menu { work, scale, .. } => {
+                                let row_top = self.row_tops.borrow().get(&focus).copied()
+                                    .unwrap_or(layout.anchor_y() + FILES_HEAD + focus as f32 * FILE_ROW);
+                                let top = layout.window.1 + ((row_top - 8.0) * layout.scale).round() as i32;
+                                CardAnchor::Menu { top, work, scale }
+                            }
+                        };
+                        let preview = CardLayout {
+                            card_x: layout.preview_x,
+                            card_width: layout.preview_width,
+                            anchor,
+                            ..layout
+                        };
+                        let panel = div()
+                            .absolute()
+                            .inset_0()
+                            .child(self.anchored(preview, self.file_preview(&path, preview.card_width)));
+                        root = if self.fade_in {
+                            root.child(panel.with_animation(
+                                SharedString::from(format!("hover-card-preview-{epoch}-{focus}")),
+                                motion::enter(motion::POPUP_ENTER, motion::EASE_OUT),
+                                |element, value| element.opacity(value),
+                            ))
+                        } else {
+                            root.child(panel)
+                        };
                     }
                 }
             }
@@ -1193,14 +1459,19 @@ impl Render for HoverCard {
         }
         let regions = self.regions.clone();
         let previous = self.last_regions.clone();
-        let handle = window.window_handle();
-        div()
-            .size_full()
-            .child(root.with_animation(
+        let handle = window.window_handle().downcast::<Self>();
+        let root = if self.fade_in {
+            root.with_animation(
                 SharedString::from(format!("hover-card-{epoch}")),
                 motion::enter(Duration::from_millis(110), motion::EASE_OUT),
                 |element, value| element.opacity(0.4 + 0.6 * value),
-            ))
+            ).into_any_element()
+        } else {
+            root.into_any_element()
+        };
+        div()
+            .size_full()
+            .child(root)
             .child(
                 canvas(
                     move |_, _, cx| {
@@ -1212,7 +1483,18 @@ impl Render for HoverCard {
                         }
                         *previous.borrow_mut() = rectangles.clone();
                         cx.defer(move |cx| {
-                            let _ = handle.update(cx, |_, window, _| platform::overlay_set_regions(window, rectangles));
+                            if let Some(handle) = handle {
+                                let _ = handle.update(cx, |this, window, cx| {
+                                    if this.visible && this.epoch == epoch {
+                                        let _ = platform::overlay_set_regions(window, rectangles);
+                                        if this.publish_pending {
+                                            this.request_tracking_frame(window, cx);
+                                        } else {
+                                            this.report_move();
+                                        }
+                                    }
+                                });
+                            }
                         });
                     },
                     |_, _, _, _| {},
@@ -1298,17 +1580,6 @@ fn syntax_palette(dark: bool) -> impl Fn(Token) -> gpui::Hsla {
 }
 
 #[cfg(windows)]
-fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
-    use windows::Win32::{Foundation::{HWND, RECT}, UI::WindowsAndMessaging::GetWindowRect};
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.ok()?;
-    Some((rect.left, rect.top, rect.right, rect.bottom))
-}
-#[cfg(not(windows))]
-fn window_rect(_: isize) -> Option<(i32, i32, i32, i32)> {
-    None
-}
-#[cfg(windows)]
 fn window_visible(hwnd: isize) -> bool {
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
     hwnd != 0 && unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
@@ -1345,6 +1616,110 @@ mod tests {
         cache.images.insert(path, Slot::Loading);
         assert!(cache.for_load(generation).is_none(), "same path, different opening");
         assert!(cache.for_load(cache.generation).is_some());
+    }
+
+    #[test]
+    fn list_card_centers_the_measured_height_and_clamps_only_when_needed() {
+        let work = (-1920, -120, 0, 1080);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for y in [-119, 80, 450, 900, 1079] {
+                let cursor = CursorAnchor::new((-1560, y), work, scale);
+                let layout = layout_beside((-1900, -1270), CardAnchor::Cursor(cursor), RICH_WIDTH, 0.0, None).unwrap();
+                let (from_top, min_height) = layout.center_column();
+                for h in [86.0, 180.0, 350.0, layout.height] {
+                    let distance = MARGIN + h.max(min_height) / 2.0;
+                    let center = if from_top { distance } else { layout.height + 2.0 * MARGIN - distance };
+                    let center = layout.window.1 as f32 + center * layout.scale;
+                    let half = (MARGIN + h / 2.0) * layout.scale;
+                    let expected = (y as f32).clamp(work.1 as f32 + half, work.3 as f32 - half);
+                    assert!((center - expected).abs() <= 0.5, "{layout:?} height {h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn list_card_flips_shrinks_and_never_covers_the_owner() {
+        let cursor = CursorAnchor::new((640, 360), (0, 0, 1280, 680), 1.5);
+        let files = |edges| layout_beside(edges, CardAnchor::Cursor(cursor), FILES_WIDTH, TEXT_PREVIEW_WIDTH, Some(false));
+        let right = files((200, 650)).unwrap();
+        assert!(right.right);
+        assert_eq!(right.preview_width, 0.0);
+        assert_eq!(right.card_width, FILES_WIDTH);
+        let narrow = files((360, 970)).unwrap();
+        assert!(!narrow.right);
+        assert!(narrow.card_width < FILES_WIDTH && narrow.height < MAX_HEIGHT);
+        assert_eq!(narrow.window.0, 0);
+        assert!(narrow.window.0 + narrow.window.2 <= 360);
+        assert!(files((90, 1200)).is_none());
+    }
+
+    #[test]
+    fn list_card_tracks_height_but_stays_outside_the_entire_split_window() {
+        let cursor = CursorAnchor::new((-1700, 500), (-3360, -120, 0, 1980), 1.5);
+        let owner = (-2200, -1160);
+        let row = [-2100, 470, -1250, 540];
+        for right in [false, true] {
+            let mut layout = layout_beside(owner, CardAnchor::Cursor(cursor), FILES_WIDTH, PREVIEW_WIDTH, Some(right)).unwrap();
+            assert_eq!(layout.right, right);
+            assert_eq!(layout.preview_width, PREVIEW_WIDTH);
+            assert_eq!(layout.preview_x > layout.card_x, right);
+            let (x, y, w, _) = layout.window;
+            assert_eq!(if right { x - owner.1 } else { owner.0 - (x + w) }, 3);
+            let now = Instant::now();
+            let mut motion = None;
+            assert!(!layout.track(row, (-1260, 500), &mut motion, now));
+            assert!(layout.track(row, (-1270, 530), &mut motion, now));
+            assert_eq!((layout.window.0, layout.window.1), (x, y + 30));
+            assert!(!layout.track(row, (x, 480), &mut motion, now), "entering the preview must freeze it");
+            assert_eq!(layout.window.1, y + 30);
+        }
+    }
+
+    #[test]
+    fn row_switch_moves_only_the_center_and_finishes_at_the_live_pointer() {
+        let now = Instant::now();
+        let cursor = CursorAnchor::new((1100, 610), (0, 0, 2400, 1200), 1.0);
+        let row = [1000, 590, 1400, 650];
+        let mut layout = layout_beside(
+            (900, 1500), CardAnchor::Cursor(cursor), FILES_WIDTH, TEXT_PREVIEW_WIDTH, Some(false),
+        ).unwrap();
+        let (x, y, w, _) = layout.window;
+        assert!(x + w <= 900);
+        let mut motion = layout.start_motion(Some((false, 490)), now);
+        assert_eq!(layout.window.1, y - 120);
+        assert!(layout.track(row, (1100, 630), &mut motion, now + Duration::from_millis(40)));
+        assert!((y - 119..y + 20).contains(&layout.window.1));
+        assert_eq!(layout.window.0, x);
+        assert!(layout.track(row, (1110, 640), &mut motion, now + Duration::from_millis(200)));
+        assert_eq!((layout.window.0, layout.window.1), (x, y + 30));
+        assert!(motion.is_none());
+    }
+
+    #[test]
+    fn changing_sides_skips_motion_and_entering_the_preview_cancels_it() {
+        let now = Instant::now();
+        let cursor = CursorAnchor::new((1100, 610), (0, 0, 2400, 1200), 1.0);
+        let mut layout = layout_beside(
+            (900, 1500), CardAnchor::Cursor(cursor), RICH_WIDTH, 0.0, Some(true),
+        ).unwrap();
+        let target = layout.window;
+        assert!(layout.start_motion(Some((false, 480)), now).is_none());
+        assert!(layout.start_motion(Some((true, -80)), now).is_none());
+        assert_eq!(layout.window, target);
+        let mut motion = layout.start_motion(Some((true, 480)), now);
+        assert!(motion.is_some());
+        let at_leave = layout.window;
+        assert!(!layout.track([1000, 590, 1400, 650], (1550, 603), &mut motion, now));
+        assert!(motion.is_none());
+        assert_eq!(layout.window, at_leave);
+    }
+
+    fn place(
+        owner: (i32, i32, i32, i32), top: i32, work: (i32, i32, i32, i32), scale: f64,
+        card: f32, preview: f32, right: Option<bool>,
+    ) -> Option<CardLayout> {
+        layout_beside((owner.0, owner.2), CardAnchor::Menu { top, work, scale }, card, preview, right)
     }
 
     #[test]
@@ -1414,16 +1789,16 @@ mod tests {
         let work = (0, 0, 1920, 1000);
         let owner = (100, 100, 500, 1000);
         let top = place(owner, 200, work, 1.0, FILES_WIDTH, 0.0, None).unwrap();
-        assert_eq!((top.window.1, top.card_top), (190, MARGIN));
+        assert_eq!((top.window.1, top.anchor_y()), (190, MARGIN));
         // Lower rows share one clamped window; the card top still differs.
         let low = place(owner, 800, work, 1.0, FILES_WIDTH, 0.0, None).unwrap();
         let lower = place(owner, 900, work, 1.0, FILES_WIDTH, 0.0, None).unwrap();
         assert_eq!(low.window, lower.window);
         assert_eq!(low.window.1 + low.window.3, 1000);
-        assert_eq!(low.window.1 as f32 + low.card_top, 800.0);
-        assert_eq!(lower.window.1 as f32 + lower.card_top, 900.0);
+        assert_eq!(low.window.1 as f32 + low.anchor_y(), 800.0);
+        assert_eq!(lower.window.1 as f32 + lower.anchor_y(), 900.0);
         let scaled = place(owner, 1600, (0, 0, 3840, 2000), 2.0, FILES_WIDTH, 0.0, None).unwrap();
-        assert_eq!(scaled.window.1 as f32 + scaled.card_top * 2.0, 1600.0);
+        assert_eq!(scaled.window.1 as f32 + scaled.anchor_y() * 2.0, 1600.0);
     }
 
     #[test]

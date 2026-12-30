@@ -8,8 +8,8 @@ use crate::{
         RecognizedText, RecognizedWord, TextGeometry,
     },
     table_grid::{
-        extent_edges, TableCell, TableGrid, TableSource, MAX_CELL_BYTES, MAX_COLUMNS,
-        MAX_COORDINATE, MAX_ROWS, MAX_TEXT_BYTES,
+        TableCell, TableGrid, TableSource, MAX_CELL_BYTES, MAX_COLUMNS, MAX_COORDINATE, MAX_ROWS,
+        MAX_TEXT_BYTES,
     },
     table_lines::{DetectedLines, LineKind, LineSegment},
 };
@@ -56,18 +56,42 @@ pub fn recognize(source: &RecognizedText, image: Option<&Image>) -> Option<Table
     recognize_detected(source, image.and_then(crate::table_lines::detect).as_ref())
 }
 
-/// 线检测只依赖像素，可在 OCR 后台线程预先算好；这里只做几何分配。
-pub fn recognize_detected(
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn recognize_detected(
     source: &RecognizedText,
     detected: Option<&DetectedLines>,
 ) -> Option<TableGrid> {
+    let (grid, region) = recognize_candidate(source, detected)?;
+    region.is_none().then_some(grid)
+}
+
+/// 先在闭合网格内分配完整识别行，避免把网格外标题或说明当作无框表的一行。
+pub fn recognize_candidate(
+    source: &RecognizedText,
+    detected: Option<&DetectedLines>,
+) -> Option<(TableGrid, Option<Vec<usize>>)> {
     let pieces = source_pieces(source)?;
     if let Some(grid) = detected.and_then(|lines| lines.grid.clone()) {
-        if let Some(grid) = assign_text(source, &pieces, collapse_thin(grid, &pieces)) {
-            return Some(grid);
+        if let Some((grid, region)) = fill_grid(source, &pieces, grid) {
+            // 带合并表头的 2×2 表只有三个实格；有闭合边框时不套用双栏正文字数限制。
+            if region.is_none() || grid.cells.iter().filter(|c| !c.text.is_empty()).count() >= 3 {
+                return Some((grid, region));
+            }
         }
     }
-    let aligned = alignment(&pieces, detected).and_then(|grid| assign_text(source, &pieces, grid));
+    whole_alignment(source, &pieces, detected)
+        .map(|grid| (grid, None))
+        .or_else(|| {
+            aligned_region(source, &pieces, detected).map(|(grid, lines)| (grid, Some(lines)))
+        })
+}
+
+fn whole_alignment(
+    source: &RecognizedText,
+    pieces: &[Piece],
+    detected: Option<&DetectedLines>,
+) -> Option<TableGrid> {
+    let aligned = alignment(pieces, detected).and_then(|grid| assign_text(source, pieces, grid));
     // 旧矩阵逐视觉行分配；可靠键值表的右列续行应先归回原单元格。
     if aligned.as_ref().is_some_and(|grid| {
         key_value_grid(grid) && grid.cells.iter().any(|cell| cell.text.contains('\n'))
@@ -122,38 +146,53 @@ pub fn fill_structure(
             cell.rect = grid_rect(&grid.row_edges, &grid.column_edges, cell)?;
         }
     }
+    fill_grid(source, &pieces, grid)
+}
+
+fn fill_grid(
+    source: &RecognizedText,
+    pieces: &[Piece],
+    grid: TableGrid,
+) -> Option<(TableGrid, Option<Vec<usize>>)> {
     let x = *grid.column_edges.first()?..=*grid.column_edges.last()?;
     let y = *grid.row_edges.first()?..=*grid.row_edges.last()?;
-    let mut by_line: BTreeMap<usize, Vec<&Piece>> = BTreeMap::new();
-    for piece in &pieces {
-        by_line.entry(piece.line).or_default().push(piece);
-    }
     let mut lines = Vec::new();
-    for (line, pieces) in by_line {
-        let inside = pieces
+    for group in pieces.chunk_by(|a, b| a.line == b.line) {
+        let inside = group
             .iter()
             .filter(|piece| {
                 x.contains(&(piece.rect.x + piece.rect.width / 2))
                     && y.contains(&(piece.rect.y + piece.rect.height / 2))
             })
             .count();
-        if inside == pieces.len() {
-            lines.push(line);
+        if inside == group.len() {
+            lines.push(group[0].line);
         } else if inside != 0 {
-            // 不返回被模型边界切掉一半文字的表格。
+            // 表格边界不能切掉识别行的一部分文字。
             return None;
         }
     }
-    let selected: Vec<_> = pieces
-        .into_iter()
-        .filter(|piece| lines.binary_search(&piece.line).is_ok())
-        .collect();
-    if selected.is_empty() {
+    if lines.is_empty() {
         return None;
     }
-    let grid = assign_text(source, &selected, grid)?;
     let region = (lines.len() < source.lines.len()).then_some(lines);
-    Some((grid, region))
+    let selected;
+    let pieces = if let Some(lines) = &region {
+        selected = pieces
+            .iter()
+            .filter(|piece| lines.binary_search(&piece.line).is_ok())
+            .cloned()
+            .collect::<Vec<_>>();
+        &selected
+    } else {
+        pieces
+    };
+    let grid = if grid.source == TableSource::Lines {
+        collapse_thin(grid, pieces)
+    } else {
+        grid
+    };
+    Some((assign_text(source, pieces, grid)?, region))
 }
 
 fn grid_rect(rows: &[u32], columns: &[u32], cell: &TableCell) -> Option<Rect> {
@@ -167,50 +206,26 @@ fn grid_rect(rows: &[u32], columns: &[u32], cell: &TableCell) -> Option<Rect> {
     })
 }
 
-/// 整体不成表时，找正文中夹着的表格：有线网格范围内的行，或连续至少三行的多列对齐行段。
-/// 规则与自动检测同样保守，另要求单元格文字较短，避免把双栏正文当表格。
-/// 返回表格及其来源行号（升序）；表格只覆盖部分行，其余行仍按正文显示。
-pub fn recognize_region(
+#[cfg(test)]
+fn recognize_region(
     source: &RecognizedText,
     detected: Option<&DetectedLines>,
 ) -> Option<(TableGrid, Vec<usize>)> {
-    let pieces = source_pieces(source)?;
+    aligned_region(source, &source_pieces(source)?, detected)
+}
+
+/// 整体不成表时，找正文中连续至少三行的多列对齐行段。限制格内字数，避免误认双栏正文。
+fn aligned_region(
+    source: &RecognizedText,
+    pieces: &[Piece],
+    detected: Option<&DetectedLines>,
+) -> Option<(TableGrid, Vec<usize>)> {
     let mut by_line: BTreeMap<usize, Vec<&Piece>> = BTreeMap::new();
-    for piece in &pieces {
+    for piece in pieces {
         by_line.entry(piece.line).or_default().push(piece);
     }
     let text_lines = by_line.len();
-    let mut candidates: Vec<(Vec<usize>, Option<TableGrid>)> = Vec::new();
-    if let Some(grid) = detected.and_then(|lines| lines.grid.as_ref()) {
-        let (left, right) = (*grid.column_edges.first()?, *grid.column_edges.last()?);
-        let (top, bottom) = (*grid.row_edges.first()?, *grid.row_edges.last()?);
-        let mut inside = Vec::new();
-        let mut straddles = false;
-        for (line, line_pieces) in &by_line {
-            let count = line_pieces
-                .iter()
-                .filter(|piece| {
-                    let x = piece.rect.x + piece.rect.width / 2;
-                    let y = piece.rect.y + piece.rect.height / 2;
-                    (left..=right).contains(&x) && (top..=bottom).contains(&y)
-                })
-                .count();
-            if count == line_pieces.len() {
-                inside.push(*line);
-            } else if count > 0 {
-                straddles = true;
-            }
-        }
-        if !straddles && !inside.is_empty() {
-            candidates.push((inside, Some(grid.clone())));
-        }
-    }
-    candidates.extend(
-        aligned_runs(&by_line)
-            .into_iter()
-            .map(|lines| (lines, None)),
-    );
-    for (mut lines, wired) in candidates {
+    for mut lines in aligned_runs(&by_line) {
         // 卡片标题、图下说明等与表格相邻的多段行可能被并进来：首尾稀疏行剔除后重算，最多三轮。
         for _ in 0..3 {
             if lines.len() >= text_lines {
@@ -221,18 +236,13 @@ pub fn recognize_region(
                 .filter(|piece| lines.binary_search(&piece.line).is_ok())
                 .cloned()
                 .collect();
-            let grid = match &wired {
-                Some(grid) => collapse_thin(grid.clone(), &subset),
-                None => match alignment(&subset, detected) {
-                    Some(grid) => grid,
-                    None => break,
-                },
-            };
-            let Some(grid) = assign_text(source, &subset, grid) else {
+            let Some(grid) =
+                alignment(&subset, detected).and_then(|grid| assign_text(source, &subset, grid))
+            else {
                 break;
             };
             let sparse = sparse_edge_lines(&grid, &subset);
-            if !sparse.is_empty() && wired.is_none() {
+            if !sparse.is_empty() {
                 lines.retain(|line| !sparse.contains(line));
                 continue;
             }
@@ -437,7 +447,7 @@ pub fn recognize_forced(
     source: &RecognizedText,
     detected: Option<&DetectedLines>,
 ) -> Option<TableGrid> {
-    if let Some(grid) = recognize_detected(source, detected) {
+    if let Some((grid, _)) = recognize_candidate(source, detected) {
         return Some(grid);
     }
     let pieces = source_pieces_with(source, true)?;
@@ -607,11 +617,15 @@ fn line_pieces(
     let projection = full_crop_projection(line.geometry?)?;
     let start = projection.point(0., 0.5);
     let end = projection.point(1., 0.5);
-    if end.x <= start.x || (end.y - start.y).abs() > (end.x - start.x) * MAX_LINE_SLOPE {
+    let dx = end.x - start.x;
+    let dy = (end.y - start.y).abs();
+    if dx <= 0. || dy > dx * MAX_LINE_SLOPE {
         // 单个数字等很短的单元格（如“8”）裁行不比高宽，方向本来分不清，检测会给出竖直阅读轴；
         // 这类短行按横向词框近似，不因此放弃整张表。宽框给出竖直或倾斜轴仍视为竖排／倾斜。
         let rect = line.rect?;
-        if line.text.graphemes(true).count() <= 3 && rect.width <= rect.height {
+        // 近方形短词的起止点相差一两个像素就会超限。仅容忍轻微倾斜的正向短框。
+        let compact = rect.width * 2 <= rect.height * 3 && dx > 0. && dy <= dx * 0.16;
+        if line.text.graphemes(true).count() <= 3 && (rect.width <= rect.height || compact) {
             return approximate(
                 result,
                 line_index,
@@ -909,6 +923,79 @@ fn merge_key_value_rows(
     *rows = merged;
 }
 
+/// 每段连续留白内取最多行共同支持的位置，避免某一行的长文本被切开。
+/// 空单元格可能把两条列缝连成一条；只有中间至少两行失去支持，才分出额外的列。
+fn column_gaps(events: BTreeMap<u32, i32>, needed: i32, minimum_gap: u32) -> Vec<(u32, u32)> {
+    let mut gaps = Vec::new();
+    let mut band = Vec::new();
+    let mut count = 0;
+    for (x, change) in events {
+        if change == 0 {
+            continue;
+        }
+        count += change;
+        if count >= needed {
+            band.push((x, count));
+            continue;
+        }
+        if band.is_empty() {
+            continue;
+        }
+        if x - band[0].0 >= minimum_gap {
+            band.push((x, count));
+            let mut best: Option<(u32, u32, i32)> = None;
+            let mut valley = i32::MAX;
+            for (i, pair) in band.windows(2).enumerate() {
+                let (start, votes) = pair[0];
+                let (end, next) = pair[1];
+                valley = valley.min(votes);
+                if votes < next || (i > 0 && votes < band[i - 1].1) {
+                    continue;
+                }
+                if let Some((left, right, peak)) = best {
+                    if peak.min(votes) - valley >= 2
+                        && (right - left).min(end - start) >= minimum_gap
+                    {
+                        gaps.push((left, right));
+                    } else if (peak, right - left) >= (votes, end - start) {
+                        continue;
+                    }
+                }
+                best = Some((start, end, votes));
+                valley = votes;
+            }
+            if let Some((left, right, _)) = best {
+                gaps.push((left, right));
+            }
+        }
+        band.clear();
+    }
+    gaps
+}
+
+/// 密集表格上，相邻行的 OCR 裁框会轻微重叠。边界仍须把两行的文字中心分开。
+fn aligned_row_edges(rows: &[Row], height: u32) -> Option<Vec<u32>> {
+    let mut edges = vec![rows.first()?.top];
+    for pair in rows.windows(2) {
+        let (upper, lower) = (&pair[0], &pair[1]);
+        let overlap = upper.bottom.saturating_sub(lower.top);
+        let edge = upper.bottom.midpoint(lower.top);
+        if overlap > 0
+            && (overlap * 4
+                > height
+                    .min(upper.bottom - upper.top)
+                    .min(lower.bottom - lower.top)
+                || upper.blocks.iter().any(|b| b.center_y() >= edge)
+                || lower.blocks.iter().any(|b| b.center_y() < edge))
+        {
+            return None;
+        }
+        edges.push(edge);
+    }
+    edges.push(rows.last()?.bottom);
+    Some(edges)
+}
+
 /// `relaxed` 只用于手动表格识别：放宽行数、列留白支持行数与正文跨列，没有列留白时为单列。
 fn alignment_with(
     pieces: &[Piece],
@@ -980,28 +1067,14 @@ fn alignment_with(
     } else {
         (rows.len() * 3).div_ceil(5).max(2)
     } as i32;
-    let mut count = 0i32;
-    let mut start = None;
-    let mut cuts = Vec::new();
-    let mut gaps = Vec::new();
-    for (x, change) in events {
-        count += change;
-        if count >= needed {
-            start.get_or_insert(x);
-        } else if let Some(begin) = start.take() {
-            if x - begin >= minimum_gap {
-                cuts.push(begin + (x - begin) / 2);
-                gaps.push((begin, x));
-            }
-        }
-    }
-    if (cuts.is_empty() && !relaxed) || cuts.len() >= MAX_COLUMNS {
+    let gaps = column_gaps(events, needed, minimum_gap);
+    if (gaps.is_empty() && !relaxed) || gaps.len() >= MAX_COLUMNS {
         return None;
     }
     let mut column_edges = vec![left];
-    column_edges.extend(cuts);
+    column_edges.extend(gaps.iter().map(|&(start, end)| start.midpoint(end)));
     column_edges.push(right);
-    let mut row_edges = extent_edges(rows.len(), |row| Some((rows[row].top, rows[row].bottom)))?;
+    let mut row_edges = aligned_row_edges(&rows, height)?;
     let top = row_edges[0];
     let bottom = *row_edges.last()?;
     if let Some(lines) = detected {
@@ -1293,44 +1366,75 @@ fn assign_text(
         buddies.insert((piece.line, piece.word), chosen);
     }
     for (cell, mut pieces) in grid.cells.iter_mut().zip(assigned) {
-        pieces.sort_by_key(|piece| {
-            (
-                piece.rect.y + piece.rect.height / 2,
-                piece.line,
-                piece.range.start,
-            )
-        });
-        // OCR 同一行的字素高度可有轻微差异；同一来源行按字节顺序复原。
-        let mut lines: BTreeMap<(u32, usize), Vec<&Piece>> = BTreeMap::new();
-        for piece in pieces {
-            let y = source.lines[piece.line]
-                .rect
-                .map_or(piece.rect.y, |rect| rect.y);
-            lines.entry((y, piece.line)).or_default().push(piece);
-        }
-        for ((_, line_index), mut pieces) in lines {
-            if !cell.text.is_empty() {
-                cell.text.push('\n');
+        append_cell_text(&mut cell.text, source, &mut pieces)?;
+    }
+    grid.validate().then_some(grid)
+}
+
+/// 先按来源还原字素和原有空白，再按格内的视觉行拼接被 OCR 拆开的相邻检测框。
+fn append_cell_text(
+    text: &mut String,
+    source: &RecognizedText,
+    pieces: &mut [&Piece],
+) -> Option<()> {
+    pieces.sort_by_key(|piece| (piece.line, piece.range.start));
+    let mut fragments = Vec::new();
+    for group in pieces.chunk_by(|a, b| a.line == b.line) {
+        let bounds = Block {
+            left: group.iter().map(|p| p.rect.x).min()?,
+            right: group.iter().map(|p| p.rect.x + p.rect.width).max()?,
+            top: group.iter().map(|p| p.rect.y).min()?,
+            bottom: group.iter().map(|p| p.rect.y + p.rect.height).max()?,
+        };
+        fragments.push((bounds, group));
+    }
+    fragments.sort_by_key(|(b, _)| (b.center_y(), b.left));
+    let mut remaining = fragments.as_mut_slice();
+    while let Some((anchor, _)) = remaining.first() {
+        let count = remaining
+            .iter()
+            .take_while(|(b, _)| {
+                anchor.center_y().abs_diff(b.center_y()) * 5 <= anchor.height().min(b.height()) * 2
+            })
+            .count();
+        let (row, rest) = remaining.split_at_mut(count);
+        remaining = rest;
+        row.sort_by_key(|(b, _)| b.left);
+        let mut previous: Option<&Block> = None;
+        for (bounds, group) in row.iter() {
+            let line = &source.lines[group[0].line].text;
+            if let Some(last) = previous {
+                let gap = bounds.left.saturating_sub(last.right);
+                let height = bounds.height().min(last.height());
+                let first = line.get(group[0].range.clone())?.chars().next()?;
+                // 紧邻的数字和汉字不加空格，西文词间的明显间隙保留一个空格。
+                if last.right > bounds.left + height / 4 {
+                    text.push('\n');
+                } else if gap >= height
+                    || (gap * 5 >= height
+                        && first.is_ascii_alphanumeric()
+                        && text.ends_with(|c: char| c.is_ascii_alphanumeric()))
+                {
+                    text.push(' ');
+                }
+            } else if !text.is_empty() {
+                text.push('\n');
             }
-            pieces.sort_by_key(|piece| piece.range.start);
-            let line = &source.lines[line_index].text;
             let mut previous_end = None;
-            for piece in pieces {
+            for piece in *group {
                 if let Some(end) = previous_end {
                     let gap = line.get(end..piece.range.start)?;
                     if gap.chars().all(char::is_whitespace) {
-                        cell.text.push_str(gap);
+                        text.push_str(gap);
                     }
                 }
-                cell.text.push_str(line.get(piece.range.clone())?);
+                text.push_str(line.get(piece.range.clone())?);
                 previous_end = Some(piece.range.end);
             }
-        }
-        if cell.text.len() > MAX_CELL_BYTES {
-            return None;
+            previous = Some(bounds);
         }
     }
-    grid.validate().then_some(grid)
+    (text.len() <= MAX_CELL_BYTES).then_some(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Isolated visual check of the hover card with generated sample files.
 //! Disposable headless core, own-HWND PNG, no input or native services.
-use super::{CardLayout, HoverCard, Slot, CASCADE_GAP, FILES_WIDTH, MARGIN, MAX_HEIGHT, PREVIEW_WIDTH,
+use super::{CardAnchor, CardLayout, CursorAnchor, HoverCard, Slot, CASCADE_GAP, FILES_WIDTH, MARGIN, MAX_HEIGHT, PREVIEW_WIDTH,
     RICH_WIDTH, TEXT_CARD_WIDTH, TEXT_PREVIEW_WIDTH};
 use crate::{
     hover::{Content, FileCard, RichCard, RichPart},
@@ -48,10 +48,11 @@ fn samples(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let (mut output, mut dark, mut scenario, mut card_top) = (None, true, "files".to_owned(), MARGIN);
+    let mut cursor_y = None;
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "--help" | "-h") {
-            println!("hover_card_visual --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--scenario rich|files|files-text|text] [--card-top LOGICAL_PX]");
+            println!("hover_card_visual --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--scenario rich|files|files-text|text] [--card-top LOGICAL_PX | --cursor-y LOGICAL_PX]");
             return Ok(());
         }
         let value = args.next().with_context(|| format!("{key} requires a value"))?;
@@ -62,6 +63,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 scenario = value;
             }
             "--card-top" => card_top = value.parse::<f32>().context("Invalid card top")?.clamp(MARGIN, MARGIN + MAX_HEIGHT),
+            "--cursor-y" => cursor_y = Some(value.parse::<i32>().context("Invalid cursor height")?),
             "--theme" => {
                 ensure!(["dark", "light"].contains(&value.as_str()), "Invalid theme");
                 dark = value == "dark";
@@ -94,15 +96,19 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     };
     let width = 2.0 * MARGIN + card_width + if preview_width > 0.0 { CASCADE_GAP + preview_width } else { 0.0 };
     let height = MAX_HEIGHT + 2.0 * MARGIN;
+    let work = (0, 0, width as i32, height as i32);
     let layout = CardLayout {
         right: true,
-        window: (0, 0, width as i32, height as i32),
+        window: work,
         card_x: MARGIN,
         card_width,
         preview_x: MARGIN + card_width + CASCADE_GAP,
         preview_width,
         height: MAX_HEIGHT,
-        card_top,
+        anchor: match cursor_y {
+            Some(y) => CardAnchor::Cursor(CursorAnchor::new((0, y), work, 1.0)),
+            None => CardAnchor::Menu { top: card_top.round() as i32, work, scale: 1.0 },
+        },
         scale: 1.0,
     };
     // Decode up front so the capture shows ready resources, not placeholders.
@@ -150,11 +156,29 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         let screenshot = screenshot.clone();
         cx.spawn(async move |cx| {
             Timer::after(Duration::from_millis(900)).await;
-            let hwnd = handle.update(cx, |_, window, _| platform::hwnd(window).map(|hwnd| hwnd.0 as isize));
+            let frame = handle.update(cx, |card, window, _| {
+                let regions = card.regions.borrow().clone();
+                (platform::hwnd(window).map(|hwnd| hwnd.0 as isize), regions)
+            });
             let outcome = (|| -> anyhow::Result<serde_json::Value> {
                 setup.map_err(|error| anyhow!(error.to_string()))??;
-                let hwnd = hwnd.map_err(|error| anyhow!(error.to_string()))?.map_err(|error| anyhow!(error))?;
-                capture(hwnd, &screenshot)
+                let (hwnd, regions) = frame.map_err(|error| anyhow!(error.to_string()))?;
+                let mut detail = capture(hwnd.map_err(|error| anyhow!(error))?, &screenshot)?;
+                if let Some(y) = cursor_y {
+                    ensure!(!regions.is_empty(), "No painted card");
+                    for (index, (_, top, _, height)) in &regions {
+                        // region_probe spans the inside of the 1 DIP card border
+                        // and extends its hit area by 6 DIP on each side.
+                        let half = (height / 2.0 - 6.0 + 1.0).clamp(0.0, MAX_HEIGHT / 2.0);
+                        let expected = (y as f32).clamp(MARGIN + half, MARGIN + MAX_HEIGHT - half);
+                        let center = top + height / 2.0;
+                        ensure!((center - expected).abs() <= 1.5,
+                            "Card {index} painted at {center}, expected {expected}");
+                    }
+                    detail["cursorY"] = json!(y);
+                    detail["regions"] = json!(regions);
+                }
+                Ok(detail)
             })();
             let mut value = report.lock().unwrap();
             value["complete"] = json!(true);
