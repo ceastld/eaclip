@@ -891,8 +891,8 @@ mod native {
                 // A native write error may follow clearContents. A failed
                 // Press may have been handled by the other app already.
                 return Err(tr(
-                    "剪贴板可能已更新，粘贴结果未确认。请检查目标内容，不要重复粘贴。",
-                    "The clipboard may have changed. Paste was not confirmed. Check the destination and do not paste again.",
+                    "请勿重复粘贴。剪贴板可能已更新，请先检查目标应用。",
+                    "Do not paste again. The clipboard may have changed. Check the destination app first.",
                 ).into());
             }
             result?;

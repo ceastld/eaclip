@@ -682,6 +682,7 @@ mod native {
             finish(token, action, notice.open_link(host, received));
             return;
         }
+        let paste_card = (action == Action::Paste).then(|| notice.clone());
         let worker = host.clone();
         let result = cx
             .background_executor()
@@ -706,7 +707,21 @@ mod native {
                 execute(&worker, &notice, action, version)
             })
             .await;
+        // The card can disappear while the other app handles the menu
+        // action. Never redisplay its content or infer success from dismissal.
+        let uncertain = result.is_err() && paste_card.is_some_and(|card| card.paste_attempted());
         let Some(notice) = current(host, token) else {
+            if uncertain {
+                show_status(&serde_json::json!({
+                    "kind": "warning",
+                    "title": tr("请勿重复粘贴", "Do not paste again"),
+                    "message": tr(
+                        "剪贴板可能已更新，请先检查目标应用。",
+                        "The clipboard may have changed. Check the destination app first.",
+                    ),
+                    "durationMs": 6000,
+                }));
+            }
             return;
         };
         if action.needs_capture() && !capture_current(capture_epoch) {

@@ -36,7 +36,7 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
 }
 @property(weak) RSEFindForm *form;
 @property(strong) RSPinReading *original;
-@property(copy) NSData *plan, *hidden;
+@property(copy) NSData *plan, *hiddenRows;
 @property(copy) NSArray<NSString *> *lines;
 @property(strong) NSButton *omit, *restore, *undo, *automatic, *erase;
 @property(strong) RSEOCRBatch *batch;
@@ -71,13 +71,13 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
         [text compare:_original.editorText options:NSLiteralSearch] != NSOrderedSame) return nil;
     _lines = [text componentsSeparatedByString:@"\n"];
     if (!_lines.count || _lines.count > 4096) return nil;
-    _hidden = [NSMutableData dataWithLength:_lines.count].copy;
-    if (![_original editorVisible:_hidden]) return nil;
+    _hiddenRows = [NSMutableData dataWithLength:_lines.count].copy;
+    if (![_original editorVisible:_hiddenRows]) return nil;
     _plan = plan.length == text.length ? plan : nil;
     _form = form;
     NSData *suggestions = _original.editorSuggestions;
-    if (suggestions.length != _hidden.length) suggestions = _hidden;
-    _hasSuggestions = ![suggestions isEqualToData:_hidden];
+    if (suggestions.length != _hiddenRows.length) suggestions = _hiddenRows;
+    _hasSuggestions = ![suggestions isEqualToData:_hiddenRows];
     _model = rustshot_ocr_filter_new(suggestions.bytes,suggestions.length);
     if (!_model) return nil;
     _omit = [self button:rseBarText(@"排除此行",@"Exclude Line") x:0 width:110 action:@selector(exclude:)];
@@ -110,7 +110,7 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
     if (body.selectedRanges.count != 1 || s.location > body.string.length ||
         s.length > body.string.length-s.location) return NSMakeRange(0,0);
     NSUInteger offset = 0, first = NSNotFound, end = 0;
-    const uint8_t *hidden = _hidden.bytes;
+    const uint8_t *hidden = _hiddenRows.bytes;
     for (NSUInteger i = 0; i < _lines.count; ++i) {
         if (hidden[i]) continue;
         NSRange line = NSMakeRange(offset,_lines[i].length);
@@ -131,8 +131,8 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
 - (void)refresh {
     NSUInteger count = 0;
     _manual = 0;
-    const uint8_t *flags = _hidden.bytes;
-    for (NSUInteger i = 0; i < _hidden.length; ++i) {
+    const uint8_t *flags = _hiddenRows.bytes;
+    for (NSUInteger i = 0; i < _hiddenRows.length; ++i) {
         if (flags[i]) ++count;
         if (flags[i] == RSManualLine) ++_manual;
     }
@@ -159,7 +159,7 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
 - (NSData *)visiblePlan {
     if (!_plan) return nil;
     NSMutableData *next = [NSMutableData data];
-    const uint8_t *flags = _hidden.bytes, *plan = _plan.bytes;
+    const uint8_t *flags = _hiddenRows.bytes, *plan = _plan.bytes;
     NSUInteger offset = 0;
     for (NSUInteger i = 0; i < _lines.count; ++i) {
         NSUInteger length = _lines[i].length;
@@ -184,7 +184,7 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
     if (!reading) return NO;
     [self resetPreview];
     ++_revision;
-    _hidden = state.copy;
+    _hiddenRows = state.copy;
     _canUndo = (result & 2) != 0;
     _automatic.state = (result & 4) ? NSControlStateValueOn : NSControlStateValueOff;
     RSEFindForm *f = _form;
@@ -194,7 +194,7 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
     f.body.string = reading.editorText;
     // Keep the user's place for successive exclusions. The active query, if
     // any, will take precedence and select a match in the projected reading.
-    const uint8_t *flags = _hidden.bytes;
+    const uint8_t *flags = _hiddenRows.bytes;
     NSUInteger next = 0;
     for (NSUInteger i = 0; i < range.location; ++i)
         if (!flags[i]) next += _lines[i].length+1;
@@ -224,7 +224,7 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
     all.representedObject = @(_revision);
     all.tag = 0;
     [menu addItem:NSMenuItem.separatorItem];
-    const uint8_t *flags = _hidden.bytes;
+    const uint8_t *flags = _hiddenRows.bytes;
     NSMenu *section = menu;
     NSUInteger page = NSNotFound;
     for (NSUInteger i = 0; i < _lines.count; ++i) {
@@ -259,13 +259,13 @@ enum { RSEOmit = 1, RSRestoreLines, RSUndoLines, RSAutoLines, RSManualLine = 2 }
     NSArray<NSValue *> *rects = [_original editorLineRectsForPixels:pixels];
     CGRect crop = pass.crop;
     if (!self.current || !batch || !pixels || pass.render != pixels || !pass.source || canvas.fillJob ||
-        !rects.count || rects.count != _hidden.length || !CGRectEqualToRect(crop,CGRectIntegral(crop)) ||
+        !rects.count || rects.count != _hiddenRows.length || !CGRectEqualToRect(crop,CGRectIntegral(crop)) ||
         CGImageGetWidth((__bridge CGImageRef)pixels) != crop.size.width ||
         CGImageGetHeight((__bridge CGImageRef)pixels) != crop.size.height) return RSEFillCancelled;
     if (pass.shape || pass.watermark || canvas.stitchBase) return RSEFillShape;
     if (!_manual || _manual > 32 || _manual+pass.marks.count > 256) return RSEFillSize;
     NSMutableArray *targets = [NSMutableArray array], *samples = [NSMutableArray array];
-    const uint8_t *flags = _hidden.bytes;
+    const uint8_t *flags = _hiddenRows.bytes;
     NSUInteger remaining = 32000000;
     for (NSUInteger i = 0; i < rects.count; ++i) {
         if (flags[i] != RSManualLine) continue;

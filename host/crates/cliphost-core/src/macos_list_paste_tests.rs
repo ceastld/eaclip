@@ -171,7 +171,7 @@ fn macos_notice_paste_private_board_checks_target_version_and_single_press() {
         if mode >= 5 {
             let error = result.unwrap_err();
             assert!(!error.contains(&text));
-            assert!(error.contains("不要重复粘贴") || error.contains("do not paste again"));
+            assert!(error.starts_with("请勿重复粘贴") || error.starts_with("Do not paste again"));
         }
         if card.paste_attempted() {
             EPOCH.store(5, Ordering::Release);
