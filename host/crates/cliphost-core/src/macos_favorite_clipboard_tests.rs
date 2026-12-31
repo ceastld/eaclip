@@ -299,7 +299,11 @@ fn macos_favorite_capture_rechecks_epoch_page_and_lease_at_commit() {
 #[test]
 fn macos_favorite_capture_deleted_or_changed_folder_never_falls_back_to_root() {
     let (_root, host, _board) = fixture();
-    let folder = host.favor_folder_create(&json!({"title":"暂存"})).unwrap();
+    // The first favorites folder is protected by the normal delete command.
+    // Use a second folder so the test exercises a real deletion and recreation.
+    let home = host.favor_folder_create(&json!({"title":"主页"})).unwrap();
+    let params = json!({"title":"暂存", "parentId":home["id"]});
+    let folder = host.favor_folder_create(&params).unwrap();
     let parent = folder["id"].as_str().unwrap();
     let prepare = |id: &str| capture_plan(&host, Some(id), |_| true);
     assert!(prepare("").is_err());
@@ -308,7 +312,13 @@ fn macos_favorite_capture_deleted_or_changed_folder_never_falls_back_to_root() {
     assert!(prepare("missing").is_err());
     let selected = prepare(parent).unwrap();
     host.favor_delete(&json!({"id":parent})).unwrap();
-    let other = host.favor_folder_create(&json!({"title":"暂存"})).unwrap();
+    assert!(host
+        .store()
+        .lock()
+        .get_favor(home["id"].as_str().unwrap())
+        .is_ok());
+    assert!(host.store().lock().get_favor(parent).is_err());
+    let other = host.favor_folder_create(&params).unwrap();
     assert_ne!(other["id"], parent);
     assert!(selected.save(&host, png(1), || panic!()).is_err());
     assert!(prepare(parent).is_err());

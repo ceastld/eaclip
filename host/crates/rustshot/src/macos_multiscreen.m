@@ -1,6 +1,7 @@
 // One frozen borderless window per display. AppKit keeps mouse tracking in
 // the original view during a drag; all views share one global selection.
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import "macos_display_filter.h"
 #import "macos_language.h"
 #include <math.h>
@@ -429,14 +430,47 @@ static id rsmTestFrame(size_t w, size_t h, BOOL left) {
     return frame;
 }
 
-static bool rsmFavoriteCheck(void) {
-    if (rsmCurrent || !NSThread.isMainThread) return false;
+static int rsmCheckFavoritePixels(NSData *png) {
+    if (![png isKindOfClass:NSData.class] || !png.length) return 4;
+    CGImageSourceRef reader = CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
+    if (!reader) return 5;
+    CGImageRef image = CGImageSourceCreateImageAtIndex(reader,0,NULL);
+    CFRelease(reader);
+    if (!image) return 6;
+    if (CGImageGetWidth(image) != 2 || CGImageGetHeight(image) != 1) {
+        CGImageRelease(image);
+        return 7;
+    }
+    uint8_t row[8] = {0};
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(row,2,1,8,sizeof(row),rgb,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (context) {
+        CGContextDrawImage(context,CGRectMake(0,0,2,1),image);
+        CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    if (!context) return 8;
+    for (int offset=0; offset<8; offset+=4) {
+        const uint8_t *pixel = &row[offset];
+        if (pixel[0] > 5 || pixel[1] > 5 || pixel[2] < 250 || pixel[3] != 255) {
+            fprintf(stderr,"Favorite crop pixel %d: %u %u %u %u\n",offset/4,
+                    pixel[0],pixel[1],pixel[2],pixel[3]);
+            return 9;
+        }
+    }
+    return 0;
+}
+
+static int rsmFavoriteCheck(void) {
+    if (rsmCurrent || !NSThread.isMainThread) return 1;
     RSMScreen *screen = [RSMScreen new];
     screen.width = 4;
     screen.height = 4;
     screen.frame = NSMakeRect(-4,0,4,4);
     screen.pixels = rsmTestFrame(4,4,NO);
-    if (!screen.pixels) return false;
+    if (!screen.pixels) return 2;
     RSMSession *session = [RSMSession new];
     session.favorite = YES;
     session.screens = @[screen];
@@ -445,21 +479,22 @@ static bool rsmFavoriteCheck(void) {
     session.selection = NSMakeRect(-2,0,6,1);
     RSMTile tile = {0};
     RSMCanvas canvas = {0};
-    if ([session layoutTiles:&tile canvas:&canvas] || canvas.width!=2 || canvas.height!=1 ||
-        !CGRectEqualToRect(tile.source,CGRectMake(2,3,2,1))) return false;
-    NSData *png = rsmRender(@[screen.pixels],&tile,canvas,YES);
-    if (![png isKindOfClass:NSData.class] || !png.length) return false;
-    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:png];
-    if (rep.pixelsWide!=2 || rep.pixelsHigh!=1) return false;
-    for (NSInteger x=0; x<2; ++x) {
-        NSColor *color = [[rep colorAtX:x y:0] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-        if (color.blueComponent < .97 || color.greenComponent > .03 || color.alphaComponent < .99) return false;
+    int status = [session layoutTiles:&tile canvas:&canvas];
+    if (status || canvas.width!=2 || canvas.height!=1 ||
+        !CGRectEqualToRect(tile.source,CGRectMake(2,3,2,1))) {
+        fprintf(stderr,"Favorite crop %d, %u x %u, source %s\n",
+                status,canvas.width,canvas.height,NSStringFromRect(tile.source).UTF8String);
+        return 3;
     }
+    NSData *png = rsmRender(@[screen.pixels],&tile,canvas,YES);
+    int pixels = rsmCheckFavoritePixels(png);
+    if (pixels) return pixels;
     screen.width = 8000; screen.height = 4001;
-    screen.frame = session.selection = NSMakeRect(0,0,8000,4001);
-    if ([session layoutTiles:&tile canvas:&canvas] != 2) return false;
+    screen.frame = NSMakeRect(0,0,8000,4001);
+    session.selection = screen.frame;
+    if ([session layoutTiles:&tile canvas:&canvas] != 2) return 10;
     session.favorite = NO;
-    if ([session layoutTiles:&tile canvas:&canvas] != 0) return false;
+    if ([session layoutTiles:&tile canvas:&canvas] != 0) return 11;
     for (int cancel=0; cancel<=1; ++cancel) {
         RSMSession *attempt = [RSMSession new];
         __block NSUInteger replies = 0;
@@ -471,14 +506,20 @@ static bool rsmFavoriteCheck(void) {
         rsmCurrent = attempt;
         [attempt closeWithImage:cancel ? nil : png error:nil];
         [attempt closeWithImage:png error:nil];
-        if (!valid || replies != 1 || rsmCurrent || attempt.reply) return false;
+        if (!valid || replies != 1 || rsmCurrent || attempt.reply) return 12 + cancel;
     }
     puts("Favorite capture cropped only the selected screen and delivered PNG or cancellation once.");
-    return true;
+    return 0;
+}
+
+int rustshot_favorite_region_check(void) {
+    @autoreleasepool {
+        @try { return rsmFavoriteCheck(); }
+        @catch (NSException *exception) { return 14; }
+    }
 }
 
 bool rustshot_multiscreen_check(void) {
-    if (!rsmFavoriteCheck()) return false;
     RSMDisplay screens[] = {{{{-2,0},{2,2}},2,2},{{{0,1},{2,1}},4,2}};
     RSMTile tiles[2] = {0};
     RSMCanvas canvas = {0};

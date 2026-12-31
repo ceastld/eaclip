@@ -275,11 +275,12 @@ jobs:
           grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
 
       - name: Exercise the offscreen AppKit editor, pins and recording countdown on the main thread
+        id: appkit
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
-            -- "$RUSTSHOT_LONG_FIXTURE" | tee "$RUNNER_TEMP/workspace-smoke.txt"
+            -- "$RUSTSHOT_LONG_FIXTURE" 2>&1 | tee "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation marquee selection, scoped Select All and protected groups passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Duplicate pins kept editable text and layers independent and blocked stale or private copies.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -303,6 +304,24 @@ jobs:
             stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
             | tee "$RUNNER_TEMP/scroll-roundtrip.txt"
           grep -F 'stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels ... ok' "$RUNNER_TEMP/scroll-roundtrip.txt"
+
+      # Make only the failing fixture names and numeric codes available while
+      # the rest of the host is still building. Never upload the full log.
+      - name: Extract offscreen failure codes
+        if: ${{ !cancelled() && steps.appkit.outcome == 'failure' }}
+        run: |
+          grep -E '^::error::Offscreen [a-z -]+ check failed with code [0-9]+$|^Favorite crop pixel [01]: [0-9 ]+$' \
+            "$RUNNER_TEMP/workspace-smoke.txt" > "$RUNNER_TEMP/appkit-codes.txt" || true
+          if ! test -s "$RUNNER_TEMP/appkit-codes.txt"; then
+            echo 'No fixture code. See the failed AppKit step.' > "$RUNNER_TEMP/appkit-codes.txt"
+          fi
+      - name: Keep offscreen failure codes for one day
+        if: ${{ !cancelled() && steps.appkit.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appkit-codes-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/appkit-codes.txt
+          retention-days: 1
 
       - name: Record isolated Mac interactions using synthetic content
         id: demos
