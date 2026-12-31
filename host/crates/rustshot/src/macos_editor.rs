@@ -455,6 +455,7 @@ pub enum RegionAction {
     CopyImage = 1,
     Pin = 2,
     CopyText = 3,
+    CopyAndSave = 4,
 }
 
 pub fn direct_region(
@@ -606,6 +607,7 @@ mod tests {
             (1, RegionAction::CopyImage),
             (2, RegionAction::Pin),
             (3, RegionAction::CopyText),
+            (4, RegionAction::CopyAndSave),
         ] {
             assert_eq!(action as u32, wire);
             assert_eq!(direct_region(&[], 1, action), Err(EditorError::InvalidImage));

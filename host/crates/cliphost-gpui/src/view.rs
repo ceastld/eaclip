@@ -3047,6 +3047,13 @@ impl ClipboardPreview {
                             changed = true;
                             history_removals = None;
                         }
+                        #[cfg(target_os = "macos")]
+                        if foreground_changed {
+                            // A source previously absent at startup may just have launched.
+                            this.source_icons.retain(|_, icon| icon.is_some());
+                            let found = &this.source_icons;
+                            this.source_icon_order.retain(|name| found.contains_key(name));
+                        }
                         if let Some(error) = service_error {
                             this.error = Some(error);
                             cx.notify();
@@ -5294,18 +5301,23 @@ impl ClipboardPreview {
             self.source_icon_pixels = pixels;
             self.source_icons.clear();
             self.source_icon_order.clear();
+            #[cfg(target_os = "macos")]
+            if let Some((editor, _)) = &self.process_editor {
+                self.process_icon_applied.clear();
+                editor.update(cx, |editor, cx| editor.reset_icons(cx));
+            }
         }
         // The catalog loads after the editor. Reuse cached icons once per
         // editor lifetime, without invalidating its layout on every poll.
         if let Some((editor, _)) = &self.process_editor {
-            let ready: Vec<_> = editor
-                .read(cx)
+            let catalog = editor.read(cx);
+            let ready: Vec<_> = catalog
                 .catalog()
                 .iter()
                 .filter(|source| !self.process_icon_applied.contains(&source.exe_name))
                 .filter_map(|source| {
                     self.source_icons
-                        .get(&source.exe_name)
+                        .get(catalog.icon_key(&source.exe_name))
                         .and_then(Clone::clone)
                         .map(|icon| (source.exe_name.clone(), icon))
                 })
@@ -5321,6 +5333,12 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if !host.native_clipboard_list_presented()
+            || (!self.history_active() && self.process_editor.is_none())
+        {
+            return;
+        }
         let mut names = Vec::new();
         if AppearanceSettings::from_config(&self.configuration)
             .resolved()
@@ -5348,13 +5366,13 @@ impl ClipboardPreview {
                 .map(|index| self.page.rows[index].item.source_process_name.clone()));
         }
         if let Some((editor, _)) = &self.process_editor {
+            let catalog = editor.read(cx);
             names.extend(
-                editor
-                    .read(cx)
+                catalog
                     .catalog()
                     .iter()
                     .filter(|source| !self.process_icon_applied.contains(&source.exe_name))
-                    .map(|source| source.exe_name.clone()),
+                    .map(|source| catalog.icon_key(&source.exe_name).to_owned()),
             );
         }
         for name in names {
@@ -5388,16 +5406,17 @@ impl ClipboardPreview {
                         }
                     }
                     if let Some((editor, _)) = &this.process_editor {
-                        if editor
-                            .read(cx)
+                        let catalog = editor.read(cx);
+                        if let Some(key) = catalog
                             .catalog()
                             .iter()
-                            .any(|source| source.exe_name == name)
+                            .find(|source| catalog.icon_key(&source.exe_name) == name)
+                            .map(|source| source.exe_name.clone())
                         {
-                            this.process_icon_applied.insert(name.clone());
+                            this.process_icon_applied.insert(key.clone());
                             if let Some(icon) = icon {
                                 editor.update(cx, |editor, cx| {
-                                    editor.set_source_icon(name, icon, cx)
+                                    editor.set_source_icon(key, icon, cx)
                                 });
                             }
                         }
@@ -6357,6 +6376,31 @@ impl ClipboardPreview {
         if self.model.host().is_none() {
             self.configuration = json!({ "clipListAppearanceSlot": slot });
         }
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[doc(hidden)]
+    pub fn show_source_visual(&mut self, cx: &mut Context<Self>) {
+        use crate::process_filters::{macos_source_icon as source, source_icon};
+        assert!(matches!(self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
+        self.set_fixture_appearance("standard");
+        let png = source::fixture(32);
+        let pixels = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(pixels.dimensions(), (32, 32));
+        assert_eq!(pixels.get_pixel(16, 16).0[3], 255);
+        let bundle = "org.example.EaClipFixture";
+        self.page.rows[0].item.source_process_name = bundle.into();
+        self.page.rows[1].item.source_process_name = "青屿设计 试用".into();
+        self.source_icons.insert(bundle.into(), Some(source_icon(png)));
+        self.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        cx.notify();
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[doc(hidden)]
+    pub fn source_visual_painted(&self) -> bool {
+        assert!(matches!(self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
+        crate::process_filters::macos_source_icon::both_painted()
     }
 
     #[cfg(debug_assertions)]

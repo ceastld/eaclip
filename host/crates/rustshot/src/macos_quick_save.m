@@ -618,6 +618,12 @@ static void rsqSaved(NSURL *url, struct stat output, RSQOptions *base, RSQOption
 }
 
 void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *)) {
+    rsqSaveReport(png,options,^(NSURL *url, NSString *error, BOOL published) {
+        completion(url,error);
+    });
+}
+
+void rsqSaveReport(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *, BOOL)) {
     BOOL create = [options.directory isEqual:rsqDefault];
     RSQMoment now = rsqMoment(NSDate.date);
     ++rsqPending;
@@ -636,7 +642,7 @@ void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NS
                             @"Image written, but its location could not be verified. Check the folder before retrying. No gallery entry was added.") :
                     rsqText(@"快速保存失败，请在“保存与输出”检查目录和文件名，或使用“另存为”。",
                             @"Quick save failed. Check the folder and name in Save & Output, or use Save As.");
-                completion(url,url ? nil : failure);
+                completion(url,url ? nil : failure,url != nil || output.st_ino != 0);
             });
         }
     });
@@ -1403,6 +1409,10 @@ int rustshot_quick_save_language_smoke(RSUITestSwitch choose) {
         } @catch (NSException *error) { return 4; }
         @finally { [panel close]; }
     }
+}
+
+RSQOptions *rsqCopySaveFixture(NSString *folder) {
+    return rsqMake(folder,@"Pair_{width}x{height}",NO,90,NO);
 }
 
 // Exercise the real view controls and Cancel without ordering a window front,

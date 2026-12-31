@@ -17,8 +17,12 @@ NSString *rsqQuickTitle(RSQOptions *options, BOOL showPath);
 void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
                     void (^completion)(NSURL *, NSString *));
 void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *));
+// A rename can succeed before the destination fails its identity recheck.
+// A published but unverified file must not be written a second time on retry.
+void rsqSaveReport(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *, BOOL published));
 
 #ifdef RUSTSHOT_SMOKE
+RSQOptions *rsqCopySaveFixture(NSString *folder);
 BOOL rsqSettingsSmoke(void);
 BOOL rsqSaveAsSmoke(void);
 #endif

@@ -26,6 +26,71 @@ type Observation = (String, PixelBox, Vec<(String, PixelBox)>);
 type Rows = Vec<Vec<String>>;
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
+// The editable grid forbids tabs and newlines. This wire format uses a tab
+// between cells and a final LF per row, including a single empty cell. Quotes
+// are literal, unlike clipboard TSV. Only the chosen rows cross the bridge.
+fn reviewed_markdown(data: &[u8], rows: usize, columns: usize) -> Option<String> {
+    if !(1..=MAX_ROWS).contains(&rows) || !(1..=MAX_COLUMNS).contains(&columns) {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?.strip_suffix('\n')?;
+    let mut cells = Vec::with_capacity(rows * columns);
+    let mut budget = MAX_BYTES;
+    for line in text.split('\n') {
+        let start = cells.len();
+        for cell in line.split('\t') {
+            // AppKit adds one protective apostrophe to formula-like cells
+            // after validating the original against the preview limits.
+            let source = cell.strip_prefix('\'').unwrap_or(cell);
+            if cells.len() >= rows * columns
+                || source.len() > MAX_CELL_BYTES
+                || source
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+            {
+                return None;
+            }
+            budget = budget.checked_sub(source.len())?;
+            cells.push(cell);
+        }
+        if cells.len() - start != columns {
+            return None;
+        }
+    }
+    crate::table_export::markdown_rect(rows, columns, |row, column| {
+        cells.get(row * columns + column).copied()
+    })
+}
+
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_macos_table_markdown(
+    data: *const u8,
+    len: usize,
+    rows: usize,
+    columns: usize,
+    ctx: *mut c_void,
+    sink: Option<Sink>,
+) -> bool {
+    let Some(sink) = sink else {
+        return false;
+    };
+    // At most one separator and one protective apostrophe per cell.
+    if data.is_null()
+        || ctx.is_null()
+        || !(1..=MAX_BYTES + 2 * MAX_ROWS * MAX_COLUMNS).contains(&len)
+    {
+        return false;
+    }
+    // Both buffers are borrowed only for this synchronous call.
+    let data = unsafe { std::slice::from_raw_parts(data, len) };
+    let Ok(Some(output)) = std::panic::catch_unwind(|| reviewed_markdown(data, rows, columns))
+    else {
+        return false;
+    };
+    unsafe { sink(ctx, output.as_ptr(), output.len()) };
+    true
+}
+
 fn geometry(r: Rect) -> TextGeometry {
     let x = r.x as f32;
     let y = r.y as f32;

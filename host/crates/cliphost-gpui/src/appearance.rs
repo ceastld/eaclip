@@ -1288,6 +1288,35 @@ fn source_process(meta: &RowMetadata, icon: Option<AnyElement>, tokens: &DesignT
             .tooltip(tooltip_builder(tr("设备同步", "Device sync").into(), t.clone()))
             .into_any_element();
     }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::process_filters::macos_source_icon as source;
+        let name = source::label(&meta.source_process);
+        #[cfg(debug_assertions)]
+        let probe = source::visual_probe(&name, icon.is_some());
+        let slot = div()
+            .id("appearance-source-process")
+            .relative()
+            .flex_none()
+            .size(px(crate::process_filters::SOURCE_ICON_SIZE))
+            .child(icon.unwrap_or_else(|| source::badge(&name, t)))
+            .tooltip(tooltip_builder(name, t.clone()));
+        #[cfg(debug_assertions)]
+        let slot = slot.when_some(probe, |slot, bit| {
+            slot.child(canvas(|_, _, _| {}, move |bounds, _, _, _| {
+                source::record_visual(bit, bounds.size);
+            }).absolute().size_full())
+        });
+        slot.into_any_element()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        legacy_source_process(meta, icon, t)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn legacy_source_process(meta: &RowMetadata, icon: Option<AnyElement>, t: &ThemeTokens) -> AnyElement {
     let tooltip = tooltip_builder(meta.source_process.clone(), t.clone());
     if let Some(icon) = icon {
         return rsx! {
@@ -1332,7 +1361,7 @@ impl Render for MetadataTooltip {
         }
     }
 }
-fn tooltip_builder(
+pub(crate) fn tooltip_builder(
     text: String,
     theme: ThemeTokens,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {

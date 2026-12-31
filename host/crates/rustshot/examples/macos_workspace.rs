@@ -6,6 +6,7 @@ fn check_languages() {
     type Switch = extern "C" fn(bool) -> bool;
     unsafe extern "C" {
         fn rustshot_gallery_language_smoke(choose: Switch) -> i32;
+        fn rustshot_table_markdown_smoke(choose: Switch) -> i32;
         fn rustshot_pin_language_smoke(choose: Switch) -> i32;
         fn rustshot_quick_save_language_smoke(choose: Switch) -> i32;
     }
@@ -30,12 +31,24 @@ fn check_languages() {
     for chinese in [true, false, true] {
         assert_eq!(choose(chinese), forced.unwrap_or(chinese));
     }
-    unsafe {
-        assert_eq!(rustshot_gallery_language_smoke(choose), 0, "gallery");
-        assert_eq!(rustshot_pin_language_smoke(choose), 0, "pins");
-        assert_eq!(rustshot_quick_save_language_smoke(choose), 0, "Quick Save");
-    }
+    let checks = unsafe {
+        [
+            ("table preview", rustshot_table_markdown_smoke(choose)),
+            ("gallery language", rustshot_gallery_language_smoke(choose)),
+            ("pin language", rustshot_pin_language_smoke(choose)),
+            (
+                "quick save language",
+                rustshot_quick_save_language_smoke(choose),
+            ),
+        ]
+    };
     assert_eq!(choose(original), original);
+    for (name, code) in checks {
+        if code != 0 {
+            eprintln!("::error::Offscreen {name} check failed with code {code}");
+        }
+    }
+    assert!(checks.iter().all(|(_, code)| *code == 0), "{checks:?}");
     println!("RustShot language checks passed for the gallery, pins and Quick Save drafts");
 }
 

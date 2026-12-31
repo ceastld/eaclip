@@ -3925,9 +3925,140 @@ int rustshot_macos_pin_command(int command) {
 - (void)selectItem:(NSMenuItem *)item { self.selected = item.tag; }
 @end
 
+typedef struct { size_t count, images, texts, files; } RSHistorySummary;
+
+static NSString *historyHeading(RSHistorySummary s) {
+    if (s.count < 2) return nil;
+    NSString *format = label(@"已选 %zu 项 · 按选择顺序", @"%zu selected · Selection order");
+    if (s.images == s.count)
+        format = label(@"已选 %zu 张图片 · 按选择顺序", @"%zu images · Selection order");
+    else if (s.texts == s.count)
+        format = label(@"已选 %zu 条文字 · 按选择顺序", @"%zu text items · Selection order");
+    else if (s.files == s.count)
+        format = label(@"已选 %zu 条文件记录 · 按选择顺序", @"%zu file items · Selection order");
+    else if ((s.images > 0) + (s.texts > 0) + (s.files > 0) > 1)
+        format = label(@"混合选择 %zu 项 · 按选择顺序", @"%zu mixed items · Selection order");
+    return [NSString stringWithFormat:format,s.count];
+}
+
+static NSString *historySymbol(uint64_t action) {
+    switch (action) {
+        case 1: return @"doc.on.doc";
+        case 1ull << 30: return @"doc.on.clipboard";
+        case 1024: return @"star";
+        case 4096: return @"folder";
+        case 64: case 256: return @"pin";
+        case 128: return @"pin.slash";
+        case 512: return @"trash";
+        default: return nil;
+    }
+}
+
+// Display-only metadata never creates commands. Keep the same allowlist
+// and tag values across the application menu and the history menu.
+static NSMenu *historyItemMenu(RSPinChoice *choice, uint64_t actions, uint64_t submenu,
+                               NSString *name, NSString *domain, RSHistorySummary summary) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    NSString *heading = historyHeading(summary);
+    if (heading) {
+        NSMenuItem *caption = menuAction(menu,heading,nil,NULL);
+        caption.enabled = NO;
+    }
+    NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
+    void (^add)(uint64_t, NSString *, NSString *) = ^(uint64_t tag, NSString *zh, NSString *en) {
+        if (!(actions & tag)) return;
+        NSMenuItem *item = menuAction((submenu & tag) ? tools : menu, label(zh, en),
+                                      choice, @selector(selectItem:));
+        item.tag = tag;
+        NSString *symbol = historySymbol(tag);
+        if (symbol) item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    };
+    BOOL textSubset = summary.texts && summary.texts < summary.count;
+    add(1, @"复制", @"Copy");
+    if (name.length) {
+        add(1u << 30, [NSString stringWithFormat:@"粘贴到 %@  ⌘↩",name],
+            [NSString stringWithFormat:@"Paste to %@  ⌘↩",name]);
+    }
+    add(1024, @"收藏到总目录", @"Save to Favorites");
+    add(4096, @"选择收藏夹…", @"Save to Folder…");
+    add(64, @"置顶", @"Move to Top");
+    add(128, @"取消置顶", @"Unpin from Top");
+    add(256, @"切换置顶", @"Toggle Pin to Top");
+    NSInteger primary = menu.numberOfItems;
+    if (textSubset) {
+        add(8, [NSString stringWithFormat:@"仅复制文字（%zu 项）",summary.texts],
+            [NSString stringWithFormat:@"Copy Text Only (%zu)",summary.texts]);
+    } else {
+        add(8, @"复制为纯文本", @"Copy as Plain Text");
+    }
+    if (name.length) {
+        if (textSubset) {
+            add(1u << 31, [NSString stringWithFormat:@"仅粘贴文字（%zu 项）到 %@  ⇧⌘↩",summary.texts,name],
+                [NSString stringWithFormat:@"Paste Text Only (%zu) to %@  ⇧⌘↩",summary.texts,name]);
+        } else {
+            add(1u << 31, [NSString stringWithFormat:@"粘贴纯文本到 %@  ⇧⌘↩",name],
+                [NSString stringWithFormat:@"Paste Plain Text to %@  ⇧⌘↩",name]);
+        }
+    }
+    add(16, @"逆序复制", @"Copy in Reverse Order");
+    if (name.length) {
+        add(1ull << 32, [NSString stringWithFormat:@"逆序粘贴到 %@",name],
+            [NSString stringWithFormat:@"Paste in Reverse Order to %@",name]);
+    }
+    if (domain.length) {
+        add(1ull << 41, [NSString stringWithFormat:@"打开网址  %@",domain],
+            [NSString stringWithFormat:@"Open URL  %@",domain]);
+    }
+    add(536870912, @"文本操作…", @"Text Actions…");
+    add(33554432, @"连续粘贴…", @"Paste Queue…");
+    add(67108864, @"预览视频…", @"Preview Video…");
+    add(134217728, @"预览文本文件…", @"Preview Text File…");
+    add(1ull << 35, @"选择文件预览…", @"Choose File to Preview…");
+    add(268435456, @"查看图片…", @"View Image…");
+    add(1ull << 42, @"将图片副本保存到历史…", @"Save Image Copy to History…");
+    add(2, @"贴到屏幕", @"Pin to Screen");
+    add(32768, @"多图贴到屏幕", @"Pin Selected Images");
+    add(4, @"标注图片…", @"Annotate Image…");
+    add(1048576, @"调整大小与格式…", @"Resize and Convert…");
+    add(4194304, @"对比图片…", @"Compare Images…");
+    add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
+    add(2097152, @"查看大图…", @"View Full Image…");
+    add(8388608, @"分割图片…", @"Split Image…");
+    add(1ull << 36, @"取色与测量…", @"Pick Color and Measure…");
+    add(1ull << 37, @"识别条码…", @"Read Barcodes…");
+    add(1ull << 40, @"识别表格…", @"Recognize Table…");
+    add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
+    add(262144, @"复制为 GIF", @"Copy as GIF");
+    add(524288, @"转为 PDF…", @"Export as PDF…");
+    add(16777216, @"批量导出…", @"Batch Export…");
+    if (tools.numberOfItems && (submenu & (1ull << 38)))
+        [tools addItem:NSMenuItem.separatorItem];
+    add(1ull << 38, @"自定义图片菜单…", @"Customize Image Menu…");
+    if (tools.numberOfItems)
+        [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
+    if (summary.count > 1) {
+        add(131072, @"在 Finder 中显示首项", @"Show First Item in Finder");
+        add(1ull << 33, @"打开首项所在文件夹", @"Open Folder of First Item");
+    } else {
+        add(131072, @"在 Finder 中显示", @"Show in Finder");
+        add(1ull << 33, @"打开所在文件夹", @"Open Containing Folder");
+    }
+    add(32, @"编辑内容…", @"Edit Content…");
+    add(8192, @"按行拆分", @"Split by Line");
+    add(16384, @"按文件拆分", @"Split by File");
+    add(1ull << 39, @"发送到设备…", @"Send to Device…");
+    add(1ull << 34, @"导出为收藏文件…", @"Export as Favorites File…");
+    if (primary > (heading ? 1 : 0) && menu.numberOfItems > primary)
+        [menu insertItem:NSMenuItem.separatorItem atIndex:primary];
+    if ((actions & 512) && menu.numberOfItems > (heading ? 1 : 0))
+        [menu addItem:NSMenuItem.separatorItem];
+    add(512, @"删除", @"Delete");
+    return menu;
+}
+
 typedef void (*PinMenuReply)(void *, uint64_t);
 bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *target, size_t targetLen,
-                            const uint8_t *site, size_t siteLen,
+                            const uint8_t *site, size_t siteLen, RSHistorySummary summary,
                             void *context, PinMenuReply reply) {
     if (![NSThread isMainThread] || !reply) return false;
     @autoreleasepool {
@@ -3940,70 +4071,7 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
             uint64_t selection = 0;
             @try {
                 RSPinChoice *choice = [RSPinChoice new];
-                NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-                // Only display names and action flags cross this boundary.
-                NSMenu *tools = [[NSMenu alloc] initWithTitle:label(@"图片工具", @"Image Tools")];
-                void (^add)(uint64_t, NSString *, NSString *) = ^(uint64_t tag, NSString *zh, NSString *en) {
-                    if (actions & tag)
-                        menuAction((submenu & tag) ? tools : menu, label(zh, en), choice, @selector(selectItem:)).tag = tag;
-                };
-                add(1, @"复制", @"Copy");
-                add(8, @"复制为纯文本", @"Copy as Plain Text");
-                if (name.length) {
-                    add(1u << 30, [NSString stringWithFormat:@"粘贴到 %@  ⌘↩",name],
-                        [NSString stringWithFormat:@"Paste to %@  ⌘↩",name]);
-                    add(1u << 31, [NSString stringWithFormat:@"粘贴纯文本到 %@  ⇧⌘↩",name],
-                        [NSString stringWithFormat:@"Paste Plain Text to %@  ⇧⌘↩",name]);
-                    add(1ull << 32, [NSString stringWithFormat:@"逆序粘贴到 %@",name],
-                        [NSString stringWithFormat:@"Paste in Reverse Order to %@",name]);
-                }
-                if (domain.length) {
-                    add(1ull << 41, [NSString stringWithFormat:@"打开网址  %@",domain],
-                        [NSString stringWithFormat:@"Open URL  %@",domain]);
-                }
-                add(536870912, @"文本操作…", @"Text Actions…");
-                add(16, @"按选择顺序倒序复制", @"Copy in Reverse Selection Order");
-                add(33554432, @"连续粘贴…", @"Paste Queue…");
-                add(67108864, @"预览视频…", @"Preview Video…");
-                add(134217728, @"预览文本文件…", @"Preview Text File…");
-                add(1ull << 35, @"选择文件预览…", @"Choose File to Preview…");
-                add(268435456, @"查看图片…", @"View Image…");
-                add(1ull << 42, @"将图片副本保存到历史…", @"Save Image Copy to History…");
-                add(2, @"贴到屏幕", @"Pin to Screen");
-                add(32768, @"多图贴到屏幕", @"Pin Selected Images");
-                add(4, @"标注图片…", @"Annotate Image…");
-                add(1048576, @"调整大小与格式…", @"Resize and Convert…");
-                add(4194304, @"对比图片…", @"Compare Images…");
-                add(65536, @"拼图与 GIF…", @"Combine Images or Create GIF…");
-                add(2097152, @"查看大图…", @"View Full Image…");
-                add(8388608, @"分割图片…", @"Split Image…");
-                add(1ull << 36, @"取色与测量…", @"Pick Color and Measure…");
-                add(1ull << 37, @"识别条码…", @"Read Barcodes…");
-                add(1ull << 40, @"识别表格…", @"Recognize Table…");
-                add(2048, @"识别文字并收藏…", @"Recognize Text and Save to Favorites…");
-                add(262144, @"复制为 GIF", @"Copy as GIF");
-                add(524288, @"转为 PDF…", @"Export as PDF…");
-                add(16777216, @"批量导出…", @"Batch Export…");
-                if (tools.numberOfItems && (submenu & (1ull << 38)))
-                    [tools addItem:NSMenuItem.separatorItem];
-                add(1ull << 38, @"自定义图片菜单…", @"Customize Image Menu…");
-                if (tools.numberOfItems)
-                    [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
-                add(131072, @"在 Finder 中显示", @"Show in Finder");
-                add(1ull << 33, @"打开所在文件夹", @"Open Containing Folder");
-                if (menu.numberOfItems && (actions & 512)) [menu addItem:NSMenuItem.separatorItem];
-                add(32, @"编辑内容…", @"Edit Content…");
-                add(8192, @"按行拆分", @"Split by Line");
-                add(16384, @"按文件拆分", @"Split by File");
-                add(1024, @"收藏到总目录", @"Save to Favorites");
-                add(4096, @"选择收藏夹…", @"Save to Folder…");
-                add(1ull << 39, @"发送到设备…", @"Send to Device…");
-                add(1ull << 34, @"导出为收藏文件…", @"Export as Favorites File…");
-                add(64, @"置顶", @"Move to Top");
-                add(128, @"取消置顶", @"Unpin from Top");
-                add(256, @"切换置顶", @"Toggle Pin to Top");
-                if (actions & 512) [menu addItem:NSMenuItem.separatorItem];
-                add(512, @"删除", @"Delete");
+                NSMenu *menu = historyItemMenu(choice,actions,submenu,name,domain,summary);
                 [menu popUpMenuPositioningItem:nil atLocation:point inView:nil];
                 selection = (uint64_t)choice.selected;
             } @catch (NSException *exception) {}
@@ -5296,6 +5364,45 @@ static int pinClosedPageSmoke(RSPinShelf *owner, RSPinKeyFixture *pin) {
     return 0;
 }
 
+static int historyMenuSmoke(BOOL zh) {
+    RSPinChoice *choice = [RSPinChoice new];
+    uint64_t reverse = 1ull << 32, plain = 1ull << 31, paste = 1ull << 30;
+    uint64_t actions = 1 | 8 | 16 | 1024 | 4096 | 64 | 512 | 131072 | reverse | plain | paste;
+    NSMenu *mixed = historyItemMenu(choice,actions,0,@"Reader",nil,(RSHistorySummary){5,1,3,1});
+    NSMenuItem *title = [mixed itemAtIndex:0];
+    if (title.action || title.enabled || title.tag || ![title.title isEqual:
+        (zh ? @"混合选择 5 项 · 按选择顺序" : @"5 mixed items · Selection order")]) return 81;
+    if ([mixed itemAtIndex:1].tag != 1 || [mixed itemAtIndex:2].tag != paste ||
+        [mixed itemAtIndex:3].tag != 1024 || [mixed itemAtIndex:4].tag != 4096 ||
+        [mixed itemAtIndex:5].tag != 64 || ![[mixed itemAtIndex:6] isSeparatorItem] ||
+        [mixed itemAtIndex:mixed.numberOfItems-1].tag != 512) return 82;
+    if (![[mixed itemWithTag:8].title isEqual:(zh ? @"仅复制文字（3 项）" : @"Copy Text Only (3)")] ||
+        ![[mixed itemWithTag:plain].title containsString:(zh ? @"（3 项）到 Reader" : @"(3) to Reader")] ||
+        ![[mixed itemWithTag:131072].title containsString:(zh ? @"首项" : @"First Item")]) return 83;
+    uint64_t seen = 0;
+    for (NSMenuItem *item in mixed.itemArray) {
+        if (item == title || [item isSeparatorItem]) continue;
+        if (!item.tag || (seen & item.tag) || item.target != choice || item.action != @selector(selectItem:))
+            return 84;
+        seen |= item.tag;
+    }
+    if (seen != actions || choice.selected) return 85;
+    [mixed performActionForItemAtIndex:[mixed indexOfItemWithTag:reverse]];
+    if (choice.selected != reverse) return 86;
+
+    // A hidden type summary and a missing paste target cannot add commands.
+    NSMenu *hidden = historyItemMenu(choice,1|plain|paste,0,nil,nil,(RSHistorySummary){51,0,0,0});
+    if (hidden.numberOfItems != 2 || ![[hidden itemAtIndex:0].title isEqual:
+        (zh ? @"已选 51 项 · 按选择顺序" : @"51 selected · Selection order")]) return 87;
+    NSMenu *single = historyItemMenu(choice,1,0,nil,nil,(RSHistorySummary){1,0,0,0});
+    if (single.numberOfItems != 1 || [single itemAtIndex:0].tag != 1) return 88;
+    NSMenu *images = historyItemMenu(choice,1|524288,524288,nil,nil,(RSHistorySummary){2,2,0,0});
+    if (![[images itemAtIndex:0].title hasPrefix:(zh ? @"已选 2 张图片" : @"2 images")] ||
+        [images itemWithTag:524288] || ![[images itemAtIndex:images.numberOfItems-1].submenu itemWithTag:524288])
+        return 89;
+    return 0;
+}
+
 int rustshot_pin_language_smoke(RSUITestSwitch choose) {
     @autoreleasepool {
         RSPinShelf *fixture = [RSPinShelf new];
@@ -5321,6 +5428,8 @@ int rustshot_pin_language_smoke(RSUITestSwitch choose) {
             [input setSelectedRange:NSMakeRange(0,1)];
             for (int i = 0; i < 3; ++i) {
                 BOOL zh = choose(i != 1);
+                int history = historyMenuSmoke(zh);
+                if (history) return history;
                 if (fixture.manager.visible || ![fixture.manager.title isEqual:(zh ? @"EaClip · 贴图管理" : @"EaClip · Pins")] ||
                     ![fixture.showButton.title isEqual:(zh ? @"显示全部" : @"Show All")] ||
                     ![[fixture.arrangement itemAtIndex:1].title isEqual:(zh ? @"平铺可见贴图" : @"Tile Visible Pins")]) return 1;
@@ -5332,6 +5441,7 @@ int rustshot_pin_language_smoke(RSUITestSwitch choose) {
                     !NSEqualRanges(input.selectedRange,NSMakeRange(0,1)) ||
                     ![input.buttons.lastObject.title isEqual:(zh ? @"应用" : @"Apply")]) return 2;
             }
+            puts("History menus kept selection counts, mixed text labels and first-item commands separate from actions.");
             [pin cancelText:nil];
             return pendingPinEdits == pending && !pin.input && [pin.text isEqual:@"Original"] ? 0 : 3;
         } @catch (NSException *error) { return 4; }

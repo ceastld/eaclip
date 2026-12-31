@@ -14,6 +14,17 @@ use serde_json::{json, Value};
 pub const WEB_STORAGE_KEY: &str = "intellitools.clip.customProcessFilters";
 pub const FOREGROUND_TOKEN: &str = "foreground";
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_source_icon.rs"]
+pub(crate) mod macos_source_icon;
+
+fn same_source(left: &str, right: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    { macos_source_icon::same_member(left, right) }
+    #[cfg(not(target_os = "macos"))]
+    { left == right }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessPreset {
@@ -220,8 +231,10 @@ pub struct ProcessDraft {
 
 impl ProcessDraft {
     pub fn toggle_exe(&mut self, exe: &str) {
-        if let Some(index) = self.selected_exes.iter().position(|name| name == exe) {
+        if let Some(index) = self.selected_exes.iter().position(|name| same_source(name, exe)) {
             self.selected_exes.remove(index);
+            #[cfg(target_os = "macos")]
+            self.selected_exes.retain(|name| !same_source(name, exe));
         } else {
             self.selected_exes.push(exe.to_string());
         }
@@ -1254,12 +1267,22 @@ pub fn source_icon_pixels(scale: f32) -> u32 {
 
 /// Run on an icon-cache worker. A missing/dead exe does not remove its member.
 pub fn load_source_icon(host: &HostState, exe: &str, pixels: u32) -> Result<SourceIcon, String> {
+    #[cfg(target_os = "macos")]
+    let bytes = {
+        let _ = host;
+        macos_source_icon::load(exe, pixels).ok_or_else(|| "No local app icon".to_string())?
+    };
+    #[cfg(not(target_os = "macos"))]
     let bytes = host.process_icon_png_sized(exe, pixels)?;
+    Ok(source_icon(bytes))
+}
+
+pub(crate) fn source_icon(bytes: Vec<u8>) -> SourceIcon {
     let dark = icon_is_dark(&bytes);
-    Ok(SourceIcon {
+    SourceIcon {
         image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
         dark,
-    })
+    }
 }
 
 fn surface_is_dark(hex: &str) -> bool {
@@ -1358,7 +1381,7 @@ pub struct ProcessFilterEditor {
     rename_id: Option<String>,
     rename_revision: u64,
     catalog: Vec<SourceProcess>,
-    /// Exe FileDescription per source, filled after the catalog loads.
+    /// Windows file descriptions or the actual source labels behind Mac filter keys.
     display_names: HashMap<String, String>,
     catalog_seeded: bool,
     body_scroll: gpui::ScrollHandle,
@@ -1615,6 +1638,22 @@ impl ProcessFilterEditor {
         &self.catalog
     }
 
+    // Keep the original key in the saved preset. Mac app lookup and row
+    // decoration must use the actual source, without a synthesized suffix.
+    pub(crate) fn icon_key<'a>(&'a self, exe: &'a str) -> &'a str {
+        #[cfg(target_os = "macos")]
+        if let Some(raw) = self.display_names.get(exe) {
+            return raw;
+        }
+        exe
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reset_icons(&mut self, cx: &mut Context<Self>) {
+        self.source_icons.clear();
+        cx.notify();
+    }
+
     /// First Esc cancels an inline rename only. Name inputs consume Esc, so
     /// their subscribers forward it here instead of relying on root bubbling.
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1694,10 +1733,22 @@ impl ProcessFilterEditor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    host.source_processes().and_then(|rows| {
+                    let catalog = host.source_processes().and_then(|rows| {
                         serde_json::from_value::<Vec<SourceProcess>>(rows)
                             .map_err(|error| error.to_string())
-                    })
+                    });
+                    #[cfg(target_os = "macos")]
+                    let catalog = catalog.map(|rows| {
+                        let aliases = macos_source_icon::aliases(host.macos_source_app_names());
+                        let names: HashMap<_, _> = rows.iter().filter_map(|row| {
+                            let key = strip_exe_suffix(&row.exe_name).to_ascii_lowercase();
+                            aliases.get(&key).map(|raw| (row.exe_name.clone(), raw.clone()))
+                        }).collect();
+                        (rows, names)
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let catalog = catalog.map(|rows| (rows, HashMap::<String, String>::new()));
+                    catalog
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1709,8 +1760,10 @@ impl ProcessFilterEditor {
                     return;
                 }
                 match result {
-                    Ok(rows) => {
+                    Ok((rows, names)) => {
                         this.catalog = rows;
+                        this.display_names.extend(names);
+                        #[cfg(not(target_os = "macos"))]
                         this.load_display_names(cx);
                     }
                     Err(error) => this.catalog_error = Some(error),
@@ -1723,6 +1776,7 @@ impl ProcessFilterEditor {
 
     /// Version resources are read off the UI thread; rows show the process
     /// name until then, and keep it when the exe cannot be found.
+    #[cfg(not(target_os = "macos"))]
     fn load_display_names(&mut self, cx: &mut Context<Self>) {
         let host = self.host.clone();
         let lifetime = self.lifetime;
@@ -1756,6 +1810,10 @@ impl ProcessFilterEditor {
     }
 
     fn source_title(&self, exe: &str) -> String {
+        #[cfg(target_os = "macos")]
+        return macos_source_icon::label(self.display_names.get(exe).map(String::as_str)
+            .unwrap_or_else(|| strip_exe_suffix(exe)));
+        #[cfg(not(target_os = "macos"))]
         self.display_names
             .get(exe)
             .cloned()
@@ -1767,14 +1825,15 @@ impl ProcessFilterEditor {
     fn visible_sources(&self, query: &str) -> Vec<SourceProcess> {
         let matches = |exe: &str| {
             query.is_empty()
-                || exe.to_lowercase().contains(query)
+                || (!cfg!(target_os = "macos") && exe.to_lowercase().contains(query))
                 || self.source_title(exe).to_lowercase().contains(query)
         };
         let missing = self
             .draft
             .selected_exes
             .iter()
-            .filter(|exe| !self.catalog.iter().any(|row| row.exe_name.eq_ignore_ascii_case(exe)))
+            .filter(|exe| !self.catalog.iter().any(|row| row.exe_name.eq_ignore_ascii_case(exe)
+                || same_source(&row.exe_name, exe)))
             .map(|exe| SourceProcess {
                 exe_name: exe.clone(),
                 last_seen: String::new(),
@@ -2391,8 +2450,15 @@ impl Render for ProcessFilterEditor {
             );
         }
         for (index, source) in rows.into_iter().enumerate() {
-            let on = self.draft.selected_exes.contains(&source.exe_name);
+            let on = self.draft.selected_exes.iter().any(|name| same_source(name, &source.exe_name));
             let exe = source.exe_name.clone();
+            #[cfg(target_os = "macos")]
+            let detail = if source.item_count > 0 {
+                format!("{}{} · {}", source.item_count, tr(" 条", " items"), seen_label(&source.last_seen))
+            } else {
+                tr("暂无记录", "no items").into()
+            };
+            #[cfg(not(target_os = "macos"))]
             let detail = if source.item_count > 0 {
                 format!(
                     "{} · {}{} · {}",
@@ -2404,13 +2470,19 @@ impl Render for ProcessFilterEditor {
             } else {
                 format!("{} · {}", source.exe_name, tr("暂无记录", "no items"))
             };
+            let row = row_shell(SharedString::from(format!("pf-source-{index}")), on);
+            let slot = div().size(px(20.0)).flex_none().flex().items_center().justify_center();
+            #[cfg(target_os = "macos")]
+            let row = row.tooltip(crate::appearance::tooltip_builder(self.source_title(&exe), t.clone()));
+            #[cfg(target_os = "macos")]
+            let slot = slot.when(!self.source_icons.contains_key(&exe), |slot|
+                slot.child(macos_source_icon::badge(&self.source_title(&exe), t)));
             body = body.child(
-                row_shell(SharedString::from(format!("pf-source-{index}")), on)
+                row
                     .child(
-                        div().size(px(20.0)).flex_none().flex().items_center().justify_center()
-                            .when_some(self.source_icons.get(&source.exe_name), |slot, icon| {
-                                slot.child(source_icon_element(icon, &t.surface))
-                            }),
+                        slot.when_some(self.source_icons.get(&source.exe_name), |slot, icon| {
+                            slot.child(source_icon_element(icon, &t.surface))
+                        }),
                     )
                     .child(text_block(self.source_title(&source.exe_name), detail))
                     .child(check(on))

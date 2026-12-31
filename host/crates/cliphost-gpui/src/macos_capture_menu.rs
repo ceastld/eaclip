@@ -7,9 +7,9 @@ use cliphost_gpui::{
     macos_capture_feature as feature,
     macos_workspace::{
         AdjustImage, AnnotateClipboard, AnnotateFile, CaptureDesktop, CaptureRegion, ComposeImages,
-        CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins, PinClipboard,
-        PinRegion, QuickCopy, QuickSaveRegion, SavePreferences, SearchHistoryAndFavorites,
-        ShowGallery, StartRecording,
+        CopyAndSaveRegion, CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins,
+        PinClipboard, PinRegion, QuickCopy, QuickSaveRegion, SavePreferences,
+        SearchHistoryAndFavorites, ShowGallery, StartRecording,
     },
     view::ClipboardPreview,
 };
@@ -352,10 +352,11 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         9 => return begin_multiscreen(handle, &busy, cx),
                         10 => gallery::show(),
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
-                        20..=22 => {
+                        20..=22 | 24 => {
                             let action = match command {
                                 20 => editor::RegionAction::CopyImage,
                                 21 => editor::RegionAction::Pin,
+                                24 => editor::RegionAction::CopyAndSave,
                                 _ => editor::RegionAction::CopyText,
                             };
                             return begin_capture(handle, &busy, CaptureMode::Direct(action), cx);
@@ -516,6 +517,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         }};
     }
     bind_region!(CopyRegion, CopyImage);
+    bind_region!(CopyAndSaveRegion, CopyAndSave);
     bind_region!(PinRegion, Pin);
     bind_region!(CopyRegionText, CopyText);
     let quick = busy.clone();
@@ -675,6 +677,10 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                 MenuItem::action(
                     tr("框选后直接保存", "Capture Region and Save"),
                     QuickSaveRegion,
+                ),
+                MenuItem::action(
+                    tr("框选复制并快存", "Copy and Quick Save Region"),
+                    CopyAndSaveRegion,
                 ),
                 MenuItem::action(tr("保存与输出…", "Save & Output…"), SavePreferences),
                 MenuItem::action(

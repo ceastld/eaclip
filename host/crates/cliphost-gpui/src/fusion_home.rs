@@ -48,10 +48,11 @@ const IMAGE_COMMANDS: [Command; 4] = [
 ];
 
 #[cfg(target_os = "macos")]
-const REGION_COMMANDS: [Command; 3] = [
+const REGION_COMMANDS: [Command; 4] = [
     ("copy-region", "copy", "框选即复制", "Select and copy"),
     ("pin-region", "pin", "框选即贴图", "Select and pin"),
     ("quick-save", "folder", "框选后直接保存", "Select and save"),
+    ("copy-save", "clipboard", "框选复制并快存", "Copy and save region"),
 ];
 
 #[cfg(windows)]

@@ -15,7 +15,35 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: Vec<String>) {
+pub(super) struct Snapshot {
+    pub gallery: bool,
+    pub session: String,
+    pub report: std::path::PathBuf,
+}
+
+impl Snapshot {
+    // Only the isolated visual example can request a frame. The Swift
+    // harness checks this session and PID before capturing a single window.
+    async fn ready(&self, cx: &mut gpui::AsyncApp) {
+        assert!(cliphost_core::is_headless());
+        Timer::after(Duration::from_millis(450)).await;
+        let proof = serde_json::json!({
+            "fixture": if self.gallery { "gallery" } else { "source" },
+            "pid": std::process::id(), "session": self.session, "isolated": true,
+            "theme": "light", "language": cliphost_core::i18n::displayed_language().wire_name(),
+        });
+        std::fs::write(&self.report, proof.to_string()).expect("Report the verified list frame");
+        Timer::after(Duration::from_secs(10)).await;
+        cx.update(|app| app.quit()).ok();
+    }
+}
+
+pub(super) fn exercise(
+    tokens: DesignTokens,
+    host: Arc<HostState>,
+    notice_ids: Vec<String>,
+    snapshot: Option<Snapshot>,
+) {
     assert!(cliphost_core::is_headless());
     let model = PreviewModel::from_json(FIXTURE_JSON).expect("Built-in history");
     Application::new().with_assets(DesignAssets).run(move |cx| {
@@ -85,6 +113,19 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             let initial = report(cx);
             assert_eq!(initial["focus"]["historyList"], true);
             assert_eq!(initial["nativeHostStarted"], false);
+            handle.update(cx, |view, _, cx| view.show_source_visual(cx)).unwrap();
+            for _ in 0..40 {
+                Timer::after(Duration::from_millis(100)).await;
+                if handle.update(cx, |view, _, _| view.source_visual_painted()).unwrap() {
+                    break;
+                }
+            }
+            assert!(handle.update(cx, |view, _, _| view.source_visual_painted()).unwrap());
+            println!("History source app icon and fallback badge rendered at 16 points with original Mac labels.");
+            if let Some(frame) = snapshot.as_ref().filter(|frame| !frame.gallery) {
+                frame.ready(cx).await;
+                return;
+            }
             // Use committed Unicode text, including a joined emoji. No physical
             // keystroke is sent to the machine's active keyboard layout.
             send(cx, "x", Some("快速复制"));
@@ -202,6 +243,13 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             Timer::after(Duration::from_millis(180)).await;
             gallery_click(cx, 170., 3. * 64. + 24., true, false);
             Timer::after(Duration::from_millis(180)).await;
+            if let Some(frame) = snapshot.as_ref().filter(|frame| frame.gallery) {
+                assert_eq!(selection(cx), [4, 3]);
+                assert_eq!(report(cx)["gallery"]["list"], true);
+                assert_eq!(report(cx)["nativeHostStarted"], false);
+                frame.ready(cx).await;
+                return;
+            }
             gallery_menu(cx, 170., 4. * 64. + 24., true, &[4, 3], Some("Batch(Gif)"));
             Timer::after(Duration::from_millis(180)).await;
             // An unselected movie owns the whole next menu, without the old pair.

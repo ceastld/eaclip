@@ -484,7 +484,7 @@ impl ProcessPicker {
         }
         // The virtual list requests just the visible rows. Bound Shell work
         // during rapid scrolling and refill from the latest viewport.
-        if !cfg!(target_os = "macos") && !cliphost_core::is_headless()
+        if !cliphost_core::is_headless()
             && self.pending_icons < 4 && !self.icons.contains_key(name)
         {
             self.pending_icons += 1;
@@ -511,6 +511,9 @@ impl ProcessPicker {
             })
             .detach();
         }
+        #[cfg(target_os = "macos")]
+        return crate::process_filters::macos_source_icon::badge(name, &self.theme);
+        #[cfg(not(target_os = "macos"))]
         svg()
             .path(self.glyphs["desktop"].clone())
             .size(px(16.))

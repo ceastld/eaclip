@@ -10,7 +10,7 @@ use crate::macos_text_tools::{Outcome, Owner};
 use gpui::prelude::*;
 use rustshot::{
     macos_editor,
-    macos_pin::{self, ItemAction},
+    macos_pin::{self, HistoryMenuSummary, ItemAction},
 };
 
 unsafe extern "C" {
@@ -21,7 +21,7 @@ unsafe extern "C" {
 struct Selected {
     id: String,
     ids: Vec<String>,
-    images: bool,
+    summary: HistoryMenuSummary,
     favorite: bool,
     folder: String,
     actions: Vec<ItemAction>,
@@ -37,6 +37,33 @@ fn image_kind(kind: &str) -> Option<bool> {
         "TextClipItem" | "HtmlClipItem" | "LinkClipItem" | "QQRichTextItem" | "Text" | "Html"
         | "Link" | "QQRichText" => Some(false),
         _ => None,
+    }
+}
+
+fn menu_summary(rows: &[(&str, bool)]) -> HistoryMenuSummary {
+    let mut summary = HistoryMenuSummary {
+        count: rows.len(),
+        ..Default::default()
+    };
+    for &(kind, _) in rows {
+        match image_kind(kind) {
+            Some(true) => summary.images += 1,
+            Some(false) => summary.texts += 1,
+            None if matches!(kind, "FileClipItem" | "File") => summary.files += 1,
+            _ => {}
+        }
+    }
+    summary
+}
+
+fn displayed_summary(summary: HistoryMenuSummary, masked: bool) -> HistoryMenuSummary {
+    if masked || summary.count < 2 {
+        HistoryMenuSummary {
+            count: summary.count,
+            ..Default::default()
+        }
+    } else {
+        summary
     }
 }
 
@@ -656,13 +683,13 @@ impl ClipboardPreview {
         }
         let mut file_preview = None;
         let mut return_mode = None;
-        let (id, ids, images, actions, generation, folder) = if self.favorites_active() {
+        let (id, ids, summary, actions, generation, folder) = if self.favorites_active() {
             let (item, generation) = self.favorites.as_ref()?.read(cx).macos_selected(cx)?;
             let actions = menu_actions(&[(&item.kind, false)], true);
             (
                 &item.id,
                 vec![item.id.clone()],
-                image_kind(&item.kind) == Some(true),
+                menu_summary(&[(&item.kind, false)]),
                 actions,
                 generation,
                 item.parent_id.clone(),
@@ -731,7 +758,7 @@ impl ClipboardPreview {
             (
                 &self.selected_id,
                 ids,
-                rows.iter().all(|row| image_kind(row.0) == Some(true)),
+                menu_summary(&rows),
                 actions,
                 self.generation,
                 String::new(),
@@ -743,7 +770,7 @@ impl ClipboardPreview {
         Some(Selected {
             id: id.clone(),
             ids,
-            images,
+            summary,
             favorite: self.favorites_active(),
             folder,
             actions,
@@ -945,10 +972,12 @@ impl ClipboardPreview {
                 || !host.is_native_clipboard_action_current(&request)
                 || !this
                     .update(cx, |this, cx| {
-                        if this.macos_selection(cx).as_ref() != Some(&item) {
+                        if this.macos_selection(cx).as_ref() != Some(&item)
+                            || macos_menu_url::masked(cx) != masked
+                        {
                             return false;
                         }
-                        if item.images {
+                        if item.summary.images == item.ids.len() {
                             submenu = image_menu_layout(&mut actions, &this.configuration);
                         }
                         true
@@ -964,11 +993,13 @@ impl ClipboardPreview {
                 .filter(|shown| crate::macos_return::destination(&host).as_ref() == Some(shown));
             add_return_actions(&mut actions, target.as_ref().and(item.return_mode));
             let (tx, rx) = tokio::sync::oneshot::channel();
-            macos_pin::item_menu_with_site(
+            let summary = displayed_summary(item.summary, masked);
+            macos_pin::history_item_menu(
                 &actions,
                 &submenu,
                 target.as_ref().map(|target| target.name.as_str()),
                 link.as_ref().map(|url| url.site()),
+                summary,
                 move |action| {
                     let _ = tx.send((action, std::time::Instant::now()));
                 },
@@ -1358,7 +1389,7 @@ impl ClipboardPreview {
         let ids = item.ids.clone();
         let favorite = item.favorite;
         let batch = pin && ids.len() > 1;
-        let image = item.images;
+        let image = item.summary.images == item.ids.len();
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
@@ -1562,6 +1593,57 @@ mod tests {
         let paths = ["/work/one.txt".into(), "/work/two.png".into()];
         let group = Candidate::new("FileClipItem", 2, &paths).unwrap();
         assert_eq!(group.action(), ItemAction::PreviewFiles);
+    }
+
+    #[test]
+    fn macos_history_menu_summary_counts_each_record_and_hides_masked_types() {
+        let image = ("ImageClipItem", false);
+        let file = ("FileClipItem", false);
+        let text = ("TextClipItem", true);
+        for count in [1, 2, 50, 51, 100, 129] {
+            let rows = vec![image; count];
+            let summary = menu_summary(&rows);
+            assert_eq!(summary.count, count);
+            assert_eq!(summary.images, count);
+            let generic = HistoryMenuSummary {
+                count,
+                ..Default::default()
+            };
+            assert_eq!(displayed_summary(summary, true), generic);
+            assert_eq!(
+                displayed_summary(summary, false),
+                if count == 1 { generic } else { summary }
+            );
+        }
+        let mut mixed = [
+            file,
+            text,
+            ("Link", true),
+            ("HtmlClipItem", false),
+            ("QQRichTextItem", false),
+            image,
+            ("QuickerAction", false),
+        ];
+        let summary = menu_summary(&mixed);
+        assert_eq!(
+            summary,
+            HistoryMenuSummary {
+                count: 7,
+                images: 1,
+                texts: 4,
+                files: 1
+            }
+        );
+        mixed.reverse();
+        assert_eq!(menu_summary(&mixed), summary);
+        // The heading never authorizes copying unknown types.
+        assert!(!menu_actions(&mixed, false).contains(&ItemAction::Copy));
+        let mut rows = vec![text; 49];
+        rows.push(file);
+        assert!(menu_actions(&rows, false).contains(&ItemAction::CopyPlain));
+        rows.push(file);
+        assert_eq!(menu_summary(&rows).texts, 49);
+        assert!(!menu_actions(&rows, false).contains(&ItemAction::CopyPlain));
     }
 
     #[test]
