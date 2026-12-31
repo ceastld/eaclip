@@ -8545,6 +8545,8 @@ static int rseSmokeEditorLanguage(id source) {
     return 0;
 }
 
+static RSEMark *rseEffectFixture(RSETool, NSPoint, NSPoint);
+
 static int rseSmokeToolbar(id source) {
     @try {
         RSEToolLayout *defaults = [RSEToolLayout fromProfile:nil];
@@ -8634,6 +8636,16 @@ static int rseSmokeToolbar(id source) {
                 return 1668;
             [screen setFrameSize:NSMakeSize(480,360)];
             if (!rseSmokeToolbarFit(screen) || NSHeight(bar.frame) != 82) return 1669;
+            screen.tool = RSEEdit;
+            screen.marks = @[rseEffectFixture(RSEArrow,NSMakePoint(30,40),NSMakePoint(140,90)),
+                             rseEffectFixture(RSEBox,NSMakePoint(45,65),NSMakePoint(135,120))];
+            screen.picks = screen.marks;
+            [screen refresh];
+            [screen layoutSubtreeIfNeeded];
+            if (![screen visibleCommand:RSEObjects] || !NSContainsRect(screen.bounds,bar.properties.frame))
+                return 1670;
+            [screen showStripOptions:[screen commandForTag:RSEBox]];
+            if (![bar.flyout viewWithTag:RSEOval] || !NSContainsRect(screen.bounds,bar.flyout.frame)) return 1671;
             if (lang) puts("The shared 620 x 48 capture bar, grouped flyouts, drag and wrapped layout passed.");
 
             RSELayoutForm *form = [[RSELayoutForm alloc] initWithProfile:legacy.profile height:lang ? 244 : 494];

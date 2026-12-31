@@ -18,10 +18,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
-        System::Threading::CreateMutexW,
+        System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId},
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture},
+            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetActiveWindow, SetFocus},
             WindowsAndMessaging::*,
         },
     },
@@ -70,6 +70,102 @@ pub(crate) fn foreground_tool(window: &Window) {
 
 fn owns_capture_activation(native: HWND, foreground: HWND, active: HWND, focus: HWND) -> bool {
     !native.is_invalid() && foreground == native && active == native && focus == native
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActivationWindow {
+    handle: usize,
+    pid: u32,
+    tid: u32,
+}
+
+impl ActivationWindow {
+    fn read(hwnd: HWND) -> Option<Self> {
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (!hwnd.is_invalid() && pid != 0 && tid != 0 && unsafe { IsWindow(Some(hwnd)) }.as_bool())
+            .then_some(Self { handle: hwnd.0 as usize, pid, tid })
+    }
+
+    fn hwnd(self) -> HWND {
+        HWND(self.handle as *mut _)
+    }
+
+    fn is_current(self) -> bool {
+        Self::read(self.hwnd()) == Some(self)
+    }
+}
+
+fn may_retry_activation(
+    own: ActivationWindow,
+    origin: Option<ActivationWindow>,
+    foreground: Option<ActivationWindow>,
+) -> bool {
+    foreground.is_none() || foreground == Some(own) || foreground == origin
+}
+
+fn read_capture_activation(target: ActivationWindow) -> std::result::Result<(), String> {
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(target.tid, &mut gui) }
+        .map_err(|error| format!("GPUI 截图活动窗口/焦点读回失败：{error}"))?;
+    if owns_capture_activation(
+        target.hwnd(),
+        unsafe { GetForegroundWindow() },
+        gui.hwndActive,
+        gui.hwndFocus,
+    ) {
+        Ok(())
+    } else {
+        Err("GPUI 截图窗口未取得实际前台/活动窗口/键盘焦点".into())
+    }
+}
+
+/// 只对本截图 HWND 重新尝试原生激活；不追逐用户切换到的新前台窗口。
+/// 必须在 GPUI App/Window 的借用之外调用，让同步 Win32 焦点消息正常送达。
+fn retry_capture_activation(
+    target: ActivationWindow,
+    origin: Option<ActivationWindow>,
+    attach_input: bool,
+) {
+    unsafe {
+        let current = GetCurrentThreadId();
+        let foreground = ActivationWindow::read(GetForegroundWindow());
+        if target.pid != std::process::id()
+            || target.tid != current
+            || !target.is_current()
+            || !may_retry_activation(target, origin, foreground)
+        {
+            return;
+        }
+        let other = foreground.map_or(0, |v| v.tid);
+        let attached =
+            attach_input && other != 0 && other != current && AttachThreadInput(current, other, true).as_bool();
+
+        // 输入队列附加后重新确认前台，避免主动抢占新切换的窗口。
+        if target.is_current()
+            && may_retry_activation(target, origin, ActivationWindow::read(GetForegroundWindow()))
+        {
+            let hwnd = target.hwnd();
+            let _ = BringWindowToTop(hwnd);
+            if target.is_current()
+                && may_retry_activation(target, origin, ActivationWindow::read(GetForegroundWindow()))
+            {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if target.is_current() && GetForegroundWindow() == hwnd {
+                let _ = SetActiveWindow(hwnd);
+                if target.is_current() && GetForegroundWindow() == hwnd {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+        }
+        if attached {
+            let _ = AttachThreadInput(current, other, false);
+        }
+    }
 }
 
 fn recover_native_surface(
@@ -145,6 +241,20 @@ mod capture_activation_tests {
             HWND::default(),
             HWND::default()
         ));
+    }
+
+    #[test]
+    fn activation_retry_is_limited_to_the_original_foreground_or_capture() {
+        let own = ActivationWindow { handle: 7, pid: 100, tid: 100 };
+        let origin = ActivationWindow { handle: 8, pid: 200, tid: 200 };
+        let unrelated = ActivationWindow { handle: 9, pid: 200, tid: 200 };
+        let reused = ActivationWindow { handle: 8, pid: 201, tid: 201 };
+        assert!(may_retry_activation(own, Some(origin), None));
+        assert!(may_retry_activation(own, Some(origin), Some(own)));
+        assert!(may_retry_activation(own, Some(origin), Some(origin)));
+        assert!(!may_retry_activation(own, Some(origin), Some(unrelated)));
+        assert!(!may_retry_activation(own, Some(origin), Some(reused)));
+        assert!(!may_retry_activation(own, None, Some(origin)));
     }
 
     #[test]
@@ -1085,6 +1195,7 @@ fn run_mode_quick(full_screen: bool, all_screens: bool, smoke: Smoke, quick: u32
         } else {
             display.as_ref().and_then(|display| crate::startup_bounds::initial_bounds(display.bounds()))
         };
+        let foreground_before_open = ActivationWindow::read(unsafe { GetForegroundWindow() });
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: initial_bounds.map(WindowBounds::Windowed),
@@ -1206,74 +1317,91 @@ fn run_mode_quick(full_screen: bool, all_screens: bool, smoke: Smoke, quick: u32
                     if matches!(smoke, Smoke::None) {
                         let activation_view = view.downgrade();
                         let activation_errors = errors_in_view.clone();
-                        let original_native = native.0 as usize;
-                        let mut original_pid = 0;
-                        let original_tid = unsafe {
-                            GetWindowThreadProcessId(native, Some(&mut original_pid))
-                        };
-                        // 仅实际用户截图无原生首屏的显示路径。等工厂/App 借用结束后
-                        // 只读实际输入归属，不再次激活或注入消息，不把 GPUI focus 缓存当成功。
+                        let original = ActivationWindow::read(native);
+                        // Start 菜单等 Shell 临时前台可能在首帧仍处于焦点切换中。
+                        // 首帧只是启动有界恢复，不在 App/Window 借用中发送同步激活消息。
                         window.on_next_frame(move |window, cx| {
-                            let target = hwnd(window);
-                            let mut pid = 0;
-                            let tid = unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
-                            if target.0 as usize != original_native
-                                || pid != original_pid
-                                || pid != std::process::id()
-                                || tid != original_tid
-                                || !unsafe { IsWindow(Some(target)) }.as_bool()
-                            {
-                                let message = "GPUI 截图显示时原窗口身份已失效".to_owned();
-                                crate::capture_failure::record("gpui_activation", &message);
-                                *activation_errors.borrow_mut() = Some(message.clone());
-                                let _ = activation_view.update(cx, |view, cx| {
-                                    // 仅撤本视图的 Rust 状态和 mutex；不调用会无条件
-                                    // ReleaseCapture 的 cancel_pointer/perform，也不退出其它贴图。
-                                    view.capture_lock.take();
-                                    view.suspend_control_tracking();
-                                    view.cleanup_inactive_screenshot(true, false);
-                                    view.clear_pointer_tracking();
-                                    view.control_selection_ready = false;
-                                    view.input.marked = None;
-                                    view.status = message;
-                                    cx.notify();
+                            let own_window = Window::window_handle(window);
+                            let mut async_cx = cx.to_async();
+                            let executor = cx.background_executor().clone();
+                            cx.foreground_executor().spawn(async move {
+                                enum Check {
+                                    Cancelled,
+                                    Invalid,
+                                    Ready,
+                                    Retry(ActivationWindow, String),
+                                }
+                                let mut failure = "GPUI 截图窗口身份已失效".to_owned();
+                                let mut identity_valid = false;
+                                // 4 次恢复机会，最多等待 176ms；最后只做读回。
+                                for (attempt, delay) in [0, 16, 32, 64, 64].into_iter().enumerate() {
+                                    if delay != 0 {
+                                        executor.timer(std::time::Duration::from_millis(delay)).await;
+                                    }
+                                    // 读回与 Ready 更新必须在同一次 GPUI 回调内。
+                                    // 这里只读取 Win32 状态，不发送同步焦点消息。
+                                    let check = async_cx.update_window(own_window, |_, window, cx| {
+                                        let current = ActivationWindow::read(hwnd(window));
+                                        activation_view.update(cx, |view, cx| {
+                                            if view.capture_lock.is_none() || view.control_selection_ready {
+                                                return Check::Cancelled;
+                                            }
+                                            let Some(target) = original.filter(|target| {
+                                                current == original && target.pid == std::process::id()
+                                                    && target.is_current()
+                                            }) else {
+                                                return Check::Invalid;
+                                            };
+                                            match read_capture_activation(target) {
+                                                Ok(()) => {
+                                                    view.capture_window_ready(cx);
+                                                    Check::Ready
+                                                }
+                                                Err(message) => Check::Retry(target, message),
+                                            }
+                                        }).unwrap_or(Check::Cancelled)
+                                    });
+                                    let target = match check {
+                                        Ok(Check::Retry(target, message)) => {
+                                            identity_valid = true;
+                                            failure = message;
+                                            target
+                                        }
+                                        Ok(Check::Invalid) => {
+                                            identity_valid = false;
+                                            failure = "GPUI 截图窗口身份已失效".to_owned();
+                                            break;
+                                        }
+                                        _ => return,
+                                    };
+                                    if attempt == 4 || !may_retry_activation(
+                                        target, foreground_before_open,
+                                        ActivationWindow::read(unsafe { GetForegroundWindow() }),
+                                    ) {
+                                        break;
+                                    }
+                                    // 首次只尝试正常激活，仍不成功才短暂附加原前台输入队列。
+                                    retry_capture_activation(target, foreground_before_open, attempt != 0);
+                                }
+                                crate::capture_failure::record("gpui_activation", &failure);
+                                *activation_errors.borrow_mut() = Some(failure.clone());
+                                let _ = async_cx.update_window(own_window, |_, window, cx| {
+                                    let _ = activation_view.update(cx, |view, cx| {
+                                        view.capture_lock.take();
+                                        view.suspend_control_tracking();
+                                        view.cleanup_inactive_screenshot(true, false);
+                                        view.clear_pointer_tracking();
+                                        view.control_selection_ready = false;
+                                        view.input.marked = None;
+                                        view.status = failure;
+                                        cx.notify();
+                                    });
+                                    // 仅关闭原 HWND；身份变化时不做原生操作。
+                                    if identity_valid && ActivationWindow::read(hwnd(window)) == original {
+                                        window.remove_window();
+                                    }
                                 });
-                                // 不对身份已变的 HWND 执行原生焦点或关闭操作。
-                                return;
-                            }
-                            let mut gui = GUITHREADINFO {
-                                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                                ..Default::default()
-                            };
-                            let result = unsafe { GetGUIThreadInfo(tid, &mut gui) };
-                            let failure = match result {
-                                Err(error) => Some(format!("GPUI 截图活动窗口/焦点读回失败：{error}")),
-                                Ok(()) if !owns_capture_activation(
-                                    target,
-                                    unsafe { GetForegroundWindow() },
-                                    gui.hwndActive,
-                                    gui.hwndFocus,
-                                ) => Some("GPUI 截图窗口未取得实际前台/活动窗口/键盘焦点".into()),
-                                Ok(()) => None,
-                            };
-                            if let Some(message) = failure {
-                                crate::capture_failure::record("gpui_activation", &message);
-                                *activation_errors.borrow_mut() = Some(message);
-                                let _ = activation_view.update(cx, |view, cx| {
-                                    view.capture_lock.take();
-                                    view.suspend_control_tracking();
-                                    view.cleanup_inactive_screenshot(true, false);
-                                    view.clear_pointer_tracking();
-                                    view.control_selection_ready = false;
-                                    view.input.marked = None;
-                                    cx.notify();
-                                });
-                                // 原 HWND/PID/TID 已核验。直接移除本 GPUI 窗口，
-                                // 不受 saving/草稿/QA 操作守卫影响，不调用无条件 ReleaseCapture。
-                                window.remove_window();
-                                return;
-                            }
-                            let _ = activation_view.update(cx, CaptureView::capture_window_ready);
+                            }).detach();
                         });
                     } else {
                         view.update(cx, |view, _| view.control_selection_ready = true);

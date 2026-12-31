@@ -325,14 +325,23 @@
         if (tool != RSEEdit && tool != RSESelect && tool != RSEPicker) {
             if ([self commandForTag:RSEColour].enabled) {
                 [properties addObject:@(RSEColour)];
-                for (NSUInteger i=0; i<self.palette.count && i<8 && 222+34*i <= width-24; ++i)
-                    [properties addObject:@(RSEBarSwatch)];
             }
             for (NSNumber *tag in @[@(RSEWeight),@(RSEArrowStyle),@(RSEEffect)])
                 if ([self commandForTag:tag.integerValue].enabled) [properties addObject:tag];
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
         if (self.picks.count) [properties addObject:@(RSEObjects)];
+    }
+    // Reserve the real controls first. A mixed selection can show line,
+    // shape and object menus together even on a narrow monitor.
+    if ([properties.firstObject integerValue] == RSEColour) {
+        CGFloat required = 8;
+        for (NSNumber *tag in properties)
+            required += tag.integerValue == RSEColour || tag.integerValue == RSEObjects ? 38 : 56;
+        for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
+            [properties insertObject:@(RSEBarSwatch) atIndex:1];
+            required += 34;
+        }
     }
     RSEStrip *props = bar.properties;
     [self fillStrip:props tags:properties height:42];
