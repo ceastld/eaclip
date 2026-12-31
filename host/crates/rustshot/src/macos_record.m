@@ -1084,7 +1084,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         [self stop:nil];
         return YES;
     }
-    if (key == RSRecordF10 && ![self requestPauseChange]) {
+    if (key == RSRecordF10) {
+        int status = [self requestPauseChange];
+        // A changed display already stopped the session and closed the bar.
+        // Consume this event instead of sending it on to the retired window.
+        if (status == MovieDisplay) return YES;
+        if (status != MovieOK) return NO;
         // Pausing retires the input window. Keep F10 usable in the controls
         // when the user paused from that window, never on background changes.
         if (fromInk && _pausing) [self showRecordBar:nil];
@@ -1866,10 +1871,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         BOOL stale = rustshotTestRecordKey(bar,f9,0,NO,YES,nil);
         activeMenu = menu;
         if (stale || probe.seals || menu->_finishRequested) return 41;
-        menu->_overlay = [EaClipRecordOverlay new];
-        menu->_overlay.recordTarget = menu;
-        NSWindow *ink = [menu->_overlay offscreenInputWithDraft:YES];
-        if (rustshotTestRecordKey(ink,f9,0,NO,YES,nil) ||
+        EaClipOffscreenRecordOverlay *overlay = [EaClipOffscreenRecordOverlay new];
+        menu->_overlay = overlay;
+        overlay.recordTarget = menu;
+        NSWindow *ink = [overlay offscreenInputWithDraft:YES];
+        if (!ink || overlay.displayReads != 1 || rustshotTestRecordKey(ink,f9,0,NO,YES,nil) ||
             rustshotTestRecordKey(ink,f10,0,NO,YES,nil) || probe.seals) return 35;
         [menu->_overlay offscreenInputWithDraft:NO];
         if (!rustshotTestRecordKey(ink,f10,0,NO,YES,nil) || probe.seals != 1 ||
@@ -1885,10 +1891,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         menu->_movie = nil;
         [menu displayPaused];
         [menu languageChanged:nil];
-        if (![bar checkOffscreenPaused:YES enabled:YES] ||
-            rustshotTestRecordKey(ink,f10,0,NO,YES,nil) ||
-            !rustshotTestRecordKey(bar,f10,0,YES,YES,nil) || probe.starts ||
-            !rustshotTestRecordKey(bar,f10,0,NO,YES,nil) || probe.starts != 1) return 38;
+        if (![bar checkOffscreenPaused:YES enabled:YES]) return 43;
+        if (rustshotTestRecordKey(ink,f10,0,NO,YES,nil)) return 44;
+        if (!rustshotTestRecordKey(bar,f10,0,YES,YES,nil) || probe.starts ||
+            overlay.displayReads != 1) return 45;
+        if (!rustshotTestRecordKey(bar,f10,0,NO,YES,nil) || probe.starts != 1 ||
+            overlay.displayReads != 2 || menu->_finishRequested || probe.finishes || menu->_bar != bar) return 38;
         menu->_paused = NO;
         menu->_movie = [RSRunningMovieProbe new];
         menu->_starting = YES;
@@ -1920,7 +1928,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         [picker selectItemAtIndex:i];
         if (movieDelay(picker.indexOfSelectedItem) != picker.titleOfSelectedItem.intValue) return 3;
     }
-    for (int action = 0; action < 9; ++action) {
+    for (int action = 0; action < 10; ++action) {
         RSCountdownProbe *probe = [RSCountdownProbe new];
         EaClipRecordMenu *menu = probe;
         activeMenu = menu;
@@ -1967,14 +1975,26 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             if (probe.starts != 1) return 10;
             menu->_pause = [NSMenuItem new];
             menu->_pause.enabled = YES;
-            if (action == 8) {
+            if (action == 8 || action == 9) {
                 menu->_target = [NSURL fileURLWithPath:@"/synthetic-paused.mp4"];
                 menu->_bar = [[EaClipRecordBar alloc] initForRecording:menu];
                 menu->_save = [NSMenuItem new];
+                EaClipOffscreenRecordOverlay *overlay = nil;
+                if (action == 9) {
+                    overlay = [EaClipOffscreenRecordOverlay new];
+                    menu->_overlay = overlay;
+                    overlay.recordTarget = menu;
+                    if (![overlay offscreenInputWithDraft:NO] || overlay.displayReads != 1) return 46;
+                    [overlay deactivate];
+                    overlay.changedScale = YES;
+                }
                 [menu displayPaused];
-                if (!rustshotTestRecordKey(menu->_bar,0x65,0,NO,YES,nil) ||
+                // F9 while paused saves the movie. F10 after a scale change
+                // must also preserve completed parts, never resume recording.
+                if (!rustshotTestRecordKey(menu->_bar,action == 8 ? 0x65 : 0x6d,0,NO,YES,nil) ||
                     !menu->_finishRequested || menu->_cancelled || probe.finishes != 1 ||
-                    menu->_bar || probe.seals || probe.starts != 1) return 42;
+                    menu->_bar || probe.seals || probe.starts != 1) return action == 8 ? 42 : 47;
+                if (overlay && overlay.displayReads != 2) return 48;
             } else {
                 menu->_paused = YES;
                 if ([menu requestPauseChange] || probe.starts != 2 || menu->_timer) return 11;
@@ -1982,7 +2002,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             [menu complete:MovieOK];
         }
         [menu tickCountdown:tick now:since+10];
-        int expectedStarts = action == 8 ? 1 : (action == 5 || action == 6 ? 2 : 0);
+        int expectedStarts = action >= 8 ? 1 : (action == 5 || action == 6 ? 2 : 0);
         if (activeMenu || atomic_load(&interactiveBusy) || menu->_countdown || menu->_timer ||
             tick.valid || [panel pressCancelForTest] || probe.starts != expectedStarts)
             return 12;
@@ -2214,12 +2234,36 @@ static BOOL writeFixturePCM(AVAssetWriterInput *audio, int index, BOOL pulse) {
         !CMBlockBufferReplaceDataBytes(samples,data,0,sizeof(samples)) &&
         !CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL,data,format,1600,
                 CMTimeMake(index*1600,48000),NULL,&buffer)) {
-        for (int i=0; i<200 && !audio.readyForMoreMediaData; ++i) usleep(10000);
-        ok = audio.readyForMoreMediaData && [audio appendSampleBuffer:buffer];
+        ok = [audio appendSampleBuffer:buffer];
     }
     if (buffer) CFRelease(buffer);
     if (data) CFRelease(data);
     if (format) CFRelease(format);
+    return ok;
+}
+
+static BOOL writeFixtureFrame(AVAssetWriterInputPixelBufferAdaptor *adaptor, int frame, int flashAt) {
+    CVPixelBufferRef pixels = NULL;
+    if (CVPixelBufferCreate(NULL, 320, 180, kCVPixelFormatType_32BGRA, NULL, &pixels) != kCVReturnSuccess) {
+        return NO;
+    }
+    if (CVPixelBufferLockBaseAddress(pixels, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(pixels);
+        return NO;
+    }
+    BOOL flash = flashAt >= 0 && frame >= flashAt && frame < flashAt+4;
+    if (flashAt >= 0) {
+        uint8_t *base = CVPixelBufferGetBaseAddress(pixels);
+        for (size_t y=0; y<180; ++y) {
+            uint32_t *row = (uint32_t *)(base+y*CVPixelBufferGetBytesPerRow(pixels));
+            for (size_t x=0; x<320; ++x) row[x] = flash ? 0xffeeeeee : 0xff101010;
+        }
+    } else {
+        memset(CVPixelBufferGetBaseAddress(pixels), 8*frame, CVPixelBufferGetDataSize(pixels));
+    }
+    CVPixelBufferUnlockBaseAddress(pixels, 0);
+    BOOL ok = [adaptor appendPixelBuffer:pixels withPresentationTime:CMTimeMake(frame, 30)];
+    CVPixelBufferRelease(pixels);
     return ok;
 }
 
@@ -2247,40 +2291,33 @@ static int writeMovieFixture(NSURL *url, BOOL includeAudio, int frameCount, int 
     }
     if (![writer startWriting]) return MovieCodec;
     [writer startSessionAtSourceTime:kCMTimeZero];
-    for (int frame = 0; frame < frameCount; ++frame) {
-        CVPixelBufferRef pixels = NULL;
-        if (CVPixelBufferCreate(NULL, 320, 180, kCVPixelFormatType_32BGRA, NULL, &pixels) != kCVReturnSuccess) {
-            [writer cancelWriting];
+    // AAC and H.264 may back-pressure each other after different amounts
+    // of buffered data. Feed whichever input is ready with its own clock.
+    int videoFrame = 0, audioFrame = audio ? 0 : frameCount;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 15;
+    while (videoFrame < frameCount || audioFrame < frameCount) {
+        BOOL progress = NO, ok = YES;
+        if (videoFrame < frameCount && input.readyForMoreMediaData) {
+            ok = writeFixtureFrame(adaptor,videoFrame,flashAt);
+            if (ok && ++videoFrame == frameCount && audioFrame < frameCount) [input markAsFinished];
+            progress = YES;
+        }
+        if (ok && audioFrame < frameCount && audio.readyForMoreMediaData) {
+            BOOL pulse = flashAt >= 0 && audioFrame >= flashAt && audioFrame < flashAt+4;
+            ok = writeFixturePCM(audio,audioFrame,pulse);
+            if (ok && ++audioFrame == frameCount && videoFrame < frameCount) [audio markAsFinished];
+            progress = YES;
+        }
+        if (!ok || writer.status != AVAssetWriterStatusWriting ||
+            NSProcessInfo.processInfo.systemUptime >= deadline) {
+            fprintf(stderr,"RustShot fixture stopped: video=%d audio=%d frames=%d error=%ld\n",
+                    videoFrame,audioFrame,frameCount,(long)writer.error.code);
+            if (writer.status == AVAssetWriterStatusWriting) [writer cancelWriting];
             return MovieFailed;
         }
-        if (CVPixelBufferLockBaseAddress(pixels, 0) != kCVReturnSuccess) {
-            CVPixelBufferRelease(pixels);
-            [writer cancelWriting];
-            return MovieFailed;
-        }
-        BOOL flash = flashAt >= 0 && frame >= flashAt && frame < flashAt+4;
-        if (flashAt >= 0) {
-            uint8_t *base = CVPixelBufferGetBaseAddress(pixels);
-            for (size_t y=0; y<180; ++y) {
-                uint32_t *row = (uint32_t *)(base+y*CVPixelBufferGetBytesPerRow(pixels));
-                for (size_t x=0; x<320; ++x) row[x] = flash ? 0xffeeeeee : 0xff101010;
-            }
-        } else {
-            memset(CVPixelBufferGetBaseAddress(pixels), 8*frame, CVPixelBufferGetDataSize(pixels));
-        }
-        CVPixelBufferUnlockBaseAddress(pixels, 0);
-        for (int i = 0; i < 200 && !input.readyForMoreMediaData; ++i) usleep(10000);
-        BOOL ok = input.readyForMoreMediaData &&
-            [adaptor appendPixelBuffer:pixels withPresentationTime:CMTimeMake(frame, 30)];
-        CVPixelBufferRelease(pixels);
-        if (!ok || (audio && !writeFixturePCM(audio,frame,flash))) {
-            [writer cancelWriting];
-            return MovieFailed;
-        }
+        if (!progress) usleep(2000);
     }
     [writer endSessionAtSourceTime:CMTimeMake(frameCount, 30)];
-    [input markAsFinished];
-    [audio markAsFinished];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)))

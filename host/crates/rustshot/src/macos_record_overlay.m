@@ -736,6 +736,7 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 }
 
 @interface EaClipRecordOverlay () <NSWindowDelegate>
+- (BOOL)readDisplay:(uint32_t)display frame:(NSRect *)frame scale:(CGFloat *)scale;
 @end
 
 @implementation EaClipRecordOverlay {
@@ -765,8 +766,11 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 
 #ifdef RUSTSHOT_SMOKE
 - (NSWindow *)offscreenInputWithDraft:(BOOL)draft {
+    if (![self isKindOfClass:EaClipOffscreenRecordOverlay.class]) return nil;
     if (!_surface) {
-        _surface = moviePanel(NSMakeRect(0,0,160,100), NSFloatingWindowLevel, NO);
+        _display = 71;
+        if (![self readDisplay:_display frame:&_screenFrame scale:&_backingScale]) return nil;
+        _surface = moviePanel(_screenFrame, NSFloatingWindowLevel, NO);
         _canvas = [[EaClipInkView alloc] initWithFrame:_surface.contentView.bounds];
         _canvas.drawing = [EaClipInkDrawing new];
         [self prepareControls:NSMakeRect(0,0,930,44)];
@@ -780,12 +784,17 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 }
 #endif
 
-- (BOOL)prepareOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)imageSize {
+- (BOOL)readDisplay:(uint32_t)display frame:(NSRect *)frame scale:(CGFloat *)scale {
     NSScreen *screen = movieScreen(display);
     if (!screen) return NO;
+    *frame = screen.frame;
+    *scale = screen.backingScaleFactor;
+    return YES;
+}
+
+- (BOOL)prepareOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)imageSize {
+    if (![self readDisplay:display frame:&_screenFrame scale:&_backingScale]) return NO;
     _display = display;
-    _screenFrame = screen.frame;
-    _backingScale = screen.backingScaleFactor;
     NSRect area = overlayFrame(_screenFrame, selection, imageSize);
     if (NSIsEmptyRect(area) || !NSContainsRect(NSInsetRect(_screenFrame, -.5, -.5), area)) return NO;
     _surface = moviePanel(area, NSFloatingWindowLevel + 2, NO);
@@ -804,9 +813,10 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 }
 
 - (BOOL)matchesDisplay {
-    NSScreen *screen = movieScreen(_display);
-    return screen && NSEqualRects(screen.frame, _screenFrame) &&
-           screen.backingScaleFactor == _backingScale;
+    NSRect frame;
+    CGFloat scale;
+    return [self readDisplay:_display frame:&frame scale:&scale] &&
+           NSEqualRects(frame, _screenFrame) && scale == _backingScale;
 }
 
 - (void)syncStyle {
@@ -1011,6 +1021,20 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
     _canvas = nil;
 }
 @end
+
+#ifdef RUSTSHOT_SMOKE
+// Substitute only the screen sample. Resume must run the real frame/scale
+// comparison after the drawing input has been deactivated for pause.
+@implementation EaClipOffscreenRecordOverlay
+- (BOOL)readDisplay:(uint32_t)display frame:(NSRect *)frame scale:(CGFloat *)scale {
+    ++_displayReads;
+    if (display != 71) return NO;
+    *frame = NSMakeRect(-160,0,160,100);
+    *scale = _changedScale ? 1 : 2;
+    return YES;
+}
+@end
+#endif
 
 // Minimal stand-ins for ScreenCaptureKit objects, which have no public init.
 @interface RSOwnerFixture : NSObject

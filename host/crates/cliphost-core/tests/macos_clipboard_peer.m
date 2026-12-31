@@ -35,8 +35,17 @@ int main(int argc, const char *argv[]) {
 
         NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:[image dataForType:NSPasteboardTypePNG]];
         if (rep.pixelsWide != 7 || rep.pixelsHigh != 5) return 7;
-        NSColor *color = [[rep colorAtX:2 y:1] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-        if (color.redComponent > 0.1 || color.greenComponent > 0.1 || color.blueComponent < 0.9) return 8;
+        // Compare the PNG sample values before AppKit applies a device
+        // profile to untagged data. The Rust reader also checks every RGBA
+        // component after AppKit's TIFF representation crosses back.
+        if (rep.bitsPerSample != 8 || rep.samplesPerPixel != 4) return 14;
+        NSUInteger pixel[4] = {0};
+        [rep getPixel:pixel atX:2 y:1];
+        if (pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 255 || pixel[3] != 255) {
+            fprintf(stderr, "PNG fixture components: %lu %lu %lu %lu\n",
+                    pixel[0], pixel[1], pixel[2], pixel[3]);
+            return 8;
+        }
 
         NSArray<NSURL *> *urls = [files readObjectsForClasses:@[NSURL.class]
             options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];

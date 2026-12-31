@@ -66,6 +66,11 @@ typedef NS_ENUM(NSInteger, EaClipRecordKey) { RSRecordF9, RSRecordF10 };
 @end
 
 #ifdef RUSTSHOT_SMOKE
+@interface EaClipOffscreenRecordOverlay : EaClipRecordOverlay
+@property(nonatomic) BOOL changedScale;
+@property(nonatomic, readonly) NSUInteger displayReads;
+@end
+
 BOOL rustshotTestRecordKey(NSWindow *window, unsigned short code, NSEventModifierFlags flags,
                            BOOL repeat, BOOL focused, NSResponder *responder);
 #endif

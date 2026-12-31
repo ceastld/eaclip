@@ -110,7 +110,11 @@ int rustshot_movie_sync_test(void) {
         @try {
             for (int i=0; i<3; ++i) {
                 if (stageMovie(target,&pending)) return 2;
-                if (writeMovieFixture(pending,YES,rsPartFrames[i],rsPulseStart[i])) return 3;
+                int status = writeMovieFixture(pending,YES,rsPartFrames[i],rsPulseStart[i]);
+                if (status) {
+                    fprintf(stderr,"RustShot fixture part %d write status %d\n",i+1,status);
+                    return 3;
+                }
                 RSMoviePart *part = [[RSMoviePart alloc] initWithSealedURL:pending];
                 if (!part || !part.unchanged) return 4;
                 [parts addObject:part];
