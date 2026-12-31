@@ -115,6 +115,8 @@ int rustshot_editor_demo(void) {
         // parked stitching canvas, even when the panel stays offscreen.
         window.contentView = v;
         [v configure];
+        // Match the live editor's responder chain without showing the window.
+        if (![window makeFirstResponder:v] || window.firstResponder != v || window.visible) return 23;
         [v layoutSubtreeIfNeeded];
         if (!NSEqualRects(v.frameForImage,v.bounds)) return 3;
         __block NSPoint pointer = NSMakePoint(366,245);
@@ -171,7 +173,8 @@ int rustshot_editor_demo(void) {
         [v keyDown:rseSmokeDigit(@"3",0,NO)];
         [v layoutSubtreeIfNeeded];
         if (v.tool != RSEHighlight || [v.bar viewWithTag:RSEHighlight].hidden ||
-            ![v.bar viewWithTag:RSEPen].hidden || !click(RSEColour,5) || !click(RSEColour,0)) return 5;
+            ![v.bar viewWithTag:RSEPen].hidden) return 24;
+        if (!click(RSEColour,5) || !click(RSEColour,0)) return 25;
         move(NSMakePoint(135,380),6,NO);
         drag(407,380,12);
         hold(4);
