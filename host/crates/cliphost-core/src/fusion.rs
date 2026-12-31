@@ -22,6 +22,7 @@ pub struct Runtime {
     pub dispatch: fn(&str) -> Result<(), String>,
     pub dispatch_from_workspace: fn(&str) -> Result<(), String>,
     pub register_pin: fn(u32),
+    pub capture_in_progress: fn() -> bool,
 }
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -33,6 +34,14 @@ pub(crate) fn register_pin(pid: u32) {
         (runtime.register_pin)(pid);
     }
 }
+
+/// Read on the ordinary polling worker, never the low-level input hook.
+pub(crate) fn capture_in_progress() -> bool {
+    RUNTIME.get().is_some_and(|runtime| (runtime.capture_in_progress)())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureSource { Global, Workspace, Clipboard, SuperMenu }
 
 /// Only known destinations may be requested from a worker. The host applies its
 /// regular navigation and pending-save barrier even for external activations.
@@ -70,23 +79,25 @@ impl HostState {
     }
 
     pub fn prepare_fusion_capture(&self, from_workspace: bool) -> Result<(), String> {
-        self.require_capture()?;
-        // 全局快捷键可以截取主窗口本身。只有主窗口里的按钮才需要先收起它。
-        let handles = self.fusion_window_handles(from_workspace);
-        self.window_hide();
-        if from_workspace {
-            self.dismiss_native_window("main");
-        }
-        self.dismiss_native_window("panel");
-        wait_for_windows(&handles)
+        self.prepare_capture_from(if from_workspace { CaptureSource::Workspace } else { CaptureSource::Global }).map(|_| ())
     }
 
-    #[cfg(windows)]
-    pub(crate) fn prepare_favorite_capture(&self) -> Result<(), String> {
-        let menu = self.fusion_super_menu_handle();
-        self.dismiss_native_window("super-menu");
-        self.prepare_fusion_capture(false)?;
-        wait_for_windows(&[menu])
+    pub(crate) fn prepare_capture_from(&self, source: CaptureSource) -> Result<Option<std::time::Instant>, String> {
+        self.require_capture()?;
+        // A global shortcut can deliberately capture any visible EaClip surface.
+        let guard = self.begin_capture_visibility_preservation(source);
+        let handle = self.fusion_window_handle(source);
+        match source {
+            CaptureSource::Global => return Ok(guard),
+            CaptureSource::Clipboard => { self.window_hide(); }
+            CaptureSource::Workspace => self.dismiss_native_window("main"),
+            CaptureSource::SuperMenu => self.dismiss_native_window("super-menu"),
+        }
+        if let Err(error) = wait_for_windows(&[handle]) {
+            self.cancel_capture_visibility_preservation(guard);
+            return Err(error);
+        }
+        Ok(guard)
     }
 
     pub fn launch_fusion(&self, action: &str) -> Result<(), String> {

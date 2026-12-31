@@ -378,6 +378,22 @@ pub enum ClipboardKeyboardMode {
 #[cfg(feature = "fusion")]
 type FusionShortcutValidator = fn(&str, &Value) -> Result<(), String>;
 
+/// Hold the displayed surface through selector startup and capture, then wait
+/// for genuine outside interaction instead of replaying the overlay's blur.
+#[derive(Clone, Copy, Debug)]
+struct CaptureVisibility {
+    started: Instant,
+    seen_busy: bool,
+    direct_pending: bool,
+    idle_since: Option<Instant>,
+    settled: bool,
+    settled_cursor: Option<(i32, i32)>,
+}
+
+impl CaptureVisibility {
+    fn holding_input(self) -> bool { !self.settled }
+}
+
 struct HostInner {
     alinko: Option<crate::alinko::Account>,
     #[cfg(target_os = "macos")]
@@ -494,6 +510,7 @@ struct HostInner {
     clipboard_escape_session: Uuid,
     clipboard_activation_generation: u64,
     clipboard_focus_refused: bool,
+    capture_visibility: Option<CaptureVisibility>,
     host_hwnd: isize,
     host_no_activate_dirty: bool,
     qp_hwnd: isize,
@@ -1840,6 +1857,7 @@ impl HostState {
                 clipboard_escape_session: Uuid::new_v4(),
                 clipboard_activation_generation: 0,
                 clipboard_focus_refused: false,
+                capture_visibility: None,
                 host_hwnd: 0,
                 host_no_activate_dirty: false,
                 qp_hwnd: 0,
@@ -4249,15 +4267,98 @@ impl HostState {
     }
 
     #[cfg(feature = "fusion")]
-    pub(crate) fn fusion_window_handles(&self, from_workspace: bool) -> [isize; 3] {
+    pub(crate) fn fusion_window_handle(&self, source: crate::fusion::CaptureSource) -> isize {
+        use crate::fusion::CaptureSource;
         let inner = self.inner.lock();
-        let main = if from_workspace { inner.main_hwnd } else { 0 };
-        [inner.host_hwnd, main, inner.panel_hwnd]
+        match source {
+            CaptureSource::Global => 0,
+            CaptureSource::Clipboard => inner.host_hwnd,
+            CaptureSource::Workspace => inner.main_hwnd,
+            CaptureSource::SuperMenu => inner.super_menu_hwnd,
+        }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
-    pub(crate) fn fusion_super_menu_handle(&self) -> isize {
-        self.inner.lock().super_menu_hwnd
+    #[cfg(feature = "fusion")]
+    pub(crate) fn begin_capture_visibility_preservation(&self, source: crate::fusion::CaptureSource) -> Option<Instant> {
+        // The resident marks its real accepted request before invoking us, so
+        // an instant fullscreen result won't be confused with a failed start.
+        let seen_busy = !crate::clipboard::is_headless() && crate::fusion::capture_in_progress();
+        let direct_pending = matches!(source, crate::fusion::CaptureSource::Clipboard | crate::fusion::CaptureSource::SuperMenu);
+        let mut inner = self.inner.lock();
+        if (!inner.window_visible || source == crate::fusion::CaptureSource::Clipboard)
+            && !inner.ui.panel_visible
+        {
+            return None;
+        }
+        let started = Instant::now();
+        inner.capture_visibility = Some(CaptureVisibility {
+            started, seen_busy, direct_pending, idle_since: None, settled: false, settled_cursor: None,
+        });
+        // Retire previously queued input, not the displayed window or pin.
+        drop_queued_clipboard_list_input(&mut inner);
+        drop_queued_panel_navigation(&mut inner);
+        inner.keyboard_wakeup.notify_one();
+        Some(started)
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(crate) fn cancel_capture_visibility_preservation(&self, started: Option<Instant>) {
+        let mut inner = self.inner.lock();
+        if started.is_some_and(|started| inner.capture_visibility.is_some_and(|guard| guard.started == started)) {
+            inner.capture_visibility = None;
+        }
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(crate) fn finish_capture_visibility_preservation(&self, started: Option<Instant>) {
+        let mut inner = self.inner.lock();
+        if let Some(guard) = inner.capture_visibility.as_mut().filter(|guard| Some(guard.started) == started) {
+            guard.direct_pending = false;
+            guard.seen_busy = true;
+            guard.idle_since = Some(Instant::now());
+        }
+    }
+
+    #[cfg(feature = "fusion")]
+    fn refresh_capture_visibility(&self) {
+        if crate::clipboard::is_headless() { return; }
+        let stamp = self.inner.lock().capture_visibility.filter(|guard| guard.holding_input()).map(|guard| guard.started);
+        let Some(stamp) = stamp else { return; };
+        let busy = crate::fusion::capture_in_progress();
+        let cursor = (!busy).then(cursor_screen_point).flatten();
+        self.reconcile_capture_visibility(stamp, Instant::now(), busy, cursor);
+    }
+
+    #[cfg(feature = "fusion")]
+    fn reconcile_capture_visibility(&self, stamp: Instant, now: Instant, busy: bool, cursor: Option<(i32, i32)>) {
+        let mut inner = self.inner.lock();
+        let Some(guard) = inner.capture_visibility.as_mut().filter(|guard| guard.started == stamp && guard.holding_input()) else { return; };
+        if busy {
+            guard.seen_busy = true;
+            guard.idle_since = None;
+        } else if guard.direct_pending && now.saturating_duration_since(guard.started) < Duration::from_secs(33) {
+            // The direct favorite worker has its own 30s request deadline;
+            // its caller explicitly reports exit/failure.
+            guard.idle_since = None;
+        } else if guard.seen_busy {
+            let since = *guard.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_millis(200) {
+                guard.settled = true;
+                guard.settled_cursor = cursor;
+            }
+        } else if now.saturating_duration_since(guard.started) >= Duration::from_secs(3) {
+            // Spawn/preparation failed or completed before the first poll.
+            guard.settled = true;
+            guard.settled_cursor = cursor;
+        }
+    }
+
+    fn capture_preserves_pointer_locked(inner: &mut HostInner, cursor: (i32, i32)) -> bool {
+        let Some(guard) = inner.capture_visibility.as_mut() else { return false; };
+        if guard.holding_input() { return true; }
+        if *guard.settled_cursor.get_or_insert(cursor) == cursor { return true; }
+        inner.capture_visibility = None;
+        false
     }
 
     pub fn window_hide(&self) -> Value {
@@ -6003,6 +6104,7 @@ impl HostState {
         drop_queued_window_input(&mut inner, "panel");
         cancel_window_presentation(&mut inner, "panel");
         inner.ui.panel_visible = false;
+        if !inner.window_visible { inner.capture_visibility = None; }
         inner.ui.panel_no_focus_session = false;
         inner.ui.panel_fake_focus = false;
         push_chrome(&mut inner, ChromeCommand::HidePanel);
@@ -8730,6 +8832,7 @@ impl HostState {
     }
 
     fn set_pointer_in_host_locked(inner: &mut HostInner, inside: bool) {
+        if inner.capture_visibility.is_some() { return; }
         if inner.pointer_in_host && !inside && inner.no_focus_session_active && !inner.has_host_fake_focus {
             // Hover alone may own list input. Leaving ends that ownership, so
             // returning to the same pinned window cannot revive its old Enter.
@@ -8819,6 +8922,7 @@ impl HostState {
         // conservatively dispatch a worker instead of blocking that executor.
         let Some(inner) = self.inner.try_lock() else { return true; };
         inner.qp.overlay_visible
+            || inner.capture_visibility.is_some_and(CaptureVisibility::holding_input)
             || (!crate::clipboard::is_headless() && (
                 (inner.window_visible && inner.no_focus_session_active)
                 || (inner.ui.panel_visible && inner.ui.panel_no_focus_session)
@@ -8829,6 +8933,8 @@ impl HostState {
     }
 
     pub fn poll_keyboard_work(&self) {
+        #[cfg(feature = "fusion")]
+        self.refresh_capture_visibility();
         self.reconcile_missed_input();
         self.poll_input_cleanup();
         self.poll_quick_paste();
@@ -8854,6 +8960,9 @@ impl HostState {
             use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
+                if Self::capture_preserves_pointer_locked(&mut self.inner.lock(), (pt.x, pt.y)) {
+                    return;
+                }
                 let inside = self.point_in_host(pt.x, pt.y);
                 self.set_pointer_in_host(inside);
             }
@@ -8916,6 +9025,13 @@ impl HostState {
     ) -> crate::hide_policy::HostHideDecision {
         let snap = Self::hide_snapshot_locked(inner, can_tuck);
         let mut decision = evaluate(HostHideTrigger::Poll, &snap);
+        if inner.capture_visibility.is_some() {
+            decision.window_action = crate::hide_policy::HostDismissAction::None;
+            decision.fake_focus_action = HostFakeFocusAction::Unchanged;
+            decision.next_ignore_pointer_until_leave = snap.ignore_pointer_until_leave;
+            decision.reason = "capture-visible".into();
+            decision.path.push("capture-visible".into());
+        }
         // A refused foreground request is not evidence of the user leaving.
         // Keep the presented window usable, without owning external input.
         // Actual activation/clicks end this state; Fold keeps its normal policy.
@@ -9774,7 +9890,7 @@ impl HostState {
         }
         #[cfg(windows)]
         {
-            crate::host_hit_test::screen_point_in_host_tree(x, y, hwnd)
+            self.outside_click_hits_hwnd(hwnd, x, y)
         }
         #[cfg(not(windows))]
         {
@@ -9813,6 +9929,7 @@ impl HostState {
     }
 
     pub fn notify_outside_click_at(&self, x: i32, y: i32) {
+        if self.capture_visibility_blocks_outside_click() { return; }
         self.cancel_text_instruction();
         self.apply_clipboard_outside_click(x, y);
         self.apply_panel_outside_click(x, y);
@@ -9820,11 +9937,21 @@ impl HostState {
 
     /// C# panel base subscribes to both mouse buttons; clipboard dismissal uses left only.
     pub(crate) fn notify_panel_outside_click_at(&self, x: i32, y: i32) {
+        if self.capture_visibility_blocks_outside_click() { return; }
         self.cancel_text_instruction();
         // Clipboard PreviewMouseDown still reacquires fake focus for an internal
         // right click. It must not turn an external right click into dismissal.
         self.apply_clipboard_mouse_down(x, y, false);
         self.apply_panel_outside_click(x, y);
+    }
+
+    fn capture_visibility_blocks_outside_click(&self) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.capture_visibility.is_some_and(CaptureVisibility::holding_input) {
+            return true;
+        }
+        inner.capture_visibility = None;
+        false
     }
 
     fn apply_clipboard_outside_click(&self, x: i32, y: i32) {
@@ -9834,8 +9961,8 @@ impl HostState {
     fn apply_clipboard_mouse_down(&self, x: i32, y: i32, dismiss_outside: bool) {
         let (pinned, hwnd) = {
             let inner = self.inner.lock();
-            if !inner.window_visible
-                || (!inner.no_focus_session_active && !inner.clipboard_focus_refused)
+            if inner.capture_visibility.is_some() || !inner.window_visible
+                || (!inner.no_focus_session_active && !inner.clipboard_focus_refused && !dismiss_outside)
                 || inner.move_interaction_active
             {
                 return;
@@ -9848,6 +9975,10 @@ impl HostState {
         let inside = self.outside_click_hits_host(x, y);
         {
             let mut inner = self.inner.lock();
+            if inner.capture_visibility.is_some() { return; }
+            if inside && !inner.no_focus_session_active && !inner.clipboard_focus_refused {
+                return;
+            }
             // With ordinary focus enabled there is no no-focus input session,
             // but the first real click must still finish a refused handoff.
             if inner.clipboard_focus_refused && (inside || dismiss_outside) {
@@ -9897,6 +10028,7 @@ impl HostState {
         let inside = self.outside_click_hits_hwnd(hwnd, x, y);
         let lost_fake_focus = {
             let mut inner = self.inner.lock();
+            if inner.capture_visibility.is_some() { return; }
             let was = inner.ui.panel_fake_focus;
             inner.ui.panel_fake_focus = inside;
             let lost = was && !inside;
@@ -9911,6 +10043,10 @@ impl HostState {
     }
 
     fn outside_click_hits_hwnd(&self, hwnd: isize, x: i32, y: i32) -> bool {
+        let hit = input_companion_cache::input_window_from_point(x, y);
+        if let Some(surface) = input_routing::registered_surface_at(&self.inner.lock(), hit) {
+            return surface == hwnd;
+        }
         crate::host_hit_test::screen_point_in_host_tree(x, y, hwnd)
     }
 
@@ -9949,7 +10085,16 @@ impl HostState {
         let related = crate::host_hit_test::host_related_hwnd(host_hwnd, fg);
         let (hide_changed, emit) = {
             let mut inner = self.inner.lock();
-            inner.foreground_is_host_related = related
+            // Recheck in the same transaction as foreground bookkeeping.
+            if let Some(guard) = inner.capture_visibility {
+                if guard.holding_input() { return; }
+                if fg == 0 || fg == inner.last_fg { return; }
+                inner.capture_visibility = None;
+            }
+            // The same-process fallback is for companion popups, not another
+            // independently registered primary host taking foreground.
+            inner.foreground_is_host_related = input_routing::registered_surface_at(&inner, fg)
+                .map_or_else(|| related
                 || (inner.host_hwnd != 0 && fg == inner.host_hwnd)
                 || (inner.qp_hwnd != 0 && fg == inner.qp_hwnd)
                 || (inner.panel_hwnd != 0 && fg == inner.panel_hwnd)
@@ -9958,7 +10103,8 @@ impl HostState {
                 || (inner.ceabox.hwnd != 0 && fg == inner.ceabox.hwnd)
                 || (inner.reopen.hwnd != 0 && fg == inner.reopen.hwnd)
                 || (inner.file_browser.hwnd != 0 && fg == inner.file_browser.hwnd)
-                || inner.native_context_menu.is_some_and(|menu| menu.popup_hwnd != 0 && fg == menu.popup_hwnd);
+                || inner.native_context_menu.is_some_and(|menu| menu.popup_hwnd != 0 && fg == menu.popup_hwnd),
+                |surface| surface == inner.host_hwnd);
             if fg != 0
                 && (inner.host_hwnd == 0 || fg != inner.host_hwnd)
                 && (inner.qp_hwnd == 0 || fg != inner.qp_hwnd)
@@ -10033,6 +10179,7 @@ impl HostState {
         // fake focus established by a newer show, click or input handoff.
         let can_tuck = self.host_can_tuck();
         let mut inner = self.inner.lock();
+        if inner.capture_visibility.is_some() { return; }
         let snap = Self::hide_snapshot_locked(&inner, can_tuck);
         let decision = evaluate(HostHideTrigger::ForegroundChange, &snap);
         #[cfg(test)]
@@ -11790,7 +11937,7 @@ impl HostState {
             Some("favor-capture") => {
                 self.menu_native_check(native)?;
                 let parent = favor_parent_from_payload(&node.payload).unwrap_or_default();
-                if let Err(error) = self.capture_favorite_png(&parent) {
+                if let Err(error) = self.capture_favorite_png(&parent, crate::fusion::CaptureSource::SuperMenu) {
                     self.show_host_toast(&error, "error", None, Some(4000), None);
                     return Err(error);
                 }
@@ -12692,6 +12839,12 @@ impl HostState {
         decision: &crate::hide_policy::HostHideDecision,
         trigger: HostHideTrigger,
     ) {
+        if inner.capture_visibility.is_some() && matches!(trigger,
+            HostHideTrigger::Poll | HostHideTrigger::Pointer | HostHideTrigger::OutsideClick
+                | HostHideTrigger::ForegroundChange | HostHideTrigger::Deactivated)
+        {
+            return;
+        }
         inner.ignore_pointer_until_leave = decision.next_ignore_pointer_until_leave;
         match decision.fake_focus_action {
             HostFakeFocusAction::Set => {
@@ -12717,6 +12870,7 @@ impl HostState {
                     drop_queued_window_input(inner, "clipboard");
                     cancel_window_presentation(inner, "clipboard");
                     inner.window_visible = false;
+                    if !inner.ui.panel_visible { inner.capture_visibility = None; }
                     inner.clipboard_focus_refused = false;
                     inner.is_active = false;
                     inner.edge_tucked = false;
@@ -13207,6 +13361,12 @@ impl HostState {
     }
 
     fn request_show_with_foreground(&self, automatic: bool, paste_target: Option<isize>, live_foreground: Option<isize>) {
+        if !automatic {
+            let mut inner = self.inner.lock();
+            if inner.capture_visibility.is_some_and(|guard| !guard.holding_input()) {
+                inner.capture_visibility = None;
+            }
+        }
         // Establish the live foreground baseline before publishing the new
         // Show. A delayed refresh from game -> QQ must not dismiss the new
         // EdgeHide session when QQ was already foreground at invocation.
@@ -13346,6 +13506,7 @@ impl HostState {
 
     fn notify_deactivated_locked(inner: &mut HostInner) {
         inner.is_active = false;
+        if inner.capture_visibility.is_some() { inner.clipboard_deactivation_pending = false; return; }
         let snap = clipboard_deactivation_snapshot(inner);
         let decision = evaluate(HostHideTrigger::Deactivated, &snap);
         // Overlay/show grace defers this event; it does not erase it. Keep the
@@ -13358,7 +13519,7 @@ impl HostState {
 
     fn retry_clipboard_deactivation(&self) {
         let mut inner = self.inner.lock();
-        if !inner.clipboard_deactivation_pending { return; }
+        if inner.capture_visibility.is_some() || !inner.clipboard_deactivation_pending { return; }
         let snap = clipboard_deactivation_snapshot(&inner);
         if !snap.visible || !snap.has_fake_focus || !snap.enable_no_focus_mode || snap.is_active {
             inner.clipboard_deactivation_pending = false;
@@ -15533,6 +15694,7 @@ fn hide_clipboard_window_locked(inner: &mut HostInner) {
     drop_queued_window_input(inner, "clipboard");
     cancel_window_presentation(inner, "clipboard");
     inner.window_visible = false;
+    if !inner.ui.panel_visible { inner.capture_visibility = None; }
     inner.is_active = false;
     inner.edge_tucked = false;
     push_chrome(inner, ChromeCommand::Hide);

@@ -169,6 +169,13 @@ impl HostState {
             return false;
         };
         self.reconcile_missed_input_locked(&mut inner);
+        if inner.capture_visibility.is_some_and(CaptureVisibility::holding_input) {
+            // The screenshot selector owns its input. Do not turn its click or
+            // pointer motion into dismissal, fake focus, or an edge expansion.
+            return false;
+        }
+        // First real pointer input after capture restores ordinary policy.
+        inner.capture_visibility = None;
         self.input_dispatch_native_context_menu_mouse(&mut inner, message, x, y);
         inner.native_file_line_keyboard.outside_click(message, x, y);
         if message == 0x0204 || message == 0x0205 {
@@ -340,6 +347,9 @@ impl HostState {
     ) -> bool {
         // A page can finish while Tauri is still creating other WebViews. Do
         // not consume input until its queued commands can actually be handled.
+        if ev.down && inner.capture_visibility.is_some_and(|guard| !guard.holding_input()) {
+            inner.capture_visibility = None;
+        }
         let (input_suspended, hwnds, repeat) = {
             // Track releases even while hidden, modal or not yet ready. A held
             // key must not become a fresh execution when a list reappears.
@@ -354,6 +364,7 @@ impl HostState {
                 .unwrap_or(false);
             (
                 !inner.window_runtime_ready
+                    || inner.capture_visibility.is_some_and(CaptureVisibility::holding_input)
                     || inner.ole_drag_active
                     || inner.native_incoming_drag.is_some(),
                 [inner.host_hwnd, inner.panel_hwnd, inner.main_hwnd],
@@ -391,7 +402,13 @@ impl HostState {
             self.input_cancel_text_instruction(inner);
             return true;
         }
-        if self.input_dispatch_native_context_menu_escape(inner, ev) {
+        // During selection a fresh Escape belongs to the capture selector,
+        // not a context menu visible behind it. An already-held press still
+        // drains through its original owner.
+        if (!inner.capture_visibility.is_some_and(CaptureVisibility::holding_input)
+            || inner.native_context_menu_escape_down)
+            && self.input_dispatch_native_context_menu_escape(inner, ev)
+        {
             return true;
         }
         // Windows owns input during its move/resize loop. A partial external
@@ -1289,7 +1306,7 @@ impl HostState {
     ) {
         let pinned = {
             if !inner.window_visible
-                || (!inner.no_focus_session_active && !inner.clipboard_focus_refused)
+                || (!inner.no_focus_session_active && !inner.clipboard_focus_refused && !dismiss_outside)
                 || inner.move_interaction_active
             {
                 return;
@@ -1305,6 +1322,9 @@ impl HostState {
         let Some(inside) = self.input_dismiss_relation(inner, inner.host_hwnd, hit) else {
             return;
         };
+        if inside && !inner.no_focus_session_active && !inner.clipboard_focus_refused {
+            return;
+        }
         if inner.clipboard_focus_refused && (inside || dismiss_outside) {
             inner.clipboard_focus_refused = false;
             if inside && !inner.no_focus_session_active {
@@ -1741,6 +1761,31 @@ fn input_hit(host: isize, x: i32, y: i32) -> bool {
         let _ = (host, x, y);
         false
     }
+}
+
+/// Find the nearest registered surface in the root/owner chain. Independent
+/// top-level workbench/panel/menu windows are not clipboard children merely
+/// because they share the same process.
+pub(super) fn registered_surface_at(inner: &HostInner, other: isize) -> Option<isize> {
+    // Restrict this exception to independent primary hosts. Native popup,
+    // quick-paste and Quicker companion protections remain unchanged.
+    let owners = [inner.host_hwnd, inner.main_hwnd, inner.panel_hwnd];
+    if other == 0 { return None; }
+    if owners.contains(&other) { return Some(other); }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+        let mut hwnd = GetAncestor(HWND(other as *mut _), GA_ROOT);
+        for _ in 0..16 {
+            if hwnd.0.is_null() { break; }
+            let value = hwnd.0 as isize;
+            if owners.contains(&value) { return Some(value); }
+            let Ok(owner) = GetWindow(hwnd, GW_OWNER) else { break; };
+            if owner == hwnd { break; }
+            hwnd = owner;
+        }
+    }
+    None
 }
 
 pub(super) fn input_related(host: isize, other: isize) -> bool {

@@ -78,6 +78,7 @@ pub(super) fn attach(host: Arc<HostState>) -> Result<Arc<Mutex<Option<resident::
         dispatch: resident::dispatch,
         dispatch_from_workspace: resident::dispatch_from_workspace,
         register_pin: resident::register_pin,
+        capture_in_progress: resident::capture_in_progress,
     })?;
     let initial = host.capture_enabled().then(|| start(&host)).transpose()?;
     let service = Arc::new(Mutex::new(initial));

@@ -199,3 +199,64 @@ fn input_companion_fifo_escape_uses_the_same_ready_classification() {
         });
     }
 }
+
+#[test]
+fn independent_workbench_click_dismisses_unpinned_clipboard_even_with_same_process_cache() {
+    for pinned in [false, true] {
+        for no_focus in [false, true] {
+            let (_directory, host) = fixture();
+            {
+                let mut inner = host.inner.lock();
+                inner.main_hwnd = FOREIGN.hwnd;
+                inner.ui.main_visible = true;
+                inner.window_pinned = pinned;
+                inner.config.enable_no_focus_mode = no_focus;
+                inner.no_focus_session_active = no_focus;
+                inner.has_host_fake_focus = no_focus;
+            }
+            with_test_window(FOREIGN, || {
+                // The old generic same-process companion lookup says "inside".
+                publish(&host, true);
+                click(&host);
+                let inner = host.inner.lock();
+                assert_eq!(inner.window_visible, pinned);
+                assert!(inner.ui.main_visible);
+                assert!(!inner.ui.panel_visible, "independent workbench is outside panel too");
+            });
+        }
+    }
+}
+
+#[test]
+fn registered_clipboard_click_stays_inside_and_does_not_hide_pinned_workbench() {
+    let (_directory, host) = fixture();
+    {
+        let mut inner = host.inner.lock();
+        inner.host_hwnd = FOREIGN.hwnd;
+        inner.main_hwnd = 333;
+        inner.ui.main_visible = true;
+    }
+    with_test_window(FOREIGN, || {
+        publish(&host, true);
+        click(&host);
+        let inner = host.inner.lock();
+        assert!(inner.window_visible);
+        assert!(inner.ui.main_visible);
+        assert!(inner.has_host_fake_focus);
+    });
+}
+
+#[test]
+fn independent_primary_foreground_is_not_a_clipboard_companion() {
+    let (_directory, host) = fixture();
+    {
+        let mut inner = host.inner.lock();
+        inner.main_hwnd = FOREIGN.hwnd;
+        inner.ui.main_visible = true;
+        inner.last_fg = inner.host_hwnd;
+    }
+    host.on_foreground_hwnd(FOREIGN.hwnd);
+    assert!(!host.hide_snapshot().foreground_is_host_related);
+    host.on_foreground_hwnd(100);
+    assert!(host.hide_snapshot().foreground_is_host_related);
+}

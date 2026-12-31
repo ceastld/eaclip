@@ -2,13 +2,13 @@
 use crate::{hotkey::HotkeyTarget, preferences::Preferences, quick_action_store::QuickActionStore};
 use std::{
     collections::HashMap,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM},
@@ -72,12 +72,28 @@ struct Snapshot {
 // shutdown, including a failed settings write or a host timeout.
 type StopRequest = mpsc::SyncSender<Option<mpsc::Sender<()>>>;
 
+/// Published from the resident's own accepted request / worker state. The
+/// process handle makes a failed cold launch observable even without a
+/// standby timer, and the deadline bounds a stuck preparation.
+struct PendingCaptureActivity {
+    started: Instant,
+    worker: Option<(u32, OwnedHandle)>,
+}
+
+impl PendingCaptureActivity {
+    fn active_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) < Duration::from_secs(15)
+            && self.worker.as_ref().is_none_or(|(_, process)| running(process))
+    }
+}
+
 struct Session {
     hwnd: AtomicUsize,
     stopping: AtomicBool,
     ready: mpsc::Sender<Result<(), String>>,
     navigate: Box<dyn Fn(&'static str) + Send + Sync>,
     before_capture: Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
+    capture_pending: Mutex<Option<PendingCaptureActivity>>,
     notify: Box<dyn Fn(&str, bool) + Send + Sync>,
     bindings: Mutex<Snapshot>,
     stop_request: Mutex<Option<StopRequest>>,
@@ -192,6 +208,7 @@ pub fn start(
         ready,
         navigate: Box::new(navigate),
         before_capture: Box::new(before_capture),
+        capture_pending: Mutex::default(),
         notify: Box::new(notify),
         bindings: Mutex::default(),
         stop_request: Mutex::default(),
@@ -285,7 +302,30 @@ pub(crate) fn open_page(name: &'static str) {
 
 pub(crate) fn before_capture(from_workspace: bool) -> Result<(), String> {
     let state = session().ok_or_else(missing)?;
-    (state.before_capture)(from_workspace)
+    *state.capture_pending.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(PendingCaptureActivity { started: Instant::now(), worker: None });
+    let result = (state.before_capture)(from_workspace);
+    if result.is_err() {
+        *state.capture_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    result
+}
+
+pub(crate) fn publish_capture_pending(worker: Option<&std::process::Child>, waiting: bool) {
+    let Some(state) = session() else { return; };
+    let mut pending = state.capture_pending.lock().unwrap_or_else(|e| e.into_inner());
+    if worker.is_none() && !waiting {
+        *pending = None;
+        return;
+    }
+    let activity = pending.get_or_insert_with(|| PendingCaptureActivity { started: Instant::now(), worker: None });
+    if let Some(worker) = worker {
+        if activity.worker.as_ref().is_none_or(|(id, _)| *id != worker.id()) {
+            activity.worker = worker.as_handle().try_clone_to_owned().ok().map(|handle| (worker.id(), handle));
+        }
+    } else {
+        activity.worker = None;
+    }
 }
 
 pub(crate) fn notify(text: &str, error: bool) {
@@ -387,6 +427,22 @@ fn dispatch_with_message(action: &str, capture_message: u32) -> Result<(), Strin
     post(hwnd, capture_message, parameter)
 }
 
+/// The selector owns this named handle until its surface is retired.
+pub fn capture_in_progress() -> bool {
+    if session().is_some_and(|state| {
+        state.hwnd.load(Ordering::Acquire) != 0
+            && state.capture_pending.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                .is_some_and(|pending| pending.active_at(Instant::now()))
+    }) {
+        return true;
+    }
+    use windows::Win32::{Foundation::CloseHandle, System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS}};
+    match unsafe { OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x00100000), false, crate::brand::CAPTURE_MUTEX) } {
+        Ok(handle) => { unsafe { let _ = CloseHandle(handle); } true }
+        Err(_) => false,
+    }
+}
+
 pub fn register_pin(pid: u32) {
     let Some(s) = session() else { return };
     if pid == 0 || pid == std::process::id() {
@@ -459,4 +515,20 @@ mod tests {
         assert_ne!(crate::brand::RESIDENT_CLASS_NAME, "RustShot.MVP.Window");
         assert!(request_page("not-a-page").is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_capture_activity_expires_and_observes_exited_worker_without_timer() {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let started = Instant::now();
+    let mut pending = PendingCaptureActivity { started, worker: None };
+    assert!(pending.active_at(started + Duration::from_secs(10)));
+    assert!(!pending.active_at(started + Duration::from_secs(15)));
+
+    let mut child = Command::new("cmd.exe").args(["/d", "/c", "exit", "0"])
+        .creation_flags(0x08000000).spawn().unwrap();
+    pending.worker = Some((child.id(), child.as_handle().try_clone_to_owned().unwrap()));
+    child.wait().unwrap();
+    assert!(!pending.active_at(started + Duration::from_millis(500)));
 }

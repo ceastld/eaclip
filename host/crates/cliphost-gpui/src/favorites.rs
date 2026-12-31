@@ -116,7 +116,7 @@ pub(crate) fn start_favorite_capture<T: 'static>(
     host: std::sync::Arc<cliphost_core::HostState>, folder: String, cx: &mut Context<T>,
 ) {
     cx.background_executor().spawn(async move {
-        if let Err(error) = host.capture_favorite_png(&folder) {
+        if let Err(error) = host.capture_favorite_png(&folder, cliphost_core::fusion::CaptureSource::Clipboard) {
             host.show_host_toast(&error, "error", None, Some(4000), None);
         }
     }).detach();

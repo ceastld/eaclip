@@ -151,7 +151,7 @@ impl HostState {
 impl HostState {
     /// Capture into a caller-owned PNG and save to the folder selected at launch.
     /// The screenshot worker never touches the clipboard or capture history.
-    pub fn capture_favorite_png(&self, parent: &str) -> Result<bool, String> {
+    pub fn capture_favorite_png(&self, parent: &str, source: crate::fusion::CaptureSource) -> Result<bool, String> {
         use std::{fs, os::windows::process::CommandExt, process::Command, time::{SystemTime, UNIX_EPOCH}};
         use crate::i18n::tr;
         static CAPTURE: Mutex<()> = Mutex::new(());
@@ -165,15 +165,19 @@ impl HostState {
         let dir = tempfile::Builder::new().prefix("eaclip-favorite-").tempdir().map_err(|e| e.to_string())?;
         let session = dir.path().join(format!("capture-{id}"));
         fs::create_dir(&session).map_err(|e| e.to_string())?;
-        // The super menu is a separate floating surface. Dismiss it before capture.
-        self.prepare_favorite_capture()?;
-        let deadline = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?
-            .as_millis() + 30_000;
-        let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-            .args([crate::fusion::WORKER_ARG, "--capture-result-json", "--request-id", &id, "--session-dir"])
-            .arg(&session).args(["--deadline-ms", &deadline.to_string()])
-            .creation_flags(0x0800_0000)
-            .output().map_err(|e| e.to_string())?;
+        // Dismiss only the favorite button owner before capture.
+        let guard = self.prepare_capture_from(source)?;
+        let output = (|| -> Result<std::process::Output, String> {
+            let deadline = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?
+                .as_millis() + 30_000;
+            Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+                .args([crate::fusion::WORKER_ARG, "--capture-result-json", "--request-id", &id, "--session-dir"])
+                .arg(&session).args(["--deadline-ms", &deadline.to_string()])
+                .creation_flags(0x0800_0000)
+                .output().map_err(|e| e.to_string())
+        })();
+        self.finish_capture_visibility_preservation(guard);
+        let output = output?;
         let report: Value = serde_json::from_slice(&output.stdout).map_err(|_| tr("未获得截图结果", "No capture result returned").to_string())?;
         if report["protocol"] != "raishot.capture-result-json" || report["version"] != 1
             || report["request_id"] != id {
