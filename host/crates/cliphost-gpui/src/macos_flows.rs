@@ -254,6 +254,19 @@ pub(crate) fn key_code(key: &str, m: &gpui::Modifiers) -> Option<u16> {
     Some(1 + mask * KEYS.len() as u16 + KEYS.find(&key.to_ascii_uppercase())? as u16)
 }
 
+// Preserve emoji sequences and script shaping when rendering a title.
+// Joiners and variation selectors alone cannot distinguish menu commands.
+fn title_key(title: &str) -> impl Iterator<Item = char> + '_ {
+    title
+        .chars()
+        .filter(|c| {
+            !matches!(*c,
+                '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+            )
+        })
+        .flat_map(char::to_lowercase)
+}
+
 impl Profile {
     pub(crate) fn new_action(&self) -> Option<Flow> {
         let id = (1..=51)
@@ -291,15 +304,25 @@ impl Profile {
             {
                 return Err(invalid());
             }
-            if row.name.trim() != row.name || !valid_name(&row.name)
-                || row.name.chars().any(|c| matches!(c,'\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
+            if !valid_name(&row.name)
+                || row.name.trim() != row.name
+                || !title_key(&row.name).any(|c| !c.is_whitespace())
+                || row.name.chars().any(|c| {
+                    matches!(c,
+                        '\u{00ad}' | '\u{061c}' | '\u{200b}' | '\u{200e}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                    )
+                })
             {
-                return Err(tr("请输入有效名称，最多 256 字节。","Enter a valid name up to 256 bytes."));
+                return Err(tr(
+                    "请输入有效名称，最多 256 字节。",
+                    "Enter a valid name up to 256 bytes.",
+                ));
             }
             if self.rows[..i].iter().any(|r| {
                 let (a, b) = r.titles();
                 let (x, y) = row.titles();
-                a.eq_ignore_ascii_case(x) || b.eq_ignore_ascii_case(y)
+                title_key(a).eq(title_key(x)) || title_key(b).eq(title_key(y))
             }) {
                 return Err(tr("此名称已被使用。", "That name is already in use."));
             }

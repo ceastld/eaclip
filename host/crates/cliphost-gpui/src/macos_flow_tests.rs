@@ -103,11 +103,32 @@ fn macos_flow_bounds_names_shortcuts_and_documents() {
     for raw in [b"{}".as_slice(), b"not a profile", &vec![0; LIMIT + 1]] {
         assert!(Profile::load(raw).is_err());
     }
-    for name in ["", "  ", "A\nB", "\u{2067}sample", "截图", &"字".repeat(90)] {
+    for name in [
+        "",
+        "  ",
+        "A\nB",
+        "\u{2067}sample",
+        "\u{200b}",
+        "X\u{00ad}",
+        "X\u{2060}",
+        "\u{200d}\u{fe0f}",
+        "截图",
+        "截图\u{200d}",
+        "Cap\u{fe0f}ture",
+        &"字".repeat(90),
+    ] {
         let mut row = initial.new_action().unwrap();
         row.name = name.into();
         assert!(initial.revised(None, Some(row)).is_err());
     }
+    let mut emoji = initial.new_action().unwrap();
+    emoji.name = "开发 👩‍💻".into();
+    let profile = initial.revised(None, Some(emoji)).unwrap();
+    let bytes = serde_json::to_vec(&profile).unwrap();
+    assert_eq!(
+        Profile::load(&bytes).unwrap().rows.last().unwrap().name,
+        "开发 👩‍💻"
+    );
     let mut next = initial.clone();
     for i in 1..=51 {
         let mut row = next.new_action().unwrap();

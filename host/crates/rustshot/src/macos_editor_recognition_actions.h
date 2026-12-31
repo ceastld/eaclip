@@ -204,7 +204,7 @@ static void rseDirectRecognition(RSECanvas *canvas, RSETool tool) {
         RSECanvas *owner = pass.owner;
         return owner && rseWindow.visible && owner.window == rseWindow && owner == rseWindow.contentView &&
             pass.current && !owner.renderCancelled && rsfEqual(owner.finishStyle,finish) &&
-            (!generation || (owner.screenGeneration == generation && rseScreenGeneration(owner.displayID) == generation));
+            [owner matchesScreenGeneration:generation];
     };
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {

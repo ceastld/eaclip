@@ -11,7 +11,9 @@ typedef struct {
     const uint8_t *bytes;
     size_t length;
 } ECDragPart;
-typedef bool (*ECDragVerify)(void *,bool);
+enum { ECCheckLive = 0, ECCheckWorker = 1, ECCheckMainProvider = 2 };
+typedef bool (*ECDragVerify)(void *,uint8_t);
+typedef bool (*ECDragBegin)(void *);
 typedef void (*ECDragRelease)(void *);
 
 @class ECOutgoing;
@@ -23,7 +25,10 @@ typedef void (*ECDragRelease)(void *);
 @interface ECOutgoing : NSObject <NSDraggingSource>
 @property void *context;
 @property ECDragVerify verify;
+@property ECDragBegin begin;
 @property ECDragRelease releaseContext;
+@property BOOL checking, finished, started;
+@property (strong) NSEvent *dragEvent;
 @property (strong) NSArray<ECDragProvider *> *providers;
 @property (weak) NSView *view;
 @property (weak) NSWindow *window;
@@ -32,6 +37,11 @@ typedef void (*ECDragRelease)(void *);
 @property (strong) id monitor;
 @property NSInteger boardVersion;
 - (BOOL)current:(BOOL)full;
+- (BOOL)claimSession;
+// Neither callback reads the session. Offscreen checks use the same paths.
+- (BOOL)ignoreModifierKeysForDraggingSession:(nullable NSDraggingSession *)session;
+- (NSDragOperation)draggingSession:(nullable NSDraggingSession *)session
+    sourceOperationMaskForDraggingContext:(NSDraggingContext)context;
 - (void)finish;
 - (NSArray<NSDraggingItem *> *)items:(const ECDragPart *)parts count:(size_t)n point:(NSPoint)p;
 @end
@@ -60,7 +70,7 @@ static BOOL ecOwnWindowAtPointer(void) {
             (!source.window.visible || source.window.miniaturized || ecOwnWindowAtPointer())) return;
         @synchronized (source) {
             @try {
-                if (![source current:NO]) return;
+                if (!source.started || ![source current:NO]) return;
                 NSData *value = self.values[type];
                 if (!value.length) return;
                 NSData *copy = [NSData dataWithBytes:value.bytes length:value.length];
@@ -74,8 +84,22 @@ static BOOL ecOwnWindowAtPointer(void) {
 @implementation ECOutgoing
 - (BOOL)current:(BOOL)full {
     @synchronized (self) {
-        return _context && _verify && _verify(_context,full);
+        uint8_t mode = !full ? ECCheckLive :
+            (NSThread.isMainThread ? ECCheckMainProvider : ECCheckWorker);
+        return !_finished && _context && _verify && _verify(_context,mode);
     }
+}
+- (BOOL)claimSession {
+    @synchronized (self) {
+        if (_finished || _checking || !_context || !_begin) return NO;
+        if (!_started) _started = _begin(_context);
+        return _started;
+    }
+}
+- (void)draggingSession:(NSDraggingSession *)session willBeginAtPoint:(NSPoint)point {
+    // Some AppKit paths enter a nested run loop before begin... returns.
+    // Claim only once a real session exists, never while doing preflight.
+    if (![self claimSession]) [self finish];
 }
 - (void)finish {
     if (_monitor) {
@@ -85,7 +109,10 @@ static BOOL ecOwnWindowAtPointer(void) {
     [_timer invalidate];
     _timer = nil;
     @synchronized (self) {
-        if (_context) {
+        _finished = YES;
+        // An abandoned verification may still be using the Rust pointer.
+        // It will return to main and finish the release without any join.
+        if (!_checking && _context) {
             void *context = _context;
             _context = NULL;
             _releaseContext(context);
@@ -93,14 +120,15 @@ static BOOL ecOwnWindowAtPointer(void) {
     }
     _providers = nil;
     _session = nil;
+    _dragEvent = nil;
     if (ecOutgoing == self) ecOutgoing = nil;
 }
-- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+- (NSDragOperation)draggingSession:(nullable NSDraggingSession *)session
     sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     return context == NSDraggingContextOutsideApplication && [self current:NO]
         ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (BOOL)ignoreModifierKeysForDraggingSession:(NSDraggingSession *)session { return YES; }
+- (BOOL)ignoreModifierKeysForDraggingSession:(nullable NSDraggingSession *)session { return YES; }
 - (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point
     operation:(NSDragOperation)operation {
     [self finish];
@@ -188,18 +216,20 @@ bool ec_drag_out_crossed(void *rawView) {
 // Always consume the Rust box exactly once. AppKit may enter a nested event
 // loop, so defer the session start until GPUI has released all its borrows.
 void ec_drag_out_start(void *rawView, const ECDragPart *parts, size_t count,
-                       void *context, ECDragVerify verify, ECDragRelease release) {
+                       void *context, ECDragVerify verify, ECDragBegin begin, ECDragRelease release) {
     if (!context || !release) return;
-    if (!verify || !ec_drag_out_crossed(rawView)) { release(context); return; }
+    if (!verify || !begin || !ec_drag_out_crossed(rawView)) { release(context); return; }
     ECOutgoing *source = [ECOutgoing new];
     source.context = context;
     source.verify = verify;
+    source.begin = begin;
     source.releaseContext = release;
     @try {
         NSView *view = (__bridge NSView *)rawView;
         source.view = view;
         source.window = view.window;
         NSEvent *event = NSApp.currentEvent;
+        source.dragEvent = event;
         NSPoint p = [view convertPoint:event.locationInWindow fromView:nil];
         NSArray *items = [source items:parts count:count point:p];
         if (!items.count) { [source finish]; return; }
@@ -208,33 +238,51 @@ void ec_drag_out_start(void *rawView, const ECDragPart *parts, size_t count,
         // the captured event. Never reuse it while a later gesture is down.
         __weak ECOutgoing *awaiting = source;
         source.monitor = [NSEvent addLocalMonitorForEventsMatchingMask:
-            NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDown | NSEventMaskKeyDown
+            NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDown | NSEventMaskKeyDown | NSEventMaskLeftMouseDragged
             handler:^NSEvent *(NSEvent *next) {
-                if (next.type != NSEventTypeKeyDown || next.keyCode == 53) [awaiting finish];
+                ECOutgoing *pending = awaiting;
+                @try {
+                    if (next.type == NSEventTypeLeftMouseDragged && ecCanDrag(pending.view,next))
+                        pending.dragEvent = next;
+                    else if (next.type != NSEventTypeKeyDown || next.keyCode == 53)
+                        [pending finish];
+                } @catch (NSException *error) { [pending finish]; }
                 return next;
             }];
         if (!source.monitor) { [source finish]; return; }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @try {
-                NSView *owner = source.view;
-                if (ecOutgoing != source || !owner || owner.window != source.window ||
-                    ![source current:YES] || !ecCanDrag(owner,event)) {
-                    [source finish];
-                    return;
-                }
-                [NSEvent removeMonitor:source.monitor];
-                source.monitor = nil;
-                NSDraggingSession *session = [owner beginDraggingSessionWithItems:items
-                                                                            event:event source:source];
-                if (!session || ecOutgoing != source) { [source finish]; return; }
-                source.session = session;
-                source.boardVersion = session.draggingPasteboard.changeCount;
-                __weak ECOutgoing *weak = source;
-                source.timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
-                    [weak check];
-                }];
-                [NSRunLoop.mainRunLoop addTimer:source.timer forMode:NSRunLoopCommonModes];
-            } @catch (NSException *exception) { [source finish]; }
+        source.checking = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            // Do not hold the provider lock or a GPUI borrow over filesystem
+            // and SQLite validation. Mouse moves and internal drops continue.
+            BOOL ready = verify(context,ECCheckWorker);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                source.checking = NO;
+                @try {
+                    NSView *owner = source.view;
+                    NSEvent *latest = source.dragEvent;
+                    if (!ready || ecOutgoing != source || !owner || owner.window != source.window ||
+                        !latest || ![source current:NO] || !ecCanDrag(owner,latest)) {
+                        [source finish];
+                        return;
+                    }
+                    [NSEvent removeMonitor:source.monitor];
+                    source.monitor = nil;
+                    NSPoint start = [owner convertPoint:latest.locationInWindow fromView:nil];
+                    for (NSDraggingItem *item in items)
+                        item.draggingFrame = NSOffsetRect(item.draggingFrame,start.x-p.x,start.y-p.y);
+                    NSDraggingSession *session = [owner beginDraggingSessionWithItems:items
+                                                                                event:latest source:source];
+                    if (!session || ecOutgoing != source || ![source claimSession]) { [source finish]; return; }
+                    source.dragEvent = nil;
+                    source.session = session;
+                    source.boardVersion = session.draggingPasteboard.changeCount;
+                    __weak ECOutgoing *weak = source;
+                    source.timer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer * __unused timer) {
+                        [weak check];
+                    }];
+                    [NSRunLoop.mainRunLoop addTimer:source.timer forMode:NSRunLoopCommonModes];
+                } @catch (NSException *exception) { [source finish]; }
+            });
         });
     } @catch (NSException *exception) { [source finish]; }
 }
@@ -242,7 +290,9 @@ void ec_drag_out_start(void *rawView, const ECDragPart *parts, size_t count,
 #ifdef EACLIP_DRAG_OUT_SMOKE
 #include <stdio.h>
 static int retired;
-static bool ecTestDrag(void *ctx, bool full) { return *(bool *)ctx; }
+static int claimed;
+static bool ecTestDrag(void *ctx, uint8_t mode) { return *(bool *)ctx; }
+static bool ecTestBegin(void *ctx) { claimed++; return *(bool *)ctx; }
 static void ecTestRelease(void *ctx) { retired++; }
 
 int main(void) {
@@ -257,6 +307,7 @@ int main(void) {
         ECOutgoing *source = [ECOutgoing new];
         source.context = &live;
         source.verify = ecTestDrag;
+        source.begin = ecTestBegin;
         source.releaseContext = ecTestRelease;
         NSData *text = [@"青屿设计周 🦀" dataUsingEncoding:NSUTF8StringEncoding];
         NSData *file = [@"file:///private/tmp/example%20file" dataUsingEncoding:NSUTF8StringEncoding];
@@ -272,6 +323,9 @@ int main(void) {
         // Exercise AppKit's actual data-provider callback with unowned items.
         // No system pasteboard, input event or receiving application is used.
         NSPasteboardItem *one = [NSPasteboardItem new], *two = [NSPasteboardItem new];
+        [source.providers[0] pasteboard:nil item:one provideDataForType:NSPasteboardTypeString];
+        if (one.types.count || claimed || ![source claimSession] || ![source claimSession] || claimed != 1)
+            return 18;
         [source.providers[0] pasteboard:nil item:one provideDataForType:NSPasteboardTypeString];
         [source.providers[1] pasteboard:nil item:two provideDataForType:NSPasteboardTypeFileURL];
         if (![[one dataForType:NSPasteboardTypeString] isEqual:text] ||
@@ -292,8 +346,24 @@ int main(void) {
         live = true;
         [retained pasteboard:nil item:stale provideDataForType:NSPasteboardTypeString];
         if (stale.types.count || retired != 1) return 16;
-        ec_drag_out_start(NULL,NULL,0,&live,ecTestDrag,ecTestRelease);
-        if (retired != 2) return 17;
+        ec_drag_out_start(NULL,NULL,0,&live,ecTestDrag,ecTestBegin,ecTestRelease);
+        if (retired != 2 || claimed != 1) return 17;
+        // Return to an internal target while a check is in flight. The
+        // pending source cannot claim, publish or prematurely free its state.
+        ECOutgoing *pending = [ECOutgoing new];
+        pending.context = &live;
+        pending.verify = ecTestDrag;
+        pending.begin = ecTestBegin;
+        pending.releaseContext = ecTestRelease;
+        pending.checking = YES;
+        if ([pending claimSession]) return 19;
+        [pending finish];
+        if (retired != 2 || [pending current:NO]) return 20;
+        pending.checking = NO;
+        if ([pending claimSession]) return 21;
+        [pending finish];
+        [pending finish];
+        if (retired != 3 || claimed != 1) return 22;
         puts("Outgoing drag verified copy-only items, deferred data and stale sessions offscreen.");
         return 0;
     }

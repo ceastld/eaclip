@@ -74,7 +74,7 @@ struct Session {
     revision: Mutex<Option<String>>,
     leases: Mutex<Vec<(Arc<HostState>, u64)>>,
     #[cfg(all(target_os = "macos", feature = "fusion"))]
-    export: Mutex<Option<Result<cliphost_core::host::MacDragExport, String>>>,
+    export: Mutex<Option<Result<Arc<Mutex<cliphost_core::host::MacDragExport>>, String>>>,
 }
 
 impl Session {

@@ -130,6 +130,7 @@ jobs:
           grep -F 'Single-click and Return paste back required explicit session choices and rejected stale changes.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Clipboard shortcuts took priority over saved capture conflicts after restart.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Capture action menus rejected stale clicks, rolled back shortcut conflicts and retired old registrations.' "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Releasing a clipboard shortcut restored the capture action without accepting stale events.' "$RUNNER_TEMP/workspace-commands.txt"
 
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
         run: |
@@ -337,6 +338,8 @@ jobs:
           grep -F 'Table preview copied edited Markdown and selected rows on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Editor finish actions, Return, double-click and toolbar dispatch passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Region flows checked screen identity, edit confirmation and resumable copy, save and pin actions.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Copy and Save completed a failed Save and Pin without repeating the save or overwriting a newer copy.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Stitched and scrolling captures retired replay regions and rejected stale displays without affecting file edits.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Direct table and QR actions checked private pasteboard versions, ambiguous scans and explicit URL confirmation.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Mixed OCR Markdown kept edited paragraphs around the table and excluded them from selected rows.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Offscreen Copy and Quick Save preserved redaction, newer copies and existing files on retry' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -1152,6 +1155,7 @@ jobs:
           grep -F 'macos_history_share_requires_a_copyable_history_selection_and_explicit_approval ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_counts_skip_overlapping_categories_and_duplicates ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_drag_out_requires_explicit_boundary_and_a_single_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_drag_out_preflight_preserves_internal_drop_and_only_commits_once ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_flow_keeps_shared_presets_and_rejects_unimplemented_recipes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_flow_preserves_order_and_custom_actions_and_invalidates_old_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_flow_bounds_names_shortcuts_and_documents ... ok' "$RUNNER_TEMP/mac-actions.txt"

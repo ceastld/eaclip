@@ -165,6 +165,15 @@ static void ecReleaseBinding(ECShortcut *key) {
 
 #import "macos_capture_flows.h"
 
+// A clipboard command may have taken a saved flow's chord while capture
+// was off. Wait until the preference write succeeds and Carbon releases
+// the previous binding before trying to reclaim the chord for the flow.
+static NSString *ecCommitShortcutForm(const ECShortcut *draft, BOOL zh, ECStoreKeys save) {
+    NSString *error = ecApplyShortcuts(draft,ecHandler != NULL,zh,ecReserveShortcut,ecReleaseShortcut,save);
+    if (!error && ecHandler && ecCaptureEnabled) ecFlowRegister(YES);
+    return error;
+}
+
 static void ecDisable(void) {
     ecFlowRegister(NO);
     for (int i = 0; i < ECKeyCount; i++) ecReleaseBinding(&ecKeys[i]);
@@ -360,8 +369,7 @@ static BOOL ecEnable(void) {
         while ([alert runModal] == NSAlertFirstButtonReturn) {
             ECShortcut draft[ECKeyCount];
             [form read:draft];
-            NSString *error = ecApplyShortcuts(draft, ecHandler != NULL, zh,
-                ecReserveShortcut, ecReleaseShortcut,
+            NSString *error = ecCommitShortcutForm(draft,zh,
                 ^BOOL(NSArray *rows) { return ecWriteShortcuts(rows); });
             if (error) {
                 form.feedback.textColor = NSColor.systemRedColor;
@@ -1251,12 +1259,61 @@ static int ecFlowSmoke(void) {
         return 103;
     ecCaptureEnabled = YES;
     if (!ecFlowRegister(YES) || ecFlowKeys[1].eventID == event) return 104;
+
+    // Give Resume the flow's chord while capture is disabled, then release
+    // it by editing Resume, without resaving the flow or cycling hotkeys.
+    UInt32 former = ecFlowKeys[1].eventID;
+    if (!ecRegisterKeys(ecReserveShortcut)) return 105;
+    eaclip_macos_status_capture(false);
+    memcpy(draft,ecKeys,sizeof(draft));
+    draft[0].key = kVK_ANSI_A;
+    ECStoreKeys store = ^BOOL(NSArray *rows) { return rows.count == ECKeyCount; };
+    if (ecCommitShortcutForm(draft,NO,store) || !ecKeys[0].registration ||
+        ecFlowKeys[0].registration || ecFlowKeys[1].registration) return 106;
+    UInt32 clipboard = ecKeys[0].eventID;
+    eaclip_macos_status_capture(true);
+    UInt32 unaffected = ecFlowKeys[0].eventID;
+    if (!unaffected || ecFlowKeys[1].registration ||
+        ![[root.submenu itemAtIndex:1].title containsString:@"Shortcut unavailable"]) return 107;
+    memcpy(draft,ecKeys,sizeof(draft));
+    draft[0].key = kVK_ANSI_V;
+    if (!ecCommitShortcutForm(draft,NO,^BOOL(NSArray *rows) { return NO; }) ||
+        ecKeys[0].eventID != clipboard || ecFlowKeys[1].registration) return 108;
+    if (ecCommitShortcutForm(draft,NO,store)) return 109;
+    [ecStatus renderShortcuts];
+    UInt32 restored = ecFlowKeys[1].eventID;
+    if (!restored || restored == former || restored == clipboard || ecFlowKeys[0].eventID != unaffected ||
+        ![[root.submenu itemAtIndex:1].title hasSuffix:@"⌥⌘A"] ||
+        ecFlowDispatch(former,YES,ecFlowEffective) != eventNotHandledErr ||
+        ecFlowDispatch(clipboard,YES,ecFlowEffective) != eventNotHandledErr ||
+        ecDispatchChord(clipboard,YES) != eventNotHandledErr) return 110;
+    calls = sends;
+    if (ecFlowDispatch(restored,YES,ecFlowEffective) != noErr || sends != calls+1 ||
+        sent != ECFlowFirst+1 || lastToken != 2) return 111;
+
+    // With two conflicts, fixing either flow must leave the other dormant
+    // and the two clipboard commands operational. A new conflict still fails.
+    eaclip_macos_status_capture(false);
+    memcpy(draft,ecKeys,sizeof(draft));
+    draft[0].key = kVK_ANSI_A;
+    draft[4].key = kVK_ANSI_C;
+    if (ecCommitShortcutForm(draft,NO,store)) return 112;
+    eaclip_macos_status_capture(true);
+    if (ecFlowKeys[0].registration || ecFlowKeys[1].registration) return 113;
+    NSArray *partial = @[@[@"新",@"New",@YES,@0],first[0]];
+    if (ecFlowCommit(partial,wire(partial),3) != 0 || ecFlowKeys[1].registration ||
+        !ecKeys[0].registration || !ecKeys[4].registration) return 114;
+    if (ecFlowCommit(changed,wire(changed),4) != 2 || ecFlowRevision != 3) return 115;
+    NSArray *cleared = @[partial[0],@[@"复制贴图",@"Copy and pin",@YES,@0]];
+    if (ecFlowCommit(cleared,wire(cleared),4) != 0 || ecFlowWanted()) return 116;
+    for (int i=0; i<ECKeyCount; ++i) ecReleaseBinding(&ecKeys[i]);
     ecFlowRegister(NO);
     ecHandler = NULL;
     ecReserveShortcut = nil;
     ecReleaseShortcut = nil;
     ecStatus = nil;
     puts("Capture action menus rejected stale clicks, rolled back shortcut conflicts and retired old registrations.");
+    puts("Releasing a clipboard shortcut restored the capture action without accepting stale events.");
     return 0;
 }
 

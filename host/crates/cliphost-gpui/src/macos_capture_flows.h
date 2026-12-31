@@ -168,8 +168,11 @@ static int ecFlowCommit(NSArray *rows, NSData *saved, uint64_t revision) {
     for (NSUInteger i=0; i<rows.count; ++i) {
         if (next[i].disabled) continue;
         if (ecFlowCollides(next[i])) {
-            if (saved) { failed = 2; break; }
-            continue; // Startup always preserves standard clipboard assignments.
+            // More than one clipboard shortcut can have been reassigned
+            // while capture was off. Permit fixing one collision at a time,
+            // without reserving an unavailable chord or adding a new one.
+            if (saved && !ecFlowUses(ecChordID(next[i]))) { failed = 2; break; }
+            continue;
         }
         if (!ecHandler || !ecCaptureEnabled) continue;
         BOOL unchanged = NO;

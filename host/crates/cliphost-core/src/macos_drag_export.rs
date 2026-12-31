@@ -51,14 +51,19 @@ impl HostState {
         #[cfg(not(test))]
         {
             self.require_external_effects("drag to another application")?;
-            if crate::clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD
+            if crate::clipboard::is_headless()
+                || crate::NATIVE_ACCEPTANCE_BUILD
                 || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
             {
                 return Err(retired());
             }
         }
         validate_batch(ids, false)?;
-        let origin = Origin::Drag { ticket, lease, mask_epoch };
+        let origin = Origin::Drag {
+            ticket,
+            lease,
+            mask_epoch,
+        };
         let store = {
             let inner = self.inner.lock();
             if !origin.current(self, &inner) {
@@ -69,20 +74,32 @@ impl HostState {
         let changes = store.lock().change_stamp().map_err(|_| retired())?;
         let favorite = match (history, favorite_revision) {
             (Some(shown), None)
-                if shown.store.ptr_eq(&Arc::downgrade(&store)) && shown.changes == changes => false,
-            (None, Some(shown))
-                if !shown.is_empty() && self.favorite_drag_revision()? == shown => true,
+                if shown.store.ptr_eq(&Arc::downgrade(&store)) && shown.changes == changes =>
+            {
+                false
+            }
+            (None, Some(shown)) if !shown.is_empty() && self.favorite_drag_revision()? == shown => {
+                true
+            }
             _ => return Err(retired()),
         };
         let (selection, rows) = Selection::capture_origin(
-            self, ids, favorite, false, origin, Instant::now() + Duration::from_secs(90),
+            self,
+            ids,
+            favorite,
+            false,
+            origin,
+            Instant::now() + Duration::from_secs(90),
         )?;
         if !Arc::ptr_eq(&selection.store, &store) || selection.changes != changes.0 {
             return Err(retired());
         }
         // A file destination might otherwise silently accept only part of a
         // mixed selection. Text and image clients share the regular formats.
-        let files = rows.iter().filter(|r| r.kind == ClipKind::FileClipItem).count();
+        let files = rows
+            .iter()
+            .filter(|r| r.kind == ClipKind::FileClipItem)
+            .count();
         if files != 0 && files != rows.len() {
             return Err(unsupported());
         }
@@ -90,13 +107,24 @@ impl HostState {
         let items = crate::clipboard_payload::pinned_items(&rows, &selection.opts, &|item| {
             Pin::read_image(&selection, &pins, self, item)
         })?;
-        let size = items.iter().flatten().map(|(_, bytes)| bytes.len()).sum::<usize>();
-        if !(1..=50).contains(&items.len()) || items.iter().any(Vec::is_empty)
+        let size = items
+            .iter()
+            .flatten()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>();
+        if !(1..=50).contains(&items.len())
+            || items.iter().any(Vec::is_empty)
             || !(1..=64 * 1024 * 1024).contains(&size)
         {
             return Err(unsupported());
         }
-        let export = MacDragExport { host: self.clone(), selection, changes, pins, items };
+        let export = MacDragExport {
+            host: self.clone(),
+            selection,
+            changes,
+            pins,
+            items,
+        };
         export.verify().then_some(export).ok_or_else(retired)
     }
 }

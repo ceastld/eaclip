@@ -31,9 +31,10 @@ extern const char *rustshot_movie_message(int);
 // A return channel belongs to a single editor opened by an existing image pin.
 // All other editors (including clipboard, file and gallery) pass nil.
 typedef NSString *(^RSEPinApply)(CGImageRef, NSData *);
-@class RSERegionAction;
+@class RSERegionAction, RSECanvas;
 static int rsePresent(id source, uint32_t display, RSERegionAction *region,
-                      RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access, BOOL capture);
+                      RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access,
+                      BOOL capture, RSECanvas *scrollOrigin);
 typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
@@ -136,8 +137,10 @@ static NSString *rseFlowName(RSETool output) {
 @property(strong) NSData *png;
 @property(copy) BOOL (^current)(void);
 @property BOOL copied, published, verified;
+- (BOOL)canFinishWithCopy;
 @end
 @implementation RSECopiedOutput
+- (BOOL)canFinishWithCopy { return self.published && self.verified && !self.copied; }
 @end
 
 static RSERegionAction *rseRegionAction(RSETool output) {
@@ -1563,7 +1566,6 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
     }
 }
 
-@class RSECanvas;
 // The window owns exactly one active canvas and at most one parked canvas.
 // A result remembers only the identities of its immutable inputs. It cannot
 // retain discarded source annotations, masks or original pixels on its own.
@@ -1958,7 +1960,13 @@ typedef struct {
 @property(strong) RSERegionAction *automatic;
 @property RSETool flowOutput;
 @property BOOL privateFlow;
+// Stitched/scrolling pixels have no reversible desktop coordinates. Keep
+// their screen identity separate from displayID, which enables live capture.
+@property uint32_t derivedDisplay;
 @property uint64_t screenGeneration;
+- (uint64_t)currentScreenGeneration;
+- (uint64_t)outputScreenGeneration;
+- (BOOL)matchesScreenGeneration:(uint64_t)generation;
 @property(strong) RSECopiedOutput *copiedOutput;
 - (BOOL)acceptRender;
 - (NSPasteboard *)pairedPasteboard;
@@ -2819,12 +2827,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.stitchJob) self.stitchJob.title = rseEditorTitle(NO,self.applyToPin != nil);
     [self refreshControlsResuming:[self matchesStitch:owner.parked.stitchBase]];
 }
+- (void)inheritCapture:(RSECanvas *)origin {
+    self.flowOutput = origin.flowOutput;
+    self.privateFlow = origin.privateFlow;
+    self.derivedDisplay = origin.derivedDisplay ?: origin.displayID;
+    self.screenGeneration = origin.screenGeneration;
+}
 - (void)configure {
     self.captureDocument = self.overlay || self.captureDocument || self.stitchBase.origin.captureDocument;
-    if (self.stitchBase) {
-        self.flowOutput = self.stitchBase.origin.flowOutput;
-        self.privateFlow = self.stitchBase.origin.privateFlow;
-    }
+    if (self.stitchBase) [self inheritCapture:self.stitchBase.origin];
     self.onFinish = !self.captureDocument ? RSQFinishCopy :
         self.stitchBase ? self.stitchBase.origin.onFinish : rsqCurrentFinish();
     self.zoom = 1;
@@ -3048,7 +3059,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         }
         if (i == RSEQuickSave) button.toolTip = rsqQuickTitle(self.regionAction.options ?: rsqCurrent(),YES);
         if (i == RSECopyAndSave) {
-            button.toolTip = self.copiedOutput.published ?
+            button.toolTip = self.copiedOutput.canFinishWithCopy ?
+                rseBarText(@"已快存，仅补复制 ⇧⌘↩",@"Already saved. Copy only ⇧⌘↩") :
+                self.copiedOutput.published ?
                 rseBarText(@"文件已写入，请核对目录或另存为",@"File written. Check the folder or use Save As.") :
                 self.copiedOutput ?
                 rseBarText(@"已复制，再按只重试快存 ⇧⌘↩",@"Already copied. Retry Quick Save only ⇧⌘↩") :
@@ -5447,8 +5460,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.saving = self.working = YES;
     [self refresh];
     self.hint.stringValue = rseBarText(@"正在准备另存图片…",@"Preparing to save the image…");
+    uint64_t generation = self.outputScreenGeneration;
     rsqSaveImageAsPolicy(png,self.window,!self.privateFlow,^BOOL {
-        return self.window && self.window == rseWindow && self.window.contentView == self && self.saving;
+        return self.window && self.window == rseWindow && self.window.contentView == self && self.saving &&
+            [self matchesScreenGeneration:generation];
     },^(NSURL *saved, NSString *error) {
         self.saving = self.working = NO;
         if (!self.window || self.window != rseWindow || self.window.contentView != self) return;
@@ -5473,24 +5488,33 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return self.automatic.guardBoard && current != self.automatic.clipboardVersion ? -1 : current;
 }
 
+- (uint64_t)currentScreenGeneration { return rseScreenGeneration(self.derivedDisplay ?: self.displayID); }
+- (uint64_t)outputScreenGeneration {
+    return (self.flowOutput || self.derivedDisplay) ? self.screenGeneration : 0;
+}
+- (BOOL)matchesScreenGeneration:(uint64_t)generation {
+    if (!generation) return !self.derivedDisplay;
+    return self.screenGeneration == generation && self.currentScreenGeneration == generation;
+}
+- (void)recordOutputIn:(RSERegionMemory *)memory {
+    if (!self.screenGeneration || (!self.displayID && !self.derivedDisplay)) return;
+    @try {
+        if (![self matchesScreenGeneration:self.screenGeneration]) return;
+        // Never replay the desktop behind an earlier privacy layer or
+        // reinterpret stitched/scrolled image coordinates as screen pixels.
+        if (self.derivedDisplay) { [memory forget]; return; }
+        BOOL safe = !self.shape && !self.stitchBase && !rseWindow.parked.hasResultEdits &&
+            !rseSensitivePin(self.marks,nil,NO,NO,self.selection,self.full);
+        [memory remember:safe ? self.selection : NSZeroRect size:self.full.size display:self.displayID];
+    } @catch (NSException *e) { [memory forget]; }
+}
 - (void)closeAfterOutput {
-    if (self.screenGeneration && self.displayID && self.window == rseWindow && rseWindow.contentView == self) {
-        @try {
-            if (self.screenGeneration == rseScreenGeneration(self.displayID)) {
-                // Never replay the bounding box of holes or sample raw
-                // desktop pixels underneath an earlier privacy layer.
-                BOOL safe = !self.shape && !self.stitchBase && !rseWindow.parked.hasResultEdits &&
-                    !rseSensitivePin(self.marks,nil,NO,NO,self.selection,self.full);
-                [rseSession remember:safe ? self.selection : NSZeroRect size:self.full.size display:self.displayID];
-            }
-        } @catch (NSException *e) { [rseSession forget]; }
-    }
+    if (self.window == rseWindow && rseWindow.contentView == self) [self recordOutputIn:rseSession];
     [self.window close];
 }
 
 // Only the first automatic execution carries the original clipboard ticket.
 // An explicit retry is a new authorization, subject to the output receipt.
-- (uint64_t)currentScreenGeneration { return rseScreenGeneration(self.displayID); }
 - (void)runRegion:(RSERegionAction *)request {
     if (!request || self.working || self.saving || self.scrolling || self.window.attachedSheet ||
         NSIsEmptyRect(self.selection)) return;
@@ -5574,8 +5598,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 
 - (void)renderTool:(RSETool)tool quickOptions:(RSQOptions *)options directText:(BOOL)directText {
-    uint64_t generation = self.flowOutput ? self.screenGeneration : 0;
-    if (generation && generation != self.currentScreenGeneration) {
+    uint64_t generation = self.outputScreenGeneration;
+    if (![self matchesScreenGeneration:generation]) {
         [self refresh];
         self.hint.stringValue = rseBarText(@"显示器已变更。请取消后重新截图。",
             @"Display changed. Cancel and take a new screenshot.");
@@ -5591,13 +5615,17 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     RSECopiedOutput *receipt = nil;
     if ((rseQuickOutput(tool) || pairPin) && self.copiedOutput) {
         if (!self.copiedOutput.current()) self.copiedOutput = nil;
-        else if (pairPin) receipt = self.copiedOutput;
+        else if (pairPin || (tool == RSECopyAndSave && self.copiedOutput.canFinishWithCopy))
+            receipt = self.copiedOutput;
         else { [self saveCopiedOutput:options thenPin:nil]; return; }
     }
     if (savePin && receipt.published && !receipt.verified) {
         [self saveCopiedOutput:options thenPin:nil];
         return;
     }
+    // Switching from a failed Save & Pin to Copy & Save must neither pin
+    // nor publish a second file. Re-render only the unchanged document.
+    BOOL copyOnly = tool == RSECopyAndSave && receipt.canFinishWithCopy;
     BOOL needCopy = paired && rseClipboardOutput(tool) && !receipt.copied;
     int64_t version = -1;
     NSPasteboard *board = nil;
@@ -5624,7 +5652,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (quick || paired) self.bar.hidden = self.hint.hidden = NO;
     self.working = YES;
     [self refresh];
-    self.hint.stringValue = receipt ? rseBarText(@"正在重试未完成的步骤…",@"Retrying the remaining steps…") :
+    self.hint.stringValue = copyOnly ? rseBarText(@"已快存，正在复制…",@"Already saved. Copying…") :
+        receipt ? rseBarText(@"正在重试未完成的步骤…",@"Retrying the remaining steps…") :
         savePin ? [NSString stringWithFormat:@"%@…",rseFlowName(tool)] :
         pairPin ? rseBarText(@"正在生成图片，准备复制并贴图…",@"Preparing to copy and pin…") : paired ?
         rseBarText(@"正在生成图片，准备复制并快存…",@"Preparing to copy and Quick Save…") : quick ?
@@ -5677,7 +5706,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 RSECanvas *canvas = weak;
                 if (!canvas || !rseWindow || canvas.window != rseWindow || rseWindow.contentView != canvas ||
                     ![canvas acceptRender]) return;
-                if (generation && generation != canvas.currentScreenGeneration) {
+                if (![canvas matchesScreenGeneration:generation]) {
                     canvas.saving = canvas.working = NO;
                     [canvas refresh];
                     canvas.hint.stringValue = rseBarText(@"显示器已变更，已停止输出。请取消后重新截图。",
@@ -5708,10 +5737,18 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     if (problem) {
                         canvas.saving = canvas.working = NO;
                         [canvas refresh];
-                        canvas.hint.stringValue = problem;
+                        canvas.hint.stringValue = copyOnly ? rseBarText(
+                            @"已快存，但未复制。请核对画面和剪贴板后再按 ⇧⌘↩。",
+                            @"Already saved but not copied. Check the image and clipboard, then retry ⇧⌘↩.") : problem;
                         return;
                     }
                     if (needCopy) output.copied = YES;
+                    if (copyOnly) {
+                        canvas.saving = canvas.working = NO;
+                        canvas.copiedOutput = nil;
+                        [canvas closeAfterOutput];
+                        return;
+                    }
                     if (!output.published) output.png = png;
                     canvas.copiedOutput = output;
                     if (pairPin) {
@@ -5722,7 +5759,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                             BOOL pinned = NO;
                             @try {
                                 if (output == canvas.copiedOutput && output.current() && rseWindow &&
-                                    (!generation || canvas.currentScreenGeneration == generation) &&
+                                    [canvas matchesScreenGeneration:generation] &&
                                     canvas.window == rseWindow && rseWindow.contentView == canvas &&
                                     !canvas.window.attachedSheet)
                                     pinned = [canvas placePin:pinPixels png:png document:document sensitive:sensitive];
@@ -5876,11 +5913,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 NSWindow *original = self.window;
                 self.working = self.scrolling = NO;
                 if (!original || original != rseWindow) return;
-                if (image && rsePresent(image,0,nil,nil,nil,nil,YES) == 0) {
-                    RSECanvas *result = (RSECanvas *)rseWindow.contentView;
-                    result.privateFlow = self.privateFlow;
-                    result.flowOutput = self.flowOutput;
-                    [result refresh];
+                if (image && rsePresent(image,0,nil,nil,nil,nil,YES,self) == 0) {
                     [original close];
                     return;
                 }
@@ -6638,7 +6671,8 @@ static void rseStartPreparedRegion(RSECanvas *canvas) {
 }
 
 static int rsePresent(id source, uint32_t display, RSERegionAction *region,
-                      RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access, BOOL capture) {
+                      RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access,
+                      BOOL capture, RSECanvas *scrollOrigin) {
     if (!source) return 1;
     NSScreen *screen = NSScreen.mainScreen;
     if (display) {
@@ -6679,6 +6713,7 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
     canvas.captureDocument = capture;
     canvas.displayID = display;
     canvas.screenGeneration = generation;
+    if (scrollOrigin) [canvas inheritCapture:scrollOrigin];
     canvas.applyToPin = apply;
     canvas.pinAccess = access;
     canvas.source = source;
@@ -6728,7 +6763,7 @@ static void rseLoad(NSData *bytes, NSURL *url, uint32_t display, RSERegionAction
             dispatch_async(dispatch_get_main_queue(), ^{
                 rseOpening = NO;
                 int status = 4;
-                @try { status = rsePresent(source,display,region,nil,nil,nil,display != 0); } @catch (NSException *e) {}
+                @try { status = rsePresent(source,display,region,nil,nil,nil,display != 0,nil); } @catch (NSException *e) {}
                 if (status) {
                     NSAlert *alert = [NSAlert new];
                     alert.messageText = status == 5 ? rseBarText(@"上次选区不可用，请在当前屏幕重新框选。",
@@ -6775,7 +6810,7 @@ int rustshot_macos_multiscreen(void) {
             rseOpening = NO;
             if (!image && !error) return;
             if (image) {
-                @try { if (rsePresent(image,0,nil,nil,nil,nil,YES) == 0) return; } @catch (NSException *e) {}
+                @try { if (rsePresent(image,0,nil,nil,nil,nil,YES,nil) == 0) return; } @catch (NSException *e) {}
             }
             NSAlert *alert = [NSAlert new];
             alert.messageText = error ?: rseBarText(@"无法打开跨屏标注窗口。",@"Could not open the multi-display editor.");
@@ -6850,7 +6885,7 @@ int rustshot_macos_edit_document(CGImageRef pixels, RSEPinDocument *document,
     @try {
         // Reuse the displayed, orientation-corrected image. Do not reload a
         // pathname, duplicate its original PNG or inspect the pasteboard.
-        return rsePresent((__bridge id)pixels,0,nil,apply,document,access,NO);
+        return rsePresent((__bridge id)pixels,0,nil,apply,document,access,NO,nil);
     } @catch (NSException *error) { return 4; }
     @finally { rseOpening = NO; }
 }
@@ -8574,6 +8609,66 @@ static RSEMark *rseEffectFixture(RSETool tool, NSPoint a, NSPoint b) {
     return m;
 }
 
+// Use an isolated screen map and intercepted output. No display capture,
+// real clipboard, file, or process-wide region memory is needed.
+static int rseSmokeDerivedRegions(id source) {
+    RSERegionMemory *memory = [RSERegionMemory new];
+    [memory observe:@{@7:@[@"fixture",@640,@480]} display:7];
+    NSRect frame = NSMakeRect(0,0,640,480), crop = NSMakeRect(32,24,128,96);
+    RSESaveProbe *origin = [[RSESaveProbe alloc] initWithFrame:frame];
+    origin.source = source;
+    origin.overlay = YES;
+    origin.displayID = 7;
+    [origin configure];
+    for (int mode=0; mode<3; ++mode) {
+        // Direct stitch, scroll, then a stitch of an already scrolled result.
+        [memory remember:crop size:origin.full.size display:7];
+        origin.screenGeneration = memory.generation;
+        origin.flowOutput = mode == 1 ? RSESelect : RSECopyTable;
+        origin.privateFlow = YES;
+        RSESaveProbe *scroll = [[RSESaveProbe alloc] initWithFrame:frame];
+        scroll.source = source;
+        scroll.captureDocument = YES;
+        [scroll inheritCapture:origin];
+        [scroll configure];
+        RSESaveProbe *result = scroll;
+        if (mode != 1) {
+            result = [[RSESaveProbe alloc] initWithFrame:frame];
+            result.source = source;
+            result.stitchBase = [RSEStitchBase new];
+            result.stitchBase.origin = mode ? scroll : origin;
+            [result configure];
+        }
+        uint64_t generation = memory.generation;
+        result.fixtureGeneration = generation;
+        if (result.displayID || result.derivedDisplay != 7 || result.overlay ||
+            result.outputScreenGeneration != generation || ![result matchesScreenGeneration:generation] ||
+            !result.privateFlow || result.flowOutput != origin.flowOutput ||
+            [(NSButton *)[result.bar viewWithTag:RSEScroll] isEnabled] ||
+            [(NSButton *)[result.bar viewWithTag:RSEMovie] isEnabled]) return 1540;
+        [result commit:rseEffectFixture(RSECover,NSMakePoint(54,42),NSMakePoint(86,62))];
+        if (!result.marks.count || !NSEqualRects([memory recover:7 size:origin.full.size],crop)) return 1541;
+        [result recordOutputIn:memory];
+        if (memory.generation == generation || memory.display ||
+            !NSIsEmptyRect([memory recover:7 size:origin.full.size])) return 1542;
+        // A delayed callback cannot publish or erase a newer selection.
+        [memory remember:crop size:origin.full.size display:7];
+        result.fixtureGeneration = memory.generation;
+        if ([result matchesScreenGeneration:generation]) return 1543;
+        [result recordOutputIn:memory];
+        if (!NSEqualRects([memory recover:7 size:origin.full.size],crop)) return 1544;
+    }
+    RSESaveProbe *file = [[RSESaveProbe alloc] initWithFrame:frame];
+    file.source = source;
+    [file configure];
+    [file invoke:RSECopy];
+    [file recordOutputIn:memory];
+    if (file.command != RSECopy || ![file matchesScreenGeneration:file.outputScreenGeneration] ||
+        !NSEqualRects([memory recover:7 size:origin.full.size],crop)) return 1545;
+    puts("Stitched and scrolling captures retired replay regions and rejected stale displays without affecting file edits.");
+    return 0;
+}
+
 static BOOL rseEffectPixel(NSData *data, size_t x, size_t y, int r, int g, int b) {
     if (data.length != 128*96*4 || x >= 128 || y >= 96) return NO;
     const uint8_t *p = (const uint8_t *)data.bytes + (128*y+x)*4;
@@ -8776,19 +8871,28 @@ static int rseSmokeCopyPin(id source) {
     }
 }
 
-static int rseSmokeSavePinFlow(id source, BOOL copy) {
+// Deliver a key equivalent without making the offscreen fixture key.
+@interface RSEFlowProbeWindow : RSEWindow
+@property BOOL testingShortcut, closeRequested;
+@end
+@implementation RSEFlowProbeWindow
+- (BOOL)isKeyWindow { return self.testingShortcut || [super isKeyWindow]; }
+- (void)close { self.closeRequested = YES; [super close]; }
+@end
+
+static int rseSmokeSavePinFlow(id source, BOOL copy, BOOL finishWithCopy) {
     if (rseWindow || rsqBusy()) return 1462;
     char path[] = "/private/tmp/eaclip-flow-XXXXXX";
     if (!mkdtemp(path)) return 1463;
     int dir = open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     NSPasteboard *board = nil;
-    RSEWindow *window = nil;
+    RSEFlowProbeWindow *window = nil;
     @try {
         if (dir < 0) return 1464;
         NSString *root = [NSString stringWithUTF8String:path];
         NSString *name = [root stringByAppendingPathComponent:@"Pair_128x96.png"];
         board = [NSPasteboard pasteboardWithUniqueName];
-        window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,880,600)
+        window = [[RSEFlowProbeWindow alloc] initWithContentRect:NSMakeRect(0,0,880,600)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         if (!window || !board) return 1465;
         window.releasedWhenClosed = NO;
@@ -8841,6 +8945,36 @@ static int rseSmokeSavePinFlow(id source, BOOL copy) {
             ![saved isEqualToData:v.pinPNG] || (copy && ![saved isEqualToData:clipboardPNG]) ||
             !rseEffectPixel(v.pinData,24,20,0,0,0) || !rseEffectPixel(v.pinData,24,76,255,255,255))
             return 1473;
+        if (finishWithCopy) {
+            // The file is already committed. Switch to Copy & Save without
+            // overwriting an intervening copy, pinning again or saving twice.
+            NSEvent *shortcut = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagCommand|NSEventModifierFlagShift timestamp:0
+                windowNumber:window.windowNumber context:nil characters:@"\r" charactersIgnoringModifiers:@"\r"
+                isARepeat:NO keyCode:36];
+            if (!v.copiedOutput.canFinishWithCopy || ![window makeFirstResponder:v]) return 1546;
+            for (int attempt=0; attempt<2; ++attempt) {
+                window.testingShortcut = YES;
+                BOOL handled = [v performKeyEquivalent:shortcut];
+                window.testingShortcut = NO;
+                if (!handled || !v.working || window.visible) return 1547;
+                if (!attempt) {
+                    [board clearContents];
+                    if (![board setString:@"intervening" forType:NSPasteboardTypeString]) return 1548;
+                    version = board.changeCount;
+                }
+                if (!rseWaitForCopySave(v) || v.pinRequests != 1 || v.boardRequests != (NSUInteger)attempt+1 ||
+                    fstatat(dir,"Pair_128x96.png",&final,AT_SYMLINK_NOFOLLOW) || file.st_ino != final.st_ino ||
+                    [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL].count != 1) return 1549;
+                if (!attempt && (rseWindow != window || !v.copiedOutput.canFinishWithCopy ||
+                    board.changeCount != version || ![[board stringForType:NSPasteboardTypeString] isEqual:@"intervening"]))
+                    return 1550;
+            }
+            if (v.copiedOutput || !window.closeRequested || ![saved isEqualToData:[board dataForType:NSPasteboardTypePNG]])
+                return 1551;
+            puts("Copy and Save completed a failed Save and Pin without repeating the save or overwriting a newer copy.");
+            return 0;
+        }
         // Pin failed after a successful save. Retry only the last step.
         v.acceptPin = YES;
         [v press:done];
@@ -11439,8 +11573,10 @@ int rustshot_macos_canvas_smoke(void) {
             if (recognition) return recognition;
             int flowSources = rseSmokeFlowSources(source);
             if (flowSources) return flowSources;
-            for (int copy=0; copy<2; ++copy) {
-                int flow = rseSmokeSavePinFlow(source,copy);
+            int derivedRegions = rseSmokeDerivedRegions(source);
+            if (derivedRegions) return derivedRegions;
+            for (int mode=0; mode<3; ++mode) {
+                int flow = rseSmokeSavePinFlow(source,mode==1,mode==2);
                 if (flow) return flow;
             }
             puts("Region flows checked screen identity, edit confirmation and resumable copy, save and pin actions.");
