@@ -154,7 +154,8 @@ class MacReleaseTests(unittest.TestCase):
                     update_time INTEGER, source_process TEXT, content_hash TEXT, extra_json TEXT)""")
                 count, = db.execute("SELECT COUNT(*) FROM clip_item").fetchone()
             self.assertEqual(args[args.index("--query") + 1], probe.HISTORY_TEXT)
-            view.update(mode="live", nativeHostStarted=True, returnedRows=count,
+            view.update(mode="live", nativeHostStarted=True, returnedRows=count, query=probe.HISTORY_TEXT,
+                        isolatedHistoryFirstId=probe.HISTORY_ID if count else None,
                         selectedIds=[probe.HISTORY_ID] if count else [],
                         historyReturnTop={"activeId": probe.HISTORY_ID if count else ""})
         path.write_text(json.dumps(view), encoding="utf-8")
@@ -172,7 +173,7 @@ class MacReleaseTests(unittest.TestCase):
 
     def test_disposable_release_copies_offline_and_reopens_history_on_replacement_and_rollback(self):
         self.assertEqual(self.run_probe(), 9)
-        self.assertEqual(self.versions, ["1", "2", "1"])
+        self.assertEqual(self.versions, ["1", "1", "2", "1"])
         self.assertFalse(self.output.exists())
         signs = [cmd for cmd in self.commands if "--sign" in cmd]
         self.assertEqual(len(signs), 2)
@@ -241,20 +242,35 @@ class MacReleaseTests(unittest.TestCase):
     def test_replacement_must_show_the_expected_id_even_when_database_is_correct(self):
         def select_another(sandbox, binary, *args):
             result = self.disposable_start(sandbox, binary, *args)
-            if len(self.versions) == 2:
+            if len(self.versions) == 3:
                 path = args[args.index("--report") + 1]
                 view = json.loads(path.read_bytes())
                 view.update(selectedIds=["different"], historyReturnTop={"activeId": "different"})
                 path.write_text(json.dumps(view), encoding="utf-8")
             return result
 
-        with self.assertRaisesRegex(ValueError, "survive replacement"):
+        with self.assertRaisesRegex(ValueError, "selection during replacement"):
             self.run_probe(start=select_another)
+
+    def test_hidden_window_requires_the_saved_result_even_after_resetting_selection(self):
+        def hide(sandbox, binary, *args):
+            result = self.disposable_start(sandbox, binary, *args)
+            if len(self.versions) > 1:
+                path = args[args.index("--report") + 1]
+                view = json.loads(path.read_bytes())
+                view.update(selectedIds=[], historyReturnTop={"activeId": ""}, keyboard={"visible": False})
+                if len(self.versions) == 4:
+                    view["isolatedHistoryFirstId"] = "another"
+                path.write_text(json.dumps(view), encoding="utf-8")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "search result during rollback"):
+            self.run_probe(start=hide)
 
     def test_rollback_checks_record_contents_even_if_the_window_lists_one_row(self):
         def replace_text(sandbox, binary, *args):
             result = self.disposable_start(sandbox, binary, *args)
-            if len(self.versions) == 3:
+            if len(self.versions) == 4:
                 root = args[args.index("--data-root") + 1]
                 with closing(sqlite3.connect(root / "userdata.db")) as db, db:
                     db.execute("UPDATE clip_item SET body_text='changed'")

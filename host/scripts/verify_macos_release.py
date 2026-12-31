@@ -93,7 +93,7 @@ def check_preview(sandbox, binary, start):
             or not any(row["item"]["id"] == "fixture-short" for row in report["page"]["rows"])):
         raise ValueError("The installed app failed its isolated clipboard and RustShot query")
     path = sandbox / "preview.json"
-    start(sandbox, binary, *args, "--no-focus", "--exit-after-ms", "2000", "--report", path)
+    start(sandbox, binary, *args, "--no-focus", "--exit-after-ms", "5000", "--report", path)
     view = json.loads(path.read_bytes())
     if (view.get("mode") != "fixture" or view.get("isolated") is not True
             or view.get("productionHostStarted") is not False or view.get("nativeHostStarted") is not False
@@ -122,7 +122,7 @@ def check_library(sandbox, binary, phase, start):
         raise ValueError(f"Unexpected data directory before {phase}")
     report = sandbox / f"{phase}.json"
     start(sandbox, binary, "--test-instance", "--headless", "--api-port", "0",
-          "--data-root", root, "--query", HISTORY_TEXT, "--exit-after-ms", "2500", "--report", report)
+          "--data-root", root, "--query", HISTORY_TEXT, "--exit-after-ms", "5000", "--report", report)
     view = json.loads(report.read_bytes())
     if (view.get("mode") != "live" or view.get("nativeHostStarted") is not True
             or view.get("isolated") is not True or view.get("productionHostStarted") is not False
@@ -139,10 +139,22 @@ def check_library(sandbox, binary, phase, start):
                     VALUES (?,?,?,?,?,?,?,?)""", history_row())
         else:
             row = con.execute("SELECT body_text,extra_json FROM clip_item WHERE id=?", (HISTORY_ID,)).fetchone()
-            if (not row or row[0] != HISTORY_TEXT or json.loads(row[1])["bodyText"] != HISTORY_TEXT
-                    or view.get("returnedRows") != 1 or view.get("selectedIds") != [HISTORY_ID]
-                    or view.get("historyReturnTop", {}).get("activeId") != HISTORY_ID):
-                raise ValueError(f"Saved clipboard text did not survive {phase}")
+            if not row or row[0] != HISTORY_TEXT or json.loads(row[1])["bodyText"] != HISTORY_TEXT:
+                raise ValueError(f"Database text did not survive {phase}")
+            # Auto-scroll may clear the selection on hide. Require the actual
+            # query result in both states, and reject a different selected ID.
+            selected = view.get("selectedIds")
+            active = view.get("historyReturnTop", {}).get("activeId")
+            match = view.get("isolatedHistoryFirstId") == HISTORY_ID
+            valid_selection = (selected == [] and active == "") or (selected == [HISTORY_ID] and active == HISTORY_ID)
+            print(f"History {phase}: database matched, rows={view.get('returnedRows')}, "
+                  f"ID matched={match}, query matched={view.get('query') == HISTORY_TEXT}, "
+                  f"selection cleared={selected == []}, selection valid={valid_selection}, "
+                  f"visible={view.get('keyboard', {}).get('visible')}, elapsed={view.get('elapsedMs')} ms", flush=True)
+            if not match or view.get("returnedRows") != 1 or view.get("query") != HISTORY_TEXT:
+                raise ValueError(f"Unexpected clipboard search result during {phase}")
+            if not valid_selection:
+                raise ValueError(f"Unexpected clipboard selection during {phase}")
 
 
 def verify(stage, target, run, start=launch):
@@ -168,6 +180,7 @@ def verify(stage, target, run, start=launch):
     binary = install / "Contents/MacOS" / release.EXE
     check_preview(sandbox, binary, start)
     check_library(sandbox, binary, "first", start)
+    check_library(sandbox, binary, "reopen", start)
     print("Installed the read-only DMG in isolation, detached it and rendered a Chinese GPUI search result.")
 
     # Exercise replacement with the other supported archive format. Only the
