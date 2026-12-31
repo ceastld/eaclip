@@ -49,6 +49,7 @@ pub(crate) struct SnapshotPause {
     stage: AtomicU8,
     encode_released: AtomicBool,
     commit_released: AtomicBool,
+    fail_commit: AtomicBool,
 }
 impl SnapshotPause {
     pub(crate) fn new(pause_before_encode: bool) -> Arc<Self> {
@@ -56,6 +57,7 @@ impl SnapshotPause {
             stage: AtomicU8::new(0),
             encode_released: AtomicBool::new(!pause_before_encode),
             commit_released: AtomicBool::new(false),
+            fail_commit: AtomicBool::new(false),
         })
     }
     pub(crate) fn stage(&self) -> u8 {
@@ -67,6 +69,10 @@ impl SnapshotPause {
     pub(crate) fn release_commit(&self) {
         self.commit_released.store(true, Ordering::Release);
     }
+    pub(crate) fn fail_commit_for_qa(&self) {
+        self.fail_commit.store(true, Ordering::Release);
+        self.release_commit();
+    }
     fn wait(&self, stage: u8, release: &AtomicBool) -> Result<()> {
         self.stage.store(stage, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -75,6 +81,9 @@ impl SnapshotPause {
                 return Err("工作区专项屏障超时，保存正常返回失败".into());
             }
             std::thread::park_timeout(Duration::from_millis(5));
+        }
+        if stage == 2 && self.fail_commit.load(Ordering::Acquire) {
+            return Err("QA: workspace snapshot commit refused".into());
         }
         Ok(())
     }
@@ -196,6 +205,43 @@ struct SnapshotLedger {
     encode_finishes: AtomicU64,
     last_encoded_unix_ms: AtomicU64,
 }
+/// 唯一在途快照的回执才能消费当前 busy 和关闭意图。
+fn snapshot_receipt_matches(
+    busy: bool,
+    started: u64,
+    request: u64,
+    session: &str,
+    owner: &str,
+) -> bool {
+    busy && started == request && session == owner
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailedSnapshot {
+    /// 旧活动快照失败，而用户已经请求关闭：必须保存最新内容，不能吞掉关闭。
+    ContinueClose,
+    /// 等待原图处理，工作区 tick 会仅推进一次最终关闭。
+    WaitForProcessing,
+    /// 最终快照失败（或没有关闭请求）：保留旧持久化状态和可重试窗口。
+    RetainWindow,
+}
+
+fn failed_snapshot_disposition(
+    finalize: bool,
+    pending_close: Option<PinStatus>,
+    processing: bool,
+) -> FailedSnapshot {
+    if !finalize && pending_close.is_some() {
+        if processing {
+            FailedSnapshot::WaitForProcessing
+        } else {
+            FailedSnapshot::ContinueClose
+        }
+    } else {
+        FailedSnapshot::RetainWindow
+    }
+}
+
 fn snapshot_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -809,7 +855,10 @@ impl PinView {
         };
         let content = self.workspace_content(cx);
         if let Some(Err(error)) = &content.processing_history {
-            self.workspace_snapshot_error(error.clone(), cx);
+            // 不得撤销仍在途的旧快照：旧回执可能在下一次提交期间返回。
+            if !self.workspace.as_ref().is_some_and(|live| live.busy) {
+                self.workspace_snapshot_error("idle-history", error.clone(), cx);
+            }
             return;
         }
         let Some(live) = &mut self.workspace else {
@@ -887,8 +936,8 @@ impl PinView {
             PinStatus::Closed
         };
         if let Err(error) = self.set_canvas_active(false, window, cx) {
-            self.status = error.to_string();
-            cx.notify();
+            crate::capture_failure::record_pin_close_failure("prepare", &error.to_string());
+            self.show_close_failure_status(error.to_string(), cx);
             return false;
         }
         self.saving = true;
@@ -910,6 +959,9 @@ impl PinView {
         let Some(live) = &self.workspace else {
             return;
         };
+        if live.busy || live.close_finished {
+            return;
+        }
         let Some(status) = live.pending_close else {
             return;
         };
@@ -922,7 +974,7 @@ impl PinView {
                     window.remove_window();
                     broadcast();
                 }
-                Err(error) => self.workspace_snapshot_error(error.to_string(), cx),
+                Err(error) => self.workspace_snapshot_error("forget", error.to_string(), cx),
             }
         } else {
             self.workspace_snapshot(window, cx, status, true);
@@ -1034,7 +1086,7 @@ impl PinView {
                 if let Some(live) = &mut self.workspace {
                     live.snapshot_failures += 1;
                 }
-                self.workspace_snapshot_error(error.to_string(), cx);
+                self.workspace_snapshot_error("snapshot-prepare", error.to_string(), cx);
                 return;
             }
         };
@@ -1056,6 +1108,8 @@ impl PinView {
         let pause = live.next_pause.take();
         live.busy = true;
         live.snapshots_started += 1;
+        let request = live.snapshots_started;
+        let request_session = id.clone();
         live.last_started_unix_ms = snapshot_unix_ms();
         let ledger = live.snapshot_ledger.clone();
         live.last_attempt = Some(Instant::now());
@@ -1122,9 +1176,19 @@ impl PinView {
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |v, window, cx| {
+                let processing_blocks_close = v.processing_blocks_close();
                 let Some(live) = &mut v.workspace else {
                     return;
                 };
+                if !snapshot_receipt_matches(
+                    live.busy,
+                    live.snapshots_started,
+                    request,
+                    &live.session.id,
+                    &request_session,
+                ) {
+                    return;
+                }
                 live.busy = false;
                 match result {
                     Ok(()) => {
@@ -1140,20 +1204,34 @@ impl PinView {
                         if finalize && closing == Some(status) {
                             live.close_finished = true;
                             window.remove_window();
-                        } else if closing.is_some() && !v.processing_blocks_close() {
+                        } else if closing.is_some() && !processing_blocks_close {
                             // 自动快照是在关闭请求前取的；必须再取新快照包含最终编辑和参数。
                             v.finish_pending_close(window, cx);
                         }
                         broadcast();
                     }
-                    Err(_) if live.forget_on_close && live.pending_close.is_some() => {
-                        live.snapshot_failures += 1;
-                        // 禁用关闭恢复时，旧自动快照失败也不阻止删除已有敏感记录。
-                        v.finish_pending_close(window, cx);
-                    }
                     Err(error) => {
                         live.snapshot_failures += 1;
-                        v.workspace_snapshot_error(error, cx);
+                        let retry = failed_snapshot_disposition(
+                            finalize, live.pending_close, processing_blocks_close && !live.forget_on_close,
+                        );
+                        match retry {
+                            FailedSnapshot::ContinueClose | FailedSnapshot::WaitForProcessing => {
+                                // 前一个自动快照的失败不代表最新内容无法保存。
+                                // 保持 saving / pending_close；失败的回执已消费，最终快照只尝试一次。
+                                crate::capture_failure::record_pin_close_failure("previous-active-snapshot", &error);
+                                v.status = tr!(
+                                    "先前的自动保存失败，正在继续关闭并保存最新内容…",
+                                    "The previous autosave failed; closing with the latest content…"
+                                ).into();
+                                if retry == FailedSnapshot::ContinueClose {
+                                    v.finish_pending_close(window, cx);
+                                }
+                            }
+                            FailedSnapshot::RetainWindow => {
+                                v.workspace_snapshot_error("snapshot-commit", error, cx);
+                            }
+                        }
                     }
                 }
                 cx.notify();
@@ -1161,25 +1239,73 @@ impl PinView {
         })
         .detach();
     }
-    fn workspace_snapshot_error(&mut self, error: String, cx: &mut Context<Self>) {
+    fn workspace_snapshot_error(
+        &mut self,
+        phase: &'static str,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let closing = self.workspace.as_ref().is_some_and(|live| live.pending_close.is_some());
         if let Some(live) = &mut self.workspace {
             live.busy = false;
             live.pending_close = None;
+            live.forget_on_close = false;
             live.last_attempt = Some(Instant::now());
         }
-        self.saving = false;
-        self.status = trf!(
+        // 自动保存的错误不能释放另一次正在进行的用户导出/保存操作。
+        if closing {
+            self.saving = false;
+        }
+        let status = trf!(
             "工作区保存失败：{error}；窗口保留，可重试关闭。 ",
             "Workspace save failed: {error}; the window is kept and you can retry closing it. "
         );
+        if closing {
+            crate::capture_failure::record_pin_close_failure(phase, &error);
+            // 重试仍失败时可能是同一字符串，不能再被 notice 的去重隐藏。
+            self.show_close_failure_status(status, cx);
+        } else {
+            self.status = status;
+            cx.notify();
+        }
         eprintln!("{}", self.status);
-        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod shared_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn pin_close_retains_request_when_older_active_snapshot_fails() {
+        for status in [PinStatus::Active, PinStatus::Closed] {
+            // 程序退出保存 Active 也是最终快照，不按普通自动保存重试。
+            assert_eq!(failed_snapshot_disposition(false, Some(status), false), FailedSnapshot::ContinueClose);
+            assert_eq!(failed_snapshot_disposition(false, Some(status), true), FailedSnapshot::WaitForProcessing);
+            assert_eq!(failed_snapshot_disposition(true, Some(status), false), FailedSnapshot::RetainWindow);
+            assert_eq!(failed_snapshot_disposition(true, Some(status), true), FailedSnapshot::RetainWindow);
+        }
+        assert_eq!(failed_snapshot_disposition(false, None, false), FailedSnapshot::RetainWindow);
+    }
+
+    #[test]
+    fn pin_close_stale_or_duplicate_snapshot_receipt_cannot_consume_new_request() {
+        assert!(snapshot_receipt_matches(true, 2, 2, "a", "a"));
+        assert!(!snapshot_receipt_matches(false, 2, 2, "a", "a"));
+        assert!(!snapshot_receipt_matches(true, 3, 2, "a", "a"));
+        assert!(!snapshot_receipt_matches(true, 2, 2, "a", "b"));
+    }
+
+    #[test]
+    fn pin_close_qa_failure_is_scoped_to_earlier_commit_barrier() {
+        let barrier = SnapshotPause::new(false);
+        barrier.fail_commit_for_qa();
+        assert!(barrier.wait(1, &barrier.encode_released).is_ok());
+        assert!(barrier.wait(2, &barrier.commit_released).is_err());
+        let fresh = SnapshotPause::new(false);
+        fresh.release_commit();
+        assert!(fresh.wait(2, &fresh.commit_released).is_ok());
+    }
 
     #[test]
     fn captured_workspace_crop_and_cursor_change_invalidate_snapshot_without_document_revision_change(

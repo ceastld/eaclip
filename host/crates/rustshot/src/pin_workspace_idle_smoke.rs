@@ -792,6 +792,59 @@ async fn case_busy_close(report: &mut Report, cx: &mut AsyncApp) -> Result<u64> 
     closed(owned, current, bright(20, true), 3, request, report, cx).await
 }
 
+/// 真实窗口关闭路径：旧 Active 自动保存已编码但尚未提交，用户此时请求关闭。
+/// 只使旧快照的 QA 提交屏障失败，最终快照使用完整的生产链路。
+async fn case_busy_close_old_failure(report: &mut Report, cx: &mut AsyncApp) -> Result<u64> {
+    let owned = Owned::open(cx).await?;
+    let baseline = entry(&owned.id)?;
+    let old = Pause::new(false);
+    old.install(owned.pin, cx)?;
+    geometry::perform_after_save(owned.pin, PinAction::Brightness(10), cx).await?;
+    let encoded = stage(&old, 2, owned.pin, cx).await?;
+    ready(owned.pin, cx).await?;
+    owned.pin.update(cx, |v, w, cx| v.perform(PinAction::Brightness(10), w, cx))?;
+    processed(owned.pin, cx).await?;
+    let final_pause = Pause::new(true);
+    final_pause.install(owned.pin, cx)?;
+    let request = owned.native_close()?;
+    let end = Instant::now() + WAIT;
+    let closing = loop {
+        let p = probe(owned.pin, cx)?;
+        if pending(&p) && owned.pin.update(cx, |v, _, _| v.saving)? {
+            break p;
+        }
+        ensure(Instant::now() < end, "旧自动保存失败专项未建立 pending close")?;
+        tick(cx).await;
+    };
+    ensure(busy(&closing) && owned.exists(), "旧自动保存应先等待回执")?;
+    old.0.fail_commit_for_qa();
+    let latest = stage(&final_pause, 1, owned.pin, cx).await?;
+    ensure(
+        pending(&latest)
+            && owned.exists()
+            && owned.pin.update(cx, |v, _, _| v.saving)?
+            && count(&latest, "snapshot_failures")? == count(&encoded, "snapshot_failures")? + 1
+            && count(&latest, "snapshots_started")? == count(&encoded, "snapshots_started")? + 1
+            && count(&latest, "snapshots_committed")? == count(&encoded, "snapshots_committed")?
+            && entry(&owned.id)?.image_file == baseline.image_file,
+        "旧自动保存失败吞掉关闭、覆盖上次保存或未产生唯一最终快照",
+    )?;
+    verify_pixels(owned.pin, bright(20, false), cx)?;
+    let gpu = framebuffer(owned.pin, bright(20, false), cx).await?;
+    report.record("workspace-idle-close-after-old-save-failure", json!({
+        "case": 6, "old_active_snapshot": encoded, "pending_close": closing,
+        "final_retry": latest, "native_close_request_unix_ms": request,
+        "previous_snapshot_commit_failure_injected": true,
+        "old_manifest_preserved": true, "exactly_one_final_retry": true,
+        "framebuffer_samples": gpu, "full_cpu_pixels_checked": PIXELS
+    }))?;
+    final_pause.release_encode();
+    stage(&final_pause, 2, owned.pin, cx).await?;
+    let current = owned.pin.update(cx, |v, _, _| Arc::downgrade(&v.image))?;
+    final_pause.release_commit();
+    closed(owned, current, bright(20, false), 6, request, report, cx).await
+}
+
 async fn case_failure_retry(report: &mut Report, cx: &mut AsyncApp) -> Result<u64> {
     let owned = Owned::open(cx).await?;
     let initial = entry(&owned.id)?;
@@ -959,6 +1012,7 @@ pub(super) async fn verify(report: &mut Report, cx: &mut AsyncApp) -> Result<()>
         case_rapid_idle(report, cx).await?,
         case_pending_close(report, cx).await?,
         case_busy_close(report, cx).await?,
+        case_busy_close_old_failure(report, cx).await?,
         case_failure_retry(report, cx).await?,
         case_close_failure(report, cx).await?,
     ];
@@ -968,11 +1022,11 @@ pub(super) async fn verify(report: &mut Report, cx: &mut AsyncApp) -> Result<()>
         .max()
         .ok_or("没有静置关闭内存样本")?
         .saturating_sub(closed[0]);
-    report.record("workspace-idle-close-memory-gate", json!({"cases":5,"private_bytes":closed,"growth_bytes":growth,"limit_bytes":CLOSE_LIMIT,"ok":growth<=CLOSE_LIMIT}))?;
+    report.record("workspace-idle-close-memory-gate", json!({"cases":6,"private_bytes":closed,"growth_bytes":growth,"limit_bytes":CLOSE_LIMIT,"ok":growth<=CLOSE_LIMIT}))?;
     ensure(
         growth <= CLOSE_LIMIT,
-        "五项工作区静置关闭内存增长超过原16MiB门",
+        "六项工作区静置关闭内存增长超过原16MiB门",
     )?;
-    report.groups.push(json!({"name":"workspace-idle","ok":true,"rounds":1,"cases":5,"source_dimensions":[WIDTH,HEIGHT],"quiet_ms":QUIET_MS,"max_delay_ms":MAX_DELAY_MS,"rapid_steps":8,"rapid_unique_buffer_reuses":8,"rapid_unique_refills":2,"rapid_unique_geometry_reuses":6,"rapid_shared_fallbacks":0,"snapshot_source_acquires_in_rapid_bursts":0,"idle_latest_snapshot_commit_checked":true,"processing_pending_native_close_checked":true,"busy_native_close_latest_final_checked":true,"real_readonly_manifest_failure_and_tick_retry_checked":true,"failed_native_close_retained_and_reclose_checked":true,"full_cpu_and_final_png_pixels_checked_each_case":true,"all_alpha_checked":true,"original_all_pixels_unchanged":true,"expected_image_materialized":false,"gpu_all_pixels_checked":false,"gpu_stable_blocks_per_case":2,"close_private_bytes":closed,"close_private_growth_bytes":growth,"close_private_limit_bytes":CLOSE_LIMIT,"clipboard_untouched":true,"desktop_pixels_read":false,"global_input_sent":false,"actual_tick_and_manifest_commit_tested":true,"gpu_atlas_residency_directly_queried":false,"limitations":["同一工作进程五个有界原生合成图 case；不是旧三轮 overlap/native-browser suite 的重跑", "QA屏障仅延长真实编码/提交以观察竞态，不改变启动 policy 或替代 tick", "完整 BGRA/alpha 和 PNG 逐行验证；GPU 仅自有窗口两个稳定块，未直接查询 atlas 驻留", "快速 burst 小于3s；连续编辑超过最大延迟的保护由策略定向测试验证，非本原生组结论", "只覆盖本机实际DPI和32k自有合成图，不证明长期无泄漏或任意真实网页"]}));
+    report.groups.push(json!({"name":"workspace-idle","ok":true,"rounds":1,"cases":6,"source_dimensions":[WIDTH,HEIGHT],"quiet_ms":QUIET_MS,"max_delay_ms":MAX_DELAY_MS,"rapid_steps":8,"rapid_unique_buffer_reuses":8,"rapid_unique_refills":2,"rapid_unique_geometry_reuses":6,"rapid_shared_fallbacks":0,"snapshot_source_acquires_in_rapid_bursts":0,"idle_latest_snapshot_commit_checked":true,"processing_pending_native_close_checked":true,"busy_native_close_latest_final_checked":true,"old_active_failure_keeps_pending_close":true,"real_readonly_manifest_failure_and_tick_retry_checked":true,"failed_native_close_retained_and_reclose_checked":true,"full_cpu_and_final_png_pixels_checked_each_case":true,"all_alpha_checked":true,"original_all_pixels_unchanged":true,"expected_image_materialized":false,"gpu_all_pixels_checked":false,"gpu_stable_blocks_per_case":2,"close_private_bytes":closed,"close_private_growth_bytes":growth,"close_private_limit_bytes":CLOSE_LIMIT,"clipboard_untouched":true,"desktop_pixels_read":false,"global_input_sent":false,"actual_tick_and_manifest_commit_tested":true,"gpu_atlas_residency_directly_queried":false,"limitations":["同一工作进程六个有界原生合成图 case；不是旧三轮 overlap/native-browser suite 的重跑", "QA屏障仅延长真实编码/提交以观察竞态，不改变启动 policy 或替代 tick", "完整 BGRA/alpha 和 PNG 逐行验证；GPU 仅自有窗口两个稳定块，未直接查询 atlas 驻留", "快速 burst 小于3s；连续编辑超过最大延迟的保护由策略定向测试验证，非本原生组结论", "只覆盖本机实际DPI和32k自有合成图，不证明长期无泄漏或任意真实网页"]}));
     report.save(None, false)
 }

@@ -1229,8 +1229,8 @@ impl PinView {
                             return false;
                         }
                         if let Err(error) = v.persist(w, cx) {
-                            v.status = error.to_string();
-                            cx.notify();
+                            crate::capture_failure::record_pin_close_failure("legacy-native-close", &error.to_string());
+                            v.show_close_failure_status(error.to_string(), cx);
                             return false;
                         }
                         v.cancel_ocr_task();
@@ -3714,6 +3714,9 @@ impl PinView {
         })();
         if let Err(e) = result {
             self.status = e.to_string();
+            if matches!(action, PinAction::Close) {
+                crate::capture_failure::record_pin_close_failure("legacy-action-close", &self.status);
+            }
             // 同一失败再次发生也应短暂显示，不能只依赖字符串变化。
             self.status_notice_text.clear();
         }
@@ -4733,6 +4736,13 @@ impl PinView {
     fn copy_color_notice(&mut self, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.color.clone()));
         self.status = trf!("已复制 {}", "Copied {}", self.color);
+        self.status_notice_text.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn show_close_failure_status(&mut self, message: String, cx: &mut Context<Self>) {
+        self.status = message;
+        // 用户再次关闭时即使错误相同，也重新显示原因和重试提示。
         self.status_notice_text.clear();
         cx.notify();
     }

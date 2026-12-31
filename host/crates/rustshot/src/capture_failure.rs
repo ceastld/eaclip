@@ -48,6 +48,74 @@ pub(crate) fn record(stage: &'static str, message: &str) {
     );
 }
 
+/// Local-only pin-close failures, separate from screenshot-startup diagnostics.
+/// Error details can include paths; keep only a small set of categories and an OS error number.
+fn pin_close_event(phase: &'static str, error: &str) -> serde_json::Value {
+    let mut event = event("pin_close");
+    event["phase"] = phase.into();
+    let lower = error.to_ascii_lowercase();
+    let kind = if lower.contains("ime composition") || error.contains("输入法组合") {
+        "ime-composition"
+    } else if lower.contains("database is locked") || lower.contains("in use by another")
+        || error.contains("工作区正被另一个") || error.contains("正在使用，暂时无法修剪")
+    {
+        "storage-contention"
+    } else if lower.contains("256 mib") || error.contains("超过大小限制") || error.contains("字节限制") {
+        "storage-limit"
+    } else if lower.contains("not found") || lower.contains("record doesn't exist")
+        || error.contains("记录不存在") || error.contains("找不到")
+    {
+        "missing-record-or-file"
+    } else if lower.contains("access is denied") || lower.contains("permission denied")
+        || lower.contains("readonly") || lower.contains("read-only") || error.contains("拒绝访问")
+    {
+        "storage-permission"
+    } else if lower.contains("document") || lower.contains("history")
+        || error.contains("文档") || error.contains("处理历史")
+    {
+        "document-or-history"
+    } else if lower.contains("png") || error.contains("像素") || error.contains("图像")
+        || lower.contains("image")
+    {
+        "image"
+    } else {
+        "other"
+    };
+    event["error_kind"] = kind.into();
+    event["os_error"] = lower
+        .rsplit_once("(os error ")
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .and_then(|code| code.parse::<i32>().ok())
+        .into();
+    event
+}
+
+pub(crate) fn record_pin_close_failure(phase: &'static str, error: &str) {
+    let Some(directory) = diagnostics_dir() else {
+        return;
+    };
+    write_event(
+        &directory,
+        "last-pin-close-failure.json",
+        "pin-close-failures.jsonl",
+        &pin_close_event(phase, error),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn pin_close_event_does_not_persist_raw_error_or_file_path() {
+    let event = pin_close_event("snapshot-commit", r"Access is denied: C:\private\image.png (os error 5)");
+    assert_eq!(event["phase"], "snapshot-commit");
+    assert_eq!(event["error_kind"], "storage-permission");
+    assert_eq!(event["os_error"], 5);
+    assert_eq!(event["contains_capture_pixels"], false);
+    assert!(!event.to_string().contains("private"));
+    assert!(!event.to_string().contains("image.png"));
+    assert!(event.get("message").is_none());
+    assert_eq!(pin_close_event("previous-active-snapshot", "贴图工作区正被另一个进程使用")["error_kind"], "storage-contention");
+}
+
 fn request_qpc() -> serde_json::Value {
     std::env::var("RUSTSHOT_STARTUP_REQUEST_QPC")
         .ok()
