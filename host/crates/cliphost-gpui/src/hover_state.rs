@@ -10,6 +10,40 @@ pub const HOVER_DELAY: Duration = Duration::from_millis(500);
 /// full delay. Scroll, menus and forced hides end the warm state immediately.
 pub const WARM_GRACE: Duration = Duration::from_millis(400);
 
+/// A normal leave remembers only the owner's last visible geometry. A
+/// pending load never renews the deadline. Each owner still needs a fresh
+/// ticket and all of its own delivery checks, even for an immediate switch.
+#[derive(Clone, Copy)]
+pub(crate) struct WarmSwitch<K, G = ()>(Option<(K, Instant, G)>);
+
+impl<K, G> Default for WarmSwitch<K, G> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K: Copy + Eq, G: Copy + Default> WarmSwitch<K, G> {
+    pub(crate) fn leave(&mut self, owner: K, now: Instant, geometry: G) {
+        self.0 = Some((owner, now + WARM_GRACE, geometry));
+    }
+
+    pub(crate) fn next(&self, owner: K, shown: Option<G>, now: Instant) -> (Duration, G) {
+        let retained = self
+            .0
+            .filter(|(key, until, _)| *key == owner && now <= *until);
+        match shown.or_else(|| retained.map(|(_, _, geometry)| geometry)) {
+            Some(geometry) => (Duration::ZERO, geometry),
+            None => (HOVER_DELAY, G::default()),
+        }
+    }
+
+    fn cancel(&mut self, owner: K) {
+        if self.0.is_some_and(|(key, _, _)| key == owner) {
+            self.0 = None;
+        }
+    }
+}
+
 /// Sample the owner's client coordinates across rows and columns. Retain
 /// horizontal intent through the last few small steps onto a row boundary.
 #[derive(Default)]
@@ -90,7 +124,7 @@ pub(super) struct Ledger {
     next_ticket: u64,
     active: Option<Active>,
     native_owner: Option<Binding>,
-    warm_until: Option<(Binding, Instant)>,
+    switch: WarmSwitch<Binding>,
     closed: bool,
 }
 
@@ -160,10 +194,8 @@ impl Ledger {
             .active
             .as_ref()
             .is_some_and(|active| active.binding == binding && now >= active.deadline);
-        let warm = shown
-            || self
-                .warm_until
-                .is_some_and(|(owner, until)| owner == binding && now <= until);
+        let (delay, ()) = self.switch.next(binding, shown.then_some(()), now);
+        let warm = delay.is_zero();
         let old = self.native_owner.take();
         // A warm switch keeps the visible popup; the new content replaces it.
         let hide = old
@@ -174,7 +206,7 @@ impl Ledger {
             binding,
             ticket,
             image,
-            deadline: if warm { now } else { now + HOVER_DELAY },
+            deadline: now + delay,
             warm,
         });
         self.native_owner = Some(binding);
@@ -219,15 +251,13 @@ impl Ledger {
         }
         let shown = self.active.take().is_some_and(|active| now >= active.deadline);
         if shown {
-            self.warm_until = Some((binding, now + WARM_GRACE));
+            self.switch.leave(binding, now, ());
         }
         // Keep the native owner's identity during the existing 180ms gap grace.
         Some(self.hide(binding, false))
     }
     pub fn cancel(&mut self, binding: Binding, force: bool) -> Option<Hide> {
-        if self.warm_until.is_some_and(|(owner, _)| owner == binding) {
-            self.warm_until = None;
-        }
+        self.switch.cancel(binding);
         let active = self
             .active
             .as_ref()
@@ -274,7 +304,7 @@ impl Ledger {
     }
     pub fn close(&mut self) -> Option<Hide> {
         let binding = self.native_owner.take();
-        self.warm_until = None;
+        self.switch = WarmSwitch::default();
         self.closed = true;
         self.active = None;
         self.owners.clear();
@@ -288,6 +318,27 @@ mod tests {
     fn owner(hwnd: isize, session: u64) -> Owner {
         Owner { hwnd, session }
     }
+    #[test]
+    fn hover_warm_switch_keeps_only_same_owner_geometry_until_grace_expires() {
+        let t = Instant::now();
+        let mut warm = WarmSwitch::default();
+        let a = owner(4, 1);
+        let b = owner(4, 2);
+        assert_eq!(warm.next(a, None, t), (HOVER_DELAY, None));
+        warm.leave(a, t, Some(27));
+        assert_eq!(warm.next(a, None, t + WARM_GRACE), (Duration::ZERO, Some(27)));
+        assert_eq!(warm.next(b, None, t), (HOVER_DELAY, None));
+        assert_eq!(
+            warm.next(a, None, t + WARM_GRACE + Duration::from_millis(1)),
+            (HOVER_DELAY, None)
+        );
+        assert_eq!(warm.next(a, Some(Some(40)), t), (Duration::ZERO, Some(40)));
+        warm.cancel(b);
+        assert_eq!(warm.next(a, None, t), (Duration::ZERO, Some(27)));
+        warm.cancel(a);
+        assert_eq!(warm.next(a, None, t), (HOVER_DELAY, None));
+    }
+
     #[test]
     fn crossing_a_list_keeps_the_previous_preview_until_the_pointer_settles() {
         let mut travel = PointerTravel::default();

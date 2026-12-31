@@ -746,22 +746,7 @@ pub(crate) fn client_point(p: gpui::Point<gpui::Pixels>, window: &Window) -> Poi
     }
 }
 fn fit_area(host: (u32, u32), dpi: f32, strip: crate::toolbar_layout::ImageStrip) -> Rect {
-    let margin = ((18. * dpi).round() as u32).min(host.0 / 4);
-    let top = (((crate::toolbar_layout::IMAGE_HEADER + 16.) * dpi).round() as u32).min(host.1 / 3);
-    // 窄窗里文字和选中对象属性需要两行。预留固定空间，切换工具不移动图片。
-    let properties = if host.0 as f32 / dpi < 860. {
-        crate::property_items::bar_height(2)
-    } else {
-        48.
-    };
-    let bottom = (((strip.bottom_inset() + properties + 16.) * dpi).round() as u32)
-        .min(host.1.saturating_sub(top + (host.1 / 6).max(1)));
-    Rect {
-        x: margin,
-        y: top,
-        width: host.0.saturating_sub(margin * 2).max(1),
-        height: host.1.saturating_sub(top + bottom).max(1),
-    }
+    crate::toolbar_primary::image::fit_area(host, dpi, strip.height)
 }
 
 fn keep_visible(view: &mut Viewport, image: Rect, area: Rect, dpi: f32) {

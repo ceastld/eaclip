@@ -72,7 +72,12 @@ fn layout() -> &'static Layout {
         }
         #[cfg(target_os = "macos")]
         if let Some(sections) = layout.sections.get_mut("quickPaste") {
-            sections.retain(|s| !s.keys.iter().any(|key| key == "QuickPastePrimaryKey"));
+            for section in sections {
+                section.keys.retain(|key| {
+                    !cliphost_core::quick_paste::QUICK_PASTE_KEY_FIELDS.contains(&key.as_str())
+                        || cliphost_core::settings_form::macos_quick_keys::FIELDS.contains(&key.as_str())
+                });
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(list) = layout.sections.get_mut("quickPaste").and_then(|sections| {

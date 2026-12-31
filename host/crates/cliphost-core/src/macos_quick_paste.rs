@@ -247,7 +247,23 @@ mod native {
     use super::*;
     use crate::clipboard_payload::{pasteboard_version, PreparedClipboard};
     use crate::macos_file_preview::{classify, decode, Kind};
+    use crate::settings_form::macos_quick_keys::codes;
     use macos_fifo::visible;
+
+    impl HostInner {
+        pub(in crate::host) fn macos_quick_keys_changing(&mut self, next: &QuickPasteConfig) {
+            if next.enable_delete_shortcut != self.qp_config.enable_delete_shortcut
+                || codes(next) != codes(&self.qp_config)
+            {
+                // A change back to the previous keys cannot revive a pending delete.
+                self.qp.cancel_generation = self.qp.cancel_generation.wrapping_add(1);
+            }
+        }
+    }
+
+    fn key_snapshot(config: &QuickPasteConfig, generation: u64) -> u64 {
+        (generation << 32) | u64::from(u32::from_le_bytes(codes(config)))
+    }
 
     fn bounded_html(kind: ClipKind, html: Option<String>) -> Option<String> {
         if !matches!(kind, ClipKind::HtmlClipItem | ClipKind::QQRichTextItem) {
@@ -279,6 +295,7 @@ mod native {
         pub mask_sensitive: bool,
         pub can_arm: bool,
         pub can_delete: bool,
+        pub key_snapshot: u64,
         ticket: Arc<Ticket>,
         order: Vec<FifoCandidate>,
         entries: Vec<macos_fifo::Entry>,
@@ -354,6 +371,20 @@ mod native {
     }
 
     impl HostState {
+        /// The settings recorder sees only four fields. Check the hidden
+        /// assignments against the current profile without exposing them in UI.
+        pub fn macos_quick_key_draft(&self) -> Option<(QuickPasteConfig, String)> {
+            let inner = self.inner.try_lock()?;
+            Some((inner.qp_config.clone(), inner.hotkeys.hotkey_quick_paste.clone()))
+        }
+
+        /// Sample before the AX snapshot or any worker hop. Never wait for
+        /// a settings write or read a configuration file on the main thread.
+        pub fn macos_quick_key_snapshot(&self) -> Option<u64> {
+            let inner = self.inner.try_lock()?;
+            Some(key_snapshot(&inner.qp_config, inner.qp.cancel_generation))
+        }
+
         /// Sample synchronously at the key/menu event. Never read the contents.
         pub fn macos_quick_version() -> Option<i64> {
             pasteboard_version()
@@ -446,13 +477,16 @@ mod native {
                     age,
                 )
             };
+            let key_snapshot = key_snapshot(&ticket.config, ticket.cancel_generation);
+            let [delete, fifo, _, _] = (key_snapshot as u32).to_le_bytes();
             let mut session = MacQuickSession {
                 rows: Vec::with_capacity(list.len()),
                 selected,
                 deadline,
                 mask_sensitive: ticket.mask_sensitive,
-                can_arm: ticket.config.enable_fifo_shortcut,
-                can_delete: ticket.config.enable_delete_shortcut,
+                can_arm: fifo != 0 && ticket.config.enable_fifo_shortcut,
+                can_delete: delete != 0 && ticket.config.enable_delete_shortcut,
+                key_snapshot,
                 ticket,
                 order: Vec::with_capacity(list.len()),
                 entries: Vec::with_capacity(list.len()),
@@ -1069,7 +1103,7 @@ mod native {
             board: impl Fn() -> Option<i64>,
         ) -> Result<(), String> {
             self.claim(host, index, false)?;
-            if !self.ticket.config.enable_delete_shortcut || board() != Some(self.ticket.version) {
+            if !self.can_delete || !self.ticket.config.enable_delete_shortcut || board() != Some(self.ticket.version) {
                 return Err(RETIRED.get().into());
             }
             let id = &self.order[index].id;
@@ -1105,7 +1139,7 @@ mod native {
         fn arm(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> Result<(), String> {
             let cfg = &self.ticket.config;
             self.check(host, index)?;
-            if !cfg.enable_fifo_shortcut || board() != Some(self.ticket.version) {
+            if !self.can_arm || !cfg.enable_fifo_shortcut || board() != Some(self.ticket.version) {
                 return Err(RETIRED.get().into());
             }
             let ids = infer_from_endpoint(
@@ -1228,6 +1262,54 @@ mod native {
             assert_eq!(fourth.rows.len(), 2);
             assert!(host.macos_quick_commit(&fourth, 0, None, Instant::now()).is_err());
             assert!(fourth.claim(&host, 0, false).is_err());
+        }
+
+        #[test]
+        fn macos_quick_keys_host_validates_before_persisting_and_reloads_the_same_map() {
+            let (root, host) = fixture();
+            let save = |values| host.settings_form_update(&serde_json::json!({
+                "configId":"quickPaste", "values":values,
+            }));
+            save(serde_json::json!({"QuickPasteDeleteKey":"F12","QuickPasteNextKey":"Z"})).unwrap();
+            let snapshot = host.macos_quick_key_snapshot().unwrap();
+            assert_eq!((snapshot as u32).to_le_bytes(), [0x7b, b'F', b'Q', b'Z']);
+            assert!(save(serde_json::json!({"QuickPasteNextKey":"F12"})).is_err());
+            assert!(save(serde_json::json!({"QuickPasteNextKey":"E"})).is_err());
+            assert_eq!(host.macos_quick_key_snapshot(), Some(snapshot));
+            drop(host);
+            let paths = AppPaths::from_data_root(root.path().to_owned());
+            let reopened = HostState::open_isolated_visual(paths, 29065).unwrap();
+            assert_eq!(reopened.macos_quick_key_snapshot().unwrap() as u32, snapshot as u32);
+        }
+
+        #[test]
+        fn macos_quick_keys_change_retires_delete_and_queue_even_after_restore() {
+            let (_root, host) = fixture();
+            host.store().lock().insert_clips(&samples(2)).unwrap();
+            let session = open(&host, VERSION);
+            assert_eq!(host.macos_quick_key_snapshot(), Some(session.key_snapshot));
+            let change = |key: &str| {
+                let mut inner = host.inner.lock();
+                let mut next = inner.qp_config.clone();
+                next.action_keys.delete = key.into();
+                inner.macos_quick_keys_changing(&next);
+                inner.qp_config = next;
+            };
+            change("D");
+            assert!(session.valid(&host.inner.lock(), 1));
+            change("J");
+            change("D");
+            assert_ne!(host.macos_quick_key_snapshot(), Some(session.key_snapshot));
+            assert!(!session.valid(&host.inner.lock(), 1));
+            assert!(session.delete(&host, 1, Instant::now(), || Some(VERSION)).is_err());
+            change("D1");
+            let session = open(&host, VERSION);
+            assert!(!session.can_delete);
+            assert!(session.delete(&host, 1, Instant::now(), || Some(VERSION)).is_err());
+            assert!(host.store().lock().get_clip(&session.order[1].id).is_ok());
+            let session = open(&host, VERSION);
+            change("Z");
+            assert!(session.arm(&host, 1, || Some(VERSION)).is_err());
         }
 
         #[test]

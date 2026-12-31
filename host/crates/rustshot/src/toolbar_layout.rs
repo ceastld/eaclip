@@ -11,55 +11,7 @@ pub(crate) use crate::toolbar_popup::{
     ToolbarFlyout, FLYOUT_GAP, FLYOUT_PADDING, FLYOUT_TIP_HEIGHT, FLYOUT_TIP_WIDTH,
 };
 
-// The standalone editor has its own command bar and a movable drawing strip.
-// Keep the same measurements for viewport fitting, hit tests, drag and paint.
-pub(crate) const IMAGE_HEADER: f32 = 52.;
-pub(crate) const IMAGE_FOOTER: f32 = 32.;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ImageStrip {
-    pub button: f32,
-    pub row: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl ImageStrip {
-    pub fn new(width: f32, slot_count: usize, english: bool) -> Self {
-        // Pointer, crop, configured slots, OCR and More. The separators frame
-        // the drawing slots, and the first item is a drag handle.
-        let buttons = slot_count + 4;
-        let available = (width - 24.).max(64.);
-        let label_width = if english { 68. } else { 56. };
-        let mut items = vec![label_width; buttons];
-        items.insert(0, crate::toolbar_groups::GRIP_WIDTH);
-        items.insert(3, 9.);
-        items.insert(items.len() - 2, 9.);
-        let labelled = primary_width(&items) <= available;
-        let (button, row) = if labelled {
-            (label_width, 50.)
-        } else {
-            (36., 36.)
-        };
-        for item in &mut items {
-            if *item == label_width {
-                *item = button;
-            }
-        }
-        let width = primary_width(&items).min(available);
-        let rows = primary_rows(&items, width);
-        Self {
-            button,
-            row,
-            width,
-            height: rows * row + (rows - 1.) * 2. + 14.,
-        }
-    }
-
-    pub fn bottom_inset(self) -> f32 {
-        IMAGE_FOOTER + 12. + self.height
-    }
-}
+pub(crate) use crate::toolbar_primary::image::{ImageStrip, IMAGE_FOOTER, IMAGE_HEADER};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolbarPanel {
@@ -221,42 +173,14 @@ impl ToolbarLayout {
     ) -> Self {
         let width = host.0 as f32 / dpi;
         let height = host.1 as f32 / dpi;
-        let monitor = PanelRect {
-            x: 0.,
-            y: IMAGE_HEADER,
-            width,
-            height: (height - IMAGE_HEADER - IMAGE_FOOTER).max(1.),
-        };
-        let budget = (width - 24.).max(64.);
+        let budget = toolbar_primary::image::available(width);
         let (pw, ph, property_level) = property_size(tool, count, budget);
-        let (x, y) =
-            position.unwrap_or(((width - strip.width) / 2., height - strip.bottom_inset()));
-        let top = monitor.y + 10.;
-        let bottom = monitor.bottom() - 10.;
-        let primary = PanelRect {
-            x: x.clamp(12., (width - strip.width - 12.).max(12.)),
-            y: y.clamp(top, (bottom - strip.height).max(top)),
-            width: strip.width,
-            height: strip.height,
-        };
-        let properties_above =
-            primary.y - top >= ph + 8. || primary.y - top >= bottom - primary.bottom();
-        let pw = pw.min(budget);
-        let properties = PanelRect {
-            x: (primary.x + (strip.width - pw) / 2.).clamp(12., (width - pw - 12.).max(12.)),
-            y: if properties_above {
-                primary.y - 8. - ph
-            } else {
-                primary.bottom() + 8.
-            },
-            width: pw,
-            height: ph,
-        };
+        let placement = strip.place(width, height, position, (pw, ph));
         Self {
-            primary,
-            properties,
-            properties_above,
-            monitor,
+            primary: placement.primary,
+            properties: placement.properties,
+            properties_above: placement.properties_above,
+            monitor: placement.monitor,
             tool,
             property_level,
             property_budget: budget,

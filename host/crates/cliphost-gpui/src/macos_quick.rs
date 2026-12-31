@@ -110,6 +110,7 @@ fn encode(
     can_arm: bool,
     can_delete: bool,
     can_pin: bool,
+    action_keys: [u8; 4],
 ) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -119,6 +120,7 @@ fn encode(
         can_arm: bool,
         can_delete: bool,
         can_pin: bool,
+        action_keys: [u8; 4],
     }
     if selected >= rows.len() || rows.len() > MAX_ROWS {
         return None;
@@ -129,6 +131,7 @@ fn encode(
         can_arm,
         can_delete,
         can_pin,
+        action_keys,
     })
     .ok()?;
     (bytes.len() <= MAX_JSON).then_some(bytes)
@@ -139,6 +142,8 @@ pub use native::{install, open_copy, refresh_language};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) use native::{capture_feature_changed, interrupt_for_mask_change};
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use native::{check_action_keys, recorded_letter};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
@@ -176,8 +181,11 @@ mod native {
     unsafe extern "C" {
         fn ec_quick_install(
             send: extern "C" fn(u64, u32, u32, i64, *mut c_void) -> bool,
+            keys: extern "C" fn() -> u64,
             english: bool,
         );
+        fn ec_quick_check_key(vk: u8) -> bool;
+        fn ec_quick_record_letter() -> u8;
         fn ec_quick_language(english: bool);
         fn ec_quick_link_current(session: u64, index: u32, version: i64) -> bool;
         fn ec_quick_ready(
@@ -188,6 +196,7 @@ mod native {
             selected: u32,
             can_arm: bool,
             can_delete: bool,
+            key_snapshot: u64,
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
@@ -413,7 +422,7 @@ mod native {
                 (START, None) => Action::Start,
                 (COPY, None) => Action::Copy,
                 (PASTE, Some(receiver)) => Action::Paste(receiver),
-                (ARM, None) => Action::Arm,
+                (ARM, None) if gesture.data.get().is_some_and(|s| s.can_arm) => Action::Arm,
                 (PIN, None)
                     if gesture.version == version
                         && gesture.can_pin()
@@ -502,6 +511,7 @@ mod native {
             data.can_arm,
             data.can_delete,
             g.can_pin(),
+            (data.key_snapshot as u32).to_le_bytes(),
         )
         .ok_or_else(|| {
             tr(
@@ -661,6 +671,7 @@ mod native {
                     data.selected as u32,
                     data.can_arm,
                     data.can_delete,
+                    data.key_snapshot,
                 );
                 // The worker might have encoded the model just before a
                 // switch. Retire only this session, never its replacement.
@@ -715,6 +726,42 @@ mod native {
         unsafe { ec_quick_finish(g.id, message.as_ptr(), message.len()) };
     }
 
+    extern "C" fn key_snapshot() -> u64 {
+        BRIDGE.try_with(|slot| {
+            slot.try_borrow().ok()?.as_ref()?.host.macos_quick_key_snapshot()
+        }).ok().flatten().unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn recorded_letter() -> Option<String> {
+        let vk = unsafe { ec_quick_record_letter() };
+        vk.is_ascii_uppercase().then(|| char::from(vk).to_string())
+    }
+
+    pub(crate) fn check_action_keys(
+        config: &cliphost_core::settings_form::QuickPasteConfig, field: &str,
+    ) -> Result<(), String> {
+        use cliphost_core::settings_form::macos_quick_keys::{codes, FIELDS};
+        if cliphost_core::is_headless() {
+            return Ok(());
+        }
+        for (key, vk) in FIELDS.into_iter().zip(codes(config)) {
+            if field != "ResetQuickPasteKeys" && field != key {
+                continue;
+            }
+            if !unsafe { ec_quick_check_key(vk) } {
+                let label = match vk {
+                    0x70..=0x83 => format!("F{}", vk - 0x6f),
+                    _ => char::from(vk).to_string(),
+                };
+                return Err(format!("⌥{label} {}", tr(
+                    "已被占用或不可用，请换一个键。",
+                    "is already taken or unavailable. Choose a different key.",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn install(host: Arc<HostState>, cx: &mut gpui::App) {
         let (work, mut jobs) = mpsc::channel::<Work>(4);
         let (preview, mut frames) = watch::channel::<Option<PreviewRequest>>(None);
@@ -726,7 +773,7 @@ mod native {
                 active: None,
             }))
         });
-        unsafe { ec_quick_install(send, cliphost_core::i18n::is_english()) };
+        unsafe { ec_quick_install(send, key_snapshot, cliphost_core::i18n::is_english()) };
         let worker = host.clone();
         cx.spawn(async move |cx| {
             while let Some(job) = jobs.recv().await {
@@ -987,6 +1034,21 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(rows: &[DisplayRow<'_>], selected: usize, arm: bool, delete: bool, pin: bool) -> Option<Vec<u8>> {
+        super::encode(rows, selected, arm, delete, pin, [b'D', b'F', b'Q', 0x28])
+    }
+
+    #[test]
+    fn macos_quick_keys_panel_receives_only_four_labels() {
+        let row = display_row(["t", "text", ""], "TextClipItem", false, false, false, false).unwrap();
+        let json = super::encode(&[row], 0, true, false, false, [0, 0x83, b'A', 0x28]).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["actionKeys"], serde_json::json!([0, 131, 65, 40]));
+        assert_eq!(value["canDelete"], false);
+        assert_eq!(value["canArm"], true);
+        assert!(value.get("keySnapshot").is_none());
+    }
 
     #[test]
     fn macos_capture_feature_quick_keeps_image_preview_and_list_commands() {

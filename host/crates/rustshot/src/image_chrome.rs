@@ -118,8 +118,9 @@ impl CaptureView {
         let p = Palette::new(self.light_theme);
         let size = window.viewport_size();
         let width = f32::from(size.width);
-        let wide = width >= 824.;
-        let compact = width < 680.;
+        use crate::image_commands::{Command, Header, HISTORY, OUTPUT, SCALE};
+        let layout = Header::new(width);
+        let compact = layout.compact;
         let image = self.image_canvas.as_ref().expect("image window");
         let busy = self.saving || self.processing || self.pin_handoff_pending;
         let output_rect = self.output_rect().ok();
@@ -138,140 +139,172 @@ impl CaptureView {
                 Style::Normal
             }
         };
-        let group = || {
-            div()
+        let percentage = image.viewport.zoom * 100.;
+        let mut group = |commands: &[Command]| {
+            let mut group = div()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(if compact { 2. } else { 4. }))
+                .gap(px(layout.gap));
+            for &command in commands {
+                if command == Command::Pin && crate::file_launch_command::clipboard_only() {
+                    continue;
+                }
+                let child = match command {
+                    Command::Separator => self.separator().into_any_element(),
+                    Command::Zoom => div()
+                        .flex()
+                        .items_center()
+                        .bg(rgb(p.track))
+                        .rounded(px(7.))
+                        .child(self.image_command(
+                            "image-zoom-out",
+                            None,
+                            "−",
+                            tr!("缩小 · Ctrl+−", "Zoom out · Ctrl+−"),
+                            Action::ZoomImage(1. / 1.1),
+                            Style::Normal,
+                            cx,
+                        ))
+                        .child(div().w(px(50.)).text_center().text_size(px(13.)).child(
+                            if percentage < 10. {
+                                format!("{percentage:.1}%")
+                            } else {
+                                format!("{percentage:.0}%")
+                            },
+                        ))
+                        .child(self.image_command(
+                            "image-zoom-in",
+                            None,
+                            "+",
+                            tr!("放大 · Ctrl++", "Zoom in · Ctrl++"),
+                            Action::ZoomImage(1.1),
+                            Style::Normal,
+                            cx,
+                        ))
+                        .into_any_element(),
+                    Command::Open => self
+                        .image_command(
+                            "image-open",
+                            Some(Icon::Folder),
+                            if layout.shows_text(command) {
+                                tr!("打开", "Open")
+                            } else {
+                                ""
+                            },
+                            tr!("打开图片 · Ctrl+O", "Open image · Ctrl+O"),
+                            Action::OpenImage,
+                            enabled(true),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Undo => self
+                        .image_command(
+                            "undo",
+                            Some(Icon::Undo),
+                            "",
+                            tr!("撤销 · Ctrl+Z", "Undo · Ctrl+Z"),
+                            Action::Undo,
+                            enabled(self.editor.document.can_undo()),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Redo => self
+                        .image_command(
+                            "redo",
+                            Some(Icon::Redo),
+                            "",
+                            tr!("重做 · Ctrl+Y", "Redo · Ctrl+Y"),
+                            Action::Redo,
+                            enabled(self.editor.document.can_redo()),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Fit => self
+                        .image_command(
+                            "image-fit",
+                            Some(Icon::Fit),
+                            if layout.shows_text(command) {
+                                tr!("适应窗口", "Fit")
+                            } else {
+                                ""
+                            },
+                            tr!("适应窗口 · Ctrl+0", "Fit window · Ctrl+0"),
+                            Action::FitImage,
+                            selected(image.auto_fit),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Actual => self
+                        .image_command(
+                            "image-actual",
+                            None,
+                            "1:1",
+                            tr!("原始大小 · Ctrl+1", "Actual size · Ctrl+1"),
+                            Action::ActualImage,
+                            selected(!image.auto_fit && image.viewport.zoom == 1.),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Pin => self
+                        .image_command(
+                            "pin",
+                            Some(Icon::Pin),
+                            if layout.shows_text(command) {
+                                tr!("贴图", "Pin")
+                            } else {
+                                ""
+                            },
+                            tr!("贴到桌面", "Pin to desktop"),
+                            Action::Pin,
+                            enabled(output),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Save => self
+                        .image_command(
+                            "save",
+                            Some(Icon::Save),
+                            if !layout.shows_text(command) {
+                                ""
+                            } else if self.saving {
+                                tr!("保存中…", "Saving…")
+                            } else {
+                                tr!("另存为", "Save as")
+                            },
+                            tr!("另存为 · Ctrl+S", "Save as · Ctrl+S"),
+                            Action::Save,
+                            enabled(output),
+                            cx,
+                        )
+                        .into_any_element(),
+                    Command::Copy => self
+                        .image_command(
+                            "copy",
+                            Some(Icon::Copy),
+                            if compact {
+                                tr!("复制", "Copy")
+                            } else {
+                                tr!("复制图片", "Copy image")
+                            },
+                            tr!("复制图片 · Ctrl+C", "Copy image · Ctrl+C"),
+                            Action::Copy,
+                            if output {
+                                Style::Primary
+                            } else {
+                                Style::Disabled
+                            },
+                            cx,
+                        )
+                        .into_any_element(),
+                };
+                group = group.child(child);
+            }
+            group
         };
-        let history = group()
-            .when(wide, |g| g.flex_1())
-            .child(self.image_command(
-                "image-open",
-                Some(Icon::Folder),
-                if wide { tr!("打开", "Open") } else { "" },
-                tr!("打开图片 · Ctrl+O", "Open image · Ctrl+O"),
-                Action::OpenImage,
-                enabled(true),
-                cx,
-            ))
-            .child(self.separator())
-            .child(self.image_command(
-                "undo",
-                Some(Icon::Undo),
-                "",
-                tr!("撤销 · Ctrl+Z", "Undo · Ctrl+Z"),
-                Action::Undo,
-                enabled(self.editor.document.can_undo()),
-                cx,
-            ))
-            .child(self.image_command(
-                "redo",
-                Some(Icon::Redo),
-                "",
-                tr!("重做 · Ctrl+Y", "Redo · Ctrl+Y"),
-                Action::Redo,
-                enabled(self.editor.document.can_redo()),
-                cx,
-            ));
-        let percentage = image.viewport.zoom * 100.;
-        let zoom = group()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .bg(rgb(p.track))
-                    .rounded(px(7.))
-                    .child(self.image_command(
-                        "image-zoom-out",
-                        None,
-                        "−",
-                        tr!("缩小 · Ctrl+−", "Zoom out · Ctrl+−"),
-                        Action::ZoomImage(1. / 1.1),
-                        Style::Normal,
-                        cx,
-                    ))
-                    .child(div().w(px(50.)).text_center().text_size(px(13.)).child(
-                        if percentage < 10. {
-                            format!("{percentage:.1}%")
-                        } else {
-                            format!("{percentage:.0}%")
-                        },
-                    ))
-                    .child(self.image_command(
-                        "image-zoom-in",
-                        None,
-                        "+",
-                        tr!("放大 · Ctrl++", "Zoom in · Ctrl++"),
-                        Action::ZoomImage(1.1),
-                        Style::Normal,
-                        cx,
-                    )),
-            )
-            .child(self.image_command(
-                "image-fit",
-                Some(Icon::Fit),
-                if wide { tr!("适应窗口", "Fit") } else { "" },
-                tr!("适应窗口 · Ctrl+0", "Fit window · Ctrl+0"),
-                Action::FitImage,
-                selected(image.auto_fit),
-                cx,
-            ))
-            .child(self.image_command(
-                "image-actual",
-                None,
-                "1:1",
-                tr!("原始大小 · Ctrl+1", "Actual size · Ctrl+1"),
-                Action::ActualImage,
-                selected(!image.auto_fit && image.viewport.zoom == 1.),
-                cx,
-            ));
-        let actions = group()
-            .when(wide, |g| g.flex_1().justify_end())
-            .when(!crate::file_launch_command::clipboard_only(), |bar| {
-                bar.child(self.image_command(
-                    "pin",
-                    Some(Icon::Pin),
-                    if wide { tr!("贴图", "Pin") } else { "" },
-                    tr!("贴到桌面", "Pin to desktop"),
-                    Action::Pin,
-                    enabled(output),
-                    cx,
-                ))
-            })
-            .child(self.image_command(
-                "save",
-                Some(Icon::Save),
-                if compact {
-                    ""
-                } else if self.saving {
-                    tr!("保存中…", "Saving…")
-                } else {
-                    tr!("另存为", "Save as")
-                },
-                tr!("另存为 · Ctrl+S", "Save as · Ctrl+S"),
-                Action::Save,
-                enabled(output),
-                cx,
-            ))
-            .child(self.image_command(
-                "copy",
-                Some(Icon::Copy),
-                if compact {
-                    tr!("复制", "Copy")
-                } else {
-                    tr!("复制图片", "Copy image")
-                },
-                tr!("复制图片 · Ctrl+C", "Copy image · Ctrl+C"),
-                Action::Copy,
-                if output {
-                    Style::Primary
-                } else {
-                    Style::Disabled
-                },
-                cx,
-            ));
+        let history = group(&HISTORY).when(layout.wide, |g| g.flex_1());
+        let zoom = group(&SCALE);
+        let actions = group(&OUTPUT).when(layout.wide, |g| g.flex_1().justify_end());
         let header = self
             .image_band("image-header", width, 0., IMAGE_HEADER)
             .border_b_1()

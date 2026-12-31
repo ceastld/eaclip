@@ -1602,7 +1602,15 @@ pub fn dock_editor(window: &gpui::Window, owner: isize) -> Result<(), String> {
     post_native(window, Box::new(move |hwnd| editor_docking::register(hwnd, owner)))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn dock_editor(window: &gpui::Window, owner: isize) -> Result<(), String> {
+    // Unlike an unattached Windows fixture, zero here can also mean that a
+    // retained item editor has been repurposed by an independent copy notice.
+    crate::macos_window::dock_item_editor(window, owner);
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn dock_editor(_: &gpui::Window, _: isize) -> Result<(), String> {
     Ok(())
 }
@@ -1624,9 +1632,18 @@ pub fn set_companion_visible(window: &gpui::Window, visible: bool) -> Result<(),
     post_native(window, Box::new(move |hwnd| editor_docking::set_enabled(hwnd, visible)))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn dock_companion(window: &gpui::Window, owner: isize, _: f64) -> Result<(), String> {
+    // AppKit reads the actual minimum from this tool's WindowOptions.
+    dock_editor(window, owner)
+}
+#[cfg(target_os = "macos")]
+pub fn undock_companion(window: &gpui::Window) -> Result<(), String> {
+    dock_editor(window, 0)
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn dock_companion(_: &gpui::Window, _: isize, _: f64) -> Result<(), String> { Ok(()) }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn undock_companion(_: &gpui::Window) -> Result<(), String> { Ok(()) }
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_companion_visible(_: &gpui::Window, _: bool) -> Result<(), String> { Ok(()) }
@@ -1823,6 +1840,33 @@ pub(crate) fn initial_work_area(
 
 /// Initial placement only. Retained windows keep the user's position, size,
 /// focus and activation policy when hidden and shown again.
+pub(crate) fn tool_popup_options(
+    preferred: gpui::Size<gpui::Pixels>,
+    minimum: gpui::Size<gpui::Pixels>,
+    focus: bool,
+    cx: &gpui::App,
+) -> gpui::WindowOptions {
+    let (bounds, display_id) = initial_popup_bounds(preferred, minimum, cx);
+    hidden_tool_options(bounds, display_id, minimum, focus)
+}
+
+fn hidden_tool_options(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    display_id: Option<gpui::DisplayId>,
+    minimum: gpui::Size<gpui::Pixels>,
+    focus: bool,
+) -> gpui::WindowOptions {
+    gpui::WindowOptions {
+        titlebar: None,
+        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+        display_id,
+        window_min_size: Some(minimum),
+        focus,
+        show: false,
+        ..Default::default()
+    }
+}
+
 pub(crate) fn initial_popup_bounds(
     preferred: gpui::Size<gpui::Pixels>,
     minimum: gpui::Size<gpui::Pixels>,
@@ -1883,6 +1927,25 @@ mod ceabox_placement_tests {
     fn area(left: f64, top: f64, width: f64, height: f64, scale: f64) -> OverlayWorkArea {
         OverlayWorkArea { work: Rect { left, top, width, height },
             dpi_scale_x: scale, dpi_scale_y: scale }
+    }
+
+    #[test]
+    fn macos_tool_popup_preserves_focus_policy_and_minimum_on_small_screens() {
+        use gpui::{point, px, size, WindowBounds};
+        let work = area(52., 24., 388., 510., 1.);
+        let minimum = size(px(320.), px(250.));
+        for width in [400., 480.] {
+            let bounds = super::popup_bounds_in_points(size(px(width), px(600.)), minimum, work).unwrap();
+            for focus in [false, true] {
+                let options = super::hidden_tool_options(bounds, None, minimum, focus);
+                assert!(options.titlebar.is_none() && !options.show);
+                assert_eq!(options.focus, focus);
+                assert_eq!(options.window_min_size, Some(minimum));
+                let Some(WindowBounds::Windowed(frame)) = options.window_bounds else { panic!() };
+                assert_eq!(frame.origin, point(px(52.), px(24.)));
+                assert_eq!(frame.size, size(px(388.), px(510.)));
+            }
+        }
     }
 
     #[test]

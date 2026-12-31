@@ -10,6 +10,10 @@ use crate::fifo::{
 };
 use crate::quick_paste::{DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, MIN_LIST_LIMIT};
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_quick_keys.rs"]
+pub mod macos_quick_keys;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct QuickPasteConfig {
@@ -771,16 +775,19 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
         #[cfg(target_os = "macos")]
         field(
             "EnableDeleteShortcut",
-            tr("按 D 删除当前记录", "Press D to delete the selected item"),
-            tr("在便捷粘贴预览中按住 ⌥ 再按 D，会立即删除选中记录并关闭预览。松开 ⌥ 不会粘贴。", "While the preview is open, hold ⌥ and press D to immediately delete the selected item and close the preview without pasting."),
+            tr("允许快捷键删除记录", "Allow shortcut deletion"),
+            tr("在便捷粘贴中按删除操作键会立即删除选中记录并关闭预览。关闭此开关仍保留键位。", "The delete action immediately removes the selected item and closes Quick Paste. Turning it off keeps the key assignment."),
             tr("常规", "General"),
             "checkbox",
             9,
             json!(cfg.enable_delete_shortcut),
         ),
     ];
-    #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(target_os = "macos")]
+        let keys = macos_quick_keys::configured(cfg);
+        #[cfg(not(target_os = "macos"))]
+        let keys = cfg.effective_action_keys();
         let entries = [
             (tr("主要操作", "Primary action"), tr("选中项目的第一项操作，松开触发键执行。", "Select the first available item action.")),
             (tr("次要操作", "Secondary action"), tr("选中项目的第二项操作，松开触发键执行。", "Select the second available item action.")),
@@ -792,8 +799,16 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
         ];
         for (index, (label, description)) in entries.into_iter().enumerate() {
             let key = crate::quick_paste::QUICK_PASTE_KEY_FIELDS[index];
+            #[cfg(target_os = "macos")]
+            if !macos_quick_keys::FIELDS.contains(&key) { continue; }
+            #[cfg(target_os = "macos")]
+            let description = if macos_quick_keys::unavailable(cfg, &keys, index) {
+                tr("原键位不可用，已保留原配置。请录入 A–Z 或 F1–F20。", "The original key is unavailable. Its setting was kept. Record A–Z or F1–F20.")
+            } else if index == 2 {
+                tr("需开启“允许快捷键删除记录”。按键立即删除，松开 ⌥ 不粘贴。", "Requires Allow shortcut deletion. Deletes immediately without pasting on release.")
+            } else { description };
             let mut entry = field(key, label, description, tr("操作键", "Action keys"), "text",
-                10 + index as i32, json!(cfg.effective_action_keys().values()[index]));
+                10 + index as i32, json!(keys.values()[index]));
             // Reuse the existing keyboard recorder, focus, per-key restore and clear.
             entry["formEditor"] = json!("hotkey");
             fields.push(entry);
@@ -1214,15 +1229,11 @@ mod tests {
                 "QuickPastePrimaryKey",
                 #[cfg(not(target_os = "macos"))]
                 "QuickPasteSecondaryKey",
-                #[cfg(not(target_os = "macos"))]
                 "QuickPasteDeleteKey",
                 #[cfg(not(target_os = "macos"))]
                 "QuickPasteEnterKey",
-                #[cfg(not(target_os = "macos"))]
                 "QuickPasteFifoKey",
-                #[cfg(not(target_os = "macos"))]
                 "QuickPastePreviousKey",
-                #[cfg(not(target_os = "macos"))]
                 "QuickPasteNextKey",
             ]
         );

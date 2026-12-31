@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use cliphost_core::{i18n::tr, HostState};
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, Subscription, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    div, prelude::*, px, size, App, Context, Entity, Subscription, Window, WindowHandle,
 };
 use serde_json::{json, Value};
 
@@ -48,17 +47,12 @@ impl LanCompanionWindow {
                 return result;
             }
         }
-        let bounds = Bounds::centered(None, size(px(400.), px(600.)), cx);
+        let options = crate::platform::tool_popup_options(
+            size(px(400.), px(600.)), size(px(320.), px(250.)), !cliphost_core::is_headless(), cx,
+        );
         let handle = cx
             .open_window(
-                WindowOptions {
-                    titlebar: None,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(320.), px(250.))),
-                    show: false,
-                    focus: !cliphost_core::is_headless(),
-                    ..Default::default()
-                },
+                options,
                 move |window, cx| {
                     window.set_window_title(tr("设备互传", "Device sharing"));
                     #[cfg(target_os = "macos")]
@@ -169,11 +163,14 @@ impl LanCompanionWindow {
         self.page
             .update(cx, |page, cx| page.set_active(false, window, cx));
         self.protection = None;
-        #[cfg(target_os = "macos")]
-        let hidden = crate::platform::set_companion_visible(window, false);
-        #[cfg(not(target_os = "macos"))]
-        let hidden =
-            crate::platform::undock_companion(window).and_then(|_| crate::platform::hide(window));
+        // Retire the owner's deferred placement before ordering the window
+        // out. A fold only suspends the pane and keeps the binding intact.
+        let hidden = crate::platform::undock_companion(window).and_then(|_| {
+            #[cfg(target_os = "macos")]
+            return crate::platform::set_companion_visible(window, false);
+            #[cfg(not(target_os = "macos"))]
+            crate::platform::hide(window)
+        });
         if let Err(error) = hidden {
             log::warn!("Cannot hide the LAN companion: {error}");
         }

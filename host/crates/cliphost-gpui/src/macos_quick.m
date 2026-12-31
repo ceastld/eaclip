@@ -10,6 +10,7 @@ extern void *eaclip_queue_snapshot(int32_t pid);
 extern void eaclip_queue_release(void *target);
 extern int64_t eaclip_write_version(uint64_t scope);
 static ECQuickSend sendQuick;
+static ECQuickKeys readQuickKeys;
 static bool english;
 static uint64_t serial;
 static uint64_t queueToken;
@@ -19,9 +20,10 @@ static bool queueBusy;
 static const OSType signature = 0x45435150; // ECQP
 static EventHandlerRef handler;
 static EventHotKeyRef trigger;
-enum { ECKeyNext = 1, ECKeyUp, ECKeyDown, ECKeyEscape, ECKeyArm, ECKeyDelete, ECKeyOne, ECKeyLast = ECKeyOne + 9 };
-static const UInt32 commands[] = {
-    kVK_UpArrow,kVK_DownArrow,kVK_Escape,kVK_ANSI_F,kVK_ANSI_D,
+enum { ECKeyNext = 1, ECKeyUp, ECKeyDown, ECKeyEscape, ECKeyArm, ECKeyDelete,
+       ECKeyPreviousAlias, ECKeyNextAlias, ECKeyOne, ECKeyLast = ECKeyOne + 9 };
+_Static_assert(ECKeyLast < 32, "Temporary commands must fit in the event ID");
+static const UInt32 digits[] = {
     kVK_ANSI_1,kVK_ANSI_2,kVK_ANSI_3,kVK_ANSI_4,kVK_ANSI_5,
     kVK_ANSI_6,kVK_ANSI_7,kVK_ANSI_8,kVK_ANSI_9,kVK_ANSI_0
 };
@@ -32,6 +34,7 @@ static const NSTimeInterval maxWaitAfterRelease = .35;
 
 @interface ECQuickGesture : NSObject
 @property uint64_t session, queue;
+@property uint64_t keySnapshot;
 @property int64_t version;
 @property int32_t pid;
 @property void *target;
@@ -60,6 +63,9 @@ static NSTimeInterval mockNow = 100;
 static NSEventModifierFlags mockFlags = NSEventModifierFlagOption;
 static int errors;
 static bool mockBound[ECKeyLast+1];
+static UInt32 mockCode[ECKeyLast+1], mockConflict = UINT32_MAX;
+static uint64_t mockKeys = 'D' | ('F' << 8) | ('Q' << 16) | (0x28u << 24);
+static uint64_t fixtureKeys(void) { return mockKeys; }
 static void report(NSString *message) { errors++; }
 static int32_t foreground(void) { return mockPID; }
 static NSTimeInterval now(void) { return mockNow; }
@@ -101,16 +107,96 @@ static UInt32 eventBase(uint64_t identifier) {
     return ((UInt32)(identifier % 0x03ffffff) + 1) << 5;
 }
 
+// WPF VKs are not Carbon key codes. In particular Carbon A is zero.
+static UInt32 physicalKey(uint8_t vk) {
+    static const UInt32 letters[] = {
+        kVK_ANSI_A,kVK_ANSI_B,kVK_ANSI_C,kVK_ANSI_D,kVK_ANSI_E,kVK_ANSI_F,
+        kVK_ANSI_G,kVK_ANSI_H,kVK_ANSI_I,kVK_ANSI_J,kVK_ANSI_K,kVK_ANSI_L,
+        kVK_ANSI_M,kVK_ANSI_N,kVK_ANSI_O,kVK_ANSI_P,kVK_ANSI_Q,kVK_ANSI_R,
+        kVK_ANSI_S,kVK_ANSI_T,kVK_ANSI_U,kVK_ANSI_V,kVK_ANSI_W,kVK_ANSI_X,
+        kVK_ANSI_Y,kVK_ANSI_Z
+    };
+    static const UInt32 functions[] = {
+        kVK_F1,kVK_F2,kVK_F3,kVK_F4,kVK_F5,kVK_F6,kVK_F7,kVK_F8,kVK_F9,kVK_F10,
+        kVK_F11,kVK_F12,kVK_F13,kVK_F14,kVK_F15,kVK_F16,kVK_F17,kVK_F18,kVK_F19,kVK_F20
+    };
+    if (vk >= 'A' && vk <= 'Z') return letters[vk - 'A'];
+    if (vk >= 0x70 && vk <= 0x83) return functions[vk - 0x70];
+    return UINT32_MAX;
+}
+
+// Called synchronously by the focused settings recorder only. GPUI reports
+// the layout character, whereas Carbon registers a physical ANSI position.
+static uint8_t letterAt(UInt32 code) {
+    for (uint8_t vk = 'A'; vk <= 'Z'; ++vk)
+        if (physicalKey(vk) == code) return vk;
+    return 0;
+}
+
+uint8_t ec_quick_record_letter(void) {
+    if (!NSThread.isMainThread) return 0;
+    NSEvent *event = NSApp.currentEvent;
+    return event.type == NSEventTypeKeyDown && !event.isARepeat && !flags() ? letterAt(event.keyCode) : 0;
+}
+
+bool ec_quick_check_key(uint8_t vk) {
+    if (!NSThread.isMainThread) return false;
+    if (!vk || vk == 0x26 || vk == 0x28) return true;
+    UInt32 code = physicalKey(vk);
+    if (code == UINT32_MAX || active.paste) return false;
+#ifdef EACLIP_QUICK_INPUT_SMOKE
+    return code != mockConflict;
+#else
+    // ID zero can never address a session, even if the event arrives late.
+    EventHotKeyRef probe = NULL;
+    EventHotKeyID key = {signature, 0};
+    if (RegisterEventHotKey(code, optionKey, key, GetApplicationEventTarget(), 0, &probe) != noErr)
+        return false;
+    return UnregisterEventHotKey(probe) == noErr;
+#endif
+}
+
 static BOOL installTemporary(ECQuickGesture *g) {
-    // Capture D from the start. A press before the list is visible (or
-    // while deletion is disabled) cancels instead of leaking ⌥D + paste.
+    UInt32 commands[ECKeyLast + 1] = {
+        [ECKeyUp] = kVK_UpArrow, [ECKeyDown] = kVK_DownArrow, [ECKeyEscape] = kVK_Escape
+    };
+    if (!g.queue) {
+        g.keySnapshot = readQuickKeys();
+        if (g.keySnapshot == UINT64_MAX) return NO;
+        const UInt32 slots[] = {ECKeyDelete, ECKeyArm, ECKeyPreviousAlias, ECKeyNextAlias};
+        for (NSUInteger index = 0; index < 4; ++index) {
+            uint8_t vk = (uint8_t)(g.keySnapshot >> (8 * index));
+            if (!vk || (index == 2 && vk == 0x26) || (index == 3 && vk == 0x28)) {
+                commands[slots[index]] = UINT32_MAX;
+                continue;
+            }
+            UInt32 code = physicalKey(vk);
+            if (code == UINT32_MAX) return NO;
+            for (NSUInteger j = 0; j < index; ++j)
+                if (commands[slots[j]] == code) return NO;
+            commands[slots[index]] = code;
+        }
+        // Disabled D/F still cancel the gesture instead of leaking a literal
+        // Option chord followed by a paste. Never shadow another assignment.
+        for (NSUInteger index = 0; index < 2; ++index) {
+            if (commands[slots[index]] != UINT32_MAX) continue;
+            UInt32 guard = index == 0 ? kVK_ANSI_D : kVK_ANSI_F;
+            BOOL taken = NO;
+            for (NSUInteger j = 0; j < 4; ++j) taken |= commands[slots[j]] == guard;
+            if (!taken) commands[slots[index]] = guard;
+        }
+        for (UInt32 i = ECKeyOne; i <= ECKeyLast; ++i) commands[i] = digits[i - ECKeyOne];
+    }
     for (UInt32 i = ECKeyUp; i <= ECKeyLast; ++i) {
         if (g.queue && i != ECKeyEscape) continue;
+        if (commands[i] == UINT32_MAX) continue;
 #ifdef EACLIP_QUICK_INPUT_SMOKE
+        if (commands[i] == mockConflict) { uninstallTemporary(); return NO; }
+        mockCode[i] = commands[i];
         mockBound[i] = true;
 #else
         EventHotKeyID key = {signature, eventBase(g.session) | i};
-        if (RegisterEventHotKey(commands[i-ECKeyUp], optionKey, key, GetApplicationEventTarget(),
+        if (RegisterEventHotKey(commands[i], optionKey, key, GetApplicationEventTarget(),
                                 0, &temporary[i]) != noErr) {
             uninstallTemporary();
             return NO;
@@ -156,6 +242,12 @@ static BOOL valid(ECQuickGesture *g, BOOL checkBoard) {
     if (checkBoard) {
         g.checked = now();
         if (eaclip_write_version(0) != g.version) return NO;
+        if (g.paste && !g.queue) {
+            uint64_t current = readQuickKeys();
+            // A temporary lock owner must not spuriously cancel a gesture.
+            // The worker compares the original generation before every write.
+            if (current != UINT64_MAX && current != g.keySnapshot) return NO;
+        }
     }
     return active == g;
 }
@@ -280,10 +372,11 @@ static void quickTick(ECQuickGesture *g) {
 }
 
 void ec_quick_ready(uint64_t session, const uint8_t *bytes, size_t length,
-                    uint32_t count, uint32_t selected, bool canArm, bool canDelete) {
+                    uint32_t count, uint32_t selected, bool canArm, bool canDelete, uint64_t keySnapshot) {
     ECQuickGesture *g = active;
     if (!g || g.session != session || g.ready || g.submitting) return;
-    if (!valid(g, YES) || !count || count > 256 || selected >= count ||
+    if (!valid(g, YES) || (g.paste && !g.queue && keySnapshot != g.keySnapshot) ||
+        !count || count > 256 || selected >= count ||
         !bytes || !length || length > 8*1024*1024) {
         stop(g, NO);
         return;
@@ -291,7 +384,7 @@ void ec_quick_ready(uint64_t session, const uint8_t *bytes, size_t length,
     g.ready = YES;
     g.count = count;
     g.selected = stepIndex(selected, g.offset, count);
-    g.canArm = canArm;
+    g.canArm = g.paste && !g.queue && canArm && (uint8_t)(keySnapshot >> 8) != 0;
     // A quick tap may complete before storage returns. Never pop a stale
     // preview or dispatch a delayed paste after the short handoff timeout.
     quickTick(g);
@@ -306,7 +399,7 @@ void ec_quick_ready(uint64_t session, const uint8_t *bytes, size_t length,
         stop(g, NO);
         return;
     }
-    g.canDelete = g.paste && !g.queue && canDelete;
+    g.canDelete = g.paste && !g.queue && canDelete && (uint8_t)keySnapshot != 0;
     preview(g);
 }
 
@@ -377,7 +470,7 @@ static void beginGesture(BOOL paste) {
         NSDictionary *model = @{@"selected":@0, @"canArm":@NO, @"items":@[
             @{@"kind":@"queue", @"pinned":@NO, @"title":progress, @"preview":@""}]};
         NSData *data = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
-        ec_quick_ready(g.session, data.bytes, data.length, 1, 0, false, false);
+        ec_quick_ready(g.session, data.bytes, data.length, 1, 0, false, false, 0);
     } else if (!sendQuick(g.session, ECQuickStart, 0, g.version, NULL)) {
         stop(g, NO);
         report(label(@"剪贴板已变化或操作正忙。请重新选择。", @"Clipboard changed or busy. Try again."));
@@ -406,6 +499,8 @@ static void useCommand(UInt32 code) {
         return;
     }
     if (code < ECKeyNext || code > ECKeyLast) return;
+    if (code == ECKeyPreviousAlias) code = ECKeyUp;
+    if (code == ECKeyNextAlias) code = ECKeyDown;
     if (!g.ready) {
         if (code < ECKeyOne) g.offset += code == ECKeyUp ? -1 : 1;
         else stop(g, NO);
@@ -468,9 +563,10 @@ void ec_quick_language(bool en) {
     if (g && g.ready && !g.submitting) ec_quick_panel_language(g.session, en);
 }
 
-void ec_quick_install(ECQuickSend send, bool en) {
-    if (!NSThread.isMainThread || sendQuick || !send) return;
+void ec_quick_install(ECQuickSend send, ECQuickKeys keys, bool en) {
+    if (!NSThread.isMainThread || sendQuick || !send || !keys) return;
     sendQuick = send;
+    readQuickKeys = keys;
     english = en;
 #ifndef EACLIP_QUICK_INPUT_SMOKE
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -557,7 +653,7 @@ static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t versio
     return true;
 }
 static void list(uint64_t id) {
-    ec_quick_ready(id, (const uint8_t *)"{}", 2, 12, 1, true, true);
+    ec_quick_ready(id, (const uint8_t *)"{}", 2, 12, 1, true, true, mockKeys);
 }
 static void releaseOption(void) {
     mockFlags = 0;
@@ -565,6 +661,69 @@ static void releaseOption(void) {
     mockNow += .05;
     quickTick(active);
 }
+static BOOL checkQuickKeys(void) {
+    unsigned beforeDelete = deletes, beforeArm = arms, beforePaste = pastes, beforeCopy = copies;
+    mockPID = getpid() + 1;
+    mockFlags = NSEventModifierFlagOption;
+    mockKeys = 'A' | (0x83u << 8) | ('J' << 16) | (0x70u << 24);
+    if (letterAt(kVK_ANSI_A) != 'A' || letterAt(kVK_ANSI_Z) != 'Z' || letterAt(kVK_ANSI_1) ||
+        !ec_quick_check_key('A') || !ec_quick_check_key(0x83) ||
+        ec_quick_check_key('1') || ec_quick_check_key(0xc0) || ec_quick_check_key(0x84)) return NO;
+    // Cancel a partially registered set, including Carbon key code zero.
+    mockConflict = kVK_ANSI_A;
+    if (ec_quick_check_key('A')) return NO;
+    int beforeError = errors;
+    useCommand(ECKeyNext);
+    if (active || shown || errors != beforeError + 1) return NO;
+    errors = beforeError;
+    for (UInt32 i = ECKeyUp; i <= ECKeyLast; ++i) if (mockBound[i]) return NO;
+    mockConflict = UINT32_MAX;
+    useCommand(ECKeyNext);
+    if (!active || !mockBound[ECKeyDelete] || mockCode[ECKeyDelete] != kVK_ANSI_A ||
+        mockCode[ECKeyArm] != kVK_F20 || mockCode[ECKeyPreviousAlias] != kVK_ANSI_J ||
+        mockCode[ECKeyNextAlias] != kVK_F1 || mockCode[ECKeyOne + 9] != kVK_ANSI_0) return NO;
+    useCommand(ECKeyPreviousAlias);
+    list(active.session);
+    if (!shown || active.selected != 0) return NO;
+    useCommand(ECKeyNextAlias);
+    if (active.selected != 1) return NO;
+    useCommand(ECKeyOne+9);
+    useCommand(ECKeyUp);
+    useCommand(ECKeyDelete);
+    releaseOption();
+    if (deletes != beforeDelete + 1 || row != 8 || !active.submitting) return NO;
+    ec_quick_finish(active.session,NULL,0);
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    list(active.session);
+    useCommand(ECKeyArm);
+    if (arms != beforeArm + 1 || !active.armed) return NO;
+    ec_quick_finish(active.session,NULL,0);
+    // A settings edit races with the initial load or the displayed selection.
+    useCommand(ECKeyNext);
+    ec_quick_ready(active.session,(const uint8_t *)"{}",2,12,1,true,true,mockKeys ^ 1);
+    if (active || shown) return NO;
+    useCommand(ECKeyNext);
+    list(active.session);
+    mockKeys += UINT64_C(1) << 32;
+    useCommand(ECKeyDelete);
+    if (active || shown || deletes != beforeDelete + 1) return NO;
+    mockKeys = ('D' << 16) | (0x28u << 24);
+    useCommand(ECKeyNext);
+    if (!active || mockBound[ECKeyDelete] || mockBound[ECKeyNextAlias] ||
+        !mockBound[ECKeyPreviousAlias] || mockCode[ECKeyPreviousAlias] != kVK_ANSI_D) return NO;
+    list(active.session);
+    useCommand(ECKeyPreviousAlias);
+    if (active.selected != 0 || active.canDelete || active.canArm) return NO;
+    useCommand(ECKeyEscape);
+    ec_quick_copy();
+    list(active.session);
+    for (UInt32 i = ECKeyUp; i <= ECKeyLast; ++i) if (mockBound[i]) return NO;
+    if (!shown || active.paste) return NO;
+    ec_quick_interrupt();
+    return !active && !shown && pastes == beforePaste && copies == beforeCopy;
+}
+
 static BOOL checkMaskInterrupt(void) {
     unsigned cancelled = cancels, copied = copies, pasted = pastes, remembered = remembers;
     for (int paste = 0; paste < 2; ++paste) {
@@ -596,7 +755,7 @@ static BOOL checkMaskInterrupt(void) {
 int main(void) {
     @autoreleasepool {
         mockPID = getpid()+1;
-        ec_quick_install(deliver, true);
+        ec_quick_install(deliver, fixtureKeys, true);
         ec_quick_copy();
         if (mockBound[ECKeyDelete]) return 24;
         uint64_t first = active.session;
@@ -708,7 +867,7 @@ int main(void) {
         useCommand(ECKeyDelete);
         if (active || deletes || mockBound[ECKeyDelete]) return 20;
         useCommand(ECKeyNext);
-        ec_quick_ready(active.session,(const uint8_t *)"{}",2,12,1,true,false);
+        ec_quick_ready(active.session,(const uint8_t *)"{}",2,12,1,true,false,mockKeys);
         useCommand(ECKeyDelete);
         if (active || deletes) return 21;
         useCommand(ECKeyNext);
@@ -802,7 +961,9 @@ int main(void) {
         if (shown || !active.submitting || row != 1 || copies != 2) return 44;
         ec_quick_finish(active.session,NULL,0);
         if (!checkMaskInterrupt()) return 40;
+        if (!checkQuickKeys()) return 45;
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
+        puts("Quick Paste custom keys passed registration, rollback, navigation and stale gesture checks.");
         puts("Mask changes retired pending and visible Quick Copy and Paste sessions.");
         puts("Quick file preview kept the original copy and Option-release paste targets.");
         puts("Quick paste passed isolated focus, key-up, selection, cancellation, copy and FIFO checks");

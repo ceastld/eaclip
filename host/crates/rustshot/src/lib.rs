@@ -12,6 +12,8 @@ mod pin_color_display;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod toolbar_defaults;
+#[cfg(any(windows, target_os = "macos"))]
+mod image_commands;
 #[cfg(target_os = "macos")]
 mod toolbar_icons;
 #[cfg(any(windows, target_os = "macos"))]

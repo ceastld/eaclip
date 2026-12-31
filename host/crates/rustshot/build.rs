@@ -44,6 +44,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_toolbar.h");
         println!("cargo:rerun-if-changed=src/macos_editor_strip.h");
         println!("cargo:rerun-if-changed=src/macos_editor_capture_bar.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_image_bar.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
             for header in ["frames.h", "editor.h", "compare.h", "pins.h", "save.h"] {

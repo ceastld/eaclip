@@ -633,22 +633,40 @@ impl SettingsForm {
         value: &Value,
         cx: &mut Context<Self>,
     ) -> bool {
-        #[cfg(not(target_os = "macos"))]
         if cliphost_core::quick_paste::QUICK_PASTE_KEY_FIELDS.contains(&key) || key == "ResetQuickPasteKeys" {
             // Validate the entire local map against the current draft (not just
             // the last disk receipt) so duplicate keys never enter the queue.
+            #[cfg(target_os = "macos")]
+            let Some((mut config, trigger)) = self.host.macos_quick_key_draft() else {
+                self.trigger_issue = Some((key.to_string(), tr(
+                    "设置正忙，请稍后重试。", "Settings are busy. Try again shortly.",
+                ).into()));
+                cx.notify();
+                return false;
+            };
+            #[cfg(not(target_os = "macos"))]
             let mut config = cliphost_core::settings_form::QuickPasteConfig::default();
+            #[cfg(not(target_os = "macos"))]
             let mut trigger = cliphost_core::global_hotkey::DEFAULT_QUICK_PASTE.to_string();
             for field in &self.fields {
                 let field_key = field["key"].as_str().unwrap_or_default();
+                #[cfg(not(target_os = "macos"))]
                 if field_key == "HotkeyQuickPaste" {
                     trigger = text_value(field);
                 }
                 config.action_keys.set_field(field_key, &text_value(field));
             }
-            if let Err(error) = cliphost_core::settings_form::apply_quick_paste_keys(
+            #[cfg(not(target_os = "macos"))]
+            let result = cliphost_core::settings_form::apply_quick_paste_keys(
                 &mut config, &json!({(key): value}), &trigger, false,
-            ) {
+            );
+            #[cfg(target_os = "macos")]
+            let result = cliphost_core::settings_form::macos_quick_keys::apply_edit(
+                &mut config, &json!({(key): value}), &trigger,
+            );
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let result = result.and_then(|_| crate::macos_quick::check_action_keys(&config, key));
+            if let Err(error) = result {
                 self.trigger_issue = Some((key.to_string(), error));
                 cx.notify();
                 return false;
@@ -730,6 +748,21 @@ impl SettingsForm {
             }
             return;
         };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let chord = if plain && chord.len() == 1 && chord.as_bytes()[0].is_ascii_alphabetic()
+            && cliphost_core::settings_form::macos_quick_keys::FIELDS.contains(&key.as_str())
+            && !cliphost_core::is_headless()
+        {
+            let Some(physical) = crate::macos_quick::recorded_letter() else {
+                self.trigger_issue = Some((key, tr(
+                    "请按美式布局的 A–Z 键位或功能键 F1–F20。",
+                    "Use a US A–Z key position or F1–F20.",
+                ).into()));
+                cx.notify();
+                return;
+            };
+            physical
+        } else { chord };
         let value = json!(chord);
         if self.validate_shortcut_edit(&key, &value, cx) {
             self.stop_recording(window, cx);

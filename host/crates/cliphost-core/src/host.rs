@@ -5552,6 +5552,8 @@ impl HostState {
                 let mut hotkeys = prev_hotkeys.clone();
                 settings_form::apply_quick_paste(&mut qp, &values);
                 settings_form::apply_hotkeys(&mut hotkeys, &values);
+                #[cfg(target_os = "macos")]
+                settings_form::macos_quick_keys::apply_edit(&mut qp, &values, &hotkeys.hotkey_quick_paste)?;
                 #[cfg(not(target_os = "macos"))]
                 {
                     settings_form::apply_quick_paste_keys(
@@ -5625,6 +5627,8 @@ impl HostState {
                     if !qp.remember_selection || qp.selection_memory_seconds <= 0 {
                         inner.qp.remembered = None;
                     }
+                    #[cfg(target_os = "macos")]
+                    inner.macos_quick_keys_changing(&qp);
                     inner.qp_config = qp;
                 }
                 self.inner.lock().hotkeys = hotkeys.clone();
