@@ -460,6 +460,10 @@ impl SearchInput {
 
     fn committed_changed(&mut self, cx: &mut Context<Self>) {
         if self.last_committed != self.state.text {
+            #[cfg(any(target_os = "macos", test))]
+            if let Some(binding) = &mut self.list_search {
+                binding.last_commit = Some(std::time::Instant::now());
+            }
             self.last_committed.clone_from(&self.state.text);
             self.changed_events += 1;
             cx.emit(SearchEvent::Changed(self.state.text.clone()));

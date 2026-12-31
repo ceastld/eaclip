@@ -964,6 +964,8 @@ impl EditorWindow {
                 },
                 move |window, cx| {
                     window.set_window_title(tr("编辑剪贴板", "Edit item"));
+                    #[cfg(target_os = "macos")]
+                    crate::macos_window::prepare_tool_window(window);
                     if let Err(error) = crate::platform::register_probe_window(window) {
                         log::warn!("Editor window probe registration failed: {error}");
                     }
@@ -2662,7 +2664,13 @@ impl Render for EditorWindow {
                             text_color={color(&t.text_muted)} bg={color(&t.secondary)} />
                     }
                         .child(if favorite { tr("收藏", "Favorite") } else { tr("历史", "History") }))
-                    .child(div().flex_1())
+                    .child(div().flex_1().when(cfg!(target_os = "macos"), |gap| {
+                        gap.h_full().on_mouse_down(gpui::MouseButton::Left, |event, window, _| {
+                            if event.click_count == 1 && !event.modifiers.modified() {
+                                let _ = crate::platform::begin_owned_move(window);
+                            }
+                        })
+                    }))
                     .child(self.button_with_background("editor-close", "", color(&t.background), color(&t.hover))
                         .relative().child(self.paint_metadata.control("editor-close", close_enabled))
                         .size(px(style::metric("controlHeight", 30.))).p(px(0.))

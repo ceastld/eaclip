@@ -465,6 +465,8 @@ impl CeaBoxWindow {
                     },
                     move |window, cx| {
                         window.set_window_title("CeaBox");
+                        #[cfg(target_os = "macos")]
+                        crate::macos_window::prepare_tool_window(window);
                         let view =
                             cx.new(|cx| Self::new(Some(build_host), tokens, dark, window, cx));
                         let weak = view.downgrade();

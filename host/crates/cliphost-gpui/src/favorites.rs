@@ -2138,6 +2138,13 @@ impl NativeFavoritesView {
         self.search.read(cx).is_composing()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn blocks_auto_fold(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.actions_presented() && (self.blocks_external_navigation() || self.menu_lease.is_some()
+            || (self.active && self.display_panel) || self.macos_hover.over_preview(window)
+            || self.search.read(cx).blocks_auto_fold(window))
+    }
+
     pub fn handle_chrome_input(
         &mut self,
         task: ChromeTask,

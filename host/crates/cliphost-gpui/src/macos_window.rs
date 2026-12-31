@@ -82,6 +82,36 @@ fn restore(
     })
 }
 
+// Opening the list by keyboard with the pointer parked in another app
+// must not start a leave gesture. Re-arm on every presentation, even if
+// the same native window is reused between ticks.
+#[derive(Default)]
+struct FoldTracker {
+    entered: Option<(isize, u64)>,
+}
+
+impl FoldTracker {
+    fn sample(
+        &mut self,
+        stamp: (isize, u64),
+        collapsed: bool,
+        active: bool,
+        hit: Option<bool>,
+    ) -> Option<bool> {
+        let inside = hit?;
+        if inside {
+            self.entered = Some(stamp);
+        } else if !collapsed && active && self.entered != Some(stamp) {
+            return None;
+        }
+        Some(inside)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use native::prepare_tool_window;
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub use native::tool_window_resizable;
 #[cfg(target_os = "macos")]
 pub use native::{initial_bounds, ClipboardWindow};
 
@@ -94,12 +124,35 @@ mod native {
 
     unsafe extern "C" {
         fn eaclip_list_area(display: u32, area: *mut Area) -> bool;
+        fn eaclip_list_pointer(view: *mut std::ffi::c_void, fold: bool, point: *const f64) -> u8;
+        fn eaclip_prepare_tool_window(view: *mut std::ffi::c_void);
+        #[cfg(debug_assertions)]
+        fn eaclip_tool_window_resizable(view: *mut std::ffi::c_void) -> bool;
         fn eaclip_list_frame(
             view: *mut std::ffi::c_void,
             fold: bool,
             pin: bool,
             frame: *mut Frame,
         ) -> bool;
+    }
+
+    pub(crate) fn prepare_tool_window(window: &Window) {
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::AppKit(app) = handle.as_raw() {
+                unsafe { eaclip_prepare_tool_window(app.ns_view.as_ptr()) };
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn tool_window_resizable(window: &Window) -> bool {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(app) = handle.as_raw() else {
+            return false;
+        };
+        unsafe { eaclip_tool_window_resizable(app.ns_view.as_ptr()) }
     }
 
     fn area(id: u32) -> Option<Area> {
@@ -145,9 +198,71 @@ mod native {
     #[derive(Default)]
     pub struct ClipboardWindow {
         last: Option<Frame>,
+        tracker: FoldTracker,
     }
 
     impl ClipboardWindow {
+        fn pointer(window: &Window, collapsed: bool, point: Option<[f64; 2]>) -> Option<bool> {
+            let handle = HasWindowHandle::window_handle(window).ok()?;
+            let RawWindowHandle::AppKit(app) = handle.as_raw() else {
+                return None;
+            };
+            let position = point.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+            match unsafe { eaclip_list_pointer(app.ns_view.as_ptr(), collapsed, position) } {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn poll(&mut self, window: &Window, host: &HostState, busy: bool) {
+            self.poll_at(window, host, busy, None);
+        }
+
+        fn poll_at(
+            &mut self,
+            window: &Window,
+            host: &HostState,
+            busy: bool,
+            point: Option<[f64; 2]>,
+        ) -> bool {
+            let stamp = host.native_clipboard_activation_stamp();
+            let state = host.hide_snapshot();
+            if !state.visible || state.behavior != cliphost_core::DismissBehavior::Fold {
+                self.tracker = FoldTracker::default();
+                if !busy {
+                    host.poll_hide();
+                }
+                return false;
+            }
+            let hit = if busy
+                || state.spa_modal_open
+                || state.move_interaction_active
+                || state.has_open_host_overlay
+                || state.is_layout_busy
+            {
+                None
+            } else {
+                Self::pointer(window, state.is_collapsed, point)
+            };
+            let sample =
+                self.tracker
+                    .sample(stamp, state.is_collapsed, window.is_window_active(), hit);
+            host.poll_macos_fold(stamp, state.is_collapsed, sample);
+            sample.is_some()
+        }
+
+        #[cfg(debug_assertions)]
+        pub fn check_fold_at(
+            &mut self,
+            window: &Window,
+            host: &HostState,
+            point: [f64; 2],
+        ) -> bool {
+            assert!(cliphost_core::is_headless());
+            self.poll_at(window, host, false, Some(point))
+        }
+
         /// Only the live window's NSView may be borrowed for this call.
         /// The store debounces writes and flushes the last frame on exit.
         pub fn observe(&mut self, window: &Window, host: &HostState) -> bool {
@@ -204,6 +319,22 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_fold_keyboard_show_waits_for_entry_or_deactivation() {
+        let mut tracker = FoldTracker::default();
+        let stamp = (11, 4);
+        assert_eq!(tracker.sample(stamp, false, true, Some(false)), None);
+        assert_eq!(tracker.sample(stamp, false, true, Some(true)), Some(true));
+        assert_eq!(tracker.sample(stamp, false, true, None), None);
+        assert_eq!(tracker.sample(stamp, false, true, Some(false)), Some(false));
+        assert_eq!(tracker.sample((11, 5), false, true, Some(false)), None);
+        assert_eq!(
+            tracker.sample((11, 5), false, false, Some(false)),
+            Some(false)
+        );
+        assert_eq!(tracker.sample((12, 5), true, false, Some(true)), Some(true));
+    }
 
     fn screens() -> [(u32, Area); 2] {
         [

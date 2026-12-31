@@ -294,6 +294,14 @@ pub(crate) mod decode {
     /// Decode only the declared raster format. Re-encoding the pixels means
     /// the viewer never receives original EXIF, trailing data or linked media.
     pub(crate) fn still(bytes: Vec<u8>, path: &std::path::Path) -> Option<Vec<u8>> {
+        still_with_max_edge(bytes, path, u32::MAX)
+    }
+
+    pub(crate) fn still_with_max_edge(
+        bytes: Vec<u8>,
+        path: &std::path::Path,
+        edge: u32,
+    ) -> Option<Vec<u8>> {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return None;
         }
@@ -355,6 +363,13 @@ pub(crate) mod decode {
             image.into_rgba8()
         };
         drop(bytes);
+        let raster = if raster.width().max(raster.height()) > edge {
+            DynamicImage::ImageRgba8(raster)
+                .thumbnail(edge, edge)
+                .into_rgba8()
+        } else {
+            raster
+        };
         let mut output = Png::default();
         image::codecs::png::PngEncoder::new(&mut output)
             .write_image(

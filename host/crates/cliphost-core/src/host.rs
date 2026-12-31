@@ -6741,7 +6741,7 @@ impl HostState {
             (
                 inner.window_pinned,
                 inner.window_visible,
-                DismissBehavior::parse(&inner.config.dismiss_behavior),
+                clipboard_dismiss_behavior(&inner),
             )
         };
         if pinned || !visible {
@@ -8717,20 +8717,23 @@ impl HostState {
     }
 
     pub fn set_pointer_in_host(&self, inside: bool) {
-        let mut inner = self.inner.lock();
+        Self::set_pointer_in_host_locked(&mut self.inner.lock(), inside);
+    }
+
+    fn set_pointer_in_host_locked(inner: &mut HostInner, inside: bool) {
         if inner.pointer_in_host && !inside && inner.no_focus_session_active && !inner.has_host_fake_focus {
             // Hover alone may own list input. Leaving ends that ownership, so
             // returning to the same pinned window cannot revive its old Enter.
-            drop_queued_clipboard_list_input(&mut inner);
+            drop_queued_clipboard_list_input(inner);
         }
         inner.pointer_in_host = inside;
         // C# EdgeHide's MouseEntered restores the existing window; it does not
         // start a new no-focus session or give hover persistent fake focus.
         if inside && inner.window_visible && inner.edge_tucked && !inner.is_collapsed
-            && !clipboard_move_active(&inner)
+            && !clipboard_move_active(inner)
         {
             inner.edge_tucked = false;
-            push_chrome(&mut inner, ChromeCommand::RestoreEdge);
+            push_chrome(inner, ChromeCommand::RestoreEdge);
         }
     }
 
@@ -8853,6 +8856,11 @@ impl HostState {
     }
 
     pub fn poll_hide(&self) -> crate::hide_policy::HostHideDecision {
+        self.maintain_hide_poll();
+        self.poll_hide_current_policy(#[cfg(test)] None)
+    }
+
+    fn maintain_hide_poll(&self) {
         if crate::hooks::take_foreground_refresh() { self.notify_accessibility_foreground(); }
         // C# `OnHostDismissPollTick` reads live mouse-over; it does **not** sample
         // foreground (that is `ForegroundWindowChanged` / WinEvent only).
@@ -8860,7 +8868,24 @@ impl HostState {
         self.retry_clipboard_deactivation();
         self.expire_fifo_if_idle();
         self.poll_toast_idle_collapse();
-        self.poll_hide_current_policy(#[cfg(test)] None)
+    }
+
+    /// AppKit hit testing must run outside the host lock. A menu, another
+    /// presentation or a resize can invalidate the sampled title bar.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn poll_macos_fold(&self, stamp: (isize, u64), collapsed: bool, hit: Option<bool>) {
+        self.maintain_hide_poll();
+        let Some(inside) = hit else { return };
+        let mut inner = self.inner.lock();
+        if stamp != (inner.host_hwnd, inner.clipboard_activation_generation)
+            || !inner.window_visible || inner.is_collapsed != collapsed
+            || DismissBehavior::parse(&inner.config.dismiss_behavior) != DismissBehavior::Fold
+        {
+            return;
+        }
+        Self::set_pointer_in_host_locked(&mut inner, inside);
+        // The native caller defers the sample for GPUI previews and menus.
+        Self::apply_hide_poll_locked(&mut inner, false, false, #[cfg(test)] None);
     }
 
     fn poll_hide_current_policy(
@@ -8872,8 +8897,15 @@ impl HostState {
         // an old poll must not hide a newly shown, clicked or pinned window.
         let can_tuck = self.host_can_tuck();
         let has_hover_popup = crate::host_hit_test::has_visible_native_hover_popup(self.host_hwnd());
-        let mut inner = self.inner.lock();
-        let snap = Self::hide_snapshot_locked(&inner, can_tuck);
+        Self::apply_hide_poll_locked(&mut self.inner.lock(), can_tuck, has_hover_popup,
+            #[cfg(test)] decision_ready)
+    }
+
+    fn apply_hide_poll_locked(
+        inner: &mut HostInner, can_tuck: bool, has_hover_popup: bool,
+        #[cfg(test)] decision_ready: Option<&dyn Fn(&crate::hide_policy::HostHideDecision)>,
+    ) -> crate::hide_policy::HostHideDecision {
+        let snap = Self::hide_snapshot_locked(inner, can_tuck);
         let mut decision = evaluate(HostHideTrigger::Poll, &snap);
         // A refused foreground request is not evidence of the user leaving.
         // Keep the presented window usable, without owning external input.
@@ -8901,7 +8933,7 @@ impl HostState {
         }
         #[cfg(test)]
         if let Some(decision_ready) = decision_ready { decision_ready(&decision); }
-        Self::apply_hide_decision_locked(&mut inner, &decision, HostHideTrigger::Poll);
+        Self::apply_hide_decision_locked(inner, &decision, HostHideTrigger::Poll);
         decision
     }
 
@@ -12565,7 +12597,7 @@ impl HostState {
     }
 
     fn hide_snapshot_locked(inner: &HostInner, can_tuck: bool) -> HostHideSnapshot {
-        let behavior = DismissBehavior::parse(&inner.config.dismiss_behavior);
+        let behavior = clipboard_dismiss_behavior(inner);
         HostHideSnapshot {
             behavior,
             visible: inner.window_visible,
@@ -15556,11 +15588,20 @@ fn clipboard_is_active(inner: &HostInner) -> bool {
         && crate::window_chrome::is_active(inner.host_hwnd).unwrap_or(inner.is_active)
 }
 
+// A Windows profile can retain its edge docking preference for a return
+// migration. AppKit has no edge tuck surface and exposes Normal instead.
+fn clipboard_dismiss_behavior(inner: &HostInner) -> DismissBehavior {
+    match DismissBehavior::parse(&inner.config.dismiss_behavior) {
+        DismissBehavior::EdgeHide if cfg!(target_os = "macos") => DismissBehavior::Hide,
+        behavior => behavior,
+    }
+}
+
 fn clipboard_deactivation_snapshot(inner: &HostInner) -> HostHideSnapshot {
     // Deactivated has no geometry/hover decision. Sample only its policy facts
     // under the state lock; native activation reads the registered HWND cache.
     HostHideSnapshot {
-        behavior: DismissBehavior::parse(&inner.config.dismiss_behavior),
+        behavior: clipboard_dismiss_behavior(inner),
         visible: inner.window_visible,
         is_pinned: inner.window_pinned,
         has_fake_focus: inner.has_host_fake_focus,

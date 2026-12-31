@@ -330,12 +330,18 @@ pub fn load_background(host: &HostState, request: BackgroundRequest) -> Backgrou
             result: BackgroundResult::Superseded,
         };
     }
-    let bounded = host.window_background_bytes_snapshot_bounded(MAX_SOURCE_BYTES);
+    #[cfg(target_os = "macos")]
+    let (snapshot, oversized) = (host.macos_background_snapshot(), false);
+    #[cfg(not(target_os = "macos"))]
+    let (snapshot, oversized) = {
+        let bounded = host.window_background_bytes_snapshot_bounded(MAX_SOURCE_BYTES);
+        (bounded.snapshot, bounded.oversized)
+    };
     from_snapshot(
         request,
-        bounded.snapshot.captured_path,
-        bounded.snapshot.content,
-        bounded.oversized,
+        snapshot.captured_path,
+        snapshot.content,
+        oversized,
     )
 }
 

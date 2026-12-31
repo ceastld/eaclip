@@ -27,6 +27,7 @@ static BOOL rseSensitivePin(NSArray<RSEMark *> *marks, RSShape *shape, BOOL stit
     if (shape || stitched || (applying && !CGRectEqualToRect(crop,full))) return YES;
     for (RSEMark *m in marks) {
         if (rseProtected(m) || m.mosaic || m.fillRuns || m.cut || m.filled ||
+            (m.tool == RSEText && (m.decoration.background || !rseValidDecoration(rseDecoration(m)))) ||
             (m.tool == RSEHighlightBox && rseMarkOpacity(m) == 100)) return YES;
     }
     return NO;
@@ -43,13 +44,18 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     }
     if (m.path || m.mosaic || m.fillRuns || m.cut || m.filled || !m.colour ||
         !rseMarkOpacity(m) || !(m.weight > 0) || !isfinite(m.weight)) return nil;
-    if (m.tool == RSEText && (!m.label.length || m.label.length > RSETextLimit)) return nil;
+    // A text background can obscure the original. Never retain it underneath
+    // a removable object, even if the current opacity is less than 100%.
+    if (m.tool == RSEText && (!m.label.length || m.label.length > RSETextLimit ||
+        m.decoration.background || !rseValidDecoration(rseDecoration(m)) ||
+        !(rseFontSize(m) >= RSEFontMin && rseFontSize(m) <= RSEFontMax))) return nil;
     CGRect ink = rseInkBounds(m);
     if (CGRectIsEmpty(ink) || !CGRectContainsRect(crop,CGRectIntegral(ink))) return nil;
     NSColor *colour = [m.colour colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     if (!(colour.alphaComponent > 0)) return nil;
     RSEMark *layer = [RSEMark new];
     layer.tool = m.tool;
+    layer.groupPath = m.groupPath;
     layer.weight = m.weight;
     layer.colour = [NSColor colorWithSRGBRed:colour.redComponent green:colour.greenComponent
                                        blue:colour.blueComponent alpha:colour.alphaComponent];
@@ -67,6 +73,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         layer.italic = m.italic;
         layer.regular = m.regular;
         layer.alignment = m.alignment;
+        layer.decoration = m.decoration;
     } else {
         layer.end = CGPointMake(m.end.x + m.offset.x - crop.origin.x,
                                 m.end.y + m.offset.y - crop.origin.y);
@@ -86,6 +93,7 @@ static RSEPinDocument *rseBuildPinDocument(CGImageRef source, CGRect crop, NSArr
         !CGRectEqualToRect(crop,CGRectIntegral(crop)) ||
         !CGRectContainsRect(CGRectMake(0,0,CGImageGetWidth(source),CGImageGetHeight(source)),crop)) return nil;
     // Charge storage and per-object overhead before allocating any image.
+    if (!rseGroupTree(marks,NULL)) return nil;
     NSUInteger metadata = 4096 + 1024*marks.count;
     if (metadata > budget || crop.size.width*crop.size.height*4 > budget-metadata) return nil;
     NSMutableArray<RSEMark *> *layers = [NSMutableArray arrayWithCapacity:marks.count];
@@ -93,6 +101,7 @@ static RSEPinDocument *rseBuildPinDocument(CGImageRef source, CGRect crop, NSArr
         RSEMark *layer = rsePinInk(m,crop);
         if (!layer) return nil;
         metadata += layer.label.length*2;
+        if (layer.groupPath.count) metadata += 64 + 32*layer.groupPath.count;
         [layers addObject:layer];
     }
     if (metadata > budget || crop.size.width*crop.size.height*4 > budget-metadata) return nil;
@@ -145,15 +154,34 @@ static BOOL rseResumePin(RSECanvas *canvas, RSEPinDocument *document) {
         return NO;
     // Rebuild only safe add operations in visible stacking order. Undo may
     // remove all visible ink, never undo the crop or resurrect deleted marks.
+    NSUInteger high = 0;
+    if (!rseGroupTree(document.marks,&high)) return NO;
+    NSArray<RSEMark *> *layers = [[NSArray alloc] initWithArray:document.marks copyItems:YES];
+    NSMutableSet *included = [NSMutableSet set];
     NSArray<RSEMark *> *marks = @[];
     NSMutableArray *history = [NSMutableArray arrayWithCapacity:document.marks.count];
-    for (RSEMark *layer in document.marks) {
+    for (RSEMark *layer in layers) {
+        // A top-level group is a single undo step, even if an unrelated
+        // annotation is painted between two of its members.
+        id root = layer.groupPath.firstObject ?: (id)layer;
+        if ([included containsObject:root]) continue;
         RSEChange *step = [RSEChange new];
         step.before = marks;
-        marks = [marks arrayByAddingObject:[layer copy]];
+        if (!high) marks = [marks arrayByAddingObject:layer];
+        else {
+            [included addObject:root];
+            NSMutableArray *visible = [NSMutableArray array];
+            for (RSEMark *member in layers) {
+                id key = member.groupPath.firstObject ?: (id)member;
+                if ([included containsObject:key]) [visible addObject:member];
+            }
+            marks = [visible copy];
+        }
         step.after = marks;
         [history addObject:step];
     }
+    canvas.groupSerial = high;
+    canvas.groupScope = nil;
     canvas.source = document.basePixels;
     canvas.openingPinMarks = canvas.marks = marks;
     canvas.history = history;

@@ -259,6 +259,42 @@ int rustshot_editor_demo(void) {
         if (v.picks.count || window.visible || window.attachedSheet) return 18;
         pointer = NSMakePoint(-1,-1);
         hold(8);
+
+        // Keep the original timeline stable. Capture the live text controls,
+        // the group selection and the finished canvas as separate previews.
+        NSPoint anchor = NSMakePoint(731,423);
+        RSEMark *note = rseEffectFixture(RSEText,anchor,anchor);
+        note.label = @"开幕导览  10:00";
+        note.fontSize = 30;
+        note.colour = ecPosterInk(0xfff9e9);
+        RSETextForm *style = [v textFormFor:note replacing:NO];
+        if (!style) return 19;
+        style.outline.hex.stringValue = @"#103454";
+        [style.outline controlTextDidChange:nil];
+        style.outline.slider.integerValue = 2;
+        style.background.hex.stringValue = @"#116E88";
+        [style.background controlTextDidChange:nil];
+        style.background.slider.integerValue = 92;
+        style.radius.integerValue = 9;
+        [style refreshDraft:style.radius];
+        [form removeFromSuperview];
+        host.frame = NSMakeRect(128,95,NSWidth(style.frame)+4,NSHeight(style.frame)+4);
+        [v addSubview:host];
+        [host.contentView addSubview:style];
+        [style setFrameOrigin:NSMakePoint(1,1)];
+        if (style.window != window || !style.applyButton.enabled) return 20;
+        ecDemoFrame(host,@"style",0,pointer,NO);
+        [host removeFromSuperview];
+        [v applyText:[style result:NSModalResponseOK] replacing:nil];
+        if (v.marks.count != 4 || v.marks.lastObject.tool != RSEText) return 21;
+        v.tool = RSEEdit;
+        v.picks = @[v.marks[0],v.marks[1]];
+        rseEditGroup(v,RSEObjectGroup);
+        if (!rseGroupSingle(v)) return 22;
+        ecDemoFrame(v,@"style",1,pointer,NO);
+        v.picks = nil;
+        [v refresh];
+        ecDemoFrame(v,@"style",2,pointer,NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

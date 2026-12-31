@@ -169,7 +169,9 @@ impl NativeWindow {
         let active = {
             // GPUI uses key-window ownership for hover on macOS. There is no
             // Win32 cursor poll to keep an active list open after show grace.
-            host.set_pointer_in_host(window.is_window_hovered());
+            if host.hide_snapshot().behavior != cliphost_core::DismissBehavior::Fold {
+                host.set_pointer_in_host(window.is_window_hovered());
+            }
             Some(window.is_window_active())
         };
         #[cfg(not(target_os = "macos"))]
@@ -187,6 +189,9 @@ impl NativeWindow {
             // Content thumb drags keep native mouse capture outside the HWND.
             // Preserve the existing drag-blocks-auto-dismiss policy without
             // changing focus/overlay ownership or delaying explicit Hide tasks.
+            #[cfg(target_os = "macos")]
+            self.placement.poll(window, host, content_drag_active);
+            #[cfg(not(target_os = "macos"))]
             if !content_drag_active {
                 host.poll_hide();
             }

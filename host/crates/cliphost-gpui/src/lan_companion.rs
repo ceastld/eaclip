@@ -61,6 +61,8 @@ impl LanCompanionWindow {
                 },
                 move |window, cx| {
                     window.set_window_title(tr("设备互传", "Device sharing"));
+                    #[cfg(target_os = "macos")]
+                    crate::macos_window::prepare_tool_window(window);
                     if let Err(error) = crate::platform::register_probe_window(window) {
                         log::warn!("LAN companion probe registration failed: {error}");
                     }

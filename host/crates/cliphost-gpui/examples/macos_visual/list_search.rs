@@ -87,6 +87,7 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
             // Use committed Unicode text, including a joined emoji. No physical
             // keystroke is sent to the machine's active keyboard layout.
             send(cx, "x", Some("快速复制"));
+            assert_eq!(report(cx)["historyTyping"], true);
             send(cx, "7", None);
             send(cx, "x", Some("👩🏽‍💻"));
             send(cx, "backspace", None);
@@ -236,5 +237,38 @@ async fn exercise_placement(cx: &mut gpui::AsyncApp, target: AnyWindowHandle, ho
     assert_eq!(host.macos_clipboard_position(), Some(saved));
     println!(
         "Mac list restored screen-local bounds, pinning and the expanded window after folding."
+    );
+
+    host.settings_form_update(&serde_json::json!({
+        "configId":"clip", "values":{"DismissBehavior":"fold"}
+    }))
+    .unwrap();
+    let mut hover = ClipboardWindow::default();
+    let mut sample = |cx: &mut gpui::AsyncApp, point| {
+        target
+            .update(cx, |_, window, _| hover.check_fold_at(window, host, point))
+            .unwrap()
+    };
+    let inside = [120., 16.];
+    let outside = [-40., 16.];
+    Timer::after(Duration::from_millis(950)).await;
+    assert!(sample(cx, inside));
+    assert!(host.hide_snapshot().pointer_in_host);
+    assert!(sample(cx, outside));
+    assert!(host.hide_snapshot().is_collapsed);
+    assert_eq!(settle(cx, Some(36.)).await, folded);
+    assert!(sample(cx, outside));
+    assert!(sample(cx, inside));
+    assert!(!host.hide_snapshot().is_collapsed);
+    assert_eq!(settle(cx, Some(558.)).await, normal);
+    host.apply_window_action("setCollapsed", true);
+    assert_eq!(settle(cx, Some(36.)).await, folded);
+    assert!(sample(cx, inside));
+    assert!(host.hide_snapshot().is_collapsed);
+    assert!(sample(cx, outside));
+    assert!(sample(cx, inside));
+    assert_eq!(settle(cx, Some(558.)).await, normal);
+    println!(
+        "AppKit list hit testing folded on leave, respected manual folding and restored on hover."
     );
 }

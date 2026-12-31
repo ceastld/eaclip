@@ -2909,9 +2909,15 @@ impl ClipboardPreview {
                             cx.notify();
                         }
                         let content_drag_active = this.scrollbar_drag_active(cx);
+                        #[cfg(target_os = "macos")]
+                        let defer_dismiss = content_drag_active
+                            || (host.hide_snapshot().behavior == cliphost_core::DismissBehavior::Fold
+                                && this.macos_fold_busy(window, cx));
+                        #[cfg(not(target_os = "macos"))]
+                        let defer_dismiss = content_drag_active;
                         if let Some(native) = &mut this.native {
                             match platform::with_hit_test_probe(|| {
-                                native.poll(window, &host, content_drag_active)
+                                native.poll(window, &host, defer_dismiss)
                             }) {
                                 Ok(tasks) => {
                                     for task in tasks {
@@ -3070,6 +3076,17 @@ impl ClipboardPreview {
                             favorites.update(cx, |favorites, cx| favorites.reclaim_idle_content(cx));
                         }
                         if state != this.window_state {
+                            #[cfg(target_os = "macos")]
+                            if state["isCollapsed"] != this.window_state["isCollapsed"] && snapshot.visible {
+                                if snapshot.is_collapsed {
+                                    this.cancel_native_hover();
+                                    this.focus.focus(window);
+                                } else if let Some(favorites) = this.favorites.as_ref().filter(|_| this.favorites_active) {
+                                    favorites.read(cx).focus_list(window);
+                                } else {
+                                    this.focus.focus(window);
+                                }
+                            }
                             this.window_state = state;
                             cx.notify();
                         }
@@ -7078,6 +7095,10 @@ impl ClipboardPreview {
             let mut report = report;
             report["favoriteFeedbackPresent"] = json!(self.favorite_feedback.is_some());
             report["favoriteUndoAvailable"] = json!(self.favorite_save_undo.is_some());
+            #[cfg(target_os = "macos")]
+            {
+                report["historyTyping"] = json!(self.search.read(cx).blocks_auto_fold(window));
+            }
             report["focus"] = json!({
                 "primaryPage": if self.favorites_active { "favorites" } else { "clipboard" },
                 "historyList": self.focus.is_focused(window),
@@ -7109,6 +7130,16 @@ impl ClipboardPreview {
 
 #[cfg(target_os = "macos")]
 impl ClipboardPreview {
+    fn macos_fold_busy(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.exit_pending || self.list_overlay_open() || self.menu_lease.is_some()
+            || self.favorite_lease.is_some() || self.phrases.picking_source
+            || self.native_dragging || self.native_drag_over.is_some() || cx.has_active_drag()
+            || self.history_content_drag.as_ref().is_some_and(|drag| drag.active())
+            || self.macos_hover.over_preview(window) || self.editor_window.is_some()
+            || crate::editor::has_active_input_windows() || self.search.read(cx).blocks_auto_fold(window)
+            || self.favorites.as_ref().is_some_and(|v| v.read(cx).blocks_auto_fold(window, cx))
+    }
+
     fn macos_unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_state["isCollapsed"] != true { return; }
         self.window_action("setCollapsed", "isCollapsed", cx);
