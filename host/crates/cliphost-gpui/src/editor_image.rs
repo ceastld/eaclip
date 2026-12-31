@@ -190,6 +190,7 @@ impl ImageViewport {
 }
 
 impl EditorWindow {
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
     fn annotate_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_annotate
             || self.props_open
@@ -466,7 +467,13 @@ impl EditorWindow {
         } else {
             return unavailable();
         }
-        if self.can_annotate {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let annotation = self.annotation_source();
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let can_annotate = annotation.is_some();
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let can_annotate = self.can_annotate;
+        if can_annotate {
             let pending = self.pending_tool.is_pending();
             let enabled = !pending && !self.saving && !self.composing(cx) && self.leave.is_none();
             let label = if pending {
@@ -474,12 +481,24 @@ impl EditorWindow {
             } else {
                 tr("标注图片", "Annotate image")
             };
-            row = row.child(
-                self.qa_button("image-annotate", label, false, enabled)
-                    .flex_none()
-                    .when(!enabled, |b| b.opacity(0.5).cursor_default())
-                    .on_click(cx.listener(|this, _, window, cx| this.annotate_image(window, cx))),
-            );
+            let button = self.qa_button("image-annotate", label, false, enabled)
+                .flex_none()
+                .when(!enabled, |b| b.opacity(0.5).cursor_default());
+            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+            let button = button.on_click(cx.listener(|this, _, window, cx| this.annotate_image(window, cx)));
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let button = {
+                let source = annotation.expect("annotation source checked above");
+                // A press on A must not finish on B after selection-follow
+                // reuses this window, including a fresh load of the same ID.
+                let group = source.control_id();
+                div().id(group).flex_none().child(button.when(enabled, |button| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.annotate_macos_image(&source, window, cx)
+                    }))
+                }))
+            };
+            row = row.child(button);
         }
         content
             .child(row)

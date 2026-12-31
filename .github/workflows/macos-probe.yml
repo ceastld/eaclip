@@ -74,6 +74,14 @@ jobs:
             crates/cliphost-gpui/src/macos_ceabox.m -framework AppKit -o "$RUNNER_TEMP/search-window"
           "$RUNNER_TEMP/search-window"
 
+      - name: Exercise attached editor layout and retirement without activating the windows
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_EDITOR_DOCK_SMOKE \
+            crates/cliphost-gpui/src/macos_window.m -framework AppKit -framework CoreGraphics -framework CoreFoundation \
+            -o "$RUNNER_TEMP/editor-dock"
+          "$RUNNER_TEMP/editor-dock" | tee "$RUNNER_TEMP/editor-dock.txt"
+          grep -F 'Editor docking followed the clipboard without activation or stale callbacks offscreen.' "$RUNNER_TEMP/editor-dock.txt"
+
       - name: Check quick paste gestures and the nonactivating preview on synthetic inputs
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_INPUT_SMOKE \
@@ -173,6 +181,11 @@ jobs:
           grep -F 'macos_pin_text_image_renders_full_multiline_both_themes_and_rejects_overflow ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_preview_keeps_blank_and_quoted_cells_and_bounds_the_entire_grid ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_markdown_escapes_reviewed_cells_and_preserves_formula_guards ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_mixed_alignment_keeps_surrounding_paragraphs_in_reading_order ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_mixed_wired_grid_keeps_merged_header_and_one_sided_caption ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_mixed_uses_exact_line_ranges_and_rejects_interleaving ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_mixed_markdown_escapes_prose_and_bounds_the_whole_document ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_mixed_preview_handoff_does_not_log_the_ocr_text ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_preview_fits_offset_displays_and_rejects_stale_bounds ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_preview_worker_owns_one_still_and_releases_cancelled_requests ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_markdown_rejects_invalid_shape_controls_and_excess_bytes ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -312,6 +325,8 @@ jobs:
           grep -F 'Record Again restored screen, region and recording choices without auto-start' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Record Again preview rejected busy, retired and replaced recordings' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Table preview copied edited Markdown and selected rows on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Editor finish actions, Return, double-click and toolbar dispatch passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Mixed OCR Markdown kept edited paragraphs around the table and excluded them from selected rows.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Offscreen Copy and Quick Save preserved redaction, newer copies and existing files on retry' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Table preview edited cells and copied selected rows and the full table on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Gallery tools opened GIF controls directly and kept the original combine layout.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -674,6 +689,13 @@ jobs:
           grep -F 'macos_history_share_rechecks_device_set_pairing_mask_and_lease ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_rejects_partial_batches_and_rolls_back_staging ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_round_trips_rich_text_images_order_and_metadata ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_native_exchange_roundtrip ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_scope_checks_full_archive_and_only_stages_selected_media ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_transfer_excluded_image_never_enters_the_export_reader ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_editor_image_checks_library_lease_and_revision_without_launching ... ok' "$RUNNER_TEMP/core-tests.txt"
+          cargo test --locked -p cliphost-core --lib --features fusion -- \
+            macos_history_transfer_native_exchange_roundtrip --test-threads=1 --nocapture | \
+            grep -oE 'EACLIP_SYNTHETIC_REPLY=[A-Za-z0-9+/=]+'
           grep -F 'macos_history_transfer_requires_explicit_local_references_and_never_embeds_files ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_large_file_groups_match_before_plain_text_conversion ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_batches_recheck_late_changes_and_keep_duplicate_order ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -887,7 +909,7 @@ jobs:
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
-            macos_destination::tests:: macos_star_ history_ocr::tests:: macos_editor_paste_ macos_list_edit_menu_ macos_hover_ \
+            macos_destination::tests:: macos_star_ history_ocr::tests:: macos_editor_paste_ macos_editor_image_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
             fifo_panel::tests:: macos_settings_ macos_quick_ macos_file_preview_ macos_text_preview_ macos_clear_preference_ gif_budget_ \
             macos_text_tools_ macos_text_actions_ macos_return_ macos_notice_ text_actions::tests:: \
@@ -1116,6 +1138,10 @@ jobs:
           grep -F 'history_menu_actions_follow_the_entire_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_share_requires_a_copyable_history_selection_and_explicit_approval ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_counts_skip_overlapping_categories_and_duplicates ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_scope_requires_one_group_and_retires_previous_picker ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_transfer_reports_origin_dates_and_exclusions_outside_additions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_editor_image_requires_displayed_bytes_and_target ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_editor_image_orients_stills_and_keeps_animation_read_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_limit_is_checked_for_each_restore_mode ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_rejects_other_packages_and_multiple_windows_paths ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_reference_review_invalidates_previous_buttons ... ok' "$RUNNER_TEMP/mac-actions.txt"

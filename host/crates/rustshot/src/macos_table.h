@@ -1,7 +1,8 @@
 // Included once from macos_editor.m. Vision and line detection always consume
 // the same opaque raster; transparent cutouts must never leak source colors.
 #pragma once
-extern bool rustshot_macos_table_preview(NSWindow *owner, NSArray<NSArray<NSString *> *> *rows);
+// A grid, or [text before, grid, text after] from the same rendered selection.
+extern bool rustshot_macos_table_preview(NSWindow *owner, NSArray *document);
 extern int rustshot_macos_table_data(const uint8_t *, size_t, const uint8_t *, size_t,
                                      uint32_t, uint32_t, void *, RSEByteSink);
 

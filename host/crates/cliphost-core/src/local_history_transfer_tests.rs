@@ -1,6 +1,9 @@
 use super::*;
 use std::fs;
 
+#[path = "local_history_exchange_tests.rs"]
+mod exchange;
+
 fn fixture() -> (tempfile::TempDir, HostState) {
     crate::clipboard::force_headless(true);
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -243,7 +246,12 @@ fn macos_history_transfer_large_file_groups_match_before_plain_text_conversion()
     assert_eq!(row.body_text, Some(files.file_paths.join("\n")));
     let mut group = files;
     group.file_paths = vec!["x".into(); 4096];
-    assert!(archive::encode((0..25).map(|_| Ok(group.clone())), |_| unreachable!()).is_err());
+    assert!(archive::encode(
+        HistoryScope::ALL,
+        (0..25).map(|_| Ok(group.clone())),
+        |_| unreachable!()
+    )
+    .is_err());
 }
 
 fn seal(mut body: Vec<u8>) -> Vec<u8> {
@@ -308,6 +316,7 @@ fn macos_history_transfer_validates_frames_and_downgrades_unsafe_rich_text() {
     let mut nested = chat.clone();
     nested.qq_rich_text=Some(r#"<QQRichEditFormat><EditElement type="0"><EditElement type="3" filepath="/private/example"/></EditElement></QQRichEditFormat>"#.into());
     let encoded = archive::encode(
+        HistoryScope::ALL,
         vec![text, html, chat, action, blank, nested, header]
             .into_iter()
             .map(Ok),
@@ -317,7 +326,7 @@ fn macos_history_transfer_validates_frames_and_downgrades_unsafe_rich_text() {
     assert_eq!(encoded.counts.skipped, 1);
     assert_eq!(encoded.counts.plain_fallbacks, 5);
     let bytes = encoded.bytes;
-    let rows = archive::decode(&bytes).unwrap().rows;
+    let rows = archive::decode(HistoryScope::ALL, &bytes).unwrap().rows;
     assert_eq!(rows.len(), 6);
     assert!(rows
         .iter()
@@ -332,11 +341,11 @@ fn macos_history_transfer_validates_frames_and_downgrades_unsafe_rich_text() {
         assert!(!raw.contains(secret));
     }
     for n in [0, 1, 63, 64, bytes.len() - 1] {
-        assert!(archive::decode(&bytes[..n]).is_err());
+        assert!(archive::decode(HistoryScope::ALL, &bytes[..n]).is_err());
     }
     let mut bad = bytes.clone();
     bad[32] ^= 1;
-    assert!(archive::decode(&bad).is_err());
+    assert!(archive::decode(HistoryScope::ALL, &bad).is_err());
     for corrupt in [
         raw.replacen("History 1", "History 2", 1),
         raw.replacen("text\"", "command\"", 1),
@@ -345,7 +354,7 @@ fn macos_history_transfer_validates_frames_and_downgrades_unsafe_rich_text() {
         format!("{raw}invalid\n"),
     ] {
         assert_ne!(raw, corrupt);
-        assert!(archive::decode(&seal(corrupt.into_bytes())).is_err());
+        assert!(archive::decode(HistoryScope::ALL, &seal(corrupt.into_bytes())).is_err());
     }
 }
 

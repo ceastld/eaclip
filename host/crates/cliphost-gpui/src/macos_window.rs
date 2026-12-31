@@ -109,7 +109,7 @@ impl FoldTracker {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::prepare_tool_window;
+pub(crate) use native::{dock_item_editor, prepare_tool_window};
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use native::tool_window_resizable;
 #[cfg(target_os = "macos")]
@@ -126,6 +126,8 @@ mod native {
         fn eaclip_list_area(display: u32, area: *mut Area) -> bool;
         fn eaclip_list_pointer(view: *mut std::ffi::c_void, fold: bool, point: *const f64) -> u8;
         fn eaclip_prepare_tool_window(view: *mut std::ffi::c_void);
+        fn eaclip_editor_owner(view: *mut std::ffi::c_void, id: u64, presented: bool);
+        fn eaclip_editor_dock(view: *mut std::ffi::c_void, owner: u64);
         #[cfg(debug_assertions)]
         fn eaclip_tool_window_resizable(view: *mut std::ffi::c_void) -> bool;
         fn eaclip_list_frame(
@@ -140,6 +142,19 @@ mod native {
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
             if let RawWindowHandle::AppKit(app) = handle.as_raw() {
                 unsafe { eaclip_prepare_tool_window(app.ns_view.as_ptr()) };
+            }
+        }
+    }
+
+    /// Nonzero owner IDs are opaque GPUI window generations, never NSView
+    /// addresses. The copy-card editor explicitly detaches from the list.
+    pub(crate) fn dock_item_editor(window: &Window, owner: isize) {
+        if cliphost_core::is_headless() {
+            return;
+        }
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::AppKit(app) = handle.as_raw() {
+                unsafe { eaclip_editor_dock(app.ns_view.as_ptr(), owner as u64) };
             }
         }
     }
@@ -267,15 +282,25 @@ mod native {
         /// The store debounces writes and flushes the last frame on exit.
         pub fn observe(&mut self, window: &Window, host: &HostState) -> bool {
             let state = host.hide_snapshot();
-            if !state.visible {
-                return false;
-            }
             let Ok(handle) = HasWindowHandle::window_handle(window) else {
                 return false;
             };
             let RawWindowHandle::AppKit(app) = handle.as_raw() else {
                 return false;
             };
+            let owner = window.window_handle().window_id().as_u64();
+            if owner != 0 && host.host_hwnd() == owner as isize && !cliphost_core::is_headless() {
+                unsafe {
+                    eaclip_editor_owner(
+                        app.ns_view.as_ptr(),
+                        owner,
+                        host.native_clipboard_list_presented(),
+                    );
+                }
+            }
+            if !state.visible {
+                return false;
+            }
             let mut frame = Frame::default();
             if !unsafe {
                 eaclip_list_frame(

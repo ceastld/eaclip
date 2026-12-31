@@ -243,6 +243,15 @@ impl Entry {
         if !valid {
             return Err(invalid());
         }
+        self.record_count(counts);
+        Ok(())
+    }
+
+    fn record_count(&self, counts: &mut Counts) {
+        counts.copied = Some(match counts.copied {
+            Some((first, last)) => (first.min(self.created), last.max(self.created)),
+            None => (self.created, self.created),
+        });
         if self.top {
             counts.pinned += 1;
         }
@@ -258,7 +267,6 @@ impl Entry {
             }
             _ => counts.texts += 1,
         }
-        Ok(())
     }
 
     fn into_record(self, picture: Option<&Picture>) -> Result<ClipRecord, String> {
@@ -317,6 +325,9 @@ pub(super) struct Counts {
     pub images: usize,
     pub files: usize,
     pub skipped: usize,
+    pub excluded: usize,
+    pub copied: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    pub source_platform: &'static str,
     pub plain_fallbacks: usize,
     pub pinned: usize,
 }
@@ -332,15 +343,23 @@ pub(super) struct Backup {
 }
 
 pub(super) fn encode(
+    scope: HistoryScope,
     rows: impl IntoIterator<Item = Result<ClipRecord, String>>,
     mut image: impl FnMut(&ClipRecord) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Backup, String> {
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(PLATFORM);
-    let mut counts = Counts::default();
+    let mut counts = Counts {
+        source_platform: if cfg!(windows) { "Windows" } else { "macOS" },
+        ..Counts::default()
+    };
     let mut remaining = MAX_PIXELS;
     for row in rows {
         let row = row?;
+        if !scope.includes(row.kind) {
+            counts.excluded += 1;
+            continue;
+        }
         let pic = if row.kind == ClipKind::ImageClipItem {
             let Some(bytes) = image(&row)? else {
                 counts.skipped += 1;
@@ -399,7 +418,7 @@ pub(super) struct Archive {
     pub same_platform: bool,
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Archive, String> {
+pub(super) fn decode(scope: HistoryScope, bytes: &[u8]) -> Result<Archive, String> {
     if bytes.len() > MAX_BYTES {
         return Err(limit());
     }
@@ -416,11 +435,21 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Archive, String> {
         .or_else(|| body.strip_prefix(b"windows\n"))
         .ok_or_else(invalid)?;
     let mut remaining = MAX_PIXELS;
-    let mut counts = Counts::default();
+    // Validate every record and charge limits to the complete input.
+    // Only the reviewed subset reaches capacity checks and deduplication.
+    let mut all = Counts::default();
+    let mut counts = Counts {
+        source_platform: if body.starts_with(b"windows\n") {
+            "Windows"
+        } else {
+            "macOS"
+        },
+        ..Counts::default()
+    };
     let mut rows = vec![];
     let mut pictures = vec![];
     while !tail.is_empty() {
-        if rows.len() == MAX_ROWS {
+        if all.total() == MAX_ROWS {
             return Err(limit());
         }
         let n = tail
@@ -429,8 +458,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Archive, String> {
             .position(|&b| b == b'\n')
             .ok_or_else(invalid)?;
         let entry: Entry = serde_json::from_slice(&tail[..n]).map_err(|_| invalid())?;
-        entry.count(&mut counts)?;
-        if counts.paths > MAX_PATHS {
+        entry.count(&mut all)?;
+        if all.paths > MAX_PATHS {
             return Err(limit());
         }
         tail = &tail[n + 1..];
@@ -440,15 +469,36 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Archive, String> {
             let pic = picture(data.to_vec(), &mut remaining)
                 .map_err(|_| limit())?
                 .ok_or_else(invalid)?;
+            if !scope.images {
+                counts.excluded += 1;
+                continue;
+            }
             pictures.push((rows.len(), pic));
             pictures.last().map(|(_, p)| p)
         } else {
             None
         };
-        rows.push(entry.into_record(pic)?);
+        let included = match &entry.content {
+            Content::Files(_) => scope.files,
+            Content::Image { .. } => scope.images,
+            _ => scope.text,
+        };
+        if included {
+            entry.record_count(&mut counts);
+            rows.push(entry.into_record(pic)?);
+        } else {
+            counts.excluded += 1;
+        }
+    }
+    if all.total() == 0 {
+        return Err(invalid());
     }
     if rows.is_empty() {
-        return Err(invalid());
+        return Err(tr(
+            "备份中没有所选类型的记录。",
+            "The backup contains no items of the selected types.",
+        )
+        .to_owned());
     }
     Ok(Archive {
         counts,

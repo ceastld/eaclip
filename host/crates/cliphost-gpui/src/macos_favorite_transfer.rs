@@ -18,6 +18,55 @@ mod history;
 
 type Ticket = Arc<AtomicBool>;
 
+#[cfg(any(windows, target_os = "macos"))]
+use cliphost_core::host::HistoryScope;
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum Group {
+    Text,
+    Images,
+    Files,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Group {
+    fn button(
+        self,
+        scope: HistoryScope,
+    ) -> (&'static str, &'static str, bool, Option<HistoryScope>) {
+        let mut next = scope;
+        let (id, field, on, off) = match self {
+            Self::Text => (
+                "history-scope-text",
+                &mut next.text,
+                tr("✓ 文字与链接", "✓ Text & links"),
+                tr("文字与链接", "Text & links"),
+            ),
+            Self::Images => (
+                "history-scope-images",
+                &mut next.images,
+                tr("✓ 图片", "✓ Images"),
+                tr("图片", "Images"),
+            ),
+            Self::Files => (
+                "history-scope-files",
+                &mut next.files,
+                tr("✓ 文件路径", "✓ File paths"),
+                tr("文件路径", "File paths"),
+            ),
+        };
+        let active = *field;
+        *field = !active;
+        (
+            id,
+            if active { on } else { off },
+            active,
+            (next.text || next.images || next.files).then_some(next),
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Package {
     Favorites,
@@ -59,6 +108,8 @@ pub(in crate::management) struct State<P> {
     ticket: Ticket,
     phase: Phase<P>,
     package: Package,
+    #[cfg(any(windows, target_os = "macos"))]
+    scope: HistoryScope,
     references: bool,
     feedback: Option<Result<String, String>>,
 }
@@ -69,6 +120,8 @@ impl<P> Default for State<P> {
             ticket: Arc::default(),
             phase: Phase::Idle,
             package: Package::Favorites,
+            #[cfg(any(windows, target_os = "macos"))]
+            scope: HistoryScope::ALL,
             references: false,
             feedback: None,
         }
@@ -92,6 +145,21 @@ impl<P> State<P> {
 
     fn current(&self, ticket: &Ticket) -> bool {
         Arc::ptr_eq(&self.ticket, ticket) && !ticket.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn change_scope(&mut self, shown: &Ticket, group: Group) -> bool {
+        if self.busy() || !self.current(shown) {
+            return false;
+        }
+        let Some(next) = group.button(self.scope).3 else {
+            return false;
+        };
+        self.ticket.store(true, Ordering::Release);
+        self.ticket = Arc::default();
+        self.scope = next;
+        self.feedback = None;
+        true
     }
 
     fn begin(&mut self, shown: &Ticket, package: Package) -> Option<Ticket> {
@@ -407,6 +475,7 @@ mod native {
             {
                 return;
             }
+            let scope = self.transfer.scope;
             let Some(ticket) = self.transfer.begin(shown, package) else {
                 return;
             };
@@ -519,12 +588,12 @@ mod native {
                             (Package::Favorites, false) => {
                                 host.plan_favorites_export(path).map(LocalPlan::Favorites)
                             }
-                            (Package::History, true) => {
-                                host.plan_history_import(path).map(LocalPlan::history)
-                            }
-                            (Package::History, false) => {
-                                host.plan_history_export(path).map(LocalPlan::history)
-                            }
+                            (Package::History, true) => host
+                                .plan_history_import_scope(path, scope)
+                                .map(LocalPlan::history),
+                            (Package::History, false) => host
+                                .plan_history_export_scope(path, scope)
+                                .map(LocalPlan::history),
                         }
                     })
                     .await;
@@ -703,6 +772,28 @@ mod native {
                             "请先完成或取消当前的数据操作。",
                             "Finish or cancel the current data operation first.",
                         )));
+                    }
+                    if package == Package::History {
+                        use super::Group;
+                        let kinds = [Group::Text, Group::Images, Group::Files];
+                        row = row.child(actions().children(kinds.into_iter().map(|group| {
+                            let token = token.clone();
+                            let (id, label, active, next) = group.button(state.scope);
+                            self.data_button(
+                                id,
+                                label,
+                                if active { Primary } else { Normal },
+                                enabled && next.is_some(),
+                                move |page, window, cx| {
+                                    if window.is_window_active()
+                                        && page.transfer_allowed(cx)
+                                        && page.transfer.change_scope(&token, group)
+                                    {
+                                        cx.notify();
+                                    }
+                                },
+                            )
+                        })));
                     }
                     let buttons = [
                         (format!("export-{key}"), export, false),
@@ -1116,6 +1207,27 @@ mod tests {
         assert!(windows_choice(json!({"cancelled":true}), true, history)
             .unwrap()
             .is_none());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn macos_history_transfer_scope_requires_one_group_and_retires_previous_picker() {
+        let mut flow = State::default();
+        assert_eq!(flow.scope, HistoryScope::ALL);
+        let old = flow.ticket.clone();
+        assert!(flow.change_scope(&old, Group::Files));
+        assert!(flow.begin(&old, Package::History).is_none());
+        assert!(!flow.change_scope(&old, Group::Text));
+        assert!(flow.change_scope(&flow.ticket.clone(), Group::Text));
+        assert!(!flow.change_scope(&flow.ticket.clone(), Group::Images));
+        assert!(flow.scope.images && !flow.scope.files && !flow.scope.text);
+        let pick = flow.begin(&flow.ticket.clone(), Package::History).unwrap();
+        assert!(!flow.change_scope(&pick, Group::Files));
+        assert!(flow.read(&pick));
+        flow.preview(&pick, "images");
+        assert!(!flow.change_scope(&pick, Group::Text));
+        assert_eq!(flow.confirm(&pick), Some("images"));
+        assert!(!flow.change_scope(&pick, Group::Text));
     }
 
     #[test]

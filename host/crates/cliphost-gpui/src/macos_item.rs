@@ -312,7 +312,7 @@ fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) 
 enum ImageReply {
     Content(Vec<Vec<u8>>),
     Barcodes(String),
-    Table(Vec<Vec<String>>),
+    Table(rustshot::macos_table_preview::RecognizedTable),
 }
 
 fn barcode_error(error: rustshot::macos_image_inspect::BarcodeError) -> String {
@@ -1419,7 +1419,7 @@ impl ClipboardPreview {
                         let original = worker.macos_rustshot_item(id, favorite, true, &ticket)?;
                         check()?;
                         let reply = if action == ItemAction::Table {
-                            ImageReply::Table(macos_editor::recognize_table(&original)?)
+                            ImageReply::Table(rustshot::macos_table_preview::recognize(&original)?)
                         } else {
                             ImageReply::Barcodes(
                                 rustshot::macos_image_inspect::read_barcodes(&original)
@@ -1466,7 +1466,7 @@ impl ClipboardPreview {
                 let result = data.and_then(|reply| {
                     let parts = match reply {
                         ImageReply::Table(rows) => {
-                            return rustshot::macos_table_preview::open(&rows);
+                            return rows.open();
                         }
                         ImageReply::Barcodes(text) => {
                             return crate::macos_file_preview::show_read_only_text(

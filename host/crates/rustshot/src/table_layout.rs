@@ -56,7 +56,7 @@ pub fn recognize(source: &RecognizedText, image: Option<&Image>) -> Option<Table
     recognize_detected(source, image.and_then(crate::table_lines::detect).as_ref())
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) fn recognize_detected(
     source: &RecognizedText,
     detected: Option<&DetectedLines>,
