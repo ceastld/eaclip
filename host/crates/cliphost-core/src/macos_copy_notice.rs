@@ -8,6 +8,7 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 const CAPACITY: usize = 6;
 const LIFETIME: Duration = Duration::from_secs(60);
 const TEXT_LIMIT: usize = 256 * 1024;
+const SUMMARY_CHARS: usize = 120;
 
 fn stale() -> String {
     tr(
@@ -37,6 +38,7 @@ struct Live {
     id: String,
     cancelled: AtomicBool,
     favorited: AtomicBool,
+    opened: AtomicBool,
 }
 
 #[derive(Default)]
@@ -126,6 +128,7 @@ pub struct MacCopyNotice {
     pub image: bool,
     pub pinnable: bool,
     pub masked: bool,
+    address: Option<String>,
     owner: Weak<host_lock::HostLock<HostInner>>,
     live: Arc<Live>,
     policy: Policy,
@@ -178,7 +181,7 @@ fn labels(item: &ClipRecord, masked: bool) -> (&'static str, String) {
             let mut chars = text.chars();
             let mut summary: String = chars
                 .by_ref()
-                .take(120)
+                .take(SUMMARY_CHARS)
                 .map(|c| {
                     if c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
                     {
@@ -197,7 +200,86 @@ fn labels(item: &ClipRecord, masked: bool) -> (&'static str, String) {
     }
 }
 
+// The whole original body must be visible, never an extracted URL, title
+// or truncated label. Show the exact ASCII destination used by NSWorkspace.
+fn notice_address(item: &ClipRecord, summary: &str) -> Option<String> {
+    if !matches!(item.kind, ClipKind::TextClipItem | ClipKind::LinkClipItem)
+        || item.body_text.as_deref() != Some(summary)
+        || summary.chars().nth(SUMMARY_CHARS).is_some()
+    {
+        return None;
+    }
+    crate::macos_link::validated_url(summary).filter(|value| value.len() <= SUMMARY_CHARS)
+}
+
 impl MacCopyNotice {
+    pub fn link_address(&self) -> Option<&str> {
+        if self.masked || self.policy.masked {
+            return None;
+        }
+        self.address.as_deref()
+    }
+
+    fn dispatch_link(
+        &self,
+        host: &HostState,
+        received: Instant,
+        open: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let address = self.link_address().ok_or_else(stale)?;
+        let fresh = || received.elapsed() < Duration::from_secs(5);
+        // The event queue may have waited behind an edit or clipboard job.
+        // Recheck the original row at dispatch. A newer copy with another ID
+        // does not invalidate the address on this particular card.
+        {
+            let store = {
+                let inner = host.inner.try_lock().ok_or_else(stale)?;
+                if !fresh()
+                    || !self.current(host, &inner)
+                    || self.live.opened.load(Ordering::Acquire)
+                {
+                    return Err(stale());
+                }
+                inner.store.clone()
+            };
+            let db = store.try_lock().ok_or_else(stale)?;
+            if db.is_core_store() {
+                return Err(stale());
+            }
+            let item = db.get_clip(&self.live.id).map_err(|_| {
+                self.cancel();
+                stale()
+            })?;
+            if item.id != self.live.id
+                || !supported(&item)
+                || notice_address(&item, &self.summary).as_deref() != Some(address)
+                || revision(&item) != Some(self.revision)
+            {
+                self.cancel();
+                return Err(stale());
+            }
+            let inner = host.inner.try_lock().ok_or_else(stale)?;
+            if !fresh()
+                || !Arc::ptr_eq(&store, &inner.store)
+                || !self.current(host, &inner)
+                || self.live.opened.swap(true, Ordering::AcqRel)
+            {
+                return Err(stale());
+            }
+        }
+        // Never hold the host, store or stack lock across AppKit callbacks.
+        let result = open(address);
+        if result.is_err() {
+            self.live.opened.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_link(&self, host: &HostState, received: Instant) -> Result<(), String> {
+        self.dispatch_link(host, received, |address| host.open_macos_link(address))
+    }
+
     pub fn cancel(&self) {
         self.live.cancelled.store(true, Ordering::Release);
     }
@@ -302,6 +384,7 @@ impl HostState {
                 id: saved.id.clone(),
                 cancelled: AtomicBool::new(false),
                 favorited: AtomicBool::new(false),
+                opened: AtomicBool::new(false),
             });
             inner.macos_notices.track(&live);
             (
@@ -335,6 +418,11 @@ impl HostState {
         let image = item.kind == ClipKind::ImageClipItem;
         let notice = MacCopyNotice {
             title: title.into(),
+            address: if initial.masked {
+                None
+            } else {
+                notice_address(&item, &summary)
+            },
             summary,
             placement: placement.into(),
             image,

@@ -44,6 +44,7 @@ fn main() {
     unsafe extern "C" {
         fn rustshot_movie_countdown_smoke() -> i32;
         fn rustshot_inspect_controls_smoke() -> i32;
+        fn rustshot_batch_naming_controls_smoke() -> i32;
         fn rustshot_read_only_video_smoke() -> i32;
         fn rustshot_movie_playback_smoke() -> i32;
         fn rustshot_editor_demo() -> i32;
@@ -74,6 +75,7 @@ fn main() {
         ("canvas", rustshot::macos_editor::check_offscreen_canvas()),
         ("pins", rustshot::macos_pin::check_offscreen_pin_shortcuts()),
         ("comparison", unsafe { rustshot_inspect_controls_smoke() }),
+        ("batch naming", unsafe { rustshot_batch_naming_controls_smoke() }),
         ("read-only video", unsafe { rustshot_read_only_video_smoke() }),
         ("movie playback", unsafe { rustshot_movie_playback_smoke() }),
         ("countdown", unsafe { rustshot_movie_countdown_smoke() }),
@@ -94,6 +96,7 @@ fn main() {
     assert!(checks.iter().all(|(_, code)| *code == 0), "{checks:?}");
     println!("Capture switch rejected hidden pins and pending work and allowed idle shutdown");
     println!("Offscreen image comparison controls and swap passed");
+    println!("Batch output names followed format, dimensions and naming controls.");
     println!("Read-only image and video previews kept navigation and blocked output tools");
     println!("Offscreen recording countdown, cancellation and resume passed");
     println!("Image pin adjustments, OCR find and highlight checks passed");

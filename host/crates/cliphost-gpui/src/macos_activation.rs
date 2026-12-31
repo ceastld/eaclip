@@ -1,6 +1,8 @@
 //! Direct launches use an argv array. An existing instance receives only a
 //! typed request, never a command line, a path to open, or a route from argv.
 
+use cliphost_core::ceabox::CeaBoxSource;
+
 const SHOW: &[u8] = b"show\n";
 #[cfg(feature = "fusion")]
 const WORKSPACE: &[u8] = b"work\n";
@@ -15,7 +17,85 @@ pub enum Launch {
     Clipboard,
     #[cfg(feature = "fusion")]
     Workspace,
+    Search(SearchRequest),
     Collect(Draft),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRequest {
+    Show(CeaBoxSource),
+    Toggle(CeaBoxSource),
+    Hide,
+}
+
+impl SearchRequest {
+    // Fixed frames only. Neither a query nor arbitrary verb arguments can
+    // reach a running host through this channel.
+    const FRAMES: [(Self, &'static [u8]); 7] = [
+        (Self::Show(CeaBoxSource::All), b"find-all\n"),
+        (Self::Show(CeaBoxSource::Clipboard), b"find-clip\n"),
+        (Self::Show(CeaBoxSource::Favorite), b"find-favor\n"),
+        (Self::Toggle(CeaBoxSource::All), b"toggle-all\n"),
+        (Self::Toggle(CeaBoxSource::Clipboard), b"toggle-clip\n"),
+        (Self::Toggle(CeaBoxSource::Favorite), b"toggle-favor\n"),
+        (Self::Hide, b"hide-search\n"),
+    ];
+
+    fn parse(mut args: &[String]) -> Result<Self, &'static str> {
+        const HELP: &str = "Expected search [show|toggle] [all|clip|favor] or search hide.";
+        let action = args.first().map(|s| s.to_ascii_lowercase());
+        let toggle = match action.as_deref() {
+            Some("hide" | "close") if args.len() == 1 => return Ok(Self::Hide),
+            Some("toggle" | "show_or_hide") => {
+                args = &args[1..];
+                true
+            }
+            Some("show") => {
+                args = &args[1..];
+                false
+            }
+            _ => false,
+        };
+        // Use the same source names as cliphost-cli, but reject ambiguous
+        // scopes and trailing actions rather than silently overriding one.
+        let mut scoped = false;
+        let mut focus = false;
+        let mut parts = args.iter().map(String::as_str);
+        while let Some(arg) = parts.next() {
+            match arg {
+                "--focus-search" if !focus => focus = true,
+                "--focus-search" => return Err(HELP),
+                _ if scoped => return Err(HELP),
+                "--source" | "--tab" | "-t" => {
+                    parts.next().ok_or(HELP)?;
+                    scoped = true;
+                }
+                _ => scoped = true,
+            }
+        }
+        let name = cliphost_core::invocation::local_search_source(args.iter().map(String::as_str))?;
+        let source = CeaBoxSource::parse(name);
+        Ok(if toggle {
+            Self::Toggle(source)
+        } else {
+            Self::Show(source)
+        })
+    }
+
+    /// Called on the GPUI thread. Showing the search window activates it
+    /// after it is ready. Hiding it must never activate the clipboard.
+    pub fn present(self, host: &cliphost_core::HostState) -> bool {
+        let state = host.ceabox_native_snapshot();
+        if state.executing {
+            return false;
+        }
+        match self {
+            Self::Hide | Self::Toggle(_) if state.visible => host.ceabox_hide(),
+            Self::Hide => {}
+            Self::Show(source) | Self::Toggle(source) => host.ceabox_show(source, None),
+        }
+        true
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -25,8 +105,32 @@ pub struct Draft {
 }
 
 impl Launch {
-    pub fn text_command(first: &str) -> bool {
-        first.eq_ignore_ascii_case("collect") || first.eq_ignore_ascii_case("verb")
+    pub fn is_command(first: &str) -> bool {
+        ["collect", "verb", "search", "ceabox", "search-toggle"]
+            .iter()
+            .any(|command| first.eq_ignore_ascii_case(command))
+    }
+
+    pub fn parse_command(argv: &[String]) -> Result<Self, &'static str> {
+        let args = match argv {
+            [verb, separator, rest @ ..]
+                if verb.eq_ignore_ascii_case("verb") && separator == "--" =>
+            {
+                rest
+            }
+            _ => argv,
+        };
+        match args {
+            [cmd] if cmd.eq_ignore_ascii_case("search-toggle") => {
+                Ok(Self::Search(SearchRequest::Toggle(CeaBoxSource::All)))
+            }
+            [cmd, rest @ ..]
+                if cmd.eq_ignore_ascii_case("search") || cmd.eq_ignore_ascii_case("ceabox") =>
+            {
+                SearchRequest::parse(rest).map(Self::Search)
+            }
+            _ => Self::parse_text(argv),
+        }
     }
 
     /// Match the strict collect-text argv grammar in cliphost-cli. The older
@@ -81,6 +185,12 @@ impl Launch {
             Self::Clipboard => SHOW.to_vec(),
             #[cfg(feature = "fusion")]
             Self::Workspace => WORKSPACE.to_vec(),
+            Self::Search(request) => SearchRequest::FRAMES
+                .iter()
+                .find(|(value, _)| value == request)
+                .expect("all search requests have a wire format")
+                .1
+                .to_vec(),
             Self::Collect(draft) => {
                 let mut bytes = Vec::with_capacity(HEADER + draft.title.len() + draft.data.len());
                 bytes.extend_from_slice(TEXT);
@@ -101,6 +211,12 @@ impl Launch {
         #[cfg(feature = "fusion")]
         if bytes == WORKSPACE {
             return Some(Self::Workspace);
+        }
+        if let Some((request, _)) = SearchRequest::FRAMES
+            .iter()
+            .find(|(_, frame)| *frame == bytes)
+        {
+            return Some(Self::Search(*request));
         }
         if !(HEADER..=MAX_FRAME).contains(&bytes.len()) {
             return None;
@@ -124,7 +240,104 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Launch, &'static str> {
-        Launch::parse_text(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        Launch::parse_command(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn macos_instance_search_strict_sources_and_fixed_frames() {
+        use CeaBoxSource::{All, Clipboard, Favorite};
+        use SearchRequest::{Hide, Show, Toggle};
+        for (args, expected) in [
+            (&["search"][..], Show(All)),
+            (&["search-toggle"], Toggle(All)),
+            (&["verb", "--", "search", "favor"], Show(Favorite)),
+            (&["verb", "--", "search", "clip"], Show(Clipboard)),
+            (&["ceabox", "SHOW", "--tab", "Favorites"], Show(Favorite)),
+            (
+                &["search", "show_or_hide", "--source", "CLIPBOARD"],
+                Toggle(Clipboard),
+            ),
+            (
+                &["search", "toggle", "-t", "favorite", "--focus-search"],
+                Toggle(Favorite),
+            ),
+            (&["search", "hide"], Hide),
+            (&["verb", "--", "search", "close"], Hide),
+        ] {
+            assert!(Launch::is_command(args[0]));
+            let request = parse(args).unwrap();
+            assert!(request == Launch::Search(expected));
+            let frame = request.encode();
+            assert!(Launch::decode(&frame) == Some(request));
+            for len in 0..frame.len() {
+                assert!(Launch::decode(&frame[..len]).is_none());
+            }
+            let mut trailing = frame;
+            trailing.extend_from_slice(SHOW);
+            assert!(Launch::decode(&trailing).is_none());
+        }
+    }
+
+    #[test]
+    fn macos_instance_search_rejects_bad_scopes_and_extra_arguments() {
+        for args in [
+            &["search-toggle", "clip"][..],
+            &["verb", "search", "clip"],
+            &["search", "favor", "clip"],
+            &["search", "actions"],
+            &["search", "--source"],
+            &["search", "--source", "clip", "--source", "favor"],
+            &["search", "--focus-search", "--focus-search"],
+            &["search", "--source", "--focus-search"],
+            &["search", "hidden\0"],
+            &["search", "hide", "all"],
+            &["verb", "--", "search", "show", "PRIVATE"],
+            &["ceabox", "--query", "PRIVATE"],
+            &["search", "clip", "--apply-update"],
+            &["verb", "--", "search", "collect", "text", "PRIVATE"],
+        ] {
+            assert!(!parse(args).err().unwrap().contains("PRIVATE"));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn macos_instance_search_show_toggle_and_hide_preserve_history() {
+        use cliphost_core::{AppPaths, HostState};
+        use CeaBoxSource::{All, Clipboard, Favorite};
+        use SearchRequest::{Hide, Show, Toggle};
+        cliphost_core::force_headless(true);
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join(".tmp");
+        std::fs::create_dir_all(&parent).unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("mac-search-")
+            .tempdir_in(parent)
+            .unwrap();
+        let paths = AppPaths::from_data_root(root.path().to_owned());
+        let host = HostState::open_isolated_visual(paths, 29065).unwrap();
+        host.window_hide();
+        let route = host.native_clipboard_route();
+        for (request, visible, source) in [
+            (Hide, false, All),
+            (Toggle(All), true, All),
+            (Show(Clipboard), true, Clipboard),
+            (Show(Favorite), true, Favorite),
+            (Toggle(All), false, Favorite),
+            (Toggle(Clipboard), true, Clipboard),
+            (Hide, false, Clipboard),
+            (Hide, false, Clipboard),
+        ] {
+            assert!(request.present(&host));
+            let state = host.ceabox_native_snapshot();
+            assert_eq!((state.visible, state.source), (visible, source));
+            assert!(!host.hide_snapshot().visible);
+            assert_eq!(host.native_clipboard_route(), route);
+            assert_eq!(host.window_state_dto()["isMonitorPaused"], true);
+        }
     }
 
     #[test]

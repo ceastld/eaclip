@@ -432,6 +432,11 @@ pub struct CeaBoxWindow {
 }
 
 impl CeaBoxWindow {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn blocks_search(&self, cx: &App) -> bool {
+        self.active && (self.busy || self.search.read(cx).is_composing())
+    }
+
     pub fn show(
         existing: &mut Option<WindowHandle<Self>>,
         host: Arc<HostState>,
@@ -501,6 +506,13 @@ impl CeaBoxWindow {
                 if !snapshot.visible || snapshot.hwnd != this.hwnd {
                     this.suspend(window, cx);
                     return Ok(());
+                }
+                #[cfg(target_os = "macos")]
+                if snapshot.source != this.source {
+                    // A new scope must not briefly paint the previous source
+                    // while the first batch arrives from the search worker.
+                    this.items.clear();
+                    this.list.reset(0);
                 }
                 this.display = snapshot.generation;
                 this.source = snapshot.source;

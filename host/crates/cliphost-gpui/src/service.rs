@@ -128,6 +128,9 @@ impl NativeHost {
     }
 
     #[cfg(target_os = "macos")]
+    pub const SEARCH_ALREADY_HIDDEN: &'static str = "No search window is open.";
+
+    #[cfg(target_os = "macos")]
     pub fn open_with_macos_launch(
         options: NativeHostOptions,
         launch: &crate::instance::macos_activation::Launch,
@@ -235,6 +238,19 @@ impl NativeHost {
         if options.headless {
             cliphost_core::force_headless(true);
         }
+        #[cfg(target_os = "macos")]
+        let hide_search = matches!(
+            launch,
+            crate::instance::macos_activation::Launch::Search(
+                crate::instance::macos_activation::SearchRequest::Hide
+            )
+        );
+        #[cfg(target_os = "macos")]
+        if hide_search && paths.data_root.join(".eaclip.lock").symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Self::SEARCH_ALREADY_HIDDEN.into());
+        }
         paths.ensure().map_err(|error| error.to_string())?;
         // Direct Mac launches arbitrate on the selected library, before HTTP,
         // SQLite or monitoring. Tests and isolated hosts only take the lock.
@@ -247,6 +263,12 @@ impl NativeHost {
             options.background,
             launch,
         )?;
+        #[cfg(target_os = "macos")]
+        if hide_search {
+            // Acquiring the lock means there is no primary to notify.
+            // Closing a missing search must not start a background host.
+            return Err(Self::SEARCH_ALREADY_HIDDEN.into());
+        }
         #[cfg(target_os = "macos")]
         let (listener, port) = startup_listener(&options)?;
         init_tracing(&paths.logs);
@@ -506,9 +528,8 @@ impl NativeHost {
     pub fn listen_for_reopens(
         self: &Arc<Self>,
         cx: &mut gpui::App,
-        accepts_draft: impl Fn(&mut gpui::App) -> bool + 'static,
+        accepts: impl Fn(&crate::instance::macos_activation::Launch, &gpui::App) -> bool + 'static,
     ) {
-        use crate::instance::macos_activation::Launch;
         let Some(mut requests) = self.reopens.lock().unwrap().take() else { return };
         let owner = Arc::downgrade(self);
         cx.spawn(async move |cx| {
@@ -516,7 +537,7 @@ impl NativeHost {
                 let Some(service) = owner.upgrade() else { break };
                 if cx.update(|cx| {
                     if !reply.is_closed()
-                        && (!matches!(&launch, Launch::Collect(_)) || accepts_draft(cx))
+                        && accepts(&launch, cx)
                         && service.activate_macos_launch(launch, cx)
                     {
                         let _ = reply.send(());
@@ -541,6 +562,7 @@ impl NativeHost {
             Launch::Clipboard => self.host.request_show(),
             #[cfg(feature = "fusion")]
             Launch::Workspace => self.host.show_web_route("/main/home"),
+            Launch::Search(request) => return request.present(&self.host),
             Launch::Collect(draft) => {
                 if !self.host.macos_open_text_draft(draft.title, draft.data) {
                     return false;

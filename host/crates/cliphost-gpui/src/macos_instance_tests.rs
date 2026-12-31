@@ -65,8 +65,20 @@ fn draft() -> Launch {
     .unwrap()
 }
 
+fn searches() -> [Launch; 4] {
+    [
+        Launch::parse_command(&["verb", "--", "search", "clip"].map(str::to_owned)).unwrap(),
+        Launch::parse_command(&["search", "favor"].map(str::to_owned)).unwrap(),
+        Launch::parse_command(&["search-toggle".into()]).unwrap(),
+        Launch::parse_command(&["search", "hide"].map(str::to_owned)).unwrap(),
+    ]
+}
+
 fn background_host(dir: &Path) {
     assert!(unsafe { ec_instance_parent_is_host() });
+    assert!(is_replacement(&Launch::Clipboard, true));
+    assert!(!is_replacement(&draft(), true));
+    assert!(searches().iter().all(|request| !is_replacement(request, true)));
     assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
     assert!(dir.file_name().unwrap().as_bytes().starts_with(b"ecprobe"));
     let data = paths(dir, "library");
@@ -93,7 +105,10 @@ fn background_host(dir: &Path) {
                 draft(),
                 #[cfg(feature = "fusion")]
                 Launch::Workspace,
-            ] {
+            ]
+            .into_iter()
+            .chain(searches())
+            {
                 let (request, ack) = timeout(Duration::from_secs(10), requests.recv())
                     .await
                     .unwrap()
@@ -157,10 +172,16 @@ fn macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner() {
     assert!(claim_in(&data, Some(dir), true, false, &Launch::Clipboard).is_err());
     assert!(claim(&data, false, false, &Launch::Clipboard).is_err());
     assert!(claim(&data, false, false, &draft()).is_err());
+    for search in searches() {
+        assert!(claim(&data, false, false, &search).is_err());
+        assert!(claim(&data, true, true, &search).is_err());
+    }
     for invalid in [
         b"exit\n".as_slice(),
         b"show\n!",
         b"work\n!",
+        b"find-clip\nshow\n",
+        b"search favor",
         b"text\n",
         b"collect text hi",
     ] {
@@ -182,7 +203,10 @@ fn macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner() {
         draft(),
         #[cfg(feature = "fusion")]
         Launch::Workspace,
-    ] {
+    ]
+    .into_iter()
+    .chain(searches())
+    {
         let error = claim_in(&data, Some(dir), false, false, &launch)
             .err()
             .unwrap();

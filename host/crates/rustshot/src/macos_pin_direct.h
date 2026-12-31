@@ -32,7 +32,7 @@ static BOOL pinDirectSize(NSSize size) {
 
 static BOOL pinDirectAllowed(RSPinPanel *pin) {
     return pin.picture && pin.png && !pin.text && !pin.working && !pin.finishingPin &&
-           !pin.compact && !pin.redacting && !pin.privacy.current && !pin.ignoresMouseEvents &&
+           !pin.compact && !pin.comparison && !pin.redacting && !pin.privacy.current && !pin.ignoresMouseEvents &&
            pin.visible && pinDirectSize(pin.picture.size) && !shelf().recent.terminating &&
            [shelf().pins containsObject:pin] && pinDirectEnabled();
 }

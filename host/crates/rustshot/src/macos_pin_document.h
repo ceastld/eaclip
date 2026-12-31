@@ -3,11 +3,12 @@
 #import <Foundation/Foundation.h>
 
 // An optional, immutable in-memory editing companion to one flattened PNG.
-// The pin renders, copies, saves and restores only its flattened image. The
-// private document never enters the pasteboard, session store or export.
+// The independently cropped CGImage may be drawn in the pin's temporary
+// comparison view. Only the flattened image may be copied, saved or restored.
 enum { RSEPinDocumentLimit = 32 * 1024 * 1024 };
 @interface RSEPinDocument : NSObject
 @property(nonatomic,readonly) NSUInteger cost;
+@property(nonatomic,strong,readonly) id basePixels;
 @end
 
 // One editor session, no retained window or pixel data. The pin can revoke

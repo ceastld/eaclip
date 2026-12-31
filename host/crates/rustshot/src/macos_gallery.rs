@@ -106,12 +106,14 @@ fn accepts_images(action: u32, lengths: impl ExactSizeIterator<Item = usize>) ->
 }
 
 // Called on AppKit's main thread only after the worker has verified the whole
-// selection. No tool receives paths, a partially loaded batch or the pasteboard.
+// selection. Only batch export can receive verified base names. No tool
+// receives paths, a partially loaded batch or the pasteboard.
 #[no_mangle]
 unsafe extern "C" fn rustshot_gallery_image_action(
     action: u32,
     parts: *const GalleryImage,
     count: usize,
+    leaves: *const std::ffi::c_void,
 ) -> i32 {
     if parts.is_null() || !(1..=128).contains(&count) {
         return 1;
@@ -135,7 +137,7 @@ unsafe extern "C" fn rustshot_gallery_image_action(
         PIN => crate::macos_pin::pin_images(&images).is_err(),
         STITCH => crate::macos_image_tools::open_images(&images).is_err(),
         PDF => crate::macos_image_tools::images_to_pdf(&images).is_err(),
-        EXPORT => crate::macos_image_batch::open(&images).is_err(),
+        EXPORT => unsafe { crate::macos_image_batch::open_with_names(&images, leaves) }.is_err(),
         INSPECT => crate::macos_image_inspect::open(&images).is_err(),
         _ => true,
     };

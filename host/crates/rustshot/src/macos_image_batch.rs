@@ -3,6 +3,7 @@
 use crate::{
     image_split::{parse_weights, AxisSplit, SplitOptions, SplitPlan},
     image_tools::ToolLimits,
+    save_options::{file_name, FilenameTemplate, SaveFormat, SaveMoment, DATE_FORMATS},
 };
 use std::ffi::c_char;
 
@@ -103,6 +104,128 @@ fn valid_inputs(images: impl ExactSizeIterator<Item = usize>) -> bool {
     true
 }
 
+// This follows BatchPlan::output_path, including the unconditional sequence
+// suffix. Snapshots never infer a source name from a title, path or metadata.
+fn batch_name(
+    rule: &str,
+    source: Option<&str>,
+    moment: SaveMoment,
+    format: SaveFormat,
+    (width, height): (u32, u32),
+    number: usize,
+) -> crate::Result<String> {
+    if !(1..=MAX_ITEMS).contains(&number)
+        || width == 0
+        || height == 0
+        || rule.len() > 1024
+        || rule.contains(['/', '\\'])
+        || rule.chars().any(char::is_control)
+    {
+        return Err(tr!(
+            "请输入不含路径、控制字符且不超过 1024 字节的命名规则。",
+            "Use up to 1024 bytes without paths or control characters."
+        )
+        .into());
+    }
+    let stem = match source {
+        Some(leaf) => {
+            let invalid = tr!(
+                "原名不可用，请改用模板或序号。",
+                "Source name unavailable. Use a template or numbers."
+            );
+            if leaf.is_empty()
+                || leaf.starts_with('.')
+                || leaf.contains(['/', '\\', ':'])
+                || leaf.chars().any(char::is_control)
+            {
+                return Err(invalid.into());
+            }
+            let stem = std::path::Path::new(leaf)
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or(invalid)?;
+            format!("{stem}{rule}")
+        }
+        None => FilenameTemplate {
+            filename_template: rule,
+            date_format: DATE_FORMATS[0],
+            format,
+        }
+        .suggested_stem_at(width, height, moment)?,
+    };
+    let name = file_name(&format!("{stem}_{number:04}"), format)?;
+    if name.starts_with('.') || name.len() > 240 {
+        return Err(tr!(
+            "文件名不能以点开头，含序号和扩展名最多 240 字节。",
+            "Avoid a leading dot. The name including number and extension must fit in 240 bytes."
+        )
+        .into());
+    }
+    Ok(name)
+}
+
+// AppKit owns both UTF-8 inputs and a separate output buffer until return.
+// A null source means template mode. An empty suffix is valid.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+unsafe extern "C" fn rustshot_batch_filename(
+    input: *const u8,
+    len: usize,
+    source: *const u8,
+    source_len: usize,
+    moment: SaveMoment,
+    jpeg: bool,
+    width: u32,
+    height: u32,
+    number: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> bool {
+    if output.is_null()
+        || capacity == 0
+        || len > 1024
+        || source_len > 1024
+        || (input.is_null() && len != 0)
+        || (source.is_null() && source_len != 0)
+    {
+        return false;
+    }
+    let input = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, len) }
+    };
+    let Ok(rule) = std::str::from_utf8(input) else {
+        return false;
+    };
+    let leaf = if source.is_null() {
+        None
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(source, source_len) };
+        let Ok(name) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        Some(name)
+    };
+    let format = if jpeg {
+        SaveFormat::Jpeg
+    } else {
+        SaveFormat::Png
+    };
+    let (valid, text) = match batch_name(rule, leaf, moment, format, (width, height), number) {
+        Ok(name) => (true, name),
+        Err(error) => (false, error.to_string()),
+    };
+    if text.len() >= capacity {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len());
+        output.add(text.len()).write(0);
+    }
+    valid
+}
+
 #[cfg(target_os = "macos")]
 type Planner =
     extern "C" fn(u32, u32, u32, *const c_char, *const c_char, *mut Piece, usize) -> usize;
@@ -116,7 +239,12 @@ struct Part {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn rustshot_batch_open(parts: *const Part, count: usize, planner: Planner) -> i32;
+    fn rustshot_batch_open(
+        parts: *const Part,
+        count: usize,
+        planner: Planner,
+        leaves: *const std::ffi::c_void,
+    ) -> i32;
     fn rustshot_batch_busy() -> bool;
     #[cfg(test)]
     fn rustshot_batch_test(planner: Planner) -> i32;
@@ -124,6 +252,8 @@ unsafe extern "C" {
     fn rustshot_batch_sharpen_test() -> i32;
     #[cfg(test)]
     fn rustshot_batch_edits_test() -> i32;
+    #[cfg(test)]
+    fn rustshot_batch_naming_test() -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -134,6 +264,16 @@ pub fn is_busy() -> bool {
 /// One input opens Split. A selection of 2–128 opens ordered batch export.
 #[cfg(target_os = "macos")]
 pub fn open(images: &[Vec<u8>]) -> Result<(), String> {
+    unsafe { open_with_names(images, std::ptr::null()) }
+}
+
+/// The gallery retains its immutable NSArray of base names until this call
+/// returns. AppKit copies it synchronously. History passes a null pointer.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn open_with_names(
+    images: &[Vec<u8>],
+    leaves: *const std::ffi::c_void,
+) -> Result<(), String> {
     if !valid_inputs(images.iter().map(Vec::len)) {
         return Err(tr!(
             "请选择 1 至 128 张静态图片，每张最多 32 MiB，合计最多 64 MiB。",
@@ -148,7 +288,7 @@ pub fn open(images: &[Vec<u8>]) -> Result<(), String> {
             len: image.len(),
         })
         .collect::<Vec<_>>();
-    match unsafe { rustshot_batch_open(parts.as_ptr(), parts.len(), plan) } {
+    match unsafe { rustshot_batch_open(parts.as_ptr(), parts.len(), plan, leaves) } {
         0 => Ok(()),
         1 => Err(tr!(
             "请在主线程打开图片导出窗口。",
@@ -167,6 +307,70 @@ pub fn open(images: &[Vec<u8>]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_batch_naming_uses_shared_templates_and_verified_source_leaves() {
+        let moment = SaveMoment {
+            year: 2026,
+            month: 2,
+            day: 3,
+            hour: 4,
+            minute: 5,
+            second: 6,
+            millisecond: 7,
+        };
+        let name = |rule: &str, source: Option<&str>, i| {
+            batch_name(rule, source, moment, SaveFormat::Jpeg, (240, 360), i)
+        };
+        assert_eq!(
+            name("青屿_{date}_{time}_{width}x{height}", None, 1).unwrap(),
+            "青屿_20260203_040506007_240x360_0001.jpg"
+        );
+        assert_eq!(
+            name("{date:yyyy-MM-dd}", None, 128).unwrap(),
+            "2026-02-03_0128.jpg"
+        );
+        for i in [1, 2] {
+            assert_eq!(
+                name("_成品", Some("海报 A.v2.PNG"), i).unwrap(),
+                format!("海报 A.v2_成品_{i:04}.jpg")
+            );
+        }
+        assert_eq!(
+            name("", Some("海报{date}.png"), 12).unwrap(),
+            "海报{date}_0012.jpg"
+        );
+        for leaf in ["", "a/b.jpg", "../a.png", ".hidden", "a\\b.png", "a:\0"] {
+            assert!(name("", Some(leaf), 1).is_err());
+        }
+        for rule in [
+            "",
+            "..",
+            ".secret",
+            "/test",
+            "a/b",
+            "x\\y",
+            "a\0b",
+            "a\nb",
+            "{unknown}",
+            "{date",
+        ] {
+            assert!(name(rule, None, 1).is_err());
+        }
+        assert!(name("/file", Some("a.png"), 1).is_err());
+        assert!(name(&"图".repeat(78), None, 1).is_err());
+        assert!(name("photo", None, 0).is_err());
+        assert!(name("photo", None, MAX_ITEMS + 1).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_batch_naming_preview_matches_files_and_cleans_up() {
+        assert_eq!(unsafe { rustshot_batch_naming_test() }, 0);
+        println!(
+            "macos_batch_naming: preview, export, exclusive publication and cancellation passed"
+        );
+    }
 
     #[test]
     fn macos_split_shares_rounding_ratios_pixel_remainders_and_refuses_empty_cells() {
