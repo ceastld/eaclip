@@ -15,6 +15,8 @@ fn macos_table_markdown_escapes_reviewed_cells_and_preserves_formula_guards() {
             wire.len(),
             3,
             3,
+            std::ptr::null(),
+            0,
             std::ptr::from_mut(&mut result).cast(),
             Some(collect),
         )
@@ -27,9 +29,12 @@ fn macos_table_markdown_escapes_reviewed_cells_and_preserves_formula_guards() {
             "| '=B2 | '@item | &nbsp;!&#91;图&#93;(x)\\|&lt;&amp;&gt;\\\\\"&nbsp; |"
         )
     );
-    assert_eq!(reviewed_markdown(b"\n", 1, 1).unwrap(), "|  |\n| --- |");
     assert_eq!(
-        reviewed_markdown(b"\ta\t\n", 1, 3).unwrap(),
+        reviewed_markdown(b"\n", 1, 1, &[]).unwrap(),
+        "|  |\n| --- |"
+    );
+    assert_eq!(
+        reviewed_markdown(b"\ta\t\n", 1, 3, &[]).unwrap(),
         "|  | a |  |\n| --- | --- | --- |"
     );
 }
@@ -52,26 +57,36 @@ fn macos_table_markdown_rejects_invalid_shape_controls_and_excess_bytes() {
         (b"\r\n", 1, 1),
         ("A\u{2028}B\n".as_bytes(), 1, 1),
     ] {
-        assert!(reviewed_markdown(wire, rows, columns).is_none());
+        assert!(reviewed_markdown(wire, rows, columns, &[]).is_none());
     }
     let full = format!("'= {}\t\n", "x".repeat(MAX_CELL_BYTES - 2));
     let table = full.repeat(MAX_ROWS);
-    assert!(reviewed_markdown(table.as_bytes(), MAX_ROWS, 2).is_some());
+    assert!(reviewed_markdown(table.as_bytes(), MAX_ROWS, 2, &[]).is_some());
     let oversized = table.replacen("\t\n", "\tx\n", 1);
-    assert!(reviewed_markdown(oversized.as_bytes(), MAX_ROWS, 2).is_none());
+    assert!(reviewed_markdown(oversized.as_bytes(), MAX_ROWS, 2, &[]).is_none());
     let long_cell = format!("{}\n", "x".repeat(MAX_CELL_BYTES + 1));
-    assert!(reviewed_markdown(long_cell.as_bytes(), 1, 1).is_none());
+    assert!(reviewed_markdown(long_cell.as_bytes(), 1, 1, &[]).is_none());
 }
 
 unsafe extern "C" fn receive(ctx: *mut c_void, bytes: *const u8, len: usize) {
-    let received = unsafe { &mut *ctx.cast::<Option<Rows>>() };
+    let received = unsafe { &mut *ctx.cast::<Option<serde_json::Value>>() };
     assert!(received.is_none());
     *received = serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok();
 }
 
 fn run(input: serde_json::Value, width: u32, height: u32, pixels: &[u8]) -> Option<Rows> {
+    run_document(input, width, height, pixels)
+        .map(|document| serde_json::from_value(document).unwrap())
+}
+
+fn run_document(
+    input: serde_json::Value,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Option<serde_json::Value> {
     let data = serde_json::to_vec(&input).unwrap();
-    let mut result: Option<Rows> = None;
+    let mut result: Option<serde_json::Value> = None;
     let status = unsafe {
         rustshot_macos_table_data(
             data.as_ptr(),
@@ -86,6 +101,124 @@ fn run(input: serde_json::Value, width: u32, height: u32, pixels: &[u8]) -> Opti
     };
     assert_eq!(status == 0, result.is_some());
     result
+}
+
+#[test]
+fn macos_table_mixed_alignment_keeps_surrounding_paragraphs_in_reading_order() {
+    let pixels = vec![255; 300 * 200 * 4];
+    // Deliberately supply a column-first result with the caption before the title.
+    let document = run_document(
+        json!([
+            ["最后更新于周一由自动任务生成", [10, 170, 260, 20], []],
+            ["模块", [10, 50, 40, 20], []],
+            ["capture", [10, 90, 60, 20], []],
+            ["ocr", [10, 130, 40, 20], []],
+            ["本周构建报告与说明文字", [10, 10, 220, 20], []],
+            ["耗时", [160, 50, 40, 20], []],
+            ["38s", [160, 90, 40, 20], []],
+            ["51s", [160, 130, 40, 20], []]
+        ]),
+        300,
+        200,
+        &pixels,
+    )
+    .unwrap();
+    assert_eq!(
+        document,
+        json!([
+            "本周构建报告与说明文字",
+            [["模块", "耗时"], ["capture", "38s"], ["ocr", "51s"]],
+            "最后更新于周一由自动任务生成"
+        ])
+    );
+}
+
+#[test]
+fn macos_table_mixed_wired_grid_keeps_merged_header_and_one_sided_caption() {
+    let mut pixels = vec![255; 161 * 121 * 4];
+    for y in 5..=85 {
+        for x in 5..=155 {
+            if matches!(y, 5 | 45 | 85) || matches!(x, 5 | 155) || (x == 80 && y >= 45) {
+                let i = (y * 161 + x) * 4;
+                pixels[i..i + 3].fill(0);
+            }
+        }
+    }
+    let document = run_document(
+        json!([
+            ["汇总", [20, 10, 110, 20], []],
+            ["左", [20, 50, 25, 20], []],
+            ["右", [110, 50, 25, 20], []],
+            ["图下说明", [20, 90, 110, 20], []]
+        ]),
+        161,
+        121,
+        &pixels,
+    );
+    assert_eq!(
+        document,
+        Some(json!(["", [["汇总", ""], ["左", "右"]], "图下说明"]))
+    );
+}
+
+#[test]
+fn macos_table_mixed_uses_exact_line_ranges_and_rejects_interleaving() {
+    let data = serde_json::to_vec(&json!([
+        ["重复🔵", [10, 10, 80, 20], []],
+        ["重复🔵", [10, 50, 80, 20], []],
+        ["尾注", [10, 90, 80, 20], []]
+    ]))
+    .unwrap();
+    let source = observations(&data, 200, 140).unwrap();
+    assert_eq!(
+        surrounding_text(&source, &[1]),
+        Some(("重复🔵".into(), "尾注".into()))
+    );
+    assert_eq!(
+        surrounding_text(&source, &[1, 2]),
+        Some(("重复🔵".into(), "".into()))
+    );
+    for rows in [
+        &[][..],
+        &[0, 2],
+        &[0, 0],
+        &[1, 0],
+        &[1, 2, 3],
+        &[usize::MAX],
+    ] {
+        assert!(surrounding_text(&source, rows).is_none());
+    }
+}
+
+#[test]
+fn macos_table_mixed_markdown_escapes_prose_and_bounds_the_whole_document() {
+    let wire = b"ID\tPrice\n007\t'=1\n";
+    let grid = "| ID | Price |\n| --- | --- |\n| 007 | '=1 |";
+    let copy = |a: &str, b: &str| {
+        let prose = serde_json::to_vec(&[a, b]).unwrap();
+        reviewed_markdown(wire, 2, 2, &prose)
+    };
+    assert_eq!(
+        copy("标题\n\n![图](x)", "价格 < 50 & > 10\n=SUM(1)"),
+        Some(format!(
+            "标题\n\n!&#91;图&#93;(x)\n\n{grid}\n\n价格 &lt; 50 &amp; &gt; 10\n'=SUM(1)"
+        ))
+    );
+    assert_eq!(copy("", "末行"), Some(format!("{grid}\n\n末行")));
+    assert_eq!(copy("上文", "  "), Some(format!("上文\n\n{grid}")));
+    assert_eq!(copy("", ""), Some(grid.to_owned()));
+    assert_eq!(
+        copy("+SUM(4)\n-12.50", "@item"),
+        Some(format!("'+SUM(4)\n-12.50\n\n{grid}\n\n'@item"))
+    );
+    for unsafe_text in ["\t", "\r", "x\0y", "text\u{202e}", "\u{2069}"] {
+        assert!(copy(unsafe_text, "").is_none());
+        assert!(copy("", unsafe_text).is_none());
+    }
+    assert!(copy(&"a".repeat(MAX_BYTES), "").is_none());
+    assert!(copy(&"\n".repeat(4096), "").is_none());
+    assert!(reviewed_markdown(wire, 2, 2, br#"["before"]"#).is_none());
+    assert!(reviewed_markdown(wire, 2, 2, br#"["a",null]"#).is_none());
 }
 
 #[test]

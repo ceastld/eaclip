@@ -13,7 +13,7 @@ use std::fs::File;
 // Share the platform-specific descriptor, staging and publication code.
 #[path = "local_history_transfer.rs"]
 mod history;
-pub use history::LocalHistoryTransfer;
+pub use history::{HistoryScope, LocalHistoryTransfer};
 
 #[cfg(windows)]
 #[path = "windows_favorite_transfer.rs"]

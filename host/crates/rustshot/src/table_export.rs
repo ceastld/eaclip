@@ -186,6 +186,28 @@ fn encode_cell(text: &str, format: CellFormat, output: &mut String) {
     }
 }
 
+/// Reviewed OCR prose is plain text too. Keep the user's paragraph breaks
+/// instead of generating cell <br> tags. In particular, image syntax and
+/// embedded HTML from a screenshot must not turn into active resources.
+#[cfg(any(target_os = "macos", all(windows, test)))]
+pub(crate) fn markdown_prose(text: &str) -> String {
+    let mut output = String::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        let value = line.trim_start();
+        if value.starts_with(['=', '@'])
+            || (value.starts_with(['+', '-'])
+                && value[1..].contains(|ch: char| !ch.is_ascii_digit() && !".,% ".contains(ch)))
+        {
+            output.push('\'');
+        }
+        encode_cell(line, CellFormat::Gfm, &mut output);
+    }
+    output
+}
+
 fn header(
     start_html: usize,
     end_html: usize,

@@ -47,6 +47,9 @@ mod content;
 mod image_view;
 #[path = "editor_image_preview.rs"]
 mod image_preview;
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+#[path = "macos_editor_image.rs"]
+mod macos_image;
 #[path = "text_pin.rs"]
 mod text_pin;
 pub(crate) use text_pin::TextPin;
@@ -1065,6 +1068,8 @@ impl EditorWindow {
             return Err(tr("未选择条目", "No item selected").into());
         }
         let background_qa = cfg!(debug_assertions) && cliphost_core::is_headless();
+        #[cfg(target_os = "macos")]
+        let editor_owner = if prepared.is_none() { host.host_hwnd() } else { 0 };
         if let Some(handle) = existing {
             if let Ok(reused) = handle.update(cx, |this, window, cx| {
                 if this.is_closed() {
@@ -1090,6 +1095,8 @@ impl EditorWindow {
                     this.select(target.clone(), window, cx);
                 }
                 crate::platform::dock_editor(window, host.host_hwnd())?;
+                #[cfg(target_os = "macos")]
+                crate::macos_window::dock_item_editor(window, editor_owner);
                 if background_qa {
                     crate::platform::register_probe_window(window)
                         .and_then(|_| crate::platform::set_no_activate(window, true))
@@ -1145,6 +1152,8 @@ impl EditorWindow {
                 let result = crate::platform::set_geometry(window, None, Some((f64::from(style::metric("width", 480.)), 600.)))
                     .and_then(|_| crate::platform::dock_editor(window, owner))
                     .and_then(|_| {
+                        #[cfg(target_os = "macos")]
+                        crate::macos_window::dock_item_editor(window, editor_owner);
                         if background_qa {
                             crate::platform::register_probe_window(window)
                                 .and_then(|_| crate::platform::set_no_activate(window, true))
@@ -1546,6 +1555,10 @@ impl EditorWindow {
         });
         let input_subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                if !window.is_window_active() && this.raster.is_some() {
+                    this.pending_tool.retire();
+                }
                 if !window.is_window_active() && this.image_view.end_drag() {
                     cx.notify();
                 }
@@ -1988,14 +2001,27 @@ impl EditorWindow {
                             return Err(error);
                         }
                     };
-                    let image = if detail["kind"] == "ImageClipItem" {
-                        host.hover_image_file(requested.id(), requested.is_favorite())
-                            .ok()
-                    } else {
-                        None
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    let (image, raster, can_annotate) = {
+                        // Never fall back to reopening an unverified path. A
+                        // missing image must not prevent editing its title.
+                        let raster = (detail["kind"] == "ImageClipItem")
+                            .then(|| macos_image::load(&host, &requested, &detail, &lease.session))
+                            .flatten();
+                        let annotate = raster.as_ref().is_some_and(|p| p.annotation_digest.is_some());
+                        (None, raster, annotate)
                     };
-                    let raster = image.as_deref().and_then(image_preview::Preview::load).map(Arc::new);
-                    let can_annotate = image.is_some() && host.raishot_available();
+                    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+                    let (image, raster, can_annotate) = {
+                        let image = if detail["kind"] == "ImageClipItem" {
+                            host.hover_image_file(requested.id(), requested.is_favorite()).ok()
+                        } else {
+                            None
+                        };
+                        let raster = image.as_deref().and_then(image_preview::Preview::load).map(Arc::new);
+                        let annotate = image.is_some() && host.raishot_available();
+                        (image, raster, annotate)
+                    };
                     let folder_children = if requested.is_favorite() && detail["isFolder"] == true {
                         host.favor_get_by_ids(&json!({"ids": detail["children"]}))
                             .ok().and_then(|value| value.as_array().cloned()).unwrap_or_default()
@@ -2622,6 +2648,10 @@ impl EditorWindow {
         if properties == self.props_open || self.detail.is_none() || self.loading || self.released
             || self.composing(cx) || self.guard_unapplied(cx) { return; }
         self.props_open = properties;
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if properties && self.raster.is_some() {
+            self.pending_tool.retire();
+        }
         self.image_view.end_drag();
         if !properties {
             if self.tab == ContentTab::Rich {

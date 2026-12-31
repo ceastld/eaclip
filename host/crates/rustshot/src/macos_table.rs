@@ -3,7 +3,8 @@
 use crate::{
     geometry::{Point, Rect},
     recognition::{
-        HorizontalDirection, RecognizedLine, RecognizedText, RecognizedWord, TextGeometry,
+        layout::CopyLayoutMode, HorizontalDirection, RecognizedLine, RecognizedText,
+        RecognizedWord, TextGeometry,
     },
     table_grid::{TableGrid, TableSource},
     table_layout, table_lines,
@@ -26,10 +27,34 @@ type Observation = (String, PixelBox, Vec<(String, PixelBox)>);
 type Rows = Vec<Vec<String>>;
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
+// A plain table keeps the original JSON matrix. A mixed result carries a
+// single reviewed table in source order, [before, matrix, after]. No pixel
+// data, source paths or OCR coordinates are retained in either representation.
+struct Candidate {
+    before: String,
+    rows: Rows,
+    after: String,
+}
+
+impl Candidate {
+    fn encode(&self) -> Option<Vec<u8>> {
+        let prose = self.before.len().checked_add(self.after.len())?;
+        let cells = self.rows.iter().flatten().map(String::len).sum::<usize>();
+        if prose.checked_add(cells)? > MAX_BYTES {
+            return None;
+        }
+        if prose == 0 {
+            serde_json::to_vec(&self.rows).ok()
+        } else {
+            serde_json::to_vec(&(&self.before, &self.rows, &self.after)).ok()
+        }
+    }
+}
+
 // The editable grid forbids tabs and newlines. This wire format uses a tab
 // between cells and a final LF per row, including a single empty cell. Quotes
 // are literal, unlike clipboard TSV. Only the chosen rows cross the bridge.
-fn reviewed_markdown(data: &[u8], rows: usize, columns: usize) -> Option<String> {
+fn reviewed_markdown(data: &[u8], rows: usize, columns: usize, prose: &[u8]) -> Option<String> {
     if !(1..=MAX_ROWS).contains(&rows) || !(1..=MAX_COLUMNS).contains(&columns) {
         return None;
     }
@@ -44,9 +69,7 @@ fn reviewed_markdown(data: &[u8], rows: usize, columns: usize) -> Option<String>
             let source = cell.strip_prefix('\'').unwrap_or(cell);
             if cells.len() >= rows * columns
                 || source.len() > MAX_CELL_BYTES
-                || source
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+                || source.chars().any(unsafe_text_char)
             {
                 return None;
             }
@@ -57,9 +80,30 @@ fn reviewed_markdown(data: &[u8], rows: usize, columns: usize) -> Option<String>
             return None;
         }
     }
-    crate::table_export::markdown_rect(rows, columns, |row, column| {
+    let table = crate::table_export::markdown_rect(rows, columns, |row, column| {
         cells.get(row * columns + column).copied()
-    })
+    })?;
+    if prose.is_empty() {
+        return Some(table);
+    }
+    let [before, after]: [String; 2] = serde_json::from_slice(prose).ok()?;
+    for text in [&before, &after] {
+        budget = budget.checked_sub(text.len())?;
+        if text.bytes().filter(|&b| b == b'\n').count() >= MAX_ROWS * MAX_COLUMNS
+            || text.chars().any(|c| c != '\n' && unsafe_text_char(c))
+        {
+            return None;
+        }
+    }
+    let mut parts = Vec::with_capacity(3);
+    if !before.trim().is_empty() {
+        parts.push(crate::table_export::markdown_prose(&before));
+    }
+    parts.push(table);
+    if !after.trim().is_empty() {
+        parts.push(crate::table_export::markdown_prose(&after));
+    }
+    Some(parts.join("\n\n"))
 }
 
 #[cfg_attr(target_os = "macos", no_mangle)]
@@ -68,6 +112,8 @@ unsafe extern "C" fn rustshot_macos_table_markdown(
     len: usize,
     rows: usize,
     columns: usize,
+    prose: *const u8,
+    prose_len: usize,
     ctx: *mut c_void,
     sink: Option<Sink>,
 ) -> bool {
@@ -77,13 +123,21 @@ unsafe extern "C" fn rustshot_macos_table_markdown(
     // At most one separator and one protective apostrophe per cell.
     if data.is_null()
         || ctx.is_null()
+        || prose_len > 3 * MAX_BYTES
+        || (prose_len != 0 && prose.is_null())
         || !(1..=MAX_BYTES + 2 * MAX_ROWS * MAX_COLUMNS).contains(&len)
     {
         return false;
     }
     // Both buffers are borrowed only for this synchronous call.
     let data = unsafe { std::slice::from_raw_parts(data, len) };
-    let Ok(Some(output)) = std::panic::catch_unwind(|| reviewed_markdown(data, rows, columns))
+    let prose = if prose_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(prose, prose_len) }
+    };
+    let Ok(Some(output)) =
+        std::panic::catch_unwind(|| reviewed_markdown(data, rows, columns, prose))
     else {
         return false;
     };
@@ -106,16 +160,16 @@ fn geometry(r: Rect) -> TextGeometry {
     }
 }
 
+fn unsafe_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn valid_text(text: &str) -> bool {
-    !text.trim().is_empty()
-        && text.len() <= 65_536
-        && !text.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        })
+    !text.trim().is_empty() && text.len() <= 65_536 && !text.chars().any(unsafe_text_char)
 }
 
 fn observations(data: &[u8], width: u32, height: u32) -> Option<RecognizedText> {
@@ -273,11 +327,52 @@ fn plain_grid(source: &RecognizedText, grid: TableGrid) -> Option<Rows> {
     (used_rows >= 2 && used_columns >= 2).then_some(out)
 }
 
-fn infer(data: &[u8], width: u32, height: u32, bgra: &[u8]) -> Option<Rows> {
+fn surrounding_text(source: &RecognizedText, region: &[usize]) -> Option<(String, String)> {
+    let first = *region.first()?;
+    let last = *region.last()?;
+    // The review displays one table between two text blocks. Reject a side
+    // caption interleaved with the table instead of dropping or relocating it.
+    if last >= source.lines.len() || !region.iter().copied().eq(first..=last) {
+        return None;
+    }
+    let prefix = source.lines[..first]
+        .iter()
+        .map(|line| line.text.len() + 1)
+        .sum::<usize>();
+    let suffix = source.lines[last + 1..]
+        .iter()
+        .map(|line| line.text.len() + 1)
+        .sum::<usize>();
+    // Only joins fully inside these two UTF-8 ranges are eligible. In
+    // particular a wrapped paragraph cannot consume a table row or vice versa.
+    let layout = source.copy_layout();
+    let before = layout
+        .copy(0..prefix.saturating_sub(1), CopyLayoutMode::Auto)
+        .ok()?;
+    let end = source.text.len();
+    let after = layout
+        .copy(
+            end.checked_sub(suffix.saturating_sub(1))?..end,
+            CopyLayoutMode::Auto,
+        )
+        .ok()?;
+    Some((before, after))
+}
+
+fn infer(data: &[u8], width: u32, height: u32, bgra: &[u8]) -> Option<Candidate> {
     let source = observations(data, width, height)?;
     let lines = table_lines::detect_bgra(width as usize, height as usize, bgra);
-    if let Some(grid) = table_layout::recognize_detected(&source, lines.as_ref()) {
-        return plain_grid(&source, grid);
+    if let Some((grid, region)) = table_layout::recognize_candidate(&source, lines.as_ref()) {
+        let rows = plain_grid(&source, grid)?;
+        let (before, after) = match region {
+            Some(selected) => surrounding_text(&source, &selected)?,
+            None => (String::new(), String::new()),
+        };
+        return Some(Candidate {
+            before,
+            rows,
+            after,
+        });
     }
     // A manually requested two-row table may not have the three rows needed
     // for automatic alignment. Do not turn an ordinary paragraph into a
@@ -286,7 +381,11 @@ fn infer(data: &[u8], width: u32, height: u32, bgra: &[u8]) -> Option<Rows> {
     if grid.rows() != 2 || grid.cells.iter().any(|c| c.text.is_empty()) {
         return None;
     }
-    plain_grid(&source, grid)
+    Some(Candidate {
+        before: String::new(),
+        rows: plain_grid(&source, grid)?,
+        after: String::new(),
+    })
 }
 
 #[cfg_attr(target_os = "macos", no_mangle)]
@@ -322,11 +421,11 @@ unsafe extern "C" fn rustshot_macos_table_data(
     let Ok(result) = std::panic::catch_unwind(|| infer(data, width, height, bgra)) else {
         return 4;
     };
-    let Some(rows) = result else {
+    let Some(candidate) = result else {
         return 2;
     };
-    let Ok(encoded) = serde_json::to_vec(&rows) else {
-        return 4;
+    let Some(encoded) = candidate.encode() else {
+        return 3;
     };
     if encoded.len() > 4 * MAX_BYTES {
         return 3;
@@ -337,10 +436,30 @@ unsafe extern "C" fn rustshot_macos_table_data(
     0
 }
 
+/// Compatibility API for callers that explicitly need just the grid.
+#[cfg(target_os = "macos")]
+pub fn recognize_table(bytes: &[u8]) -> Result<Rows, String> {
+    let result = recognize_document(bytes)?;
+    serde_json::from_slice::<Rows>(&result.0)
+        .or_else(|_| serde_json::from_slice::<(String, Rows, String)>(&result.0).map(|v| v.1))
+        .map_err(|_| tr!("无法读取表格。", "Could not read the table.").to_owned())
+}
+
+/// Owned OCR payload for the history/favorites authorization handoff.
+#[cfg(target_os = "macos")]
+pub struct RecognizedTable(pub(crate) Vec<u8>);
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for RecognizedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecognizedTable").finish_non_exhaustive()
+    }
+}
+
 /// Recognize an already-authorized image without accessing a path, window or
 /// pasteboard. The host rechecks its history or favorite ticket before review.
 #[cfg(target_os = "macos")]
-pub fn recognize_table(bytes: &[u8]) -> Result<Rows, String> {
+pub fn recognize_document(bytes: &[u8]) -> Result<RecognizedTable, String> {
     let _reading = crate::macos_capture::recognition_guard();
     unsafe extern "C" {
         fn rustshot_macos_recognize_table(
@@ -375,7 +494,7 @@ pub fn recognize_table(bytes: &[u8]) -> Result<Rows, String> {
         .to_owned()
     };
     match status {
-        0 => serde_json::from_slice(&output).map_err(|_| failed()),
+        0 if !output.is_empty() => Ok(RecognizedTable(output)),
         1 => Err(tr!(
             "请使用不超过 3200 万像素、单边不超过 16384 像素的静态图片。",
             "Use a still image up to 32 megapixels and 16,384 pixels per side."

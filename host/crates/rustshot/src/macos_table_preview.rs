@@ -1,5 +1,7 @@
 //! Display a reviewed result only after the history owner and image have
 //! been checked a second time. The panel never owns the original image.
+pub use crate::macos_table::{recognize_document as recognize, RecognizedTable};
+
 unsafe extern "C" {
     fn rustshot_macos_table_preview_json(data: *const u8, length: usize) -> i32;
     fn rustshot_macos_table_preview_active() -> bool;
@@ -34,6 +36,13 @@ fn encode(rows: &[Vec<String>]) -> Option<Vec<u8>> {
     serde_json::to_vec(rows).ok()
 }
 
+impl RecognizedTable {
+    /// Main-thread presentation, after the caller has rechecked the ticket.
+    pub fn open(self) -> Result<(), String> {
+        present(&self.0)
+    }
+}
+
 pub fn open(rows: &[Vec<String>]) -> Result<(), String> {
     let bytes = encode(rows).ok_or_else(|| {
         tr!(
@@ -42,6 +51,10 @@ pub fn open(rows: &[Vec<String>]) -> Result<(), String> {
         )
         .to_owned()
     })?;
+    present(&bytes)
+}
+
+fn present(bytes: &[u8]) -> Result<(), String> {
     // The main-thread bridge copies and validates every string synchronously.
     match unsafe { rustshot_macos_table_preview_json(bytes.as_ptr(), bytes.len()) } {
         0 => Ok(()),
@@ -57,6 +70,14 @@ pub fn open(rows: &[Vec<String>]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_table_mixed_preview_handoff_does_not_log_the_ocr_text() {
+        fn transferable<T: Send + Sync>() {}
+        transferable::<RecognizedTable>();
+        let document = RecognizedTable(br#"["private",[["secret"]],"sensitive"]"#.to_vec());
+        assert_eq!(format!("{document:?}"), "RecognizedTable { .. }");
+    }
 
     #[test]
     fn macos_table_preview_keeps_blank_and_quoted_cells_and_bounds_the_entire_grid() {

@@ -3,7 +3,7 @@
 typedef void (*RSPinScanSink)(void *, const uint8_t *, size_t);
 extern int rustshot_macos_pin_barcodes(const uint8_t *, size_t, void *, RSPinScanSink);
 extern int rustshot_macos_recognize_table(const uint8_t *, size_t, void *, RSPinScanSink);
-extern bool rustshot_macos_pin_table_preview(NSWindow *, NSArray<NSArray<NSString *> *> *,
+extern bool rustshot_macos_pin_table_preview(NSWindow *, NSArray *,
                                             BOOL (^)(void), void (^)(void));
 static BOOL pinPublishText(NSPasteboard *, NSInteger, NSString *);
 

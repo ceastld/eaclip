@@ -129,6 +129,213 @@ bool eaclip_tool_window_resizable(void *rawView) {
         window.titleVisibility == NSWindowTitleHidden && window.titlebarAppearsTransparent;
 }
 
+// An editor follows one clipboard window. GPUI's owner ID is an opaque
+// generation, not a pointer. Both views must still belong to the same windows.
+static __weak NSView *ecClipboardView;
+static __weak NSWindow *ecClipboardWindow;
+static uint64_t ecClipboardID;
+static BOOL ecClipboardPresented;
+static char ecEditorDockKey;
+
+static NSRect ecEditorFrame(NSRect owner, NSRect work, NSSize minimum, CGFloat preferred,
+                            NSRect manualOwner, NSRect manualEditor) {
+    if (NSIsEmptyRect(work) || NSIsEmptyRect(owner)) return NSZeroRect;
+    CGFloat gap = 6, right = NSMaxX(work) - NSMaxX(owner) - gap;
+    CGFloat left = NSMinX(owner) - NSMinX(work) - gap;
+    CGFloat width = MAX(preferred,minimum.width), height = NSHeight(owner);
+    CGFloat x, top = NSMaxY(owner);
+    if (!NSIsEmptyRect(manualOwner) && !NSIsEmptyRect(manualEditor)) {
+        // Keep an explicit drag/resize relative to the same list edge.
+        BOOL after = NSMinX(manualEditor) >= NSMaxX(manualOwner)-1;
+        x = NSMinX(manualEditor) + (after ? NSMaxX(owner)-NSMaxX(manualOwner)
+                                        : NSMinX(owner)-NSMinX(manualOwner));
+        top += NSMaxY(manualEditor)-NSMaxY(manualOwner);
+        width = NSWidth(manualEditor);
+        height += NSHeight(manualEditor)-NSHeight(manualOwner);
+    } else {
+        BOOL after = right >= width || (left < width && right >= left);
+        CGFloat room = after ? right : left;
+        // If both sides are narrow, overlap only as much as the minimum
+        // requires. Never displace the list or rewrite its persisted frame.
+        width = MAX(minimum.width, MIN(width,room));
+        x = after ? NSMaxX(owner)+gap : NSMinX(owner)-gap-width;
+    }
+    width = MIN(NSWidth(work),MAX(width,minimum.width));
+    height = MIN(NSHeight(work),MAX(height,minimum.height));
+    x = MAX(NSMinX(work),MIN(x,NSMaxX(work)-width));
+    CGFloat y = MAX(NSMinY(work),MIN(top,NSMaxY(work))-height);
+    return NSMakeRect(x,y,width,height);
+}
+
+@interface ECItemDock : NSObject
+@property (weak) NSView *editorView, *ownerView;
+@property (weak) NSWindow *editor, *owner;
+@property uint64_t ownerID;
+@property NSWindowLevel originalLevel;
+@property BOOL pending, adjusting, retired, hiddenByOwner;
+@property CGFloat preferred;
+@property NSRect manualOwner, manualEditor, applied, lastOwner, lastWork;
+- (void)schedule;
+- (void)detach;
+- (void)syncPresented:(BOOL)visible work:(NSRect)work;
+@end
+
+static __weak ECItemDock *ecItemDock;
+
+@implementation ECItemDock
+- (BOOL)current {
+    return !_retired && ecItemDock == self && _ownerID == ecClipboardID &&
+        _owner && _owner == ecClipboardWindow && _ownerView == ecClipboardView &&
+        _ownerView.window == _owner && _editor && _editorView.window == _editor &&
+        objc_getAssociatedObject(_editor,&ecEditorDockKey) == self;
+}
+- (void)detach {
+    if (_retired) return;
+    _retired = YES;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    NSWindow *editor = _editor;
+    if (ecItemDock == self) ecItemDock = nil;
+    if (editor && objc_getAssociatedObject(editor,&ecEditorDockKey) == self) {
+        __weak NSView *weakView = _editorView;
+        __weak NSWindow *weakEditor = editor;
+        NSWindowLevel level = _originalLevel;
+        objc_setAssociatedObject(editor,&ecEditorDockKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // Detaching to open a copy-card edit must not leave the old pinned level.
+        if (editor.level != level) dispatch_async(dispatch_get_main_queue(), ^{
+            NSWindow *window = weakEditor;
+            if (window && weakView.window == window && !objc_getAssociatedObject(window,&ecEditorDockKey))
+                window.level = level;
+        });
+    }
+}
+- (void)closed:(NSNotification *)note {
+    [self detach];
+}
+- (void)changed:(NSNotification *)note {
+    if (![self current] || _adjusting) return;
+    NSWindow *editor = _editor;
+    if (note.object == editor && !NSIsEmptyRect(_applied) &&
+        !editor.miniaturized && !editor.inLiveResize && !_hiddenByOwner &&
+        !(editor.styleMask & NSWindowStyleMaskFullScreen) &&
+        !NSEqualRects(_applied,editor.frame)) {
+        _manualEditor = _applied = editor.frame;
+        _manualOwner = _lastOwner = _owner.frame;
+    }
+    [self schedule];
+}
+- (void)schedule {
+    if (_pending || _retired || _adjusting) return;
+    _pending = YES;
+    __weak ECItemDock *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ECItemDock *dock = weakSelf;
+        dock.pending = NO;
+        if (![dock current]) return;
+        NSWindow *owner = dock.owner;
+        BOOL visible = ecClipboardPresented && owner.visible && !owner.miniaturized;
+        [dock syncPresented:visible work:ecWorkArea(owner.screen)];
+    });
+}
+- (void)syncPresented:(BOOL)visible work:(NSRect)work {
+    if (![self current]) return;
+    NSWindow *editor = _editor, *owner = _owner;
+    // Respect an editor minimized independently, live resizing, and system
+    // transitions. Never promote a background window to the active Space.
+    if (editor.miniaturized || editor.inLiveResize || [NSApp isHidden] ||
+        (editor.styleMask & NSWindowStyleMaskFullScreen)) return;
+    if (!visible) {
+        if (editor.visible) {
+            _hiddenByOwner = YES;
+            [editor orderOut:nil];
+        }
+        return;
+    }
+    if (NSIsEmptyRect(work) || (owner.styleMask & NSWindowStyleMaskFullScreen)) return;
+    NSWindowLevel level = MAX(_originalLevel,owner.level);
+    if (editor.level != level) editor.level = level;
+    if (![self current]) return;
+    NSRect anchor = owner.frame;
+    if (!NSEqualRects(anchor,_lastOwner) || !NSEqualRects(work,_lastWork)) {
+        NSRect frame = ecEditorFrame(anchor,work,editor.minSize,_preferred,_manualOwner,_manualEditor);
+        if (NSIsEmptyRect(frame)) return;
+        _lastOwner = anchor;
+        _lastWork = work;
+        _adjusting = YES;
+        @try {
+            if (!NSEqualRects(editor.frame,frame)) [editor setFrame:frame display:YES animate:NO];
+            _applied = editor.frame;
+        } @finally {
+            _adjusting = NO;
+        }
+    }
+    if (_hiddenByOwner && [self current] && [owner isOnActiveSpace] && ![NSApp isHidden]) {
+        _hiddenByOwner = NO;
+        [editor orderFront:nil];
+    }
+}
+@end
+
+void eaclip_editor_owner(void *rawView, uint64_t ownerID, bool presented) {
+    if (!NSThread.isMainThread || !rawView || !ownerID) return;
+    NSView *view = (__bridge NSView *)rawView;
+    NSWindow *window = view.window;
+    if (!window) return;
+    if (ownerID != ecClipboardID || view != ecClipboardView || window != ecClipboardWindow) {
+        [ecItemDock detach];
+        ecClipboardView = view;
+        ecClipboardWindow = window;
+        ecClipboardID = ownerID;
+    }
+    BOOL changed = ecClipboardPresented != presented;
+    ecClipboardPresented = presented;
+    ECItemDock *dock = ecItemDock;
+    if (!dock) return;
+    if (changed || ((window.miniaturized || !presented) && dock.editor.visible) ||
+        (presented && !window.miniaturized &&
+         (dock.hiddenByOwner || dock.editor.level != MAX(dock.originalLevel,window.level))))
+        [dock schedule];
+}
+
+void eaclip_editor_dock(void *rawView, uint64_t ownerID) {
+    if (!NSThread.isMainThread || !rawView) return;
+    NSView *view = (__bridge NSView *)rawView;
+    NSWindow *editor = view.window, *owner = ecClipboardWindow;
+    if (!editor) return;
+    ECItemDock *previous = objc_getAssociatedObject(editor,&ecEditorDockKey);
+    if (previous && [previous current] && previous.ownerID == ownerID && previous.editorView == view) {
+        [previous schedule];
+        return;
+    }
+    [previous detach];
+    if (!ownerID || ownerID != ecClipboardID || !owner || owner == editor ||
+        ecClipboardView.window != owner) return;
+    [ecItemDock detach];
+    ECItemDock *dock = [ECItemDock new];
+    dock.editorView = view;
+    dock.editor = editor;
+    dock.ownerView = ecClipboardView;
+    dock.owner = owner;
+    dock.ownerID = ownerID;
+    dock.originalLevel = previous ? previous.originalLevel : editor.level;
+    dock.preferred = NSWidth(editor.frame);
+    objc_setAssociatedObject(editor,&ecEditorDockKey,dock,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ecItemDock = dock;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSWindow *window in @[owner,editor]) {
+        [center addObserver:dock selector:@selector(closed:) name:NSWindowWillCloseNotification object:window];
+        for (NSNotificationName event in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+            NSWindowDidEndLiveResizeNotification, NSWindowDidChangeScreenNotification,
+            NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification,
+            NSWindowDidExitFullScreenNotification]) {
+            [center addObserver:dock selector:@selector(changed:) name:event object:window];
+        }
+    }
+    [center addObserver:dock selector:@selector(changed:)
+        name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    [center addObserver:dock selector:@selector(changed:) name:NSApplicationDidUnhideNotification object:nil];
+    [dock schedule];
+}
+
 // Resizing can synchronously invoke the platform delegate. Never do this from
 // inside a GPUI entity update, never retain a closed or replaced window.
 static void ecScheduleChrome(NSView *view, ECListChrome *state) {
@@ -206,3 +413,100 @@ bool eaclip_list_frame(void *rawView, bool fold, bool pin, ECListFrame *out) {
         return out->screen != 0;
     }
 }
+
+#ifdef EACLIP_EDITOR_DOCK_SMOKE
+#include <stdio.h>
+
+// Use actual NSWindows and geometry notifications but simulate ordering:
+// the test never shows a window, activates an application or posts input.
+@interface ECOffscreenEditor : NSWindow
+@property BOOL simulatedVisible;
+@property NSUInteger restores, hides;
+@end
+@implementation ECOffscreenEditor
+- (BOOL)isVisible { return _simulatedVisible; }
+- (BOOL)isOnActiveSpace { return YES; }
+- (void)orderOut:(id)sender { _simulatedVisible = NO; _hides++; }
+- (void)orderFront:(id)sender { _simulatedVisible = YES; _restores++; }
+@end
+
+static ECOffscreenEditor *ecOffscreenEditor(NSRect frame) {
+    ECOffscreenEditor *window = [[ECOffscreenEditor alloc] initWithContentRect:frame
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.minSize = NSMakeSize(320,250);
+    return window;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSSize minimum = NSMakeSize(320,250);
+        NSRect work = NSMakeRect(-1720,-610,1500,900);
+        NSRect left = NSMakeRect(-1680,-400,400,580), right = NSMakeRect(-660,-400,400,580);
+        NSRect a = ecEditorFrame(left,work,minimum,480,NSZeroRect,NSZeroRect);
+        NSRect b = ecEditorFrame(right,work,minimum,480,NSZeroRect,NSZeroRect);
+        if (NSMinX(a) != NSMaxX(left)+6 || NSMaxX(b) != NSMinX(right)-6 ||
+            NSHeight(a) != NSHeight(left) || NSWidth(b) != 480 ||
+            !NSContainsRect(work,a) || !NSContainsRect(work,b)) return 11;
+        NSRect narrow = NSMakeRect(0,24,760,510);
+        NSRect c = ecEditorFrame(NSMakeRect(170,-160,420,900),narrow,minimum,480,NSZeroRect,NSZeroRect);
+        if (!NSContainsRect(narrow,c) || NSWidth(c) != 320 || NSHeight(c) != 510) return 12;
+        NSRect tweaked = NSMakeRect(-1240,-370,450,530);
+        NSRect moved = NSMakeRect(-1650,-360,430,600);
+        NSRect follow = ecEditorFrame(moved,work,minimum,480,left,tweaked);
+        if (NSMinX(follow) != -1180 || NSWidth(follow) != 450 ||
+            NSMaxY(follow) != 220 || NSHeight(follow) != 550) return 13;
+
+        ECOffscreenEditor *owner = ecOffscreenEditor(NSMakeRect(20,60,360,420));
+        ECOffscreenEditor *tool = ecOffscreenEditor(NSMakeRect(200,70,440,330));
+        void *listView = (__bridge void *)owner.contentView;
+        void *editorView = (__bridge void *)tool.contentView;
+        eaclip_editor_owner(listView,41,true);
+        eaclip_editor_dock(editorView,42);
+        eaclip_editor_dock(listView,41);
+        if (ecItemDock) return 14;
+        eaclip_editor_dock(editorView,41);
+        ECItemDock *dock = ecItemDock;
+        if (!dock || ![dock current] || !dock.pending) return 15;
+        NSRect available = NSMakeRect(0,0,1900,1400);
+        [dock syncPresented:YES work:available];
+        if (NSMinX(tool.frame) != NSMaxX(owner.frame)+6 ||
+            NSMaxY(tool.frame) != NSMaxY(owner.frame) || tool.visible || [tool isKeyWindow]) return 16;
+        NSRect adjusted = tool.frame;
+        adjusted.size.width = 390;
+        adjusted.origin.x += 9;
+        [tool setFrame:adjusted display:NO];
+        [dock changed:[NSNotification notificationWithName:NSWindowDidResizeNotification object:tool]];
+        NSRect next = owner.frame;
+        next.origin.x += 36;
+        next.size.height += 20;
+        [owner setFrame:next display:NO];
+        [dock syncPresented:YES work:available];
+        if (NSMinX(tool.frame) != NSMinX(adjusted)+36 || NSWidth(tool.frame) != 390 ||
+            NSHeight(tool.frame) != NSHeight(adjusted)+20) return 17;
+        tool.simulatedVisible = YES;
+        NSUInteger hides = tool.hides, restores = tool.restores;
+        [dock syncPresented:NO work:available];
+        [dock syncPresented:NO work:available];
+        if (tool.visible || tool.hides != hides+1) return 18;
+        [dock syncPresented:YES work:available];
+        [dock syncPresented:YES work:available];
+        if (!tool.visible || tool.restores != restores+1 || [tool isKeyWindow]) return 19;
+        eaclip_editor_dock(editorView,0);
+        [dock syncPresented:NO work:available];
+        if (!dock.retired || ecItemDock || !tool.visible) return 20;
+        eaclip_editor_dock(editorView,41);
+        ECItemDock *second = ecItemDock;
+        eaclip_editor_owner(listView,43,true);
+        if (!second.retired || ecItemDock) return 21;
+        eaclip_editor_dock(editorView,43);
+        ECItemDock *last = ecItemDock;
+        [NSNotificationCenter.defaultCenter postNotificationName:NSWindowWillCloseNotification object:tool];
+        if (!last.retired || ecItemDock || [last current]) return 22;
+        tool.simulatedVisible = NO;
+        puts("Editor docking followed the clipboard without activation or stale callbacks offscreen.");
+        return 0;
+    }
+}
+#endif

@@ -3,6 +3,90 @@ use super::{HostState, NativeClipboardActionRequest};
 use crate::i18n::tr;
 use serde_json::Value;
 
+#[cfg(all(target_os = "macos", test, feature = "fusion"))]
+#[test]
+fn macos_editor_image_checks_library_lease_and_revision_without_launching() {
+    use crate::{
+        model::{sha256_hex, ClipKind, ClipRecord, FavorRecord},
+        paths::AppPaths,
+    };
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink, path::Path};
+
+    crate::clipboard::force_headless(true);
+    // The isolated host only accepts children of the repository's .tmp.
+    // This also avoids the /var symlink on macOS.
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
+    fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new().prefix("macos-editor-").tempdir_in(base).unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let paths = AppPaths::from_data_root(data);
+    let history_path = paths.image_temp.join("history.png");
+    let favorite_path = paths.image_library.join("favorite.png");
+    let host = HostState::open_isolated_visual(paths, 29065).unwrap();
+    host.set_window_runtime_ready(true);
+    host.set_clipboard_web_view_ready(true);
+    {
+        let mut inner = host.inner.lock();
+        inner.host_hwnd = 100;
+        inner.window_visible = true;
+        inner.ui.clipboard_editing = true;
+        inner.spa_modal_open = true;
+    }
+    assert!(host.capture_native_clipboard_action(None).is_err());
+    let session = host.create_session();
+    let token = session["sessionId"].as_str().unwrap();
+    let presentation = host.native_clipboard_presentation_stamp();
+    assert!(host.editor_image_session_current(token, presentation));
+    let png = |red| {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        let image = image::RgbImage::from_pixel(3, 2, image::Rgb([red, 0, 1]));
+        image.write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+        buffer.into_inner()
+    };
+    let (first, second) = (png(12), png(230));
+    fs::write(&history_path, &first).unwrap();
+    fs::write(&favorite_path, &second).unwrap();
+    let mut history = ClipRecord::new_text("", "editor");
+    history.kind = ClipKind::ImageClipItem;
+    history.image_path = Some(history_path.to_str().unwrap().to_owned());
+    history.content_hash = sha256_hex(&first);
+    host.store().lock().insert_clip(&history, true).unwrap();
+    let mut favorite = FavorRecord::from_clip(&history, None);
+    favorite.id.clone_from(&history.id);
+    favorite.source_clip_id = None;
+    favorite.image_path = Some(favorite_path.to_str().unwrap().to_owned());
+    host.store().lock().insert_favor_checked(&favorite).unwrap();
+    let query = json!({"id": history.id});
+    let h = host.detail(&query).unwrap();
+    let f = host.favor_get(&query).unwrap();
+    let read = |fav: bool, detail: &Value| {
+        host.macos_editor_image(&history.id, fav, detail["revision"].as_str().unwrap(), token)
+    };
+    assert_eq!(read(false, &h).unwrap(), (first, None));
+    assert_eq!(read(true, &f).unwrap(), (second.clone(), None));
+    assert!(read(false, &f).is_err());
+    assert!(read(true, &h).is_err());
+    fs::write(&history_path, &second).unwrap();
+    assert!(read(false, &h).is_err());
+    fs::remove_file(&favorite_path).unwrap();
+    symlink(&history_path, &favorite_path).unwrap();
+    assert!(read(true, &f).is_err());
+    fs::remove_file(&favorite_path).unwrap();
+    fs::write(&favorite_path, &second).unwrap();
+    host.inner.lock().window_visible = false;
+    assert!(!host.editor_image_session_current(token, presentation));
+    host.inner.lock().window_visible = true;
+    host.delete_session(&session).unwrap();
+    assert!(!host.editor_image_session_current(token, presentation));
+    assert!(read(true, &f).is_err());
+}
+
 #[cfg(all(windows, not(feature = "fusion")))]
 #[path = "raishot_install.rs"]
 mod install;
@@ -229,6 +313,112 @@ impl HostState {
         }
     }
 
+    // An editor intentionally keeps the list's input protection active. Its own
+    // lease and the original presentation must both survive the image handoff.
+    #[cfg(any(windows, all(target_os = "macos", feature = "fusion")))]
+    pub fn editor_image_session_current(
+        &self,
+        session: &str,
+        (hwnd, presentation, window, visible): (isize, u64, u64, bool),
+    ) -> bool {
+        let inner = self.inner.lock();
+        visible
+            && hwnd != 0
+            && inner.sessions.contains(session)
+            && inner.host_hwnd == hwnd
+            && inner.chrome_presentation_epochs[0] == presentation
+            && inner.chrome_input_epochs[0].window == window
+            && inner.window_runtime_ready
+            && inner.clipboard_web_view_ready
+            && inner.window_visible
+            && !inner.is_collapsed
+            && !inner.edge_tucked
+    }
+
+    /// Read on the editor worker, never through an image URL or the pasteboard.
+    /// Only live, local library items get an annotation fingerprint. Synced
+    /// attachments and isolated previews stay read-only.
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub fn macos_editor_image(
+        &self,
+        id: &str,
+        favorite: bool,
+        revision: &str,
+        session: &str,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        use super::super::{macos_local_paths, validate_edit_revision};
+        use crate::model::{sha256_hex, ClipKind};
+        use std::{path::PathBuf, sync::Arc};
+
+        let stale = || tr(
+            "图片或编辑会话已变化，请重新打开此条目。",
+            "The image or edit session changed. Reopen the item.",
+        ).to_owned();
+        if id.is_empty() || revision.is_empty() || session.is_empty() {
+            return Err(stale());
+        }
+        let (store, paths) = {
+            let inner = self.inner.lock();
+            if !inner.sessions.contains(session) {
+                return Err(stale());
+            }
+            (inner.store.clone(), inner.paths.clone())
+        };
+        let expected = serde_json::json!({ "expectedRevision": revision });
+        let source = || -> Result<_, String> {
+            let db = store.lock();
+            let (path, hash) = if favorite {
+                let item = db.get_favor(id).map_err(|_| stale())?;
+                if item.is_folder || item.kind != ClipKind::ImageClipItem {
+                    return Err(stale());
+                }
+                validate_edit_revision(&expected, &item, item.storage_revision.as_deref())
+                    .map_err(|_| stale())?;
+                (item.image_path, None)
+            } else {
+                let item = db.get_clip(id).map_err(|_| stale())?;
+                if item.kind != ClipKind::ImageClipItem {
+                    return Err(stale());
+                }
+                validate_edit_revision(&expected, &item, item.storage_revision.as_deref())
+                    .map_err(|_| stale())?;
+                (item.image_path, Some(item.content_hash))
+            };
+            Ok((PathBuf::from(path.ok_or_else(stale)?), hash, db.is_core_store()))
+        };
+        let original = source()?;
+        let (path, hash, isolated) = &original;
+        let library = path.starts_with(&paths.image_library)
+            && paths.is_allowed_image_content_file(path);
+        let bytes = if library {
+            macos_local_paths::read_local_image(path, 64 * 1024 * 1024).ok_or_else(|| tr(
+                "请确认图片位于本机且未超过 64 MiB。",
+                "Check that the image is local and no larger than 64 MiB.",
+            ).to_owned())?
+        } else if favorite && !*isolated
+            && path.starts_with(paths.data_root.join("WebDavSync").join("attachments"))
+            && macos_local_paths::open_for_reveal(path, true).is_some()
+        {
+            crate::webdav_favorites::read_synced_image(&paths, path).map_err(|_| stale())?
+        } else {
+            return Err(stale());
+        };
+        let digest = sha256_hex(&bytes);
+        if hash.as_ref().is_some_and(|stored| {
+            stored.len() == 64 && !stored.eq_ignore_ascii_case(&digest)
+        }) || source()? != original {
+            return Err(stale());
+        }
+        let eligible = library && !*isolated && !self.keyboard_input_qa
+            && !crate::clipboard::is_headless() && !crate::NATIVE_ACCEPTANCE_BUILD
+            && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1");
+        let inner = self.inner.lock();
+        if !Arc::ptr_eq(&store, &inner.store) || !inner.sessions.contains(session) {
+            return Err(stale());
+        }
+        Ok((bytes, eligible.then_some(digest)))
+    }
+
     #[cfg(windows)]
     fn editor_image_guard(
         &self,
@@ -237,24 +427,11 @@ impl HostState {
     ) -> ImageGuard {
         let host = self.clone();
         let session = session.to_owned();
-        let (hwnd, presentation, window, _) = self.native_clipboard_presentation_stamp();
+        let presentation = self.native_clipboard_presentation_stamp();
         std::sync::Arc::new(move || {
             // 列表恢复浏览焦点时会重置共享的编辑标志。编辑器按本条记录的
             // 独立会话和一次性请求核验，换项、关闭或宿主重新呈现后均失效。
-            let active = is_active();
-            let inner = host.inner.lock();
-            if !active
-                || !inner.sessions.contains(&session)
-                || hwnd == 0
-                || inner.host_hwnd != hwnd
-                || inner.chrome_presentation_epochs[0] != presentation
-                || inner.chrome_input_epochs[0].window != window
-                || !inner.window_runtime_ready
-                || !inner.clipboard_web_view_ready
-                || !inner.window_visible
-                || inner.is_collapsed
-                || inner.edge_tucked
-            {
+            if !is_active() || !host.editor_image_session_current(&session, presentation) {
                 return Err(tr(
                     "图片编辑会话已失效。",
                     "The image editing session has ended.",

@@ -11,6 +11,45 @@ mod archive;
 #[path = "local_history_transfer_tests.rs"]
 mod tests;
 
+/// The same selection is bound to preview and commit. File groups are
+/// classified before any conversion to path text on the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryScope {
+    pub text: bool,
+    pub images: bool,
+    pub files: bool,
+}
+
+impl HistoryScope {
+    pub const ALL: Self = Self {
+        text: true,
+        images: true,
+        files: true,
+    };
+
+    fn check(self) -> Result<(), String> {
+        if self.text || self.images || self.files {
+            Ok(())
+        } else {
+            Err(tr(
+                "请至少选择一类历史记录。",
+                "Select at least one history type.",
+            )
+            .to_owned())
+        }
+    }
+
+    fn includes(self, kind: ClipKind) -> bool {
+        match kind {
+            ClipKind::ImageClipItem => self.images,
+            ClipKind::FileClipItem => self.files,
+            kind if kind.is_text_like() => self.text,
+            // Unsupported records are always counted as skipped.
+            _ => true,
+        }
+    }
+}
+
 const MAX_ROWS: usize = 50_000;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_REFERENCES: usize = 128;
@@ -493,6 +532,9 @@ pub struct LocalHistoryTransfer {
     pub pinned: usize,
     pub plain_fallbacks: usize,
     pub skipped: usize,
+    pub excluded: usize,
+    pub copied: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    pub source_platform: &'static str,
     pub duplicates: usize,
     pub bytes: usize,
     path: PathBuf,
@@ -518,6 +560,9 @@ impl LocalHistoryTransfer {
             pinned: counts.pinned,
             plain_fallbacks: counts.plain_fallbacks,
             skipped: counts.skipped,
+            excluded: counts.excluded,
+            copied: counts.copied,
+            source_platform: counts.source_platform,
             duplicates,
             bytes,
             path,
@@ -589,6 +634,15 @@ impl LocalHistoryTransfer {
 }
 impl HostState {
     pub fn plan_history_export(&self, directory: &Path) -> Result<LocalHistoryTransfer, String> {
+        self.plan_history_export_scope(directory, HistoryScope::ALL)
+    }
+
+    pub fn plan_history_export_scope(
+        &self,
+        directory: &Path,
+        scope: HistoryScope,
+    ) -> Result<LocalHistoryTransfer, String> {
+        scope.check()?;
         let target = Target::capture(self)?;
         let handle = files::open_image_library(directory).ok_or_else(local_only)?;
         let path = directory.join(format!(
@@ -611,7 +665,7 @@ impl HostState {
                 Ok(row)
             });
         let mut images = Vec::new();
-        let backup = archive::encode(rows, |row| {
+        let backup = archive::encode(scope, rows, |row| {
             let Some(locator) = row.image_path.as_deref() else {
                 return Ok(None);
             };
@@ -648,6 +702,15 @@ impl HostState {
     }
 
     pub fn plan_history_import(&self, path: &Path) -> Result<LocalHistoryTransfer, String> {
+        self.plan_history_import_scope(path, HistoryScope::ALL)
+    }
+
+    pub fn plan_history_import_scope(
+        &self,
+        path: &Path,
+        scope: HistoryScope,
+    ) -> Result<LocalHistoryTransfer, String> {
+        scope.check()?;
         let target = Target::capture(self)?;
         if !path
             .extension()
@@ -661,7 +724,7 @@ impl HostState {
         let bytes = files::read_pinned_preview(path, &file, MAX_BYTES).ok_or_else(local_only)?;
         stamp.verify(path).map_err(|_| changed())?;
         let size = bytes.len();
-        let mut data = archive::decode(&bytes)?;
+        let mut data = archive::decode(scope, &bytes)?;
         drop(bytes);
         let counts = std::mem::take(&mut data.counts);
         let import = Import::prepare(&target, file, stamp, data)?;

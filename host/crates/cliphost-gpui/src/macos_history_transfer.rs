@@ -18,6 +18,9 @@ pub(super) struct Summary {
     files: usize,
     pinned: usize,
     skipped: usize,
+    excluded: usize,
+    platform: &'static str,
+    copied: Option<(String, String)>,
     plain_fallbacks: usize,
     bytes: usize,
     duplicates: usize,
@@ -48,6 +51,16 @@ impl From<&cliphost_core::host::LocalHistoryTransfer> for Summary {
             files: plan.files,
             pinned: plan.pinned,
             skipped: plan.skipped,
+            excluded: plan.excluded,
+            platform: plan.source_platform,
+            copied: plan.copied.map(|(first, last)| {
+                let local = |t: chrono::DateTime<chrono::Utc>| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                };
+                (local(first), local(last))
+            }),
             plain_fallbacks: plan.plain_fallbacks,
             bytes: plan.bytes,
             duplicates: plan.duplicates,
@@ -107,6 +120,20 @@ impl Summary {
             format!("{} {}", tr("其中置顶", "Pinned"), self.pinned),
             size_label(self.bytes),
         ];
+        if !self.platform.is_empty() {
+            parts.push(format!("{} {}", tr("来源系统", "Source OS"), self.platform));
+        }
+        if let Some((first, last)) = &self.copied {
+            let label = tr("复制日期", "Copied");
+            parts.push(if first == last {
+                format!("{label} {first}")
+            } else {
+                format!("{label} {first} – {last}")
+            });
+        }
+        if self.excluded != 0 {
+            parts.push(format!("{} {}", tr("未选择", "Excluded"), self.excluded));
+        }
         if self.skipped != 0 || !self.import {
             parts.push(format!("{} {}", tr("跳过", "Skipped"), self.skipped));
         }
@@ -236,6 +263,36 @@ mod tests {
         assert_eq!(summary.added(true), 1);
         assert_eq!(summary.added(false), 0);
         assert!(!Summary::default().eligible(false));
+    }
+
+    #[test]
+    fn macos_history_transfer_reports_origin_dates_and_exclusions_outside_additions() {
+        let mut summary = Summary {
+            import: true,
+            texts: 3,
+            images: 1,
+            duplicates: 2,
+            excluded: 19,
+            platform: "Windows",
+            copied: Some(("2025-02-28".to_owned(), "2025-03-01".to_owned())),
+            ..Default::default()
+        };
+        let parts = summary.counts(false);
+        assert!(parts.iter().any(|s| s.ends_with(" Windows")));
+        assert!(parts
+            .iter()
+            .any(|s| s.ends_with(" 2025-02-28 – 2025-03-01")));
+        assert!(parts.iter().any(|s| s.ends_with(" 19")));
+        assert_eq!(summary.added(false), 2);
+        summary.copied = Some(("2025-05-01".to_owned(), "2025-05-01".to_owned()));
+        assert_eq!(
+            summary
+                .counts(false)
+                .join(" ")
+                .matches("2025-05-01")
+                .count(),
+            1
+        );
     }
 
     #[test]

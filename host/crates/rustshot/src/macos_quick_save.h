@@ -9,6 +9,13 @@ int rustshot_save_settings(void);
 
 // Main-thread UI. Snapshot the entire profile before asynchronous rendering.
 @class RSQOptions;
+// A screenshot takes one action at opening. The individual output commands
+// still use the latest folder, format and history policy at execution time.
+typedef NS_ENUM(NSInteger, RSQFinish) {
+    RSQFinishUnavailable = -1, RSQFinishCopy, RSQFinishCopySave, RSQFinishSave,
+    RSQFinishPin, RSQFinishCopyPin
+};
+RSQFinish rsqCurrentFinish(void);
 BOOL rsqBusy(void);
 RSQOptions *rsqCurrent(void);
 NSString *rsqQuickTitle(RSQOptions *options, BOOL showPath);

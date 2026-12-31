@@ -7,6 +7,10 @@ const TILE: u32 = 4096;
 
 pub(super) struct Preview {
     pub(super) dimensions: (u32, u32),
+    // The native editor must see the displayed bytes, even for favorites
+    // whose catalog entries do not carry a content hash.
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    pub(super) annotation_digest: Option<String>,
     tiles: Vec<Tile>,
 }
 
@@ -18,6 +22,7 @@ struct Tile {
 impl Preview {
     /// Decode the first frame on the loading worker. Legacy .png files can
     /// actually contain JPEG or GIF bytes. Leave non-raster formats to GPUI.
+    #[cfg(any(not(all(target_os = "macos", feature = "fusion")), test))]
     pub(super) fn load(path: &std::path::Path) -> Option<Self> {
         let reader = image::ImageReader::open(path)
             .ok()?
@@ -30,7 +35,40 @@ impl Preview {
     /// another file read through the image fallback after the row changed.
     #[cfg(any(target_os = "macos", test))]
     pub(super) fn from_notice(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+        Self::verified_raster(bytes, 32 * 1024 * 1024, 32_000_000)
+    }
+
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    pub(super) fn from_editor(bytes: &[u8], digest: Option<String>) -> Option<Self> {
+        use image::ImageFormat;
+        use std::io::Cursor;
+        // Long screenshots may still be zoomed and panned when their longest
+        // side is beyond the native document limit. Keep animations read-only.
+        let mut preview = Self::verified_raster(bytes, 64 * 1024 * 1024, 64_000_000)?;
+        let (w, h) = preview.dimensions;
+        if digest.is_some() && w.max(h) <= 32_768 && u64::from(w) * u64::from(h) <= 40_000_000 {
+            let still = match image::guess_format(bytes).ok()? {
+                ImageFormat::Png => image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+                    .ok().and_then(|decoder| decoder.is_apng().ok()) == Some(false),
+                ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+                    .is_ok_and(|decoder| !decoder.has_animation()),
+                ImageFormat::Gif => matches!(
+                    crate::native_content::gif_layout(bytes, 160_000_000), Some((1, _))
+                ),
+                ImageFormat::Jpeg | ImageFormat::Bmp => true,
+                _ => false,
+            };
+            if still {
+                preview.annotation_digest = digest;
+            }
+        }
+        Some(preview)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn verified_raster(bytes: &[u8], max_bytes: usize, max_pixels: u64) -> Option<Self> {
+        use image::ImageDecoder;
+        if bytes.is_empty() || bytes.len() > max_bytes {
             return None;
         }
         let format = image::guess_format(bytes).ok()?;
@@ -46,16 +84,20 @@ impl Preview {
         }
         let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
         let (w, h) = reader().into_dimensions().ok()?;
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32_000_000 {
+        if w == 0 || h == 0 || w.max(h) > 262_144 || u64::from(w) * u64::from(h) > max_pixels {
             return None;
         }
         let mut limits = image::Limits::default();
-        limits.max_alloc = Some(128 * 1024 * 1024);
+        limits.max_alloc = Some((max_bytes as u64) * 4);
         limits.max_image_width = Some(w);
         limits.max_image_height = Some(h);
         let mut source = reader();
         source.limits(limits);
-        Self::from_pixels(source.decode().ok()?.into_rgba8())
+        let mut decoder = source.into_decoder().ok()?;
+        let orientation = decoder.orientation().ok()?;
+        let mut raster = image::DynamicImage::from_decoder(decoder).ok()?;
+        raster.apply_orientation(orientation);
+        Self::from_pixels(raster.into_rgba8())
     }
 
     fn from_pixels(mut buffer: image::RgbaImage) -> Option<Self> {
@@ -91,6 +133,8 @@ impl Preview {
         }
         Some(Self {
             dimensions: (w, h),
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            annotation_digest: None,
             tiles,
         })
     }
