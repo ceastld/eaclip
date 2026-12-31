@@ -97,6 +97,7 @@ unsafe extern "C" {
         target_len: usize,
         site: *const u8,
         site_len: usize,
+        summary: HistoryMenuSummary,
         context: *mut std::ffi::c_void,
         reply: extern "C" fn(*mut std::ffi::c_void, u64),
     ) -> bool;
@@ -478,6 +479,37 @@ pub fn item_menu_with_site<F>(
 ) where
     F: FnOnce(Option<ItemAction>) + Send + 'static,
 {
+    history_item_menu(
+        actions,
+        submenu,
+        target,
+        site,
+        HistoryMenuSummary::default(),
+        on_select,
+    );
+}
+
+/// Aggregate counts for the menu heading only. These never grant actions
+/// or identify a record. A zero count preserves menus outside history.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryMenuSummary {
+    pub count: usize,
+    pub images: usize,
+    pub texts: usize,
+    pub files: usize,
+}
+
+pub fn history_item_menu<F>(
+    actions: &[ItemAction],
+    submenu: &[ItemAction],
+    target: Option<&str>,
+    site: Option<&str>,
+    summary: HistoryMenuSummary,
+    on_select: F,
+) where
+    F: FnOnce(Option<ItemAction>) + Send + 'static,
+{
     extern "C" fn complete<F: FnOnce(Option<ItemAction>)>(
         context: *mut std::ffi::c_void,
         tag: u64,
@@ -504,6 +536,7 @@ pub fn item_menu_with_site<F>(
             target.len(),
             site.as_ptr(),
             site.len(),
+            summary,
             context,
             complete::<F>,
         )

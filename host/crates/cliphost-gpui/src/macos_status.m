@@ -16,7 +16,7 @@ extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
        ECMultiscreen, ECGallery, ECQuickSave, ECFavorites,
        ECQueueCopy, ECQueuePaste, ECQueueCancel, ECSettings, ECSearch, ECSavePreferences, ECResume,
-       ECCopyRegion = 20, ECPinRegion, ECCopyRegionText, ECWorkspace };
+       ECCopyRegion = 20, ECPinRegion, ECCopyRegionText, ECWorkspace, ECCopySaveRegion };
 static EaClipAction ecSend;
 static const OSType ecSignature = 0x4541434C; // EACL
 static BOOL ecCaptureEnabled = YES;
@@ -25,7 +25,7 @@ static BOOL ecCaptureAction(UInt32 action) {
         case ECRegion: case ECPin: case ECAnnotate: case ECManage:
         case ECRecord: case ECStop: case ECMultiscreen: case ECGallery:
         case ECQuickSave: case ECSavePreferences: case ECCopyRegion:
-        case ECPinRegion: case ECCopyRegionText:
+        case ECPinRegion: case ECCopyRegionText: case ECCopySaveRegion:
             return YES;
         default: return NO;
     }
@@ -444,6 +444,7 @@ static BOOL ecEnable(void) {
     [self entry:ECPinRegion action:run zh:@"框选即贴图" en:@"Select and Pin"];
     [self entry:ECCopyRegionText action:run zh:@"框选识别并复制" en:@"Select and Copy Recognized Text"];
     [self entry:ECQuickSave action:run zh:@"框选后直接保存" en:@"Capture Region and Save"];
+    [self entry:ECCopySaveRegion action:run zh:@"框选复制并快存" en:@"Copy and Quick Save Region"];
     [self entry:ECSavePreferences action:run zh:@"保存与输出…" en:@"Save & Output…"];
     [self entry:ECMultiscreen action:run zh:@"跨屏截图与标注" en:@"Capture Across Displays"];
     [self entry:ECPin action:run zh:@"贴出剪贴板内容" en:@"Pin Clipboard"];
@@ -829,13 +830,14 @@ static int ecShortcutSmoke(void) {
     eaclip_macos_status_language(true);
     if (!status.queuePaste.hidden || !status.queueCancel.hidden || status.keysToggle.state != NSControlStateValueOff)
         return 44;
-    NSArray *direct = @[@"框选即复制",@"框选即贴图",@"框选识别并复制"];
-    for (NSInteger i=0; i<3; ++i) {
-        NSMenuItem *item = [menu itemWithTag:20+i];
+    NSArray *direct = @[@"框选即复制",@"框选即贴图",@"框选识别并复制",@"框选复制并快存"];
+    const NSInteger commands[] = {20,21,22,24};
+    for (NSInteger i=0; i<4; ++i) {
+        NSMenuItem *item = [menu itemWithTag:commands[i]];
         if (![item.title isEqual:direct[i]] || item.target != status || item.action != @selector(performItem:))
             return 46;
         [status performItem:item];
-        if (sent != 20+i || lastToken || sends != calls+i+1 || captures != captured) return 47;
+        if (sent != commands[i] || lastToken || sends != calls+i+1 || captures != captured) return 47;
     }
     [status toggleReturn:pasteBack];
     if (status.historyActions.enabled || ec_history_return_shortcuts()) return 48;
@@ -878,7 +880,8 @@ static int ecShortcutSmoke(void) {
     if (!eaclip_workspace_state(&state) || ecWorkspaceMatches(ECWorkspaceNumbers, state.flags) ||
         (state.flags & (ECWorkspaceReturn | ECWorkspaceNumbers | ECWorkspaceDouble)) ||
         state.clipboard[0] || state.capture[0] ||
-        ![[menu itemWithTag:ECWorkspace].title isEqual:@"Workspace…"]) return 58;
+        ![[menu itemWithTag:ECWorkspace].title isEqual:@"Workspace…"] ||
+        ![[menu itemWithTag:ECCopySaveRegion].title isEqual:@"Copy and Quick Save Region"]) return 58;
     if (!(state.flags & ECWorkspaceNotice) || ![status.noticeToggle.title hasPrefix:@"Enable Paste from Copy"] ||
         ![status.noticeToggle.toolTip containsString:@"text field"]) return 113;
     [status toggleReturn:status.noticeToggle];
@@ -949,7 +952,7 @@ static int ecCaptureToggleSmoke(void) {
     eaclip_macos_status_language(true);
     for (NSNumber *action in @[@(ECRegion), @(ECPin), @(ECAnnotate), @(ECManage), @(ECRecord),
         @(ECStop), @(ECMultiscreen), @(ECGallery), @(ECQuickSave), @(ECSavePreferences),
-        @(ECCopyRegion), @(ECPinRegion), @(ECCopyRegionText)]) {
+        @(ECCopyRegion), @(ECPinRegion), @(ECCopyRegionText), @(ECCopySaveRegion)]) {
         NSMenuItem *item = [menu itemWithTag:action.integerValue];
         if (!item.hidden || item.enabled) return 66;
         [status performItem:item];
@@ -987,7 +990,8 @@ static int ecCaptureToggleSmoke(void) {
         ![ecSmokeAlert containsString:@"⌥⌘G"] || ![ecSmokeAlert containsString:@"贴出剪贴板内容"] ||
         ![status.shortcutHints[3].title containsString:@"不可用"] || status.shortcutHints[3].hidden ||
         !eaclip_workspace_state(&state) || !state.capture[0] || form.boxes[2].hidden ||
-        [menu itemWithTag:ECRecord].hidden || status.recordSeparator.hidden) return 72;
+        [menu itemWithTag:ECRecord].hidden || [menu itemWithTag:ECCopySaveRegion].hidden ||
+        status.recordSeparator.hidden) return 72;
     blockPin = NO;
     ecSmokeAlert = nil;
     eaclip_macos_status_capture(false);
@@ -1017,6 +1021,7 @@ static int ecCaptureToggleSmoke(void) {
     ecStatus = nil;
     ecReserveShortcut = nil;
     ecReleaseShortcut = nil;
+    puts("Copy and Quick Save dispatched from the status menu and respected the capture switch.");
     puts("Capture toggle preserved clipboard shortcuts and rejected stale Mac actions.");
     return 0;
 }

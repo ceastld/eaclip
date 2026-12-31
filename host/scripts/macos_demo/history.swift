@@ -41,19 +41,25 @@ func meanBrightness(_ image: NSBitmapImageRep) throws -> Double {
     return values.reduce(0, +) / Double(values.count)
 }
 
-func captureFixture(root: URL, host: URL, workspace: Bool, theme: String, clipboardOnly: Bool = false) throws -> Double {
+enum ListFrame: String {
+    case source, gallery
+}
+
+func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
+                    clipboardOnly: Bool = false, list: ListFrame? = nil) throws -> Double {
     let session = UUID().uuidString.lowercased()
-    let prefix = workspace ? "workspace-" : "history-"
+    let prefix = (list?.rawValue ?? (workspace ? "workspace" : "history")) + "-"
     let name = clipboardOnly ? "workspace-clipboard" : prefix + theme
     let query = theme == "light" ? "" : "快速复制"
     let output = root.appendingPathComponent("\(session).png")
     let app = Process()
     let report: URL
-    if workspace {
+    if workspace || list != nil {
         report = host.deletingLastPathComponent().appendingPathComponent(".tmp")
             .appendingPathComponent("macos-workspace-\(session)").appendingPathComponent("ready.json")
         app.executableURL = host.appendingPathComponent("target/debug/examples/macos_workspace_visual")
-        let mode = clipboardOnly ? "--clipboard-only-fixture" : "--workspace-fixture"
+        let mode = list.map { "--\($0.rawValue)-fixture" }
+            ?? (clipboardOnly ? "--clipboard-only-fixture" : "--workspace-fixture")
         app.arguments = [mode, theme, session]
         var environment = ProcessInfo.processInfo.environment
         environment["EACLIP_MAC_WORKSPACE_VISUAL"] = "1"
@@ -72,13 +78,20 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String, clipbo
     }
     var window: UInt32?
     var width = 440.0, height = 680.0
-    for _ in 0..<46 {
+    let attempts = list == nil ? 46 : 130
+    for _ in 0..<attempts {
         Thread.sleep(forTimeInterval: 0.15)
         guard app.isRunning else { break }
         guard let data = try? Data(contentsOf: report),
               let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               info["theme"] as? String == theme, info["language"] as? String == "zh-CN" else { continue }
-        if workspace {
+        if let frame = list {
+            guard info["fixture"] as? String == frame.rawValue,
+                  info["pid"] as? Int32 == app.processIdentifier,
+                  info["session"] as? String == session, info["isolated"] as? Bool == true else {
+                throw ProbeFailure("Unexpected list session for \(name).")
+            }
+        } else if workspace {
             guard let capture = info["capture"] as? Bool, capture != clipboardOnly else {
                 throw ProbeFailure("Unexpected capture setting for \(name).")
             }
@@ -152,6 +165,9 @@ func checkGPUI(in root: URL) throws {
         }
     }
     _ = try captureFixture(root: root, host: host, workspace: true, theme: "light", clipboardOnly: true)
+    for frame in [ListFrame.source, .gallery] {
+        _ = try captureFixture(root: root, host: host, workspace: false, theme: "light", list: frame)
+    }
 }
 
 if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {

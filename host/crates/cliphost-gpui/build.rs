@@ -10,6 +10,7 @@ fn main() {
             "src/macos_ceabox.m",
             "src/macos_window.m",
             "src/macos_notice.m",
+            "src/macos_source_icon.m",
         ];
         for framework in ["Foundation", "ImageIO", "CoreGraphics", "QuartzCore"] {
             println!("cargo:rustc-link-lib=framework={framework}");

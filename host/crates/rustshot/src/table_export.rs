@@ -26,20 +26,38 @@ pub(crate) fn markdown(grid: &TableGrid) -> Option<String> {
     if cells.iter().any(Option::is_none) {
         return Some(html_table(grid, &cells, CellFormat::Html));
     }
+    markdown_rect(grid.rows(), grid.columns(), |row, column| {
+        let index = cells[row * grid.columns() + column]?;
+        Some(grid.cells[index].text.as_str())
+    })
+}
+
+/// A reviewed flat matrix has no image geometry or merged cells. Use the same
+/// GFM header and literal-cell escaping as the full OCR grid.
+pub(crate) fn markdown_rect<'a>(
+    rows: usize,
+    columns: usize,
+    mut cell: impl FnMut(usize, usize) -> Option<&'a str>,
+) -> Option<String> {
+    if !(1..=crate::table_grid::MAX_ROWS).contains(&rows)
+        || !(1..=crate::table_grid::MAX_COLUMNS).contains(&columns)
+    {
+        return None;
+    }
     let mut output = String::new();
-    for (row, indices) in cells.chunks_exact(grid.columns()).enumerate() {
+    for row in 0..rows {
         if row > 0 {
             output.push('\n');
         }
         output.push('|');
-        for &index in indices {
+        for column in 0..columns {
             output.push(' ');
-            encode_cell(&grid.cells[index?].text, CellFormat::Gfm, &mut output);
+            encode_cell(cell(row, column)?, CellFormat::Gfm, &mut output);
             output.push_str(" |");
         }
         if row == 0 {
             output.push_str("\n|");
-            for _ in indices {
+            for _ in 0..columns {
                 output.push_str(" --- |");
             }
         }

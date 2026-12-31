@@ -204,13 +204,21 @@ int rustshot_publish_pin_png(NSPasteboard *board, NSData *png, NSInteger expecte
     return publishPNG(board,png,expected,YES);
 }
 
+// The editor owns immutable, already encoded pixels. Use the same guarded
+// publication for combined output and isolated pasteboard checks.
+int rustshot_publish_capture_png(NSPasteboard *board, NSData *png, NSInteger expected) {
+    if (!NSThread.isMainThread) return RSClipboardMainThread;
+    @try { return publishPNG(board,png,expected,NO); }
+    @catch (NSException *error) { return RSClipboardWriteFailed; }
+}
+
 int rustshot_macos_copy_png(const uint8_t *bytes, size_t length, int64_t expected) {
     @autoreleasepool {
         if (![NSThread isMainThread]) return RSClipboardMainThread;
         if (!length) return RSInvalidPNG;
         @try {
             NSData *png = [NSData dataWithBytes:bytes length:length];
-            return publishPNG([NSPasteboard generalPasteboard], png, expected, NO);
+            return rustshot_publish_capture_png([NSPasteboard generalPasteboard], png, expected);
         } @catch (NSException *exception) {
             return RSClipboardWriteFailed;
         }

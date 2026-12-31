@@ -68,12 +68,6 @@ jobs:
             crates/cliphost-core/src/macos_link.m -framework AppKit -o "$RUNNER_TEMP/web-link"
           "$RUNNER_TEMP/web-link"
 
-      - name: Edit OCR cells and verify table copies on a private pasteboard
-        run: |
-          xcrun clang -fobjc-arc -fblocks -DRUSTSHOT_TABLE_PREVIEW_SMOKE \
-            crates/rustshot/src/macos_table_preview.m -framework AppKit -o "$RUNNER_TEMP/table-review"
-          "$RUNNER_TEMP/table-review"
-
       - name: Exercise search window hide, reopen and stale presentation suppression
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_CEABOX_SMOKE \
@@ -117,6 +111,7 @@ jobs:
           grep -F 'Copy notice paste stayed independent of list shortcuts and rejected stale toggles.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Workspace mirrors the active Mac session and rejects stale shortcut changes.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Capture toggle preserved clipboard shortcuts and rejected stale Mac actions.' "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Copy and Quick Save dispatched from the status menu and respected the capture switch.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Clipboard shortcuts took priority over saved capture conflicts after restart.' "$RUNNER_TEMP/workspace-commands.txt"
 
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
@@ -176,6 +171,8 @@ jobs:
           grep -F 'quick_save_keeps_existing_files_and_rejects_unsafe_destinations ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_text_image_renders_full_multiline_both_themes_and_rejects_overflow ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_preview_keeps_blank_and_quoted_cells_and_bounds_the_entire_grid ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_markdown_escapes_reviewed_cells_and_preserves_formula_guards ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_table_markdown_rejects_invalid_shape_controls_and_excess_bytes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_sorts_columns_and_preserves_blanks_zeros_and_quotes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_requires_measured_separation_for_two_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_table_measured_words_split_inline_columns_without_losing_inner_spaces ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -288,7 +285,7 @@ jobs:
           grep -F 'recording_countdown_uses_elapsed_time_and_keeps_the_same_choices_for_gif ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
 
-      - name: Exercise the offscreen AppKit editor, pins and recording countdown on the main thread
+      - name: Exercise the offscreen AppKit editor, pins, table preview and recording controls
         id: appkit
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
@@ -307,6 +304,10 @@ jobs:
           grep -F 'Batch output names followed format, dimensions and naming controls.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Movie playback speed, volume, mute and loop checks passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Offscreen recording F9/F10 focus, countdown, pause and stale shortcuts passed' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'History menus kept selection counts, mixed text labels and first-item commands separate from actions.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Table preview copied edited Markdown and selected rows on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Offscreen Copy and Quick Save preserved redaction, newer copies and existing files on retry' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Table preview edited cells and copied selected rows and the full table on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Gallery tools opened GIF controls directly and kept the original combine layout.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Capture switch rejected hidden pins and pending work and allowed idle shutdown' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Read-only image and video previews kept navigation and blocked output tools' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -465,6 +466,7 @@ jobs:
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
           grep -F 'Embedded gallery grid and list multi-selection, Select All, copy guard and Escape passed.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'History source app icon and fallback badge rendered at 16 points with original Mac labels.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Embedded gallery video filters, right-click and Control-click menus, ordered GIF selection and search focus passed.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI hovered links followed wrapped text and scrolling without opening a browser.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Embedded GPUI gallery loaded visible thumbnails, switched to list, filtered dates and retired stale actions.' "$RUNNER_TEMP/list-search.txt"
@@ -871,7 +873,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_time_range_ gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_time_range_ gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -930,6 +932,10 @@ jobs:
           grep -F 'macos_workspace_indexes_only_supported_entry_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_allows_two_cards_and_fits_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_source_icon_preset_keeps_wire_keys_and_can_remove_legacy_aliases ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_menu_summary_counts_each_record_and_hides_masked_types ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_source_icon_rejects_paths_and_preserves_real_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_source_icon_separates_filter_keys_from_display_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_capture_feature_busy_and_failed_writes_keep_the_last_mode ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_url_menu_requires_a_single_plain_text_or_link_row ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_url_menu_stale_clicks_and_mask_changes_never_call_the_opener ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -71,7 +71,8 @@ pub mod macos_table_preview;
 #[cfg(target_os = "macos")]
 #[path = "recognition_model.rs"]
 mod recognition;
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // AppKit supplies its own spreadsheet formats.
 mod table_export;
 #[cfg(target_os = "macos")]
 mod table_grid;

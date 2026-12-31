@@ -35,6 +35,8 @@ fn main() -> anyhow::Result<()> {
                 "--workspace-fixture"
                     | "--clipboard-only-fixture"
                     | "--list-fixture"
+                    | "--source-fixture"
+                    | "--gallery-fixture"
                     | "--resize-fixture"
             )
             && matches!(args[1].as_str(), "light" | "dark")
@@ -114,8 +116,20 @@ fn main() -> anyhow::Result<()> {
         "Unexpected workspace host state"
     );
     let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(anyhow::Error::msg)?;
-    if args[0] == "--list-fixture" {
-        list_search::exercise(tokens, host, notice_ids);
+    if matches!(
+        args[0].as_str(),
+        "--list-fixture" | "--source-fixture" | "--gallery-fixture"
+    ) {
+        ensure!(
+            args[0] == "--list-fixture" || !dark,
+            "List snapshots use the light theme"
+        );
+        let snapshot = (args[0] != "--list-fixture").then(|| list_search::Snapshot {
+            gallery: args[0] == "--gallery-fixture",
+            session: args[2].clone(),
+            report,
+        });
+        list_search::exercise(tokens, host, notice_ids, snapshot);
         return Ok(());
     }
     Application::new().with_assets(DesignAssets).run(move |cx| {

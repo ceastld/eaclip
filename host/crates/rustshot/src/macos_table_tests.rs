@@ -1,6 +1,68 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn macos_table_markdown_escapes_reviewed_cells_and_preserves_formula_guards() {
+    let wire = "编号\t金额\t说明\n0012\t-12.50\t\n'=B2\t'@item\t ![图](x)|<&>\\\" \n";
+    let mut result = Vec::<u8>::new();
+    unsafe extern "C" fn collect(ctx: *mut c_void, bytes: *const u8, len: usize) {
+        let output = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+    }
+    assert!(unsafe {
+        rustshot_macos_table_markdown(
+            wire.as_ptr(),
+            wire.len(),
+            3,
+            3,
+            std::ptr::from_mut(&mut result).cast(),
+            Some(collect),
+        )
+    });
+    assert_eq!(
+        String::from_utf8(result).unwrap(),
+        concat!(
+            "| 编号 | 金额 | 说明 |\n| --- | --- | --- |\n",
+            "| 0012 | -12.50 |  |\n",
+            "| '=B2 | '@item | &nbsp;!&#91;图&#93;(x)\\|&lt;&amp;&gt;\\\\\"&nbsp; |"
+        )
+    );
+    assert_eq!(reviewed_markdown(b"\n", 1, 1).unwrap(), "|  |\n| --- |");
+    assert_eq!(
+        reviewed_markdown(b"\ta\t\n", 1, 3).unwrap(),
+        "|  | a |  |\n| --- | --- | --- |"
+    );
+}
+
+#[test]
+fn macos_table_markdown_rejects_invalid_shape_controls_and_excess_bytes() {
+    for (wire, rows, columns) in [
+        (&b""[..], 1, 1),
+        (b"one", 1, 1),
+        (b"one\ttwo\n", 1, 1),
+        (b"one\ttwo\nthree\n", 2, 2),
+        (b"\n", 2, 1),
+        (b"\n\n", 1, 1),
+        (b"\n", 0, 1),
+        (b"\n", 257, 1),
+        (b"\n", 1, 0),
+        (b"\n", 1, 17),
+        (b"\xff\n", 1, 1),
+        (b"\0\n", 1, 1),
+        (b"\r\n", 1, 1),
+        ("A\u{2028}B\n".as_bytes(), 1, 1),
+    ] {
+        assert!(reviewed_markdown(wire, rows, columns).is_none());
+    }
+    let full = format!("'= {}\t\n", "x".repeat(MAX_CELL_BYTES - 2));
+    let table = full.repeat(MAX_ROWS);
+    assert!(reviewed_markdown(table.as_bytes(), MAX_ROWS, 2).is_some());
+    let oversized = table.replacen("\t\n", "\tx\n", 1);
+    assert!(reviewed_markdown(oversized.as_bytes(), MAX_ROWS, 2).is_none());
+    let long_cell = format!("{}\n", "x".repeat(MAX_CELL_BYTES + 1));
+    assert!(reviewed_markdown(long_cell.as_bytes(), 1, 1).is_none());
+}
+
 unsafe extern "C" fn receive(ctx: *mut c_void, bytes: *const u8, len: usize) {
     let received = unsafe { &mut *ctx.cast::<Option<Rows>>() };
     assert!(received.is_none());
