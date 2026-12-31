@@ -45,6 +45,28 @@ class MacReleaseTests(unittest.TestCase):
             return json.dumps(self.log)
         return ""
 
+    def test_device_test_requires_manual_probe_and_only_retains_ciphertext(self):
+        image = self.root / "check.dmg"
+        image.write_bytes(b"fixture")
+        probe.device_test(image, {}, self.tool)
+        self.assertEqual(self.commands, [])
+        env = {"EACLIP_TEST_RECIPIENT": "age1" + "q" * 58, "RUNNER_TEMP": str(self.root),
+               "GITHUB_REF": "refs/heads/codex/macos-probe", "GITHUB_EVENT_NAME": "workflow_dispatch"}
+        for change in [{"GITHUB_REF": "refs/heads/main"}, {"GITHUB_EVENT_NAME": "push"},
+                       {"EACLIP_TEST_RECIPIENT": "-o plain.dmg"}]:
+            with self.assertRaises(ValueError):
+                probe.device_test(image, env | change, self.tool)
+        self.assertEqual(self.commands, [])
+        destination = self.root / "EaClip-test.dmg.age"
+        def encrypt(*args):
+            self.assertEqual(args, ("age", "-r", env["EACLIP_TEST_RECIPIENT"], "-o", destination, image))
+            destination.write_bytes(b"age-encryption.org/v1\nfixture")
+        with redirect_stdout(StringIO()) as output:
+            probe.device_test(image, env, encrypt)
+        self.assertIn("Device test DMG SHA-256", output.getvalue())
+        with self.assertRaises(ValueError):
+            probe.device_test(image, env, self.tool)
+
     def test_default_and_explicit_dry_run_are_offline_and_leave_no_output(self):
         for flags in [[], ["--dry-run", "--format", "zip", "--notarize"]]:
             with self.subTest(flags=flags), redirect_stdout(StringIO()) as output:
