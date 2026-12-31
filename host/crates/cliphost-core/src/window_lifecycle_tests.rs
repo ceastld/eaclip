@@ -194,14 +194,27 @@ fn last_hide_cancels_queued_show_and_collapse() {
     }
 }
 
+fn assert_reopened_list(host: &HostState, before: (isize, u64)) {
+    let state = host.hide_snapshot();
+    assert_ne!(host.native_clipboard_activation_stamp(), before);
+    assert!(state.visible && !state.is_collapsed && host.native_clipboard_list_presented());
+    // A fresh Mac profile requests real window activation. Windows uses
+    // the no-activate session and fake focus to preserve the paste target.
+    let no_focus = !cfg!(target_os = "macos");
+    assert_eq!(state.enable_no_focus_mode, no_focus);
+    assert_eq!(state.no_focus_session_active, no_focus);
+    assert_eq!(state.has_fake_focus, no_focus);
+    assert_eq!(host.should_activate_on_show(), !no_focus);
+}
+
 #[test]
 fn reopen_discards_obsolete_policy_hide() {
     let (_root, host) = fixture();
     host.apply_window_action("hide", false);
+    let before = host.native_clipboard_activation_stamp();
     host.request_show();
     assert_eq!(pending(&host), vec![ChromeCommand::Show]);
-    assert!(host.hide_snapshot().visible);
-    assert!(host.hide_snapshot().has_fake_focus);
+    assert_reopened_list(&host, before);
 }
 
 #[test]
@@ -217,6 +230,7 @@ fn poll_decision_cannot_apply_after_a_concurrent_reopen() {
         let (_root, host) = fixture();
         host.request_show();
         pending(&host);
+        let before = host.native_clipboard_activation_stamp();
         {
             let mut inner = host.inner.lock();
             inner.config.dismiss_behavior = behavior.into();
@@ -252,9 +266,7 @@ fn poll_decision_cannot_apply_after_a_concurrent_reopen() {
         resume_poll.wait();
         assert_eq!(poll.join().unwrap().window_action, expected);
         show.join().unwrap();
-        let state = host.hide_snapshot();
-        assert!(state.visible && state.has_fake_focus, "{behavior} dismissed the new show");
-        assert!(!state.is_collapsed && !host.inner.lock().edge_tucked);
+        assert_reopened_list(&host, before);
         assert_eq!(pending(&host), vec![ChromeCommand::Show], "{behavior} retained old dismissal work");
     }
 }

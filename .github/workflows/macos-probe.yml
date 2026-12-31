@@ -469,7 +469,7 @@ jobs:
             clip_dedupe::tests:: active_window::tests:: macos_ capture_switch_ clipboard_payload::macos::tests:: "$launch_test" \
             edge_hide_keeps_window_visible_like_csharp edge_hide_paste_tuck_does_not_set_still_visible_like_csharp \
             hide_snapshot_can_apply_edge_tuck_only_in_edge_hide_like_csharp edge_hover_restores_without_starting_a_new_fake_focus_session \
-            poll_decision_cannot_apply_after_a_concurrent_reopen \
+            poll_decision_cannot_apply_after_a_concurrent_reopen reopen_discards_obsolete_policy_hide \
             image_menu_has_unique_tools_and_safe_defaults image_menu_form_saves_individual_choices_and_updates_the_live_menu \
             i18n::tests:: language_changes_preserve_unrelated_global_preferences ui_language_config_and_settings_persist_restart_and_publish_changes \
             text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ remember_clipboard_tab_ \
@@ -678,6 +678,7 @@ jobs:
           grep -F 'hide_snapshot_can_apply_edge_tuck_only_in_edge_hide_like_csharp ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'edge_hover_restores_without_starting_a_new_fake_focus_session ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'poll_decision_cannot_apply_after_a_concurrent_reopen ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'reopen_discards_obsolete_policy_hide ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_background_accepts_only_declared_local_rasters_and_normalizes_stills ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_background_gif_keeps_all_frames_and_checks_animation_limits ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_background_config_paths_are_confined_to_the_managed_folder ... ok' "$RUNNER_TEMP/core-tests.txt"
