@@ -398,18 +398,15 @@ impl ClipboardPreview {
             p.category = Category::Library;
             p.reload(cx);
         });
-        self.gallery.set_filter(
-            |f| {
-                f.create_time_filter = -2;
-                f.date = sample_rows()[0].date()[..10].to_owned();
-            },
-            cx,
-        );
+        let mut draft = self.gallery.filter.draft();
+        let sample_day = |i: usize| sample_rows()[i].date()[..10].to_owned();
+        draft.edit(0, sample_day(0));
+        draft.edit(2, sample_day(0));
+        self.gallery.apply_dates(&draft, cx).unwrap();
         let filtered = panel.read(cx).visible.clone();
         assert!(!filtered.is_empty() && filtered.len() <= 25 && filtered[0] == 0);
-        self.gallery
-            .set_filter(|f| f.date = "2026-02-30".into(), cx);
-        assert!(self.gallery.error.is_some());
+        draft.edit(0, "2026-02-30".into());
+        assert!(self.gallery.apply_dates(&draft, cx).is_err());
         assert_eq!(panel.read(cx).visible, filtered);
         assert_eq!(self.advanced.create_time_filter, 0);
         panel.update(cx, |p, cx| {
@@ -417,8 +414,9 @@ impl ClipboardPreview {
             p.filter(None, cx);
             assert_eq!(p.visible.contains(&2), filtered.contains(&2));
         });
-        self.gallery
-            .set_filter(|f| f.date = sample_rows()[2].date()[..10].to_owned(), cx);
+        draft.edit(0, sample_day(2));
+        draft.edit(2, sample_day(2));
+        self.gallery.apply_dates(&draft, cx).unwrap();
         assert_eq!(panel.read(cx).visible, [2]);
         self.gallery.suspend(window, cx);
         assert!(panel.read(cx).stamp.is_none());

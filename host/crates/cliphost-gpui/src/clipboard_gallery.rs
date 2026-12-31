@@ -2,7 +2,10 @@
 //! workspace owns the media, selection, previews and source-specific actions.
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 use super::macos_clipboard_gallery::Workspace;
-use super::{AdvancedFilter, ClipboardPreview, HostState};
+use super::{
+    gallery_dates::{DateDraft, DateFilter},
+    ClipboardPreview, HostState,
+};
 #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 use gpui::{prelude::*, Context, Window};
 #[cfg(all(windows, feature = "fusion"))]
@@ -40,10 +43,7 @@ impl ClipboardTab {
 #[derive(Default)]
 pub(super) struct Gallery {
     pub enabled: bool,
-    // Keep invalid input in the popover, without replacing the last valid range.
-    pub filter: AdvancedFilter,
-    pub draft: AdvancedFilter,
-    pub error: Option<&'static str>,
+    pub filter: DateFilter,
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub workspace: Option<Workspace>,
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
@@ -51,6 +51,19 @@ pub(super) struct Gallery {
 }
 
 impl Gallery {
+    pub(super) fn apply_dates(
+        &mut self,
+        draft: &DateDraft,
+        _cx: &mut gpui::App,
+    ) -> Result<(), &'static str> {
+        self.filter = draft.confirm()?;
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+        if let Some(workspace) = &self.workspace {
+            workspace.set_clipboard_gallery_range(self.filter.range(), _cx);
+        }
+        Ok(())
+    }
+
     pub(super) fn available(host: &HostState) -> bool {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         {
@@ -71,34 +84,13 @@ impl Gallery {
     }
 
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
-    pub(super) fn set_filter(
-        &mut self,
-        update: impl FnOnce(&mut AdvancedFilter),
-        cx: &mut gpui::App,
-    ) {
-        update(&mut self.draft);
-        match self.draft.gallery_time_range() {
-            Ok(range) => {
-                self.filter = self.draft.clone();
-                self.error = None;
-                if let Some(workspace) = &self.workspace {
-                    workspace.set_clipboard_gallery_range(range, cx);
-                }
-            }
-            Err(message) => self.error = Some(message),
-        }
-    }
-
-    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn resume(&mut self, window: &mut Window, cx: &mut gpui::App) {
         self.suspended = false;
         let workspace = self
             .workspace
             .get_or_insert_with(|| Workspace::new(window, cx));
         // Re-evaluate relative presets when the window is reopened.
-        if let Ok(range) = self.filter.gallery_time_range() {
-            workspace.set_clipboard_gallery_range(range, cx);
-        }
+        workspace.set_clipboard_gallery_range(self.filter.range(), cx);
     }
 
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
@@ -135,18 +127,6 @@ impl ClipboardPreview {
                 .is_some_and(|w| w.is_overlay_open(_cx));
         }
         false
-    }
-
-    pub(super) fn current_filter(&self) -> &AdvancedFilter {
-        if self.gallery_active() {
-            if self.filter_panel.is_some() {
-                &self.gallery.draft
-            } else {
-                &self.gallery.filter
-            }
-        } else {
-            &self.advanced
-        }
     }
 
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
@@ -187,6 +167,8 @@ impl ClipboardPreview {
             if shown {
                 self.resume_gallery(window, cx);
             } else {
+                // On resume, native keyboard focus returns to the gallery.
+                self.filter_panel = None;
                 self.gallery.suspend(window, cx);
             }
             cx.notify();

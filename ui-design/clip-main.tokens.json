@@ -508,6 +508,8 @@
     "pins": "pins.svg",
     "search": "search.svg",
     "filter": "filter.svg",
+    "calendar": "calendar.svg",
+    "clock": "clock.svg",
     "edit": "edit.svg",
     "all": "all.svg",
     "text": "text.svg",
