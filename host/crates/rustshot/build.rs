@@ -28,6 +28,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
         println!("cargo:rerun-if-changed=src/macos_editor_colour.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_loupe.h");
         println!("cargo:rerun-if-changed=src/macos_editor_presets.h");
         println!("cargo:rerun-if-changed=src/macos_editor_preset_store.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");

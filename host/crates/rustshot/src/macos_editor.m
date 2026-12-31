@@ -1898,6 +1898,8 @@ typedef struct {
 } RSEFinishClick;
 
 @class RSEMarquee;
+#import "macos_editor_loupe.h"
+
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
 @property(strong) id opaqueSource;
@@ -1925,6 +1927,10 @@ typedef struct {
 @property(strong) NSMutableArray<NSValue *> *vertexRedo;
 @property(strong) NSTrackingArea *vertexTracking;
 @property(strong) NSTrackingArea *eraseTracking;
+@property(strong) NSTrackingArea *loupeTracking;
+@property(strong) RSELoupe *loupe;
+@property BOOL loupeDisabled, loupeHex, loupeDesktop, loupeShift;
+@property NSRect loupeScreen;
 @property(strong) RSEEraseJob *eraseJob;
 @property CGFloat objectSize, pixelSize, fillSize;
 @property CGPoint erasePointer;
@@ -1994,6 +2000,8 @@ typedef struct {
 - (BOOL)matchesStitch:(RSEStitchBase *)base;
 - (BOOL)hasResultEdits;
 - (void)configure;
+- (NSRect)full;
+- (NSRect)frameForImage;
 - (CGFloat)scale;
 - (void)refresh;
 - (void)refreshControlsResuming:(BOOL)resume;
@@ -2374,7 +2382,122 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (RSEMark *)picked { return self.picks.lastObject; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+- (void)hideLoupe {
+    [self.loupe removeFromSuperview];
+    self.loupe = nil;
+}
+- (BOOL)canTrackLoupe {
+    // No direct-output workflows, post-edit reselections, protected pixels,
+    // image documents, derived images or pending geometry are eligible.
+    return self.overlay && self.source && !self.regionAction && !self.flowOutput && !self.privateFlow &&
+        !self.automatic && !self.derivedDisplay && !self.stitchBase && !self.stitchJob &&
+        self.tool == RSESelect && NSIsEmptyRect(self.selection) && !self.shape && !self.shapeDraft &&
+        !self.draft && !self.selecting && !self.regionDragging && !self.editingDrag &&
+        !self.marks.count && !self.history.count && !self.undone.count && !self.watermark &&
+        !self.working && !self.saving && !self.scrolling && !self.smartPass && !self.eraseJob &&
+        !self.rendering && !self.applyToPin && !self.pinAccess && !self.lasso;
+}
+- (BOOL)loupeHasFocus {
+    return self.window.isKeyWindow && self.window.visible && self.window.firstResponder == self &&
+        !self.window.attachedSheet && self.screenGeneration && self.screenGeneration == rseSession.generation;
+}
+- (NSPoint)loupePoint {
+    return [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+}
+- (BOOL)showLoupeAt:(NSPoint)point {
+    NSRect image = self.frameForImage;
+    if (self.loupeDisabled || !self.canTrackLoupe || self.captureBar.flyout || self.captureBar.moving ||
+        [self overCaptureUI:point] || !CGRectContainsPoint(image,point) ||
+        NSWidth(self.bounds)<210 || NSHeight(self.bounds)<242) {
+        [self hideLoupe];
+        return NO;
+    }
+    NSPoint pixel = NSMakePoint(floor((point.x-NSMinX(image))*NSWidth(self.full)/NSWidth(image)),
+                                floor((point.y-NSMinY(image))*NSHeight(self.full)/NSHeight(image)));
+    RSELoupe *card = self.loupe;
+    if (!card) {
+        card = [[RSELoupe alloc] initWithFrame:NSMakeRect(0,0,204,238)];
+        card.wantsLayer = YES;
+    }
+    card.hex = self.loupeHex;
+    card.desktop = self.loupeDesktop;
+    if (![card sample:(__bridge CGImageRef)self.source pixel:pixel desktopFrame:self.loupeScreen]) {
+        [self hideLoupe];
+        return NO;
+    }
+    // Prefer the quadrant facing away from the pointer and selection controls.
+    // Move only this small layer, without laying out or redrawing the whole canvas.
+    NSRect area = NSInsetRect(self.bounds,2,2), frame = card.frame;
+    CGFloat best = CGFLOAT_MAX;
+    for (int i=0; i<4; ++i) {
+        NSRect f = frame;
+        CGFloat x = point.x + ((i&1) ? -22-NSWidth(f) : 22);
+        CGFloat y = point.y + ((i&2) ? -22-NSHeight(f) : 22);
+        f.origin.x = MAX(NSMinX(area),MIN(floor(x),NSMaxX(area)-NSWidth(f)));
+        f.origin.y = MAX(NSMinY(area),MIN(floor(y),NSMaxY(area)-NSHeight(f)));
+        CGFloat score = CGRectContainsPoint(NSInsetRect(f,-6,-6),point) ? 1e7 : 0;
+        if (!self.bar.hidden && NSIntersectsRect(f,self.bar.frame)) score += 1e5;
+        if (!self.captureBar.selectionStrip.hidden && NSIntersectsRect(f,self.captureBar.selectionStrip.frame)) score += 1e5;
+        if (!self.hint.hidden && NSIntersectsRect(f,self.hint.frame)) score += 1e4;
+        score += fabs(x-f.origin.x)+fabs(y-f.origin.y);
+        if (score < best) { best = score; frame = f; }
+    }
+    if (best >= 1e7) { [self hideLoupe]; return NO; }
+    if (!NSEqualPoints(card.frame.origin,frame.origin)) [card setFrameOrigin:frame.origin];
+    if (!self.loupe) {
+        self.loupe = card;
+        [self addSubview:card positioned:NSWindowBelow relativeTo:self.bar];
+    }
+    return YES;
+}
+- (void)updateLoupe {
+    if (self.canTrackLoupe && self.loupeHasFocus) [self showLoupeAt:self.loupePoint];
+    else [self hideLoupe];
+}
+- (BOOL)loupeKey:(NSEvent *)event {
+    if (!self.loupeTracking || !self.canTrackLoupe || !self.loupeHasFocus ||
+        (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                NSEventModifierFlagOption | NSEventModifierFlagShift))) return NO;
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    if ([key isEqual:@"i"]) {
+        if (!event.isARepeat) {
+            self.loupeDisabled = !self.loupeDisabled;
+            [self updateLoupe];
+            if (self.loupeDisabled) self.hint.stringValue = rseBarText(
+                @"拖动框选    I 显示放大镜    Esc 取消",@"Drag to select    I Show loupe    Esc Cancel");
+            else self.hint.stringValue = self.stripHint;
+        }
+        return YES;
+    }
+    if (self.loupeDisabled || !self.loupe || (![key isEqual:@"p"] && ![key isEqual:@"c"])) return NO;
+    if (event.isARepeat) return YES;
+    if ([key isEqual:@"p"]) {
+        self.loupeDesktop = !self.loupeDesktop;
+        [self updateLoupe];
+        return YES;
+    }
+    // On C, revalidate the actual pointer, display generation and focus. Only
+    // an explicit copy reads a version. No cursor event touches the clipboard.
+    RSEPublish status = RSEPublishFailed;
+    @try {
+        NSPasteboard *board = self.pairedPasteboard;
+        NSInteger version = [self expectedChangeCount:board];
+        if (version >= 0 && [self matchesScreenGeneration:self.screenGeneration] &&
+            self.loupeHasFocus && [self showLoupeAt:self.loupePoint]) {
+            status = rsePublishString(board,version,self.loupe.color,NO);
+        } else [self hideLoupe];
+    } @catch (NSException *error) { [self hideLoupe]; }
+    self.hint.stringValue = status == RSEPublished ?
+        [NSString stringWithFormat:rseBarText(@"已复制颜色 %@",@"Color copied  %@"),self.loupe.color] :
+        status == RSEPublishChanged ? rseBarText(@"剪贴板已变化，未复制颜色",@"Clipboard changed. Color not copied.") :
+        rseBarText(@"取色不可用，未复制",@"Color unavailable. Nothing copied.");
+    return YES;
+}
 - (void)windowDidBecomeKey:(NSNotification *)note {
+    if (self.loupeTracking) {
+        self.loupeShift = !!(NSEvent.modifierFlags & NSEventModifierFlagShift);
+        [self updateLoupe];
+    }
     // The nonmodal output panel may have changed the live profile. A dedicated
     // drag-to-save session keeps its original snapshot through mouse-up.
     for (NSButton *button in self.bar.subviews)
@@ -2395,6 +2518,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)windowDidResignKey:(NSNotification *)note {
+    [self hideLoupe];
     [self.captureBar dismiss];
     self.finishClick = (RSEFinishClick){0};
     if (self.regionAction && self.selecting) {
@@ -2414,6 +2538,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
+    [self hideLoupe];
+    if (self.loupeTracking) [self removeTrackingArea:self.loupeTracking];
+    self.loupeTracking = nil;
     self.copiedOutput = nil;
     [self.toolPresets flush];
     self.marquee = nil;
@@ -3374,6 +3501,22 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         self.erasePointerVisible = NO;
     }
     self.stripHint = self.hint.stringValue;
+    if (self.canTrackLoupe) {
+        if (self.loupeDisabled)
+            self.hint.stringValue = rseBarText(@"拖动框选    I 显示放大镜    Esc 取消",
+                                               @"Drag to select    I Show loupe    Esc Cancel");
+        if (!self.loupeTracking) {
+            self.loupeTracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:
+                NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+                owner:self userInfo:nil];
+            [self addTrackingArea:self.loupeTracking];
+        }
+        [self.loupe setNeedsDisplay:YES];
+    } else if (self.loupeTracking) {
+        [self hideLoupe];
+        [self removeTrackingArea:self.loupeTracking];
+        self.loupeTracking = nil;
+    }
     self.needsLayout = YES;
     self.needsDisplay = YES;
 }
@@ -4965,6 +5108,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if (self.loupeTracking && self.loupeHasFocus && self.canTrackLoupe) {
+        [self showLoupeAt:[self convertPoint:event.locationInWindow fromView:nil]];
+        return;
+    }
+    if (self.loupe) [self hideLoupe];
     if (self.eraseTracking && !self.eraseJob) { [self trackEraser:event]; return; }
     if (self.draft.tool != RSEPolyline) { [super mouseMoved:event]; return; }
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
@@ -4974,6 +5122,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                    shift:inside && (event.modifierFlags & NSEventModifierFlagShift) clickCount:0];
 }
 - (void)mouseExited:(NSEvent *)event {
+    if (self.loupeTracking) [self hideLoupe];
     if (self.eraseTracking) {
         self.erasePointerVisible = NO;
         self.needsDisplay = YES;
@@ -5044,6 +5193,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)flagsChanged:(NSEvent *)event {
     self.finishClick = (RSEFinishClick){0};
+    BOOL shift = !!(event.modifierFlags & NSEventModifierFlagShift);
+    BOOL pressed = shift && !self.loupeShift;
+    self.loupeShift = shift;
+    if (pressed && self.loupe && self.loupeHasFocus && self.canTrackLoupe &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
+        self.loupeHex = !self.loupeHex;
+        [self updateLoupe];
+        return;
+    }
     if (self.editingDrag && self.resizeGrip) {
         [self dragPickTo:self.resizePointer shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     } else if (self.draft && rseShiftConstraint(self.draft.tool)) {
@@ -5051,6 +5209,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     } else [super flagsChanged:event];
 }
 - (void)mouseDown:(NSEvent *)event {
+    [self hideLoupe];
     [self.captureBar dismiss];
     RSEFinishClick previous = self.finishClick;
     self.finishClick = (RSEFinishClick){0};
@@ -6638,6 +6797,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)keyDown:(NSEvent *)event {
     BOOL dismissOnly = self.captureBar.flyout && event.keyCode == 53;
+    BOOL hadFlyout = self.captureBar.flyout != nil;
     [self.captureBar dismiss];
     if (dismissOnly) return;
     self.finishClick = (RSEFinishClick){0};
@@ -6645,6 +6805,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [super keyDown:event];
         return;
     }
+    if (!hadFlyout && [self loupeKey:event]) return;
     if (self.smartPass) {
         if (event.keyCode == 53 && !event.isARepeat) [self cancelSmart];
         return;
@@ -6815,6 +6976,7 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
     canvas.overlay = display != 0;
     canvas.captureDocument = capture;
     canvas.displayID = display;
+    if (display) canvas.loupeScreen = CGDisplayBounds(display);
     canvas.screenGeneration = generation;
     if (scrollOrigin) [canvas inheritCapture:scrollOrigin];
     canvas.applyToPin = apply;
@@ -8530,6 +8692,128 @@ static BOOL rseSmokeToolbarFit(RSECanvas *view) {
 static NSEvent *rseSmokeDigit(NSString *key, NSEventModifierFlags flags, BOOL repeat) {
     return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
         timestamp:0 windowNumber:0 context:nil characters:key charactersIgnoringModifiers:key isARepeat:repeat keyCode:18];
+}
+
+// No cursor warp, foreground window, screen access or system pasteboard.
+@interface RSELoupeFixture : RSECanvas
+@property(strong) NSPasteboard *board;
+@property NSPoint pointer;
+@property BOOL racing, stale, unfocused;
+@end
+@implementation RSELoupeFixture
+- (NSPoint)loupePoint { return self.pointer; }
+- (BOOL)loupeHasFocus { return !self.unfocused; }
+- (uint64_t)currentScreenGeneration { return self.stale ? 2 : 1; }
+- (NSPasteboard *)pairedPasteboard { return self.board; }
+- (NSInteger)expectedChangeCount:(NSPasteboard *)board {
+    NSInteger version = [super expectedChangeCount:board];
+    if (self.racing) {
+        [board clearContents];
+        [board setString:@"newer" forType:NSPasteboardTypeString];
+    }
+    return version;
+}
+@end
+
+static int rseSmokeLoupe(void) {
+    RSELoupeFixture *v = [[RSELoupeFixture alloc] initWithFrame:NSMakeRect(0,0,640,480)];
+    CGContextRef ctx = rseBitmap(1280,960);
+    if (!ctx) return 1800;
+    CGContextSetRGBFillColor(ctx,0,1,0,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,1280,960));
+    CGContextSetRGBFillColor(ctx,1,0,0,1);
+    CGContextFillRect(ctx,CGRectMake(0,959,1,1));
+    CGContextSetRGBFillColor(ctx,0,0,1,1);
+    CGContextFillRect(ctx,CGRectMake(1279,0,1,1));
+    v.source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    if (!v.source) return 1801;
+    v.overlay = YES;
+    v.loupeScreen = NSMakeRect(-640,-20,640,480);
+    v.screenGeneration = 1;
+    [v configure];
+    [v layoutSubtreeIfNeeded];
+    v.board = [NSPasteboard pasteboardWithUniqueName];
+    if (!v.board || !v.loupeTracking || v.scale != .5) return 1802;
+    @try {
+        [v.board clearContents];
+        if (![v.board setString:@"before" forType:NSPasteboardTypeString]) return 1803;
+        NSInteger untouched = v.board.changeCount;
+        v.pointer = NSMakePoint(.25,.25);
+        [v mouseMoved:rseLassoEvent(v,NSEventTypeMouseMoved,.5,.5)];
+        if (!v.loupe || ![v.loupe.color isEqual:@"rgb(255, 0, 0)"] ||
+            ![v.loupe.coordinates isEqual:@"( 0 , 0 )"] || !NSEqualPoints(v.loupe.center,NSZeroPoint) ||
+            !NSContainsRect(v.bounds,v.loupe.frame) || [v.loupe hitTest:NSMakePoint(10,10)]) return 1804;
+        // Render the production grid, with black padding outside the image,
+        // the red center and the green source cell immediately to its right.
+        for (NSString *theme in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]) {
+            v.loupe.appearance = [NSAppearance appearanceNamed:theme];
+            CGContextRef card = rseBitmap(204,238);
+            if (!card) return 1805;
+            [NSGraphicsContext saveGraphicsState];
+            @try {
+                CGContextTranslateCTM(card,0,238);
+                CGContextScaleCTM(card,1,-1);
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:card flipped:YES];
+                [v.loupe drawRect:v.loupe.bounds];
+                CGContextFlush(card);
+                const uint8_t *row = (const uint8_t *)CGBitmapContextGetData(card) + 76*204*4;
+                if (row[102*4] < 240 || row[102*4+1] > 8 || row[114*4+1] < 185 || row[90*4+1] > 90)
+                    return 1806;
+            } @finally {
+                [NSGraphicsContext restoreGraphicsState];
+                CGContextRelease(card);
+            }
+        }
+        [v flagsChanged:rseSmokeDigit(@"",NSEventModifierFlagShift,NO)];
+        [v keyDown:rseSmokeDigit(@"p",0,NO)];
+        if (![v.loupe.color isEqual:@"#FF0000"] || ![v.loupe.coordinates isEqual:@"( -640 , -20 )"]) return 1807;
+        [v keyDown:rseSmokeDigit(@"c",0,YES)];
+        if (v.board.changeCount != untouched) return 1808;
+        // No delivered motion for this pointer change. C must still resample.
+        v.pointer = NSMakePoint(639.75,479.75);
+        [v keyDown:rseSmokeDigit(@"c",0,NO)];
+        if (![[v.board stringForType:NSPasteboardTypeString] isEqual:@"#0000FF"] ||
+            !NSEqualPoints(v.loupe.center,NSMakePoint(23,23)) ||
+            ![v.loupe.coordinates isEqual:@"( -1 , 459 )"] || !NSContainsRect(v.bounds,v.loupe.frame) ||
+            v.history.count || v.marks.count || !NSIsEmptyRect(v.selection)) return 1809;
+        v.racing = YES;
+        [v keyDown:rseSmokeDigit(@"c",0,NO)];
+        if (![[v.board stringForType:NSPasteboardTypeString] isEqual:@"newer"]) return 1810;
+        v.racing = NO;
+        NSInteger newer = v.board.changeCount;
+        [v keyDown:rseSmokeDigit(@"i",0,NO)];
+        if (v.loupe || !v.loupeDisabled) return 1811;
+        [v keyDown:rseSmokeDigit(@"i",0,NO)];
+        if (!v.loupe) return 1812;
+        v.stale = YES;
+        [v keyDown:rseSmokeDigit(@"c",0,NO)];
+        if (v.loupe || v.board.changeCount != newer) return 1813;
+        v.stale = NO;
+        [v updateLoupe];
+        [v windowDidResignKey:nil];
+        if (v.loupe) return 1814;
+        v.unfocused = YES;
+        [v updateLoupe];
+        if (v.loupe) return 1815;
+        v.unfocused = NO;
+        [v updateLoupe];
+        [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,40,64)];
+        if (v.loupe || !v.selecting) return 1816;
+        [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,640,420)];
+        [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,640,420)];
+        if (v.loupeTracking || v.canTrackLoupe || NSIsEmptyRect(v.selection)) return 1817;
+        v.selection = NSZeroRect;
+        RSEMark *mask = [RSEMark new];
+        mask.tool = RSECover;
+        v.marks = @[mask];
+        if ([v showLoupeAt:v.pointer] || v.loupe) return 1818;
+        v.marks = @[];
+        v.flowOutput = RSECopy;
+        if (v.canTrackLoupe || v.board.changeCount != newer) return 1819;
+        puts("Capture loupe checked Retina sampling, color formats, guarded copying and dismissal.");
+        return 0;
+    } @finally { [v.board releaseGlobally]; }
 }
 
 static int rseSmokeEditorLanguage(id source) {
@@ -11847,6 +12131,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (filters) return filters;
             int fill = rseSmokeLocalFill();
             if (fill) return fill;
+            int loupe = rseSmokeLoupe();
+            if (loupe) return loupe;
             CGContextRef ctx = rseBitmap(640,480);
             if (!ctx) return 2;
             CGContextSetRGBFillColor(ctx,1,1,1,1);

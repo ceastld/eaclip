@@ -25,6 +25,8 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) ECQuickPanelEvent callback;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
 @property(nonatomic, copy) NSArray<NSNumber *> *actionKeys;
+@property(nonatomic) uint64_t rowRevision;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSImage *> *rowImages;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
 @property(nonatomic) BOOL pinHovered, allowPin;
 @property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
@@ -143,6 +145,12 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         if ((item[@"canOpen"] && !isFlag(item[@"canOpen"])) ||
             (item[@"canPreviewFile"] && !isFlag(item[@"canPreviewFile"])) ||
             (item[@"previewTruncated"] && !isFlag(item[@"previewTruncated"]))) return nil;
+        if (item[@"rowImage"] && (!isFlag(item[@"rowImage"]) ||
+            ([item[@"rowImage"] boolValue] && (![item[@"kind"] isEqual:@"image"] ||
+                [item[@"preview"] length] || [item[@"title"] length])))) return nil;
+        if (item[@"fileCount"] && (![item[@"kind"] isEqual:@"file"] ||
+            !richNumber(item[@"fileCount"], 50) || ![item[@"fileCount"] unsignedIntegerValue] ||
+            ([item[@"canPreviewFile"] boolValue] && [item[@"fileCount"] unsignedIntegerValue] != 1))) return nil;
         if ([item[@"canPreviewFile"] boolValue] &&
             (![item[@"kind"] isEqual:@"file"] || [item[@"canOpen"] boolValue] ||
              [item[@"previewTruncated"] boolValue] || ![item[@"preview"] length] ||
@@ -385,6 +393,10 @@ static NSString *rowTitle(NSDictionary *item, BOOL english) {
     if ([kind isEqual:@"masked"]) return english ? @"Hidden content" : @"已隐藏内容";
     if ([kind isEqual:@"queue"])
         return [NSString stringWithFormat:@"%@   %@",kindName(kind,english),item[@"title"]];
+    NSUInteger count = [item[@"fileCount"] unsignedIntegerValue];
+    if ([kind isEqual:@"file"] && count > 1)
+        return [NSString stringWithFormat:english ? @"%lu files · %@" : @"%lu 个文件 · %@",
+            (unsigned long)count, item[@"title"]];
     return [item[@"title"] length] ? item[@"title"] : kindName(kind,english);
 }
 
@@ -521,6 +533,11 @@ static NSString *kindSymbol(NSString *type) {
     _linkPainted = NO;
     _pinHovered = NO;
     _first = MAX(0, MAX(index - _visibleRows + 1, MIN(_first, index)));
+    ++_rowRevision;
+    for (NSNumber *key in _rowImages.allKeys) {
+        if (key.integerValue < _first || key.integerValue >= _first + _visibleRows)
+            [_rowImages removeObjectForKey:key];
+    }
     _pressed = noHit;
     _richText = nil;
     _previewTable = nil;
@@ -774,7 +791,26 @@ static NSString *kindSymbol(NSString *type) {
     BOOL pinned = [item[@"pinned"] boolValue];
     NSRect name = NSMakeRect(NSMaxX(badge) + 10, row.origin.y,
                              row.size.width - (pinned ? 74 : 56), rowHeight);
-    if (item[@"swatch"]) {
+    if ([item[@"rowImage"] boolValue]) {
+        // Reserve space while loading. Row height, pin, click and scroll
+        // geometry are independent of late thumbnail delivery.
+        NSRect box = NSMakeRect(NSMinX(name), floor(NSMidY(row)) - 13, 30, 26);
+        NSImage *image = _rowImages[@(index)];
+        fillRound(box, 4, [NSColor.labelColor colorWithAlphaComponent:.065]);
+        if (image) {
+            CGFloat scale = MIN(28 / image.size.width, 24 / image.size.height);
+            NSSize size = NSMakeSize(MAX(1, floor(image.size.width * scale)),
+                                     MAX(1, floor(image.size.height * scale)));
+            NSRect target = NSMakeRect(floor(NSMidX(box) - size.width / 2),
+                                       floor(NSMidY(box) - size.height / 2), size.width, size.height);
+            [image drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                      fraction:1 respectFlipped:YES hints:nil];
+        } else {
+            drawSymbol(@"photo", NSInsetRect(box, 6, 5), NSColor.secondaryLabelColor);
+        }
+        name.origin.x += 36;
+        name.size.width = MAX(0, name.size.width - 36);
+    } else if (item[@"swatch"]) {
         drawSwatch(item[@"swatch"],NSMakeRect(NSMinX(name),floor(NSMidY(row))-10,20,20),5);
         name.origin.x += 27;
         name.size.width -= 27;
@@ -1261,6 +1297,54 @@ void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, 
     view.needsDisplay = YES;
 }
 
+static NSImage *rgbaImage(uint32_t width, uint32_t height, const uint8_t *rgba, size_t len, uint32_t cap) {
+    if (!rgba || !width || !height || width > cap || height > cap || len != width * height * 4) return nil;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+        bytesPerRow:width * 4 bitsPerPixel:32];
+    if (!bitmap.bitmapData || bitmap.bytesPerRow != width * 4) return nil;
+    memcpy(bitmap.bitmapData, rgba, len);
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(width,height)];
+    [image addRepresentation:bitmap];
+    return image;
+}
+
+uint64_t ec_quick_panel_rows(uint64_t session, uint32_t *first, uint16_t *visible, uint16_t *loaded) {
+    if (!NSThread.isMainThread || !first || !visible || !loaded) return 0;
+    ECQuickSurface *view = surface();
+    if (!view || view.session != session || view.first < 0 || view.visibleRows > 9 ||
+        view.visibleRows <= 0 || view.first >= (NSInteger)view.items.count) return 0;
+    *first = (uint32_t)view.first;
+    *visible = *loaded = 0;
+    NSInteger end = MIN(view.first + view.visibleRows, (NSInteger)view.items.count);
+    for (NSInteger i = view.first; i < end; ++i) {
+        if (![view.items[i][@"rowImage"] boolValue]) continue;
+        uint16_t bit = (uint16_t)(1u << (i - view.first));
+        *visible |= bit;
+        if (view.rowImages[@(i)]) *loaded |= bit;
+    }
+    return view.rowRevision;
+}
+
+bool ec_quick_panel_row(uint64_t session, uint64_t revision, uint32_t index,
+                        uint32_t width, uint32_t height, const uint8_t *rgba, size_t len) {
+    if (!NSThread.isMainThread || !revision) return false;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || revision != view.rowRevision ||
+        index >= view.items.count || index < view.first || index >= view.first + view.visibleRows ||
+        ![view.items[index][@"rowImage"] boolValue]) return false;
+    if (!rgba && !len && !width && !height) {
+        [view.rowImages removeObjectForKey:@(index)];
+    } else {
+        NSImage *image = rgbaImage(width, height, rgba, len, 64);
+        if (!image) return false;
+        view.rowImages[@(index)] = image;
+    }
+    [view setNeedsDisplayInRect:[view rowRect:index]];
+    return true;
+}
+
 void ec_quick_panel_file(uint64_t session, uint32_t index, uint32_t width, uint32_t height,
                          const uint8_t *rgba, size_t len) {
     if (!NSThread.isMainThread) return;
@@ -1268,19 +1352,9 @@ void ec_quick_panel_file(uint64_t session, uint32_t index, uint32_t width, uint3
     if (!view || session != view.session || index != view.selected ||
         !view.fileRow || !view.fileExpanded) return;
     [view clearImage];
-    view.unavailable = YES;
+    view.preview = rgbaImage(width, height, rgba, len, 640);
+    view.unavailable = !view.preview;
     view.needsDisplay = YES;
-    if (!rgba || !width || !height || width > 640 || height > 640 || len != width * height * 4) return;
-    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
-        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
-        colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
-        bytesPerRow:width * 4 bitsPerPixel:32];
-    if (!bitmap.bitmapData || bitmap.bytesPerRow != width * 4) return;
-    memcpy(bitmap.bitmapData, rgba, len);
-    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(width,height)];
-    [image addRepresentation:bitmap];
-    view.preview = image;
-    view.unavailable = !image;
 }
 
 // The descriptors are borrowed only for this call. Each provider retains
@@ -1362,6 +1436,7 @@ void ec_quick_panel_close(uint64_t session) {
     activePanel = nil;
     ECQuickSurface *view = (ECQuickSurface *)retired.contentView;
     view.callback = NULL;
+    [view.rowImages removeAllObjects];
     [view clearImage];
     view.richText = nil;
     view.previewTable = nil;
@@ -1406,6 +1481,8 @@ bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
         ECQuickSurface *view = [[ECQuickSurface alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         view.session = session;
         view.items = items;
+        view.rowRevision = 1;
+        view.rowImages = [NSMutableDictionary dictionary];
         view.english = english;
         view.paste = paste;
         view.actionKeys = model[@"actionKeys"] ?: @[@68, @70, @81, @40];
@@ -1504,6 +1581,84 @@ static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
 }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Quick panel failure on line %d\n",__LINE__); return 1; } } while (0)
+
+// Sample the middle column of the left image box in the actual rasterized
+// panel. Scanning the column works with either bitmap coordinate origin.
+static NSInteger greenThumbPixels(NSBitmapImageRep *bitmap) {
+    NSInteger count = 0;
+    for (NSInteger y = 0; y < bitmap.pixelsHigh; ++y) {
+        NSColor *pixel = [[bitmap colorAtX:69 y:y] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+        if (pixel.greenComponent > .75 && pixel.redComponent < .25 && pixel.blueComponent < .35)
+            ++count;
+    }
+    return count;
+}
+
+static int checkRowImages(void) {
+    NSDictionary *picture = @{@"kind":@"image", @"title":@"", @"preview":@"", @"pinned":@NO, @"rowImage":@YES};
+    NSDictionary *masked = @{@"kind":@"masked", @"title":@"", @"preview":@"", @"pinned":@NO};
+    NSDictionary *file = @{@"kind":@"file", @"title":@"青屿.png", @"preview":@"青屿.png\n图例.pdf",
+                           @"pinned":@NO, @"fileCount":@2};
+    NSDictionary *denied = @{@"kind":@"image", @"title":@"", @"preview":@"", @"pinned":@NO, @"rowImage":@NO};
+    NSDictionary *empty = @{@"kind":@"text", @"title":@"", @"preview":@"", @"pinned":@NO};
+    CHECK([rowTitle(file,NO) hasPrefix:@"2 个文件"] && [rowTitle(file,YES) hasPrefix:@"2 files"]);
+    CHECK(rowTitle(empty,YES).length && rowTitle(empty,NO).length);
+    for (NSDictionary *other in @[masked, file, empty]) {
+        NSMutableDictionary *forged = [other mutableCopy];
+        forged[@"rowImage"] = @YES;
+        NSData *bad = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":@[forged]}
+            options:0 error:NULL];
+        CHECK(!readModel(bad.bytes,bad.length));
+    }
+    NSMutableArray *items = [@[picture, masked, file, denied, empty] mutableCopy];
+    while (items.count < 14) [items addObject:picture];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":items}
+        options:0 error:NULL];
+    uint8_t rgba[4*4*4];
+    for (int i = 0; i < 16; ++i) {
+        rgba[i*4] = 10; rgba[i*4+1] = 244; rgba[i*4+2] = 42; rgba[i*4+3] = 255;
+    }
+    NSWindow *key = NSApp.keyWindow;
+    for (int mode = 0; mode < 2; ++mode) @autoreleasepool {
+        uint64_t session = 301 + mode;
+        CHECK(ec_quick_panel_show(session,data.bytes,data.length,true,mode != 0,fixtureEvent));
+        ECQuickSurface *view = surface();
+        uint32_t first = 99;
+        uint16_t visible = 0, loaded = 0;
+        uint64_t revision = ec_quick_panel_rows(session,&first,&visible,&loaded);
+        CHECK(revision && first == 0 && (visible & 31) == 1 && !loaded && !(visible >> 9));
+        for (int index = 1; index <= 4; ++index)
+            CHECK(!ec_quick_panel_row(session,revision,index,4,4,rgba,sizeof(rgba)));
+        CHECK(!ec_quick_panel_row(session,revision,13,4,4,rgba,sizeof(rgba)));
+        CHECK(!ec_quick_panel_row(session,revision,0,65,1,rgba,sizeof(rgba)));
+        CHECK(!ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)-1));
+        CHECK(!ec_quick_panel_row(session-1,revision,0,4,4,rgba,sizeof(rgba)));
+        NSInteger baseline = greenThumbPixels(paintBitmap(view,NSAppearanceNameAqua));
+        CHECK(ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)));
+        CHECK(greenThumbPixels(paintBitmap(view,NSAppearanceNameAqua)) >= baseline + 16);
+        CHECK(ec_quick_panel_rows(session,&first,&visible,&loaded) == revision && loaded == 1);
+        ec_quick_panel_language(session,false);
+        CHECK(greenThumbPixels(paintBitmap(view,NSAppearanceNameDarkAqua)) >= 16);
+        CHECK(view.rowImages.count == 1 && !view.preview && !view.canPin);
+        uint32_t calls = testCount;
+        [view wheel:1 precise:NO point:fixturePoint([view rowRect:0])];
+        CHECK(view.selected == 13 && view.first > 0 && !view.rowImages.count);
+        CHECK(testCount == calls+1 && testAction == ECQuickPanelChanged && testIndex == 13);
+        uint64_t moved = ec_quick_panel_rows(session,&first,&visible,&loaded);
+        CHECK(moved != revision && first > 0 && (visible & (1u << (13-first))) && !loaded);
+        CHECK(ec_quick_panel_row(session,moved,13,4,4,rgba,sizeof(rgba)));
+        CHECK(ec_quick_panel_select(session,0) && !view.rowImages.count);
+        CHECK(!ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)));
+        revision = ec_quick_panel_rows(session,&first,&visible,&loaded);
+        CHECK(ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)));
+        CHECK(ec_quick_panel_row(session,revision,0,0,0,NULL,0) && !view.rowImages.count);
+        CHECK(ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)));
+        ec_quick_panel_close(session);
+        CHECK(!view.rowImages.count && !ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)));
+        CHECK(NSApp.keyWindow == key);
+    }
+    return 0;
+}
 
 static int checkFilePreviews(void) {
     NSDictionary *file = @{@"kind":@"file", @"title":@"青屿.png", @"preview":@"青屿.png",
@@ -2248,6 +2403,8 @@ int main(void) {
         puts("Quick Copy and Paste table previews preserved cells, scrolling and masked fallbacks.");
         CHECK(checkFilePreviews() == 0);
         puts("Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.");
+        CHECK(checkRowImages() == 0);
+        puts("Quick Copy and Paste painted visible managed thumbnails and rejected stale or masked rows.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");
         puts("Quick Paste web links required a complete painted address and one explicit click.");
         puts("Quick Paste custom key labels followed language changes without affecting Quick Copy.");

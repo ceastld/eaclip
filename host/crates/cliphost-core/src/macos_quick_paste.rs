@@ -32,6 +32,9 @@ pub struct MacQuickRow {
     /// Titles and process names have independent, smaller display limits.
     #[serde(skip)]
     pub preview_truncated: bool,
+    /// Count original Finder entries, not lines of a possibly truncated preview.
+    #[serde(skip)]
+    pub file_count: u8,
 }
 
 fn display_char(ch: char, multiline: bool) -> char {
@@ -138,6 +141,7 @@ fn summary(item: &ClipRecord) -> Option<MacQuickRow> {
         number: 0,
         truncated: short_title || short_source || short_preview,
         preview_truncated: short_preview,
+        file_count: if item.kind == ClipKind::FileClipItem { item.file_paths.len() as u8 } else { 0 },
     })
 }
 
@@ -305,6 +309,7 @@ mod native {
 
     #[derive(Default)]
     struct Access {
+        row_image: Option<macos_local_paths::Stamp>,
         file: Option<macos_local_paths::Stamp>,
         requested: AtomicBool,
     }
@@ -343,10 +348,14 @@ mod native {
                     && item.content_hash.len() == 64
                     && item.content_hash.bytes().all(|c| c.is_ascii_hexdigit())
                     && macos_local_paths::open_for_reveal(path, true)
-                        .and_then(|f| f.metadata().ok())
-                        .is_some_and(|m| {
+                        .is_some_and(|f| f.metadata().is_ok_and(|m| {
+                            // Smaller budget for automatic list images. Large
+                            // managed originals still have the selected preview.
+                            if (1..=8 * 1024 * 1024).contains(&m.len()) {
+                                access.row_image = macos_local_paths::Stamp::read(&f).ok();
+                            }
                             (1..=crate::clipboard_sync::MAX_IMAGE_BYTES as u64).contains(&m.len())
-                        })
+                        }))
             }
             ClipKind::FileClipItem => {
                 // Reuse the existing metadata-only handles. Never read image
@@ -517,6 +526,20 @@ mod native {
         pub fn macos_quick_image(&self, session: &MacQuickSession, index: usize) -> Option<Vec<u8>> {
             self.require_external_effects("preview Mac quick paste").ok()?;
             session.image(self, index, pasteboard_version)
+        }
+
+        /// No Finder bytes or text-derived paths. Validate the exact receipt
+        /// and inode after decoding and while the visible row stays on screen.
+        pub fn macos_quick_row_unchanged(&self, session: &MacQuickSession, index: usize) -> bool {
+            self.require_external_effects("preview Mac quick paste").is_ok()
+                && session.row_unchanged(self, index, pasteboard_version)
+        }
+
+        /// Last, nonblocking main-thread gate for a completed thumbnail.
+        pub fn macos_quick_row_current(&self, session: &MacQuickSession, index: usize) -> bool {
+            session.can_preview_row(index)
+                && pasteboard_version() == Some(session.ticket.version)
+                && self.inner.try_lock().is_some_and(|inner| session.valid(&inner, index))
         }
 
         /// This explicit click never consumes the copy/paste operation. The
@@ -706,6 +729,28 @@ mod native {
     }
 
     impl MacQuickSession {
+        pub fn can_preview_row(&self, index: usize) -> bool {
+            !self.ticket.mask_sensitive && !self.mask_sensitive
+                && !self.ticket.claimed.load(Ordering::Acquire)
+                && self.access.get(index).is_some_and(|a| a.row_image.is_some())
+                && self.rows.get(index).is_some_and(|row| row.kind == "ImageClipItem")
+        }
+
+        fn row_unchanged(&self, host: &HostState, index: usize, board: impl Fn() -> Option<i64>) -> bool {
+            if !self.can_preview_row(index) || board() != Some(self.ticket.version) {
+                return false;
+            }
+            let Ok(item) = self.load_source(host, index) else { return false };
+            item.kind == ClipKind::ImageClipItem
+                && storage_revision(&item) == self.storage_revisions[index]
+                && item.image_path.as_deref().is_some_and(|path| {
+                    self.access[index].row_image.as_ref().is_some_and(|stamp| stamp.verify(Path::new(path)).is_ok())
+                })
+                && self.check(host, index).is_ok()
+                && !self.ticket.claimed.load(Ordering::Acquire)
+                && board() == Some(self.ticket.version)
+        }
+
         fn valid(&self, inner: &HostInner, index: usize) -> bool {
             self.ticket.current(inner) && self.order.get(index).is_some_and(|row| visible(inner, &row.id))
         }
@@ -1439,6 +1484,9 @@ mod native {
             let session = open(&host, version);
             let board = || Some(version);
             assert!(session.can_preview_file(0));
+            assert_eq!(session.rows[0].file_count, 1);
+            assert!(!session.can_preview_row(0));
+            assert!(!session.row_unchanged(&host, 0, board));
             assert!(!session.can_preview_file(1));
             assert_eq!(session.rows[0].preview, "青屿 海报.png");
             assert_eq!(session.rows[0].kind, "FileClipItem");
@@ -1826,6 +1874,42 @@ mod native {
         }
 
         #[test]
+        fn macos_quick_rows_require_live_unmasked_managed_images_and_the_same_file() {
+            let (_root, host) = fixture();
+            let path = host.inner.lock().paths.image_library.join("list-row.png");
+            image::RgbaImage::new(3, 2).save(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let mut item = ClipRecord::new_text("", "fixture");
+            item.kind = ClipKind::ImageClipItem;
+            item.image_path = Some(path.to_string_lossy().into_owned());
+            item.content_hash = crate::model::sha256_hex(&bytes);
+            host.store().lock().insert_clip(&item, true).unwrap();
+            host.inner.lock().config.mask_sensitive_text = true;
+            let masked = open(&host, VERSION);
+            assert!(!masked.can_preview_row(0));
+            host.inner.lock().config.mask_sensitive_text = false;
+            let session = open(&host, VERSION);
+            assert!(session.can_preview_row(0));
+            assert!(!session.can_preview_row(1));
+            assert!(!session.can_preview_file(0));
+            assert!(session.row_unchanged(&host, 0, || Some(VERSION)));
+            assert!(!session.row_unchanged(&host, 0, || Some(VERSION + 1)));
+            host.inner.lock().config.mask_sensitive_text = true;
+            assert!(!session.row_unchanged(&host, 0, || Some(VERSION)));
+            host.inner.lock().config.mask_sensitive_text = false;
+            let current = open(&host, VERSION);
+            assert!(!session.row_unchanged(&host, 0, || Some(VERSION)));
+            let replacement = path.with_file_name("new-row.png");
+            std::fs::write(&replacement, &bytes).unwrap();
+            std::fs::rename(replacement, &path).unwrap();
+            assert!(!current.row_unchanged(&host, 0, || Some(VERSION)));
+            let current = open(&host, VERSION);
+            assert!(current.row_unchanged(&host, 0, || Some(VERSION)));
+            host.inner.lock().deferred_hidden.lock().insert(item.id.clone());
+            assert!(!current.row_unchanged(&host, 0, || Some(VERSION)));
+        }
+
+        #[test]
         fn macos_quick_image_reads_only_unchanged_local_managed_bytes() {
             let (root, host) = fixture();
             let path = host.inner.lock().paths.image_library.join("sample.png");
@@ -1853,7 +1937,7 @@ mod native {
 }
 
 #[cfg(test)]
-fn test_root() -> tempfile::TempDir {
+pub(super) fn test_root() -> tempfile::TempDir {
     let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
@@ -1881,6 +1965,20 @@ fn samples(n: usize) -> Vec<ClipRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_quick_rows_keep_file_count_separate_from_lines_and_paths() {
+        let mut item = ClipRecord::new_text("", "fixture");
+        item.kind = ClipKind::FileClipItem;
+        item.file_paths = vec!["/synthetic/a\nb.png".into(), "/synthetic/file.txt".into()];
+        let row = summary(&item).unwrap();
+        assert_eq!(row.file_count, 2);
+        assert!(!row.title.contains("synthetic"));
+        assert!(!row.preview.contains("synthetic"));
+        item.file_paths.clear();
+        assert!(summary(&item).is_none());
+        assert_eq!(summary(&samples(1)[0]).unwrap().file_count, 0);
+    }
 
     #[test]
     fn macos_quick_long_text_pages_preserve_unicode_boundaries_and_middle() {

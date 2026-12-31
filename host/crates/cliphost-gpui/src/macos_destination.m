@@ -272,6 +272,34 @@ int main(void) {
             if (!NSContainsRect(screen,up) || !NSContainsRect(screen,down) ||
                 NSMinY(up) <= NSMaxY(bottom) || NSMaxY(down) >= NSMinY(top) ||
                 !NSIsEmptyRect(starPanelFrame(button,NSMakeRect(0,0,320,120),2))) return 3;
+            // No monitor or presentation in this test. Check the same
+            // coordinate conversion and hit regions used by GPUI panels.
+            ECPopupRect local = ecPopupLocal(screen,down);
+            if (!NSEqualRects(ecPopupScreen(screen,local),down)) return 18;
+            NSPanel *menu = [[NSPanel alloc] initWithContentRect:screen
+                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                backing:NSBackingStoreBuffered defer:NO];
+            menu.releasedWhenClosed = NO;
+            ECAttachedPopup *binding = [ECAttachedPopup new];
+            binding.view = menu.contentView;
+            binding.panel = menu;
+            binding.frame = screen;
+            objc_setAssociatedObject(menu,&ecPopupAssociation,binding,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            void *raw = (__bridge void *)menu.contentView;
+            const float root[] = {8,8,260,340,272,68,210,190};
+            const float bad[] = {NAN,2,180,120};
+            NSPoint child = NSMakePoint(-1120,480);
+            if (eaclip_popup_regions(raw,bad,1) || eaclip_popup_regions(raw,root,0) ||
+                !eaclip_popup_regions(raw,root,1) || [binding inside:child] ||
+                ![binding inside:NSMakePoint(-1400,540)] || !eaclip_popup_regions(raw,root,2) ||
+                ![binding inside:child] || [binding inside:NSMakePoint(-1100,555)] ||
+                !eaclip_popup_regions(raw,root,1) || [binding inside:child] || menu.visible) return 19;
+            [binding dismiss];
+            if (!binding.invalid || eaclip_popup_pointer(raw) != -1 || eaclip_popup_focus(raw) ||
+                eaclip_popup_regions(raw,root,1) || menu.visible) return 20;
+            [menu close];
+            puts("Mac GPUI popup tracked only painted cards and ignored stale input on a secondary screen.");
+
             NSTimeInterval left = 0;
             if (starDeparture(NSZeroPoint,bottom,up,1,&left) ||
                 starDeparture(NSZeroPoint,bottom,up,1.35,&left) ||

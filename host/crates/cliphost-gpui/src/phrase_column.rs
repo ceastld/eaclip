@@ -63,6 +63,13 @@ impl PhraseState {
             && self.rows.iter().any(|row| row == id)
     }
 
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(super) fn image_session(&self, id: &str) -> Option<std::sync::Weak<()>> {
+        (self.return_row_ready(id) && self.selected == id && !self.picking_source
+            && self.error.is_none() && self.search_error.is_none() && self.draft.is_none())
+            .then(|| Arc::downgrade(&self.capture_session))
+    }
+
     pub(super) fn reset_picker(&mut self) {
         self.picking_source = false;
     }
@@ -672,6 +679,9 @@ impl ClipboardPreview {
                 return;
             }
         };
+        if index != next {
+            pane.retire_capture();
+        }
         pane.selected = pane.rows[next].clone();
         pane.list.scroll_to_reveal_item(next);
         cx.notify();
@@ -746,17 +756,38 @@ impl ClipboardPreview {
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             if this.search.read(cx).is_composing() || this.list_overlay_open() { return; }
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if !this.history_active() || !this.phrase_enabled() || this.native_session != session
+                || this.phrases.content_generation != generation
+                || this.phrases.rows.get(index) != Some(&menu_id)
+            {
+                return;
+            }
             this.cancel_native_hover();
+            this.phrases.retire_capture();
             this.phrases.selected = menu_id.clone();
             if let Some(view) = &this.favorites {
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                let image = this.phrases.image_session(&menu_id).and_then(|column| {
+                    crate::favorites::SidebarImage::new(
+                        this.phrases.tree.item(&menu_id)?, &this.phrases.tree.revision,
+                        column, index, generation, session,
+                    )
+                });
                 view.update(cx, |view, cx| {
                     view.focus_list(window);
-                    view.sidebar_menu(menu_id.clone(), cx);
+                    view.sidebar_menu(
+                        menu_id.clone(),
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        image,
+                        cx,
+                    );
                 });
             }
             cx.notify();
         }))
         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            this.phrases.retire_capture();
             this.phrases.selected = id.clone();
             if let Some(view) = &this.favorites {
                 view.update(cx, |view, cx| {

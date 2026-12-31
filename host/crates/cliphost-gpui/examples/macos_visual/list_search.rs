@@ -338,6 +338,11 @@ pub(super) fn exercise(
                 );
             })
             .unwrap();
+            cx.update(|app| {
+                cliphost_gpui::favorite_save::FavoriteSavePopup::exercise_mac_popup(
+                    &host, &editor_tokens, app,
+                );
+            }).unwrap();
             exercise_direct_search(cx, host, editor_tokens).await;
             cx.update(ClipboardPreview::exercise_hover_addresses).unwrap();
             cx.update(|app| app.quit()).unwrap();

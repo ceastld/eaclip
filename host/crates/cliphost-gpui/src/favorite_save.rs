@@ -1,5 +1,5 @@
 //! History destination cascade. Hover opens folder columns; only explicit
-//! directory choices write. One shaped HWND owns the complete visible cascade.
+//! directory choices write. One GPUI popup owns the complete visible cascade.
 use gpui_rsx::rsx;
 use std::{
     cell::RefCell,
@@ -12,7 +12,7 @@ use cliphost_core::{i18n::tr, window_place::overlay_work_area_from_point, HostSt
 use gpui::{
     canvas, div, prelude::*, px, relative, AnimationExt, AnyElement, App, Context, Entity,
     FocusHandle, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Subscription, Task, Timer,
-    Window, WindowHandle, WindowOptions,
+    Window, WindowHandle,
 };
 use serde_json::json;
 
@@ -88,6 +88,8 @@ pub struct FavoriteSavePopup {
     last_regions: Rc<RefCell<Vec<Rect>>>,
     hover_tweens: motion::Tweens<String>,
     on_finish: FinishHandler,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pick: Option<tokio::sync::oneshot::Sender<Option<macos_destination::Destination>>>,
 }
 
 impl FavoriteSavePopup {
@@ -136,36 +138,7 @@ impl FavoriteSavePopup {
         let handle = if let Some(handle) = existing {
             *handle
         } else {
-            let handle = cx
-                .open_window(
-                    WindowOptions {
-                        titlebar: None,
-                        focus: false,
-                        show: false,
-                        is_resizable: false,
-                        is_minimizable: false,
-                        window_background: gpui::WindowBackgroundAppearance::Transparent,
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        window.set_window_title(tr(
-                            "EaClip · 选择收藏夹",
-                            "EaClip · Choose favorite folder",
-                        ));
-                        cx.new(|cx| {
-                            Self::new(
-                                host.clone(),
-                                tokens.clone(),
-                                dark,
-                                layout,
-                                on_finish.clone(),
-                                window,
-                                cx,
-                            )
-                        })
-                    },
-                )
-                .map_err(|error| error.to_string())?;
+            let handle = Self::create(host, &tokens, dark, layout, None, on_finish.clone(), cx)?;
             *existing = Some(handle);
             handle
         };
@@ -177,34 +150,8 @@ impl FavoriteSavePopup {
                 this.lease = lease;
                 this.ids = ids;
                 this.layout = layout;
-                this.choices = Choices::default();
-                this.columns = vec![Column {
-                    parent: Vec::new(),
-                    top: 8.0,
-                }];
-                this.query.clear();
-                this.active = None;
-                this.hovered = None;
-                this.error = None;
-                this.saving = false;
-                this.finished = false;
-                this.input_requested = false;
-                this.ever_active = false;
-                this.opening_foreground = cliphost_core::window_menu::foreground_hwnd();
-                this.leave = LeaveDeadline::default();
-                this.branch_task = None;
-                this.branch_from = None;
                 this.on_finish = on_finish;
-                this.reset_scroll();
-                this.hover_tweens.clear();
-                this.card_regions.borrow_mut().clear();
-                this.last_regions.borrow_mut().clear();
-                this.search.update(cx, |input, cx| {
-                    input.set_read_only(false, cx);
-                    input.set_text(String::new(), window, cx);
-                });
-                this.configure_input(cx);
-                window.focus(&this.focus);
+                this.reset(window, cx);
                 #[cfg(windows)]
                 if !host.set_native_context_menu_hwnd(lease, platform::hwnd(window)?.0 as isize) {
                     return Err(tr("收藏菜单已关闭。", "The favorites menu has closed.").into());
@@ -213,18 +160,57 @@ impl FavoriteSavePopup {
                 this.watch(window, cx);
                 cx.notify();
                 platform::set_geometry(window, Some((layout.rect.0, layout.rect.1)), None)?;
-                platform::overlay_set_regions(
-                    window,
-                    vec![(
-                        layout.root_x - 6.0,
-                        2.0,
-                        layout.root_width + 12.0,
-                        layout.height + 12.0,
-                    )],
-                )?;
+                platform::overlay_set_regions(window, layout.initial_regions())?;
                 platform::overlay_show(window, owner_hwnd, layout.rect)
             })
             .map_err(|error| error.to_string())?
+    }
+
+    fn create(
+        host: &HostState,
+        tokens: &DesignTokens,
+        dark: bool,
+        layout: Layout,
+        display: Option<gpui::DisplayId>,
+        finish: FinishHandler,
+        cx: &mut App,
+    ) -> Result<WindowHandle<Self>, String> {
+        let host = host.clone();
+        let tokens = tokens.clone();
+        cx.open_window(platform::popup::options(display, layout.rect), move |window, cx| {
+            window.set_window_title(tr("EaClip · 选择收藏夹", "EaClip · Choose favorite folder"));
+            cx.new(|cx| Self::new(host, tokens, dark, layout, finish, window, cx))
+        }).map_err(|error| error.to_string())
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choices = Choices::default();
+        self.columns = vec![Column {
+            parent: Vec::new(),
+            top: 8.0,
+        }];
+        self.query.clear();
+        self.active = None;
+        self.hovered = None;
+        self.error = None;
+        self.saving = false;
+        self.finished = false;
+        self.input_requested = false;
+        self.ever_active = false;
+        self.opening_foreground = cliphost_core::window_menu::foreground_hwnd();
+        self.leave = LeaveDeadline::default();
+        self.branch_task = None;
+        self.branch_from = None;
+        self.reset_scroll();
+        self.hover_tweens.clear();
+        self.card_regions.borrow_mut().clear();
+        self.last_regions.borrow_mut().clear();
+        self.search.update(cx, |input, cx| {
+            input.set_read_only(false, cx);
+            input.set_text(String::new(), window, cx);
+        });
+        self.configure_input(cx);
+        window.focus(&self.focus);
     }
 
     fn new(
@@ -299,6 +285,8 @@ impl FavoriteSavePopup {
             last_regions: Rc::default(),
             hover_tweens: Default::default(),
             on_finish,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            pick: None,
         }
     }
 
@@ -317,6 +305,12 @@ impl FavoriteSavePopup {
             this.lease = 0;
             window.blur();
             cx.notify();
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            {
+                this.cancel_pick();
+                window.remove_window();
+            }
+            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
             let _ = platform::hide(window);
         });
     }
@@ -357,7 +351,12 @@ impl FavoriteSavePopup {
             if this.lease != lease || !this.current() {
                 return;
             }
-            if !this.host.request_native_context_menu_text_input(lease) {
+            // AppKit owns an NSPanel, so there is no HWND to transfer.
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let accepted = this.host.set_native_context_menu_text_input(lease, true);
+            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+            let accepted = this.host.request_native_context_menu_text_input(lease);
+            if !accepted {
                 return;
             }
             let host = this.host.clone();
@@ -365,8 +364,7 @@ impl FavoriteSavePopup {
                 host.native_context_menu_is_current(lease)
                     && host.clipboard_keyboard_focus_allowed()
             });
-            match platform::set_no_activate(window, false).and_then(|_| platform::activate(window))
-            {
+            match platform::popup::focus(window) {
                 Ok(()) => {
                     this.input_requested = true;
                     this.search.read(cx).focus_handle().focus(window);
@@ -472,9 +470,10 @@ impl FavoriteSavePopup {
                             return false;
                         }
                     }
-                    let inside = platform::cursor_position().is_some_and(|(x, y)| {
-                        this.host.native_context_menu_pointer_inside(lease, x, y)
-                    });
+                    let Some(inside) = platform::popup::pointer(window, &this.host, lease) else {
+                        this.cancel(cx);
+                        return false;
+                    };
                     // Native input permission survives keyboard navigation. Only
                     // the actual editor focus/IME protects a hover session.
                     let input = this.search.read(cx);
@@ -510,12 +509,21 @@ impl FavoriteSavePopup {
         self.finished = true;
         self.branch_task = None;
         self.branch_from = None;
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.cancel_pick() {
+            return;
+        }
         let (finish, lease) = (self.on_finish.clone(), self.lease);
         cx.defer(move |cx| finish(lease, FavoriteSaveFinish::Cancelled, cx));
     }
 
     fn save(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current() || self.saving || self.loading || self.search.read(cx).is_composing() {
+            return;
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.pick.is_some() {
+            self.commit_pick(Some(folder), window, cx);
             return;
         }
         self.saving = true;
@@ -860,7 +868,7 @@ impl FavoriteSavePopup {
         folder: Folder,
         mode: ChoiceMode,
         index: usize,
-        window: &Window,
+        now: Instant,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.tokens.theme(self.dark).clone();
@@ -872,7 +880,6 @@ impl FavoriteSavePopup {
             serde_json::to_string(&folder.path).unwrap_or_default()
         );
         let selected = self.active.as_ref() == Some(&key);
-        let now = Instant::now();
         let progress = self.hover_tweens.value(
             id.clone(),
             if self.hovered.as_ref() == Some(&key) || selected {
@@ -884,9 +891,6 @@ impl FavoriteSavePopup {
             motion::EASE,
             now,
         );
-        if self.hover_tweens.any_active(now) {
-            window.request_animation_frame();
-        }
         let hover_key = key.clone();
         let hover_folder = folder.clone();
         let save_folder = folder.clone();
@@ -1006,6 +1010,18 @@ impl FavoriteSavePopup {
             <div h={px(29.0)} flex_none flex items_center gap={px(3.0)} px={px(3.0)}
                 text_size={px(11.0)} text_color={color(&t.text_secondary)} />
         };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.pick.is_some() && parent.is_empty() {
+            heading = heading.child(
+                div().id("favorite-save-root-action").px(px(5.)).rounded(px(4.)).cursor_pointer()
+                    .bg(color(&t.secondary)).hover(|s| s.bg(color(&t.hover)))
+                    .child(tr("收藏到总目录", "Save to root"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.lease == lease { this.commit_pick(None, window, cx); }
+                    })),
+            );
+        }
         if !parent.is_empty() {
             heading = heading.child(
                 rsx! {
@@ -1102,6 +1118,7 @@ impl Render for FavoriteSavePopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.theme(self.dark).clone();
         self.card_regions.borrow_mut().clear();
+        let now = Instant::now();
         let mut root = div()
             .id("favorite-save-overlay")
             .relative()
@@ -1264,13 +1281,13 @@ impl Render for FavoriteSavePopup {
                 );
             }
             for folder in rows {
-                body = body.child(self.row(folder, ChoiceMode::QuickSave, 0, window, cx));
+                body = body.child(self.row(folder, ChoiceMode::QuickSave, 0, now, cx));
             }
         } else {
             if parent.is_empty() && !self.choices.recent.is_empty() {
                 body = body.child(label(tr("最近使用", "Recent")));
                 for folder in self.choices.recent.clone() {
-                    body = body.child(self.row(folder, ChoiceMode::QuickSave, 0, window, cx));
+                    body = body.child(self.row(folder, ChoiceMode::QuickSave, 0, now, cx));
                 }
             }
             body = body.child(self.heading(0, cx));
@@ -1292,7 +1309,7 @@ impl Render for FavoriteSavePopup {
                 );
             }
             for folder in rows {
-                body = body.child(self.row(folder, ChoiceMode::Browse, 0, window, cx));
+                body = body.child(self.row(folder, ChoiceMode::Browse, 0, now, cx));
             }
         }
         if self.choices.truncated {
@@ -1380,7 +1397,7 @@ impl Render for FavoriteSavePopup {
                     )
                     .child(self.body_probe(index));
                 for folder in rows {
-                    body = body.child(self.row(folder, ChoiceMode::Browse, index, window, cx));
+                    body = body.child(self.row(folder, ChoiceMode::Browse, index, now, cx));
                 }
                 let card = rsx! {
                     <div id={SharedString::from(format!("favorite-save-column-{index}"))}
@@ -1410,6 +1427,10 @@ impl Render for FavoriteSavePopup {
                     |card, value| card.opacity(value),
                 ));
             }
+        }
+        // One scan per frame even when a path search matches the whole tree.
+        if self.hover_tweens.any_active(now) {
+            window.request_animation_frame();
         }
         let regions = self.card_regions.clone();
         let previous = self.last_regions.clone();

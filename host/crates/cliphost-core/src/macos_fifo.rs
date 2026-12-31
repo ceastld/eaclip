@@ -391,10 +391,42 @@ mod native {
                 verify()?;
                 target.check(version, true, self, host)?;
             }
-            if !host.fifo_mark_pasted(&self.entry.id, self.generation) {
-                return Err(RETIRED.get().into());
-            }
             Ok(())
+        }
+
+        // Publishing alone is not a paste receipt. A failed AX press retains
+        // the head for retry. Consume a successful token exactly once, even
+        // if the previous attempt and its replacement refer to the same ID.
+        fn finish(&self, host: &HostState, published: Option<i64>, result: Result<(), String>) -> Result<(), String> {
+            let result = result.and_then(|()| {
+                if published.is_some() && host.fifo_mark_pasted_if(&self.entry.id, self.generation, |inner| {
+                    inner.macos_fifo.current.as_ref().is_some_and(|q| {
+                        q.token == self.token && q.busy
+                            && q.head(inner.fifo.as_deref().unwrap_or_default()) == Some(&self.entry)
+                    })
+                }) {
+                    Ok(())
+                } else {
+                    Err(RETIRED.get().into())
+                }
+            });
+            {
+                let mut inner = host.inner.lock();
+                if inner.fifo_generation == self.generation {
+                    if inner.fifo.is_none() {
+                        inner.macos_fifo.retire();
+                    } else if let Some(queue) = inner.macos_fifo.current.as_mut() {
+                        queue.release(self.token, published, result.is_ok());
+                        inner.macos_fifo.changed.notify_one();
+                    }
+                }
+            }
+            // Same usage/event path as Quick Copy and Quick Paste, outside
+            // both the clipboard operation and the host state locks.
+            if result.is_ok() {
+                host.touch_clip_usage(&self.entry.id);
+            }
+            result
         }
     }
 
@@ -513,17 +545,60 @@ mod native {
             };
             let mut published = None;
             let result = step.deliver(self, target, received, &mut published);
-            let mut inner = self.inner.lock();
-            if inner.fifo_generation == step.generation {
-                if inner.fifo.is_none() {
-                    inner.macos_fifo.retire();
-                } else if let Some(queue) = inner.macos_fifo.current.as_mut() {
-                    queue.release(token, published, result.is_ok());
-                    inner.macos_fifo.changed.notify_one();
-                }
-            }
-            result
+            step.finish(self, published, result)
         }
+    }
+
+    #[test]
+    fn macos_fifo_usage_counts_only_confirmed_heads_once_across_retry_and_replay() {
+        crate::clipboard::force_headless(true);
+        let root = crate::host::macos_quick_paste::test_root();
+        let paths = AppPaths::from_data_root(root.path().to_owned());
+        let host = HostState::open_isolated_visual(paths, 29065).unwrap();
+        let items = [ClipRecord::new_text("first", "fixture"), ClipRecord::new_text("next", "fixture")];
+        let store = host.store();
+        store.lock().insert_clips(&items).unwrap();
+        let usage = |index: usize| store.lock().get_clip(&items[index].id).unwrap().usage_count;
+        let arm = || {
+            let entries = items.iter().map(|item| Entry::new(&store.lock().get_clip(&item.id).unwrap()).unwrap()).collect();
+            let queue = Queue::from_verified(entries, Some(41)).unwrap();
+            let mut inner = host.inner.lock();
+            inner.fifo_generation += 1;
+            inner.fifo = Some(items.iter().map(|item| item.id.clone()).collect());
+            inner.fifo_total = 2;
+            inner.fifo_last_activity = Some(Instant::now());
+            inner.macos_fifo.arm(queue);
+        };
+        let reserve = |board| {
+            let mut inner = host.inner.lock();
+            let generation = inner.fifo_generation;
+            let q = inner.macos_fifo.current.as_mut().unwrap();
+            let token = q.token;
+            q.reserve(token, board).unwrap();
+            Step { entry: q.entries[q.consumed].clone(), generation, token, board,
+                deadline: Instant::now() + Duration::from_secs(10) }
+        };
+        arm();
+        let failed = reserve(41);
+        assert!(failed.finish(&host, Some(42), Err("unconfirmed paste".into())).is_err());
+        let retry = reserve(42);
+        assert!(failed.finish(&host, Some(42), Ok(())).is_err());
+        assert_eq!((usage(0), usage(1)), (0, 0));
+        retry.finish(&host, Some(43), Ok(())).unwrap();
+        assert!(retry.finish(&host, Some(43), Ok(())).is_err());
+        assert_eq!((usage(0), usage(1)), (1, 0));
+        let last = reserve(43);
+        last.finish(&host, Some(44), Ok(())).unwrap();
+        assert!(last.finish(&host, Some(44), Ok(())).is_err());
+        assert_eq!((usage(0), usage(1)), (1, 1));
+        arm();
+        let retired = reserve(41);
+        arm();
+        let cancelled = reserve(41);
+        assert!(retired.finish(&host, Some(42), Ok(())).is_err());
+        host.inner.lock().macos_fifo.current.as_ref().unwrap().cancelled.store(true, Ordering::Release);
+        assert!(cancelled.finish(&host, Some(42), Ok(())).is_err());
+        assert_eq!((usage(0), usage(1)), (1, 1));
     }
 
     fn retire_locked(inner: &mut HostInner) {
