@@ -3,6 +3,7 @@
 // Stable IDs are saved per user. AppKit tags, localized captions, grouping's
 // preferred tools and the active editor selection are all session-local.
 enum { RSEToolbarMore = 48000 };
+enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator };
 #ifdef RUSTSHOT_SMOKE
 static NSDictionary *rseTestToolbarSettings;
 static NSNumber *rseTestToolbarChinese;
@@ -97,7 +98,8 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEPixelEraser):@"eraser", @(RSEEraser):@"object-eraser",
             @(RSEHighlightBox):@"highlighter-rect", @(RSENumber):@"serial",
             @(RSEPicker):@"eyedropper", @(RSEUndo):@"undo", @(RSERedo):@"redo",
-            @(RSEScroll):@"long-capture", @(RSEMovie):@"record",
+            @(RSEScroll):@"long-capture", @(RSEMovie):@"video",
+            @(RSEBarGrip):@"grip", @(RSEPolygon):@"polyline", @(RSEBarStyle):@"sliders",
             @(RSERecognize):@"ocr", @(RSECode):@"qr", @(RSETable):@"table",
             @(RSESmart):@"smart-mosaic", @(RSEPin):@"pin", @(RSESave):@"save",
             @(RSEWatermark):@"watermark", @(RSECopy):@"copy", @(RSECancel):@"close",
@@ -276,30 +278,20 @@ static NSString *rseFamilyLabel(NSNumber *first) {
 }
 @end
 
-// A real AppKit button (not a second hit surface above the canvas).
-// The chevron and secondary click expose a group's full set of tools.
-@interface RSEToolButton : NSButton
+#import "macos_editor_strip.h"
+
+@interface RSEToolButton : RSEBarButton
 @property NSUInteger digit;
 @property(copy) NSString *baseHint;
 @property(copy) NSMenu *(^choices)(void);
 @end
 @implementation RSEToolButton
-- (void)drawRect:(NSRect)dirty {
-    [super drawRect:dirty];
-    if (!self.enabled) return;
-    NSDictionary *attrs = @{NSFontAttributeName:[NSFont boldSystemFontOfSize:9],
-                            NSForegroundColorAttributeName:NSColor.whiteColor};
-    CGFloat y = self.isFlipped ? 0 : NSHeight(self.bounds)-11;
-    if (self.digit) [@(self.digit).stringValue drawAtPoint:NSMakePoint(1,y) withAttributes:attrs];
-    if (self.choices) [@"▾" drawAtPoint:NSMakePoint(NSWidth(self.bounds)-8,y) withAttributes:attrs];
-}
 - (void)showChoices {
     NSMenu *menu = self.choices ? self.choices() : nil;
     [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:self];
 }
 - (void)mouseDown:(NSEvent *)event {
-    if (self.choices && ((event.modifierFlags & NSEventModifierFlagControl) ||
-        [self convertPoint:event.locationInWindow fromView:nil].x >= NSWidth(self.bounds)-11)) {
+    if (self.choices && (event.modifierFlags & NSEventModifierFlagControl)) {
         [self showChoices];
         return;
     }

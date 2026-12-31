@@ -18,7 +18,7 @@ use cliphost_core::{
     i18n::{tr, Text},
 };
 use gpui::{
-    div, list, prelude::*, px, relative, size, AnyElement, App, Bounds, Context, Entity,
+    div, list, prelude::*, px, relative, size, AnyElement, App, Context, Entity,
     FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListState,
     MouseButton, SharedString, StyledText, Subscription, Task, Timer, Window, WindowBounds,
     WindowHandle, WindowOptions,
@@ -457,7 +457,9 @@ impl CeaBoxWindow {
         } else {
             let build_host = host.clone();
             let p = tokens.ceabox_proposal;
-            let bounds = Bounds::centered(None, size(px(p.width), px(p.height)), cx);
+            let minimum = size(px(p.min_width), px(p.min_height));
+            let (bounds, display_id) =
+                platform::initial_popup_bounds(size(px(p.width), px(p.height)), minimum, cx);
             let handle = cx
                 .open_window(
                     WindowOptions {
@@ -465,7 +467,8 @@ impl CeaBoxWindow {
                         show: false,
                         focus: false,
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(p.min_width), px(p.min_height))),
+                        display_id,
+                        window_min_size: Some(minimum),
                         ..Default::default()
                     },
                     move |window, cx| {

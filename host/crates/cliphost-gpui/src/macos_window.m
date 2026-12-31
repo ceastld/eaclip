@@ -24,15 +24,34 @@ static NSRect ecWorkArea(NSScreen *screen) {
     return NSIntersectionRect(screen.frame,screen.visibleFrame);
 }
 
+// Pick from the full screen frame so a pointer on the Dock or menu bar
+// still names the correct screen. Do not activate a window to query it.
+uint32_t eaclip_pointer_display(void) {
+    if (!NSThread.isMainThread) return 0;
+    @autoreleasepool {
+        NSPoint pointer = NSEvent.mouseLocation;
+        for (NSScreen *screen in NSScreen.screens)
+            if (NSPointInRect(pointer,screen.frame)) return ecScreenNumber(screen);
+        return 0;
+    }
+}
+
+// GPUI adds the chosen screen's global origin itself. Convert AppKit's
+// bottom-left coordinate system exactly once, retaining visible edge insets.
+static bool ecLocalWorkArea(NSRect screen, NSRect visible, ECListArea *out) {
+    NSRect work = NSIntersectionRect(screen,visible);
+    if (!out || NSIsEmptyRect(work)) return false;
+    *out = (ECListArea){ NSMinX(work) - NSMinX(screen),
+        NSMaxY(screen) - NSMaxY(work), NSWidth(work), NSHeight(work), {0} };
+    return true;
+}
+
 bool eaclip_list_area(uint32_t display, ECListArea *out) {
     if (!NSThread.isMainThread || !out || !display) return false;
     @autoreleasepool {
         for (NSScreen *screen in NSScreen.screens) {
             if (ecScreenNumber(screen) != display) continue;
-            NSRect work = ecWorkArea(screen);
-            if (NSIsEmptyRect(work)) return false;
-            *out = (ECListArea){ NSMinX(work) - NSMinX(screen.frame),
-                NSMaxY(screen.frame) - NSMaxY(work), NSWidth(work), NSHeight(work), {0} };
+            if (!ecLocalWorkArea(screen.frame,screen.visibleFrame,out)) return false;
             CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(display);
             if (uuid) {
                 CFUUIDBytes bytes = CFUUIDGetUUIDBytes(uuid);
@@ -441,6 +460,14 @@ static ECOffscreenEditor *ecOffscreenEditor(NSRect frame) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        ECListArea local = {0};
+        NSRect external = NSMakeRect(-1680,900,1680,1050);
+        if (!ecLocalWorkArea(external,NSMakeRect(-1612,900,1612,1024),&local) ||
+            local.x != 68 || local.y != 26 || local.width != 1612 || local.height != 1024 ||
+            !ecLocalWorkArea(NSMakeRect(80,-900,1440,900),NSMakeRect(80,-844,1440,820),&local) ||
+            local.x != 0 || local.y != 24 || local.width != 1440 || local.height != 820 ||
+            ecLocalWorkArea(external,NSZeroRect,&local)) return 31;
+        puts("GPUI tool windows converted external displays and Dock insets to screen-local work areas.");
         NSSize minimum = NSMakeSize(320,250);
         NSRect work = NSMakeRect(-1720,-610,1500,900);
         NSRect left = NSMakeRect(-1680,-400,400,580), right = NSMakeRect(-660,-400,400,580);

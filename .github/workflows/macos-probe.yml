@@ -81,6 +81,7 @@ jobs:
             -o "$RUNNER_TEMP/editor-dock"
           "$RUNNER_TEMP/editor-dock" | tee "$RUNNER_TEMP/editor-dock.txt"
           grep -F 'Editor docking followed the clipboard without activation or stale callbacks offscreen.' "$RUNNER_TEMP/editor-dock.txt"
+          grep -F 'GPUI tool windows converted external displays and Dock insets to screen-local work areas.' "$RUNNER_TEMP/editor-dock.txt"
 
       - name: Verify outgoing drag data and lifecycle without a live drop target
         run: |
@@ -177,6 +178,12 @@ jobs:
           grep -F 'macos_embedded_gallery_binds_profile_and_rejects_stale_media_and_cancelled_actions ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_embedded_gallery_rejects_path_keys_and_non_image_edits ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_capture_toolbar_defaults_and_retina_templates ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_capture_primary_geometry_and_action_order ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_capture_primary_wraps_custom_tools_and_keeps_editor_controls ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_capture_primary_rejects_unsafe_sizes_and_preserves_short_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_toolbar_popup_tracks_button_row_and_avoids_properties ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_toolbar_popup_wraps_and_keeps_its_tip_inside_the_panel ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_toolbar_popup_rejects_malformed_inputs_without_writing ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'workspace_save_preview_uses_native_rules_without_installing_a_profile ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'workspace_save_replies_ignore_reentry_stale_and_duplicate_completions ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_embedded_gallery_abandoning_a_command_keeps_other_window_reads_valid ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -345,6 +352,7 @@ jobs:
           grep -F 'Workspace Save & Output checked atomic edits, recent folders, privacy and stale drafts' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Workspace profile reload rejected changed or linked files and recovered equivalent replacements.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Shared toolbar loaded six drawing groups and GPUI icons at Retina scale and retained custom layouts.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'The shared 620 x 48 capture bar, grouped flyouts, drag and wrapped layout passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Copy and Save completed a failed Save and Pin without repeating the save or overwriting a newer copy.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Stitched and scrolling captures retired replay regions and rejected stale displays without affecting file edits.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Direct table and QR actions checked private pasteboard versions, ambiguous scans and explicit URL confirmation.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -402,7 +410,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -410,7 +418,7 @@ jobs:
           preview.mkdir()
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
           shutil.copyfile(folder / "editor-0114.png", preview / "editor-0114.png")
-          for prefix in ("save", "preview", "style"):
+          for prefix in ("save", "preview", "style", "flyout"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
           PY
@@ -931,7 +939,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -989,6 +997,8 @@ jobs:
           grep -F 'macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_indexes_only_supported_entry_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_allows_two_cards_and_fits_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_tool_area_uses_visible_points_without_retina_scaling ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_tool_popup_uses_the_shared_center_and_respects_visible_edges ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_paste_preserves_the_primary_slot_and_hidden_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_paste_requires_a_single_unmodified_press_and_a_stationary_release ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -1,4 +1,4 @@
-//! Restore the clipboard and favorites window before the first GPUI paint.
+//! Place clipboard, workspace and tool windows before the first GPUI paint.
 //! GPUI's Mac backend takes coordinates relative to the selected screen, in
 //! points. The visible area has already excluded the menu bar and Dock.
 use uuid::Uuid;
@@ -11,6 +11,25 @@ struct Area {
     width: f64,
     height: f64,
     uuid: [u8; 16],
+}
+
+// GPUI window bounds on macOS are measured in points regardless of the
+// backing scale. Round edges inward so integral popup bounds stay visible.
+fn tool_area(area: Area) -> Option<cliphost_core::window_place::OverlayWorkArea> {
+    let left = area.x.ceil();
+    let top = area.y.ceil();
+    let right = (area.x + area.width).floor();
+    let bottom = (area.y + area.height).floor();
+    if ![left, top, right, bottom].iter().all(|v| v.is_finite() && *v >= 0. && *v <= i32::MAX as f64)
+        || right <= left || bottom <= top
+    {
+        return None;
+    }
+    Some(cliphost_core::window_place::OverlayWorkArea {
+        work: cliphost_core::edge_hide::Rect { left, top, width: right - left, height: bottom - top },
+        dpi_scale_x: 1.,
+        dpi_scale_y: 1.,
+    })
 }
 
 #[repr(C)]
@@ -109,7 +128,7 @@ impl FoldTracker {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{dock_item_editor, prepare_tool_window};
+pub(crate) use native::{dock_item_editor, prepare_tool_window, tool_work_area};
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use native::tool_window_resizable;
 #[cfg(target_os = "macos")]
@@ -123,6 +142,7 @@ mod native {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     unsafe extern "C" {
+        fn eaclip_pointer_display() -> u32;
         fn eaclip_list_area(display: u32, area: *mut Area) -> bool;
         fn eaclip_list_pointer(view: *mut std::ffi::c_void, fold: bool, point: *const f64) -> u8;
         fn eaclip_prepare_tool_window(view: *mut std::ffi::c_void);
@@ -173,6 +193,23 @@ mod native {
     fn area(id: u32) -> Option<Area> {
         let mut value = Area::default();
         unsafe { eaclip_list_area(id, &mut value) }.then_some(value)
+    }
+
+    pub(crate) fn tool_work_area(
+        cx: &App,
+    ) -> Option<(cliphost_core::window_place::OverlayWorkArea, DisplayId)> {
+        // Isolated renderers never sample the live pointer. A disconnected
+        // screen or a missing GPUI display mapping falls back to primary.
+        if !cliphost_core::is_headless() {
+            let pointer = unsafe { eaclip_pointer_display() };
+            if let Some(display) = cx.displays().into_iter().find(|d| u32::from(d.id()) == pointer) {
+                if let Some(work) = area(pointer).and_then(tool_area) {
+                    return Some((work, display.id()));
+                }
+            }
+        }
+        let primary = cx.primary_display()?.id();
+        Some((tool_area(area(u32::from(primary))?)?, primary))
     }
 
     pub fn initial_bounds(
@@ -344,6 +381,18 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_tool_area_uses_visible_points_without_retina_scaling() {
+        let area = Area { x: 54.5, y: 25.25, width: 1100., height: 700., ..Area::default() };
+        let work = tool_area(area).unwrap();
+        assert_eq!((work.work.left, work.work.top), (55., 26.));
+        assert_eq!((work.work.right(), work.work.bottom()), (1154., 725.));
+        assert_eq!((work.dpi_scale_x, work.dpi_scale_y), (1., 1.));
+        assert!(tool_area(Area { x: f64::NAN, ..area }).is_none());
+        assert!(tool_area(Area { width: 0., ..area }).is_none());
+        assert!(tool_area(Area { height: -2., ..area }).is_none());
+    }
 
     #[test]
     fn macos_fold_keyboard_show_waits_for_entry_or_deactivation() {

@@ -387,47 +387,42 @@ fn settings_default_size(height: f32, min_width: f32, min_height: f32) -> (f32, 
     (900.0_f32.max(min_width), height.max(640.0).max(min_height))
 }
 
-#[cfg(all(feature = "fusion", any(target_os = "macos", test)))]
-fn macos_workspace_size(sidebar: f32, min: gpui::Size<Pixels>, screen: Option<gpui::Size<Pixels>>) -> gpui::Size<Pixels> {
-    let preferred = size(px(sidebar + 900.), px(760.));
-    let limit = screen.map_or(preferred, |area| size(area.width - px(48.), area.height - px(100.)));
-    size(preferred.width.min(limit.width).max(min.width), preferred.height.min(limit.height).max(min.height))
-}
-
 /// Reserve 900 logical pixels for the gallery and tools regardless of language.
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 fn fusion_default_bounds(
     sidebar_width: f32,
     height: f32,
     min: gpui::Size<Pixels>,
-    work: Option<cliphost_core::window_place::OverlayWorkArea>,
     cx: &App,
-) -> Bounds<Pixels> {
+) -> (Bounds<Pixels>, Option<gpui::DisplayId>) {
     let preferred = size(
         px(sidebar_width + 900.).max(min.width),
         px(height.max(760.)).max(min.height),
     );
-    work.and_then(|area| fit_workspace(preferred, min, area))
-        .unwrap_or_else(|| Bounds::centered(None, preferred, cx))
+    crate::platform::initial_work_area(cx)
+        .and_then(|(area, display)| fit_workspace(preferred, min, area).map(|bounds| (bounds, display)))
+        .unwrap_or_else(|| (Bounds::centered(None, preferred, cx), None))
 }
 
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(feature = "fusion", any(windows, target_os = "macos", test)))]
 fn fit_workspace(
     preferred: gpui::Size<Pixels>,
     min: gpui::Size<Pixels>,
     area: cliphost_core::window_place::OverlayWorkArea,
 ) -> Option<Bounds<Pixels>> {
-    let axis = |physical: f64, dpi: f64, preferred: Pixels, min: Pixels| {
+    let axis = |offset: f64, physical: f64, dpi: f64, preferred: Pixels, min: Pixels| {
         let span = (physical / dpi).floor() as f32;
-        if !span.is_finite() || span <= 0. {
+        let start = (offset / dpi) as f32;
+        if !span.is_finite() || span <= 0. || !start.is_finite() {
             return None;
         }
         let extent = preferred.min(px(span - 32.)).max(min);
-        Some((px(span * 0.5), extent))
+        // Preserve the minimum on extremely small displays, keeping the
+        // title bar reachable instead of centering it behind a menu bar.
+        Some((px(start + (span * 0.5).max(f32::from(extent) * 0.5)), extent))
     };
-    let (x, w) = axis(area.work.width, area.dpi_scale_x, preferred.width, min.width)?;
-    let (y, h) = axis(area.work.height, area.dpi_scale_y, preferred.height, min.height)?;
-    // GPUI applies WINDOWPLACEMENT in primary monitor workspace coordinates.
+    let (x, w) = axis(area.work.left, area.work.width, area.dpi_scale_x, preferred.width, min.width)?;
+    let (y, h) = axis(area.work.top, area.work.height, area.dpi_scale_y, preferred.height, min.height)?;
     Some(Bounds::centered_at(point(x, y), size(w, h)))
 }
 
@@ -6025,20 +6020,9 @@ impl SettingsWindow {
         }
         let s = &tokens.settings;
         let min = size(px(s.min_width), px(s.min_height));
-        #[cfg(all(windows, feature = "fusion"))]
-        let bounds = fusion_default_bounds(
-            SettingsGeometry::sidebar_width(s),
-            s.height,
-            min,
-            cliphost_core::window_place::overlay_work_area_from_point(0, 0),
-            cx,
-        );
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let bounds = {
-            let screen = cx.primary_display().map(|display| display.bounds().size);
-            let preferred = macos_workspace_size(SettingsGeometry::sidebar_width(s), min, screen);
-            Bounds::centered(None, preferred, cx)
-        };
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+        let (bounds, display_id) =
+            fusion_default_bounds(SettingsGeometry::sidebar_width(s), s.height, min, cx);
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let bounds = {
             let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
@@ -6049,6 +6033,8 @@ impl SettingsWindow {
                 WindowOptions {
                     titlebar: None,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+                    display_id,
                     // Native presentation handles focus after GPUI releases
                     // its borrow, without the framework's synthetic Alt key.
                     focus: false,
@@ -8750,7 +8736,7 @@ mod tests {
         assert!(action.is_some());
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(feature = "fusion")]
     #[test]
     fn fusion_main_window_fits_scaled_work_area_without_raising_minimum() {
         use cliphost_core::{edge_hide::Rect, window_place::OverlayWorkArea};
@@ -8788,14 +8774,21 @@ mod tests {
     #[test]
     #[cfg(feature = "fusion")]
     fn macos_workspace_allows_two_cards_and_fits_small_screens() {
+        use cliphost_core::{edge_hide::Rect, window_place::OverlayWorkArea};
         let min = size(px(560.), px(420.));
         for sidebar in [160., 217.] {
-            let large = macos_workspace_size(sidebar, min, Some(size(px(1440.), px(900.))));
-            assert_eq!(large, size(px(sidebar + 900.), px(760.)));
-            assert_eq!(macos_workspace_size(sidebar, min, None), large);
-            let small = macos_workspace_size(sidebar, min, Some(size(px(1024.), px(720.))));
-            assert_eq!(small, size(px(976.), px(620.)));
-            assert_eq!(macos_workspace_size(sidebar, min, Some(min)), min);
+            let preferred = size(px(sidebar + 900.), px(760.));
+            let fit = |left, top, width, height| fit_workspace(preferred, min, OverlayWorkArea {
+                work: Rect { left, top, width, height },
+                dpi_scale_x: 1., dpi_scale_y: 1.,
+            }).unwrap();
+            assert_eq!(fit(0., 24., 1440., 876.).size, preferred);
+            let small = fit(56., 24., 968., 696.);
+            assert_eq!(small.size, size(px(936.), px(664.)));
+            assert_eq!(small.origin, point(px(72.), px(40.)));
+            let tiny = fit(0., 24., 490., 396.);
+            assert_eq!(tiny.size, min);
+            assert_eq!(tiny.origin, point(px(0.), px(24.)));
         }
     }
 
