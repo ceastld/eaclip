@@ -22,6 +22,18 @@ impl Selection {
         self.active.filter(|&index| self.order == [index])
     }
 
+    // Secondary click on a selected card preserves its batch, including the
+    // click order and Shift anchor. It never appends an unselected card.
+    pub(super) fn context(&self, visible: &[usize], index: usize) -> Option<Self> {
+        if !visible.contains(&index) {
+            None
+        } else if self.order.contains(&index) {
+            Some(self.clone())
+        } else {
+            Some(Self::single(Some(index)))
+        }
+    }
+
     pub(super) fn restore(keep: Option<&[String]>, entries: &[Row], visible: &[usize]) -> Self {
         let Some(keys) = keep else {
             return Self::single(visible.first().copied());
@@ -97,8 +109,10 @@ pub(super) enum Batch {
     Unstar,
     Reveal,
     Pin,
+    Adjust,
     Inspect,
     Stitch,
+    Gif,
     Pdf,
     Export,
 }
@@ -112,8 +126,10 @@ impl Batch {
             Self::Unstar => Op::Unstar,
             Self::Reveal => Op::Reveal,
             Self::Pin => Op::Pin,
+            Self::Adjust => Op::Adjust,
             Self::Inspect => Op::Inspect,
             Self::Stitch => Op::Stitch,
+            Self::Gif => Op::Gif,
             Self::Pdf => Op::Pdf,
             Self::Export => Op::Export,
         }
@@ -164,11 +180,15 @@ pub(super) fn available(
     }
     choices.push(Reveal);
     if images && size <= 64 * 1024 * 1024 {
-        if n == 2 {
+        if n == 1 {
+            choices.push(Adjust);
+        }
+        if n <= 2 {
             choices.push(Inspect);
         }
         if n > 1 {
             choices.push(Stitch);
+            choices.push(Gif);
             if n <= 24 {
                 choices.push(Pin);
             }
@@ -186,16 +206,12 @@ impl Panel {
         if self.category.pins() {
             return vec![];
         }
-        available(
-            &self.entries,
-            &self.visible,
-            &self.selection,
-            self.stamp.is_none_or(|s| s.masked),
-        )
+        available(&self.entries, &self.visible, &self.selection, self.masked())
     }
 
     pub(super) fn select(&mut self, next: Selection, cx: &mut Context<Self>) {
         if next != self.selection {
+            self.menu = None;
             self.cancel();
             self.selection = next;
             self.view_generation = self.view_generation.wrapping_add(1);
@@ -208,6 +224,7 @@ impl Panel {
     pub(super) fn select_all(&mut self, generation: u64, window: &Window, cx: &mut Context<Self>) {
         if generation == self.view_generation
             && !self.category.pins()
+            && self.menu.is_none()
             && self.current(cx)
             && self.focus.is_focused(window)
             && !self.search.read(cx).is_composing()
@@ -243,13 +260,24 @@ impl Panel {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selection.sole().is_some() && command != Batch::Reveal && !self.tools_open {
+            return;
+        }
+        self.dispatch_batch(command, generation, window, cx);
+    }
+
+    pub(super) fn dispatch_batch(
+        &mut self,
+        command: Batch,
+        generation: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.view_generation
             || !self.current(cx)
             || self.pending.is_some()
+            || self.menu.is_some()
             || self.search.read(cx).is_composing()
-            || (self.selection.sole().is_some()
-                && matches!(command, Batch::Pdf | Batch::Export)
-                && !self.tools_open)
             || !self.choices().contains(&command)
         {
             return;

@@ -27,7 +27,7 @@ typedef struct { uint64_t device, inode; } RSGFileID;
 typedef NS_ENUM(NSInteger, GalleryChange) { GReload, GImport, GStar, GRemove, GClear };
 typedef NS_ENUM(NSInteger, GalleryAction) {
     GOpen, GReveal, GCopy, GEdit, GPin = 4, GConvert, GSaveMovie,
-    GStitch = 10, GPdf, GExport, GInspect, GAdjust
+    GStitch = 10, GPdf, GExport, GInspect, GAdjust, GMakeGIF
 };
 enum { MaxEntries = 2000, MaxIndex = 8 * 1024 * 1024, MaxImage = 64 * 1024 * 1024,
        MaxGroup = 128, MaxPins = 24 };
@@ -537,7 +537,7 @@ static BOOL gAllowsImages(NSArray<GalleryEntry> *chosen, GalleryAction action) {
     if (!n || n > MaxGroup) return NO;
     switch (action) {
         case GPin: if (n > MaxPins) return NO; break;
-        case GStitch: if (n < 2) return NO; break;
+        case GStitch: case GMakeGIF: if (n < 2) return NO; break;
         case GAdjust: if (n != 1) return NO; break;
         case GInspect: if (n > 2) return NO; break;
         case GPdf: case GExport: break;
@@ -874,9 +874,10 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
         for (NSUInteger i=0; i<filters.count; ++i) [self.filter itemAtIndex:i].title = filters[i];
         [self.filter synchronizeTitleAndSelectedItem];
     }
-    NSArray *tools = @[gText(@"图片工具…",@"Image Tools…"), gText(@"拼接或制作 GIF…",@"Combine or Make GIF…"),
+    NSArray *tools = @[gText(@"图片工具…",@"Image Tools…"), gText(@"拼接图片…",@"Combine Images…"),
         gText(@"转为 PDF…",@"Create PDF…"), gText(@"批量导出…",@"Batch Export…"),
-        gText(@"对比两张图片…",@"Compare Two Images…"), gText(@"调整大小与格式…",@"Resize and Format…")];
+        gText(@"对比两张图片…",@"Compare Two Images…"), gText(@"调整大小与格式…",@"Resize and Format…"),
+        gText(@"制作 GIF…",@"Make GIF…")];
     if (!note) {
         [self.tools addItemWithTitle:tools[0]];
         for (NSUInteger i=1; i<tools.count; ++i) {
@@ -1433,6 +1434,7 @@ static BOOL gSearchFixture(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+extern BOOL rustshot_gallery_mode_controls(void);
 int rustshot_gallery_language_smoke(RSUITestSwitch choose) {
     @autoreleasepool {
         RSGallery *fixture = [RSGallery new];
@@ -1458,6 +1460,9 @@ int rustshot_gallery_language_smoke(RSUITestSwitch choose) {
                     ![fixture.status.stringValue hasPrefix:(zh ? @"已选 1 项" : @"1 selected")] ||
                     ![[fixture.tools.menu itemWithTag:GInspect].title isEqual:
                         (zh ? @"查看与测量…" : @"Inspect and Measure…")]) return 3;
+                NSMenuItem *gif = [fixture.tools.menu itemWithTag:GMakeGIF];
+                if (![gif.title isEqual:(zh ? @"制作 GIF…" : @"Make GIF…")] || gif.enabled ||
+                    !rustshot_gallery_mode_controls()) return 9;
             }
             if (!gSearchFixture() || ![fixture.search.placeholderString containsString:@"1920×1080"]) return 5;
             fixture.all = @[movie];
@@ -1471,6 +1476,7 @@ int rustshot_gallery_language_smoke(RSUITestSwitch choose) {
             [fixture applySearch:@[] labels:nil generation:fixture.generation];
             if (fixture.searchSelection || fixture.selected || fixture.empty.hidden || fixture.window.visible) return 8;
             puts("Gallery search matched dates, dimensions and multiple keywords without stale results.");
+            puts("Gallery tools opened GIF controls directly and kept the original combine layout.");
             return 0;
         } @catch (NSException *error) { return 4; }
         @finally { [fixture.window close]; }
@@ -1567,6 +1573,57 @@ static NSData *gFixturePNG(void) { return gFixtureColor(.1); }
 static bool geIgnore(void *ctx,const uint8_t *key,const uint8_t *name,size_t n,uint32_t kind,
                      int64_t added,uint64_t size,bool star) { return true; }
 
+static GEBatchItem geFixtureItem(RSGEmbedded *s, NSString *key) {
+    GEBatchItem item = {0};
+    GalleryEntry row = s.items[key];
+    if (key.length != 64 || !row) return item;
+    memcpy(item.key,key.UTF8String,64);
+    item.size = [row[@"size"] unsignedLongLongValue];
+    item.added = [row[@"added"] longLongValue];
+    item.kind = geKind(row);
+    item.starred = [row[@"star"] boolValue];
+    return item;
+}
+
+// Reuse the synthetic MP4 from the video file-action test. Exercise the
+// private catalog, worker and final checks without presenting either window.
+BOOL rsgCheckEmbeddedMovie(NSURL *input, BOOL (^check)(NSDictionary *, AVURLAsset *, id)) {
+    char root[] = "/private/tmp/eaclip-embedded-video-XXXXXX";
+    if (!mkdtemp(root)) return NO;
+    NSString *base = [NSString stringWithUTF8String:root];
+    int parent = gLocal(base,YES), dir = gCatalog(base);
+    @try {
+        if (parent < 0 || dir < 0) return NO;
+        dispatch_queue_t queue = dispatch_queue_create("cc.alinko.gallery.video.test",DISPATCH_QUEUE_SERIAL);
+        RSGEmbedded *s = geBind(base,dir,queue);
+        NSUInteger skipped = 0;
+        if (!s || !gUpdateChecked(dir,GImport,@[input],nil,nil,&skipped,(RSGFileID){0}) ||
+            skipped || geList(s,1,NULL,geIgnore) || s.items.count != 1) return NO;
+        GEBatchItem item = geFixtureItem(s,s.items.allKeys.firstObject);
+        if (item.kind != 2 || geSingleRequest(s,&item,GEdit) || geSingleRequest(s,&item,GPin)) return NO;
+        GERequest *save = geSingleRequest(s,&item,GSaveMovie);
+        GERequest *convert = geSingleRequest(s,&item,GConvert);
+        if (gePrepare(s,save) || gePrepare(s,convert) || !geSingleCurrent(s,save) ||
+            !geSingleCurrent(s,convert) || save.asset.URL.isFileURL || convert.asset.URL.isFileURL ||
+            !save.file || !convert.file || !save.lease || !convert.lease || save.lease == convert.lease ||
+            !check(convert.row,convert.asset,convert.lease)) return NO;
+        // A byte-for-byte rewrite invalidates the old request even without
+        // a list refresh or a change to the source video.
+        if (!gStore(dir,gLoad(dir),nil) || geSingleCurrent(s,save) || geSingleCurrent(s,convert) ||
+            geList(s,1,NULL,geIgnore)) return NO;
+        save = geSingleRequest(s,&item,GSaveMovie);
+        if (gePrepare(s,save) || !geSingleCurrent(s,save)) return NO;
+        geCancel(s);
+        dispatch_sync(queue,^{});
+        return !geSingleCurrent(s,save) && gePrepare(s,convert) == GEChanged;
+    } @catch (NSException *error) { return NO; }
+    @finally {
+        if (dir >= 0) { unlinkat(dir,IndexName,0); close(dir); }
+        if (parent >= 0) { unlinkat(parent,"RustShotGallery",AT_REMOVEDIR); close(parent); }
+        rmdir(root);
+    }
+}
+
 // One private binding, never installed. All calls complete synchronously
 // on the test worker, with the catalog queue idle between operations.
 int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDataSink pngSink) {
@@ -1589,21 +1646,27 @@ int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDat
             NSData *thumb = geThumbnail(s,key,1);
             if (!thumb || geThumbnail(s,url.path,1) || geThumbnail(s,@"unknown",1)) return 5;
             pngSink(output,thumb.bytes,thumb.length);
-            GERequest *request = [GERequest new];
-            request.key = key;
-            request.epoch = 1;
-            request.action = GCopy;
+            GEBatchItem item = geFixtureItem(s,key);
+            GERequest *request = geSingleRequest(s,&item,GCopy);
             if (gePrepare(s,request) || ![source isEqual:request.bytes] ||
-                ![request.type isEqual:@"public.png"] || !geCurrentRequest(s,request)) return 6;
+                ![request.type isEqual:@"public.png"] || !geSingleCurrent(s,request)) return 6;
+            GEBatchItem altered = item;
+            ++altered.size;
+            if (gePrepare(s,geSingleRequest(s,&altered,GCopy)) != GEChanged ||
+                geSingleRequest(s,&item,GSaveMovie) || geSingleRequest(s,&item,GConvert)) return 22;
+            altered = item;
+            ++altered.added;
+            if (gePrepare(s,geSingleRequest(s,&altered,GOpen)) != GEChanged) return 23;
             geCancel(s);
             dispatch_sync(queue,^{});
             if (geCurrentRequest(s,request) || geThumbnail(s,key,1) || atomic_load(&s->revision) != 2) return 7;
             request.action = GEStar;
             if (!gePrepare(s,request) || gStarred(gLoad(dir)) || geList(s,2,NULL,geIgnore)) return 8;
-            request.epoch = 2;
+            request = geSingleRequest(s,&item,GEStar);
             if (gePrepare(s,request) || !gStarred(gLoad(dir)) || atomic_load(&s->revision) != 3 ||
                 geList(s,2,NULL,geIgnore) || !s.items[key] || !gePrepare(s,request)) return 9;
-            request.starred = YES;
+            item.starred = 1;
+            request = geSingleRequest(s,&item,GEStar);
             if (gUpdateGuarded(dir,GStar,nil,@[s.items[key]],nil,&skipped,(RSGFileID){0},
                                ^BOOL{ return NO; }) || !gStarred(gLoad(dir))) return 10;
             if (gePrepare(s,request) || gStarred(gLoad(dir)) || geList(s,2,NULL,geIgnore)) return 11;
@@ -1612,11 +1675,15 @@ int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDat
             if (!gUpdateChecked(dir,GImport,@[url],nil,nil,&skipped,(RSGFileID){0}) ||
                 geThumbnail(s,key,2) || geList(s,2,NULL,geIgnore) || s.items[key] || !gePrepare(s,request))
                 return 12;
-            request.key = key = s.items.allKeys.firstObject;
-            request.starred = NO;
+            key = s.items.allKeys.firstObject;
+            item = geFixtureItem(s,key);
+            request = geSingleRequest(s,&item,GEStar);
+            GERequest *pending = geSingleRequest(s,&item,GOpen);
+            if (gePrepare(s,pending) || !geSingleCurrent(s,pending)) return 24;
             if (renameat(parent,"Sample.png",parent,"Original.png") ||
                 ![source writeToURL:url options:NSDataWritingWithoutOverwriting error:NULL]) return 13;
-            if (geThumbnail(s,key,2) || !gePrepare(s,request) || gStarred(gLoad(dir))) return 14;
+            if (geSingleCurrent(s,pending) || geThumbnail(s,key,2) ||
+                !gePrepare(s,request) || gStarred(gLoad(dir))) return 14;
             if (unlinkat(parent,"Sample.png",0) || symlinkat("Original.png",parent,"Sample.png") ||
                 geThumbnail(s,key,2) || !gePrepare(s,request)) return 15;
             if (unlinkat(parent,"Sample.png",0) || renameat(parent,"Original.png",parent,"Sample.png") ||
@@ -1679,17 +1746,23 @@ int rustshot_embedded_batch_fixture(void *context, GERowSink sink,
             if (rows.count != 3 || skipped || !gUpdateChecked(dir,GStar,nil,@[rows[0]],nil,&skipped,any) ||
                 geList(s,1,context,sink)) return 4;
             __block NSUInteger checked = 0;
-        if (!gAllCurrent(rows) || gAllCurrentWhile(rows,^BOOL{ return ++checked < 2; }) ||
-            checked != 2) return 26;
-        GEBatchItem pair[2] = {0};
+            if (!gAllCurrent(rows) || gAllCurrentWhile(rows,^BOOL{ return ++checked < 2; }) ||
+                checked != 2) return 26;
+            GEBatchItem pair[3] = {0}; // Reserve a third slot for the rejected three-image comparison.
             if (!selectPair(context,pair,2) || pair[0].starred || !pair[1].starred) return 5;
-            if (geBatchRequest(s,pair,1,GInspect) || geBatchRequest(s,pair,MaxGroup+1,GReveal) ||
-                geBatchRequest(s,pair,2,GCopy)) return 6;
+            if (geBatchRequest(s,pair,3,GInspect) || geBatchRequest(s,pair,MaxGroup+1,GReveal) ||
+                geBatchRequest(s,pair,2,GCopy) || geBatchRequest(s,pair,2,GAdjust) ||
+                geBatchRequest(s,pair,1,GMakeGIF)) return 6;
+            for (NSNumber *action in @[@(GInspect),@(GAdjust),@(GExport)]) {
+                GERequest *one = geBatchRequest(s,pair,1,action.unsignedIntValue);
+                if (!one || gePrepare(s,one) || ![one.images isEqualToArray:@[last]] ||
+                    !geBatchCurrent(s,one) || gBatchLeaves(one.chosen,one.action)) return 28;
+            }
             GERequest *reveal = geBatchRequest(s,pair,2,GReveal);
             if (gePrepare(s,reveal) || reveal.urls.count != 2 || ![reveal.urls[0].path isEqual:c.path] ||
                 ![reveal.urls[1].path isEqual:a.path] || reveal.images ||
                 !geBatchCurrent(s,reveal)) return 7;
-            for (NSNumber *action in @[@(GExport),@(GPdf),@(GInspect),@(GStitch),@(GPin)]) {
+            for (NSNumber *action in @[@(GExport),@(GPdf),@(GInspect),@(GStitch),@(GMakeGIF),@(GPin)]) {
                 GERequest *images = geBatchRequest(s,pair,2,action.unsignedIntValue);
                 if (gePrepare(s,images) || ![images.images isEqualToArray:@[last,first]] ||
                     ![images.chosen isEqualToArray:reveal.chosen] || images.urls) return 8;
@@ -1712,6 +1785,8 @@ int rustshot_embedded_batch_fixture(void *context, GERowSink sink,
             memcpy(changed[1].key,badKey.UTF8String,64);
             GERequest *invalid = geBatchRequest(s,changed,2,GPdf);
             if (gePrepare(s,invalid) != GEImageRead || invalid.images) return 14;
+            invalid = geBatchRequest(s,changed,2,GMakeGIF);
+            if (gePrepare(s,invalid) != GEImageRead || invalid.images) return 29;
             // A mixed selection can explicitly unstar. No-op requests do
             // not toggle or publish a second index. The middle row stays out.
             GERequest *stale = geBatchRequest(s,pair,2,GESetStar);
@@ -1728,11 +1803,11 @@ int rustshot_embedded_batch_fixture(void *context, GERowSink sink,
                 ![starred[1] isEqual:rows[1]] || atomic_load(&s->revision) != 3) return 19;
             pair[0].starred = pair[1].starred = 1;
             GERequest *cancel = geBatchRequest(s,pair,2,GEClearStar);
-            GERequest *pending = geBatchRequest(s,pair,2,GPin);
+            GERequest *pending = geBatchRequest(s,pair,2,GMakeGIF);
             if (gePrepare(s,pending)) return 20;
             geCancel(s);
             dispatch_sync(queue,^{});
-            if (geCurrentRequest(s,pending) || gePrepare(s,cancel) != GEChanged ||
+            if (geBatchCurrent(s,pending) || gePrepare(s,cancel) != GEChanged ||
                 ![gLoad(dir) isEqualToArray:starred] || geList(s,2,NULL,geIgnore)) return 21;
             reveal = geBatchRequest(s,pair,2,GReveal);
             pending = geBatchRequest(s,pair,2,GPdf);

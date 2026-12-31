@@ -62,15 +62,115 @@ mod tests {
     #[test]
     fn macos_embedded_gallery_guards_outputs_for_movies_pins_and_closed_items() {
         use Action::*;
-        let rows = sample_rows();
-        assert_eq!(rows[0].actions(), &[Preview, Copy, Pin, Edit, Star]);
-        for i in [1, 2] {
-            assert_eq!(rows[i].actions(), &[Preview, Copy, Star]);
-        }
+        let mut rows = sample_rows();
+        assert_eq!(rows[0].actions(false), &[Preview, Copy, Pin, Edit, Star]);
+        assert_eq!(rows[1].actions(false), &[Preview, Copy, Star]);
+        rows[2].size = 512 * 1024 * 1024;
+        assert_eq!(
+            rows[2].actions(false),
+            &[Preview, Copy, Convert, SaveMovie, Star]
+        );
+        assert_eq!(rows[2].actions(true), &[Preview, Copy, Star]);
+        rows[2].size += 1;
+        assert_eq!(rows[2].actions(false), &[Preview, Copy, SaveMovie, Star]);
         for i in [93, 94] {
-            assert_eq!(rows[i].actions(), &[Locate, Copy, Duplicate]);
+            assert_eq!(rows[i].actions(false), &[Locate, Copy, Duplicate]);
         }
-        assert_eq!(rows[95].actions(), &[Restore]);
+        assert_eq!(rows[95].actions(false), &[Restore]);
+    }
+
+    #[test]
+    fn macos_embedded_gallery_video_dates_and_compact_tabs() {
+        let rows = sample_rows();
+        let video = &rows[2];
+        let start = UNIX_EPOCH + Duration::from_secs(video.added as u64);
+        let range = (Some(start), Some(start + Duration::from_secs(1)));
+        let day = video.date()[..10].to_owned();
+        for name in ["recording", "录屏", "video", "视频"] {
+            assert!(video.matches(Category::Videos, range, &[name.into(), day.clone()]));
+        }
+        let local_day = video.local_time().unwrap().date_naive();
+        let tomorrow = local_day.succ_opt().unwrap();
+        assert!(video.matches_on(Category::Videos, range, &["今天".into()], local_day));
+        for yesterday in ["昨天", "yesterday"] {
+            let terms = [yesterday.into(), "录屏".into()];
+            assert!(video.matches_on(Category::Videos, range, &terms, tomorrow));
+            assert!(!video.matches_on(Category::Videos, range, &terms, local_day));
+        }
+        assert!(!video.matches(Category::Videos, (None, Some(start)), &[]));
+        assert!(!video.matches(Category::Images, range, &[]));
+        for i in [0, 1, 93, 95] {
+            assert!(!rows[i].matches(Category::Videos, (None, None), &[]));
+            assert_eq!(rows[i].matches(Category::Images, (None, None), &[]), i <= 1);
+        }
+        for width in 248..=540 {
+            let w = width as f32;
+            let tabs: f32 = Category::TABS.iter().map(|t| t.tab_width(w)).sum();
+            let buttons = if w >= 350. { 3. } else { 2. };
+            // Six sources, one spacer and the trailing toolbar, with 2pt gaps.
+            assert!(
+                tabs + buttons * 26. + (6. + buttons) * 2. + 14. <= w,
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_embedded_gallery_menu_follows_exact_selection_and_rejects_replacements() {
+        use menu::Menu;
+        let mut rows = sample_rows();
+        let visible = [0, 2, 3, 4];
+        let selected = Selection::all(&[4, 3]);
+        let clicked = selected.context(&visible, 3).unwrap();
+        assert_eq!(clicked, selected);
+        assert!(selected.context(&visible, 5).is_none());
+        let menu = Menu::new(&rows, &visible, clicked, false, 6).unwrap();
+        assert!(menu.commands.contains(&Some(Action::Batch(Batch::Gif))));
+        assert!(!menu.commands.contains(&Some(Action::Copy)));
+        assert!(menu
+            .labels(&rows)
+            .iter()
+            .all(|s| s.is_empty() || s.ends_with("(2)")));
+        assert!(menu.matches(&rows, &selected, 6));
+        assert!(!menu.matches(&rows, &Selection::all(&[3, 4]), 6));
+        assert!(!menu.matches(&rows, &selected, 7));
+        rows[4].key.push_str("-changed");
+        assert!(!menu.matches(&rows, &selected, 6));
+        assert!(Menu::new(&rows, &[4], selected.clone(), false, 6).is_none());
+        let single = selected.context(&visible, 2).unwrap();
+        assert_eq!(single.sole(), Some(2));
+        let movie = Menu::new(&rows, &visible, single, false, 7).unwrap();
+        assert!(movie.commands.contains(&Some(Action::Convert)));
+        assert!(!movie.commands.contains(&Some(Action::Batch(Batch::Gif))));
+        let masked = Menu::new(&rows, &visible, selected, true, 8).unwrap();
+        assert_eq!(masked.commands, [Some(Action::Batch(Batch::Star))]);
+        let masked_movie = Menu::new(&rows, &visible, Selection::single(Some(2)), true, 8).unwrap();
+        assert_eq!(
+            masked_movie.commands,
+            [
+                Some(Action::Preview),
+                Some(Action::Copy),
+                Some(Action::Star)
+            ]
+        );
+        let photo = Menu::new(&rows, &visible, Selection::single(Some(0)), false, 9).unwrap();
+        for cmd in [Batch::Adjust, Batch::Inspect, Batch::Export] {
+            assert!(photo.commands.contains(&Some(Action::Batch(cmd))));
+        }
+        let labels = photo.labels(&rows);
+        assert!(labels.iter().all(|s| !s.contains("蓝色")));
+        assert_eq!(labels.len(), photo.commands.len());
+        let closed = Menu::new(&rows, &[95], Selection::single(Some(95)), false, 10).unwrap();
+        assert_eq!(closed.commands, [Some(Action::Restore)]);
+        let active = Menu::new(&rows, &[93], Selection::single(Some(93)), false, 11).unwrap();
+        assert_eq!(
+            active.commands,
+            [
+                Some(Action::Locate),
+                Some(Action::Copy),
+                Some(Action::Duplicate)
+            ]
+        );
     }
 
     #[test]
@@ -138,10 +238,13 @@ mod tests {
         let tools = |rows: &[Row], indices: &[usize], mask| {
             selection::available(rows, &visible, &Selection::all(indices), mask)
         };
-        assert_eq!(tools(&rows, &[3], false), [Reveal, Pdf, Export]);
+        assert_eq!(
+            tools(&rows, &[3], false),
+            [Reveal, Adjust, Inspect, Pdf, Export]
+        );
         assert_eq!(
             tools(&rows, &[3, 0], false),
-            [Star, Reveal, Inspect, Stitch, Pin, Pdf, Export]
+            [Star, Reveal, Inspect, Stitch, Gif, Pin, Pdf, Export]
         );
         assert_eq!(tools(&rows, &[0, 7], false)[0], Unstar);
         assert_eq!(tools(&rows, &[0, 1, 2], false), [Star, Reveal]);
@@ -198,6 +301,53 @@ impl ClipboardPreview {
         cx.notify();
     }
 
+    // The probe sends actual mouse events. Only AppKit's menu reply is
+    // simulated; the test process must never open a system menu or a file.
+    pub fn check_gallery_menu_visual(
+        &mut self,
+        order: &[usize],
+        command: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = self.gallery.workspace.as_ref().unwrap().0.clone();
+        panel.update(cx, |p, cx| {
+            assert!(cliphost_core::is_headless() && p.fixture && p.host.is_none());
+            assert_eq!(p.selection.order, order);
+            assert!(p.message.is_none() && p.pending.is_none());
+            let menu = p
+                .menu
+                .as_ref()
+                .expect("secondary click opened gallery menu");
+            let lease = menu.lease;
+            assert!(menu.matches(&p.entries, &p.selection, p.view_generation));
+            let Some(command) = command else {
+                assert!(p.search.read(cx).focus_handle().is_focused(window));
+                p.finish_menu(lease, None, window, cx);
+                assert!(p.message.is_none() && p.menu.is_none());
+                assert!(p.search.read(cx).focus_handle().is_focused(window));
+                return;
+            };
+            let (index, action) = menu
+                .commands
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| a.map(|op| (i, op)))
+                .find(|(_, op)| format!("{op:?}") == command)
+                .expect("command available for the exact selection");
+            let expected = match action {
+                Action::Batch(op) => format!("{op:?} {order:?}"),
+                _ => format!("{action:?}"),
+            };
+            p.finish_menu(lease, Some(index), window, cx);
+            assert!(p.menu.is_none());
+            assert_eq!(p.message.take(), Some(expected));
+            p.finish_menu(lease, Some(index), window, cx);
+            assert!(p.message.is_none(), "a menu can dispatch only once");
+            assert_eq!(p.selection.order, order);
+        });
+    }
+
     pub fn check_gallery_visual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use super::super::{ClipboardTab, UiModel};
         assert!(matches!(&self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
@@ -220,7 +370,16 @@ impl ClipboardPreview {
             p.batch(Batch::Stitch, current, window, cx);
             assert!(p.message.is_none());
             let batch_epoch = p.view_generation;
+            p.open_menu(3, batch_epoch, window, cx);
+            let menu = p.menu.as_ref().unwrap();
+            let retired = menu.lease;
+            let item = menu
+                .commands
+                .iter()
+                .position(|cmd| *cmd == Some(Action::Batch(Batch::Gif)));
+            assert!(item.is_some());
             p.filter(None, cx);
+            p.finish_menu(retired, item, window, cx);
             p.batch(Batch::Reveal, batch_epoch, window, cx);
             assert!(p.message.is_none());
             assert_eq!(p.selection.sole(), Some(0));
@@ -253,6 +412,14 @@ impl ClipboardPreview {
         assert!(self.gallery.error.is_some());
         assert_eq!(panel.read(cx).visible, filtered);
         assert_eq!(self.advanced.create_time_filter, 0);
+        panel.update(cx, |p, cx| {
+            p.category = Category::Videos;
+            p.filter(None, cx);
+            assert_eq!(p.visible.contains(&2), filtered.contains(&2));
+        });
+        self.gallery
+            .set_filter(|f| f.date = sample_rows()[2].date()[..10].to_owned(), cx);
+        assert_eq!(panel.read(cx).visible, [2]);
         self.gallery.suspend(window, cx);
         assert!(panel.read(cx).stamp.is_none());
         assert!(panel.read(cx).entries.is_empty());

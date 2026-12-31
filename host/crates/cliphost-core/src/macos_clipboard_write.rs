@@ -595,6 +595,7 @@ mod tests {
     use crate::cf_html;
 
     include!("macos_clipboard_mixed_tests.rs");
+    include!("macos_clipboard_peer_tests.rs");
 
     fn isolated(items: Vec<Item>) -> Prepared {
         let board = Board::new();

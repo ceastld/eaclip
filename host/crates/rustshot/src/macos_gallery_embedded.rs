@@ -27,6 +27,8 @@ pub enum Action {
     Copy = 2,
     Pin = 4,
     Edit = 3,
+    Convert = 5,
+    SaveMovie = 6,
     Star = 100,
 }
 
@@ -41,6 +43,8 @@ pub enum BatchAction {
     Pdf = 11,
     Export = 12,
     Inspect = 13,
+    Adjust = 14,
+    Gif = 15,
     Star = 101,
     Unstar = 102,
 }
@@ -57,15 +61,14 @@ struct BatchItem {
     starred: u32,
 }
 
-type RowSink = unsafe extern "C" fn(
-    *mut c_void, *const u8, *const u8, usize, u32, i64, u64, bool,
-) -> bool;
+type RowSink =
+    unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize, u32, i64, u64, bool) -> bool;
 type PngSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
 unsafe extern "C" {
     fn rustshot_embedded_list(context: *mut c_void, sink: RowSink) -> i32;
     fn rustshot_embedded_thumbnail(key: *const u8, context: *mut c_void, sink: PngSink);
-    fn rustshot_embedded_perform(key: *const u8, kind: u32, starred: bool, action: u32) -> i32;
+    fn rustshot_embedded_perform(item: *const BatchItem, action: u32) -> i32;
     fn rustshot_embedded_batch(items: *const BatchItem, count: usize, action: u32) -> i32;
     fn rustshot_embedded_revision() -> u64;
     fn rustshot_embedded_cancel();
@@ -80,15 +83,46 @@ fn failure(status: i32) -> String {
     let message = match status {
         1 => tr!("请从截图页重试。", "Try again from the screenshot page."),
         2 => tr!("本机图库不可用。", "The local gallery is unavailable."),
-        3 => tr!("记录或原文件已变化，请刷新。", "The entry or file changed. Refresh and try again."),
-        4 => tr!("当前媒体不支持此操作。", "This action is unavailable for this media."),
-        5 => tr!("图库正在处理其他操作。", "Another gallery action is in progress."),
-        6 => tr!("剪贴板已变化，已取消复制。", "Clipboard changed. Copy cancelled."),
-        7 => tr!("无法更新星标，请刷新后重试。", "Could not update the star. Refresh and try again."),
-        9 => tr!("请选择 1 至 128 个不同的项目。", "Select 1–128 distinct entries."),
-        10 => tr!("请检查静态图片的数量和大小限制。", "Check the still image count and size limits."),
-        11 => tr!("部分图片无法读取，整批已取消。", "One or more images could not be read. Batch cancelled."),
-        _ => tr!("操作失败，请检查文件和大小限制。", "Action failed. Check the file and size limits."),
+        3 => tr!(
+            "记录或原文件已变化，请刷新。",
+            "The entry or file changed. Refresh and try again."
+        ),
+        4 => tr!(
+            "当前媒体不支持此操作。",
+            "This action is unavailable for this media."
+        ),
+        5 => tr!(
+            "图库正在处理其他操作。",
+            "Another gallery action is in progress."
+        ),
+        6 => tr!(
+            "剪贴板已变化，已取消复制。",
+            "Clipboard changed. Copy cancelled."
+        ),
+        7 => tr!(
+            "无法更新星标，请刷新后重试。",
+            "Could not update the star. Refresh and try again."
+        ),
+        9 => tr!(
+            "请选择 1 至 128 个不同的项目。",
+            "Select 1–128 distinct entries."
+        ),
+        10 => tr!(
+            "请检查静态图片的数量和大小限制。",
+            "Check the still image count and size limits."
+        ),
+        11 => tr!(
+            "部分图片无法读取，整批已取消。",
+            "One or more images could not be read. Batch cancelled."
+        ),
+        12 => tr!(
+            "请选择不超过 512 MiB 的本机视频。",
+            "Choose a local video up to 512 MiB."
+        ),
+        _ => tr!(
+            "操作失败，请检查文件和大小限制。",
+            "Action failed. Check the file and size limits."
+        ),
     };
     message.into()
 }
@@ -163,22 +197,51 @@ pub fn thumbnail(entry: &Entry) -> Option<Vec<u8>> {
         return None;
     }
     let mut output: Option<Vec<u8>> = None;
-    unsafe { rustshot_embedded_thumbnail(entry.key.as_ptr(), (&raw mut output).cast(), receive_png) };
+    unsafe {
+        rustshot_embedded_thumbnail(entry.key.as_ptr(), (&raw mut output).cast(), receive_png)
+    };
     output
+}
+
+impl BatchItem {
+    fn encode(entry: &Entry) -> Result<Self, String> {
+        if !valid_key(&entry.key) || !(1..=i64::MAX as u64).contains(&entry.size) {
+            return Err(failure(3));
+        }
+        let mut key = [0; 64];
+        key.copy_from_slice(entry.key.as_bytes());
+        Ok(Self {
+            key,
+            size: entry.size,
+            added: entry.added,
+            kind: entry.kind as u32,
+            starred: u32::from(entry.starred),
+        })
+    }
+}
+
+fn single_item(entry: &Entry, action: Action) -> Result<BatchItem, String> {
+    let item = BatchItem::encode(entry)?;
+    if (entry.kind != Kind::Image && matches!(action, Action::Pin | Action::Edit))
+        || (entry.kind != Kind::Movie && matches!(action, Action::Convert | Action::SaveMovie))
+    {
+        return Err(failure(4));
+    }
+    // Large movies remain streamable. Only the frame/GIF tool has this cap.
+    if action == Action::Convert && entry.size > 512 * 1024 * 1024 {
+        return Err(failure(12));
+    }
+    if entry.kind != Kind::Movie && action != Action::Star && entry.size > 64 * 1024 * 1024 {
+        return Err(failure(10));
+    }
+    Ok(item)
 }
 
 /// Main thread. Success means accepted. Poll take_result for completion.
 /// GIF previews use the first frame. Copy retains the original GIF.
 pub fn perform(entry: &Entry, action: Action) -> Result<(), String> {
-    if !valid_key(&entry.key) {
-        return checked(3);
-    }
-    if entry.kind != Kind::Image && matches!(action, Action::Pin | Action::Edit) {
-        return checked(4);
-    }
-    checked(unsafe {
-        rustshot_embedded_perform(entry.key.as_ptr(), entry.kind as u32, entry.starred, action as u32)
-    })
+    let item = single_item(entry, action)?;
+    checked(unsafe { rustshot_embedded_perform(&item, action as u32) })
 }
 
 fn batch_items(entries: &[Entry], action: BatchAction) -> Result<Vec<BatchItem>, String> {
@@ -192,37 +255,25 @@ fn batch_items(entries: &[Entry], action: BatchAction) -> Result<Vec<BatchItem>,
         if entries.iter().any(|entry| entry.kind != Kind::Image) {
             return Err(failure(4));
         }
-        if (action == BatchAction::Inspect && entries.len() != 2)
-            || !super::accepts_images(action as u32, entries.iter().map(|e| e.size as usize))
-        {
+        if !super::accepts_images(action as u32, entries.iter().map(|e| e.size as usize)) {
             return Err(failure(10));
         }
     }
     let mut seen = std::collections::HashSet::with_capacity(entries.len());
     let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
-        if !valid_key(&entry.key) || entry.size == 0 {
-            return Err(failure(3));
-        }
         if !seen.insert(&entry.key) {
             return Err(failure(9));
         }
-        let mut key = [0; 64];
-        key.copy_from_slice(entry.key.as_bytes());
-        items.push(BatchItem {
-            key,
-            size: entry.size,
-            added: entry.added,
-            kind: entry.kind as u32,
-            starred: u32::from(entry.starred),
-        });
+        items.push(BatchItem::encode(entry)?);
     }
     Ok(items)
 }
 
 /// Main thread. Validate and hand off the entire selection in caller order.
 /// Star, Unstar and Reveal accept mixed media. The other actions take still
-/// images only (Inspect exactly two). Shares perform's one pending command,
+/// images only. Inspect measures one or compares two. Export splits a single
+/// image. Gif preselects animation. Shares perform's one pending command,
 /// cancellation token and completion slot. Success here means accepted.
 pub fn perform_batch(entries: &[Entry], action: BatchAction) -> Result<(), String> {
     let items = batch_items(entries, action)?;
@@ -264,6 +315,48 @@ mod tests {
     }
 
     #[test]
+    fn macos_embedded_movie_tools_bind_metadata_and_separate_streaming_from_conversion() {
+        let mut entry = Entry {
+            key: "0123456789abcdef".repeat(4),
+            name: "一段录屏.mp4".into(),
+            kind: Kind::Movie,
+            added: 123456789,
+            size: 512 * 1024 * 1024,
+            starred: true,
+        };
+        let item = single_item(&entry, Action::Convert).unwrap();
+        assert_eq!(item.key.as_slice(), entry.key.as_bytes());
+        assert_eq!(item.size, entry.size);
+        assert_eq!(item.added, entry.added);
+        assert_eq!((item.kind, item.starred), (2, 1));
+        entry.size += 1;
+        assert!(single_item(&entry, Action::Convert).is_err());
+        for action in [
+            Action::SaveMovie,
+            Action::Preview,
+            Action::Copy,
+            Action::Star,
+        ] {
+            assert!(single_item(&entry, action).is_ok());
+        }
+        for size in [0, u64::MAX] {
+            entry.size = size;
+            assert!(single_item(&entry, Action::SaveMovie).is_err());
+            assert!(batch_items(std::slice::from_ref(&entry), BatchAction::Reveal).is_err());
+        }
+        for kind in [Kind::Gif, Kind::Image] {
+            entry.kind = kind;
+            entry.size = 64 * 1024 * 1024;
+            assert!(single_item(&entry, Action::Convert).is_err());
+            assert!(single_item(&entry, Action::SaveMovie).is_err());
+            assert!(single_item(&entry, Action::Copy).is_ok());
+            entry.size += 1;
+            assert!(single_item(&entry, Action::Copy).is_err());
+            assert!(single_item(&entry, Action::Star).is_ok());
+        }
+    }
+
+    #[test]
     fn macos_embedded_batch_limits_media_and_duplicate_keys() {
         use BatchAction::*;
         let mut rows: Vec<_> = (0..129)
@@ -276,7 +369,7 @@ mod tests {
                 starred: i % 2 == 1,
             })
             .collect();
-        for action in [Reveal, Star, Unstar, Pin, Inspect, Export, Pdf, Stitch] {
+        for action in [Reveal, Star, Unstar, Pin, Inspect, Export, Pdf, Stitch, Gif] {
             assert!(batch_items(&[], action).is_err());
             assert!(batch_items(&rows, action).is_err());
             assert!(batch_items(&rows[..2], action).is_ok());
@@ -285,7 +378,11 @@ mod tests {
         assert!(batch_items(&rows[..128], Stitch).is_ok());
         assert!(batch_items(&rows[..1], Export).is_ok());
         assert!(batch_items(&rows[..1], Stitch).is_err());
-        assert!(batch_items(&rows[..1], Inspect).is_err());
+        assert!(batch_items(&rows[..1], Inspect).is_ok());
+        assert!(batch_items(&rows[..1], Adjust).is_ok());
+        assert!(batch_items(&rows[..2], Adjust).is_err());
+        assert!(batch_items(&rows[..1], Gif).is_err());
+        assert!(batch_items(&rows[..128], Gif).is_ok());
         assert!(batch_items(&rows[..3], Inspect).is_err());
         assert!(batch_items(&rows[..24], Pin).is_ok());
         assert!(batch_items(&rows[..25], Pin).is_err());
@@ -293,8 +390,16 @@ mod tests {
         rows[1].size = rows[0].size;
         assert!(batch_items(&rows[..2], Export).is_ok());
         assert!(batch_items(&rows[..3], Pdf).is_err());
+        assert!(batch_items(&rows[..2], Gif).is_ok());
+        assert!(batch_items(&rows[..3], Gif).is_err());
         rows[0].size += 1;
         assert!(batch_items(&rows[..1], Export).is_err());
+        assert!(batch_items(&rows[..1], Adjust).is_ok());
+        assert!(batch_items(&rows[..1], Inspect).is_ok());
+        assert!(batch_items(&rows[..2], Inspect).is_err());
+        rows[0].size = 64 * 1024 * 1024 + 1;
+        assert!(batch_items(&rows[..1], Adjust).is_err());
+        assert!(batch_items(&rows[..1], Inspect).is_err());
         rows[0].kind = Kind::Gif;
         rows[1].kind = Kind::Movie;
         rows[1].size = 1 << 35;
@@ -303,9 +408,10 @@ mod tests {
         }
         rows[1].size = 1024;
         rows[0].size = 1024;
-        for action in [Export, Pdf, Pin, Inspect, Stitch] {
+        for action in [Export, Pdf, Pin, Inspect, Stitch, Gif] {
             assert!(batch_items(&rows[..2], action).is_err());
         }
+        assert!(batch_items(&rows[..1], Adjust).is_err());
         rows[1].key = rows[0].key.clone();
         assert!(perform_batch(&rows[..2], Star).is_err());
         rows[1].key = "/private/tmp/file.png".into();

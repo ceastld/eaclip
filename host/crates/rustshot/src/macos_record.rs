@@ -27,6 +27,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_movie_pause_test() -> i32;
     #[cfg(test)]
+    fn rustshot_movie_sync_test() -> i32;
+    #[cfg(test)]
+    fn rustshot_movie_missing_audio_test() -> i32;
+    #[cfg(test)]
     fn rustshot_movie_gif_test() -> i32;
     #[cfg(test)]
     fn rustshot_movie_config_test() -> i32;
@@ -194,6 +198,16 @@ mod tests {
     #[test]
     fn paused_segments_join_without_a_gap_and_keep_the_audio_track() {
         assert_eq!(unsafe { rustshot_movie_pause_test() }, 0);
+    }
+
+    #[test]
+    fn macos_recording_joins_three_segments_with_frame_aligned_video_and_audio_pulses() {
+        assert_eq!(unsafe { rustshot_movie_sync_test() }, 0);
+    }
+
+    #[test]
+    fn macos_recording_keeps_video_and_flags_missing_requested_audio() {
+        assert_eq!(unsafe { rustshot_movie_missing_audio_test() }, 0);
     }
 
     #[test]

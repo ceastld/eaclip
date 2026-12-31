@@ -25,6 +25,8 @@ mod native_read;
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_clipboard.rs"]
 mod macos_clipboard;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos_clipboard::read_peer_fixture;
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_clipboard_rich.rs"]
 pub(crate) mod macos_rich;
