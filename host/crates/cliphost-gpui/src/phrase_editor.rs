@@ -262,7 +262,7 @@ impl ClipboardPreview {
     }
 
     #[cfg(debug_assertions)]
-    pub(in crate::view) fn phrase_editor_focus_report(&self, window: &Window, cx: &App) -> Option<Value> {
+    pub(in crate::view) fn phrase_editor_focus_report(&self, window: &Window, cx: &gpui::App) -> Option<Value> {
         let draft = self.phrases.draft.as_ref()?;
         Some(json!({
             "bodyFocused": draft.body.read(cx).focus_handle().is_focused(window),
