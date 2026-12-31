@@ -142,17 +142,24 @@ def test(exe):
         assert len(children) == 1, children
         item = rpc('favor.item.get', {'id': children[0]})
         assert item['bodyText'] == '57391' and item['parentId'] == folder, item
-        wait_for(lambda: draft() is None and report()['keyboard']['noFocusSessionActive'],
-                 'Save did not restore the original no-focus list')
+        wait_for(lambda: draft() is None and not report()['windowState']['isClipboardEditing'],
+                 'Save did not close the modal and restore list editing state')
         open_add_text()
         type_digits('123')
         wait_for(lambda: draft()['bodyLength'] == 3, 'Cancelled draft did not accept text')
         key(0x1B)
         key(0x1B, False)
-        wait_for(lambda: draft() is None and report()['keyboard']['noFocusSessionActive'],
-                 'Escape did not close the draft and restore no-focus mode')
+        wait_for(lambda: draft() is None and not report()['windowState']['isClipboardEditing'],
+                 'Escape did not close the draft and restore list editing state')
         assert folder_children(folder) == children, 'Escape unexpectedly wrote to favorites'
-        print(f'PASS: real Add Text, native digits, unchanged list, Ctrl+Enter save, Escape cancel; {root}')
+        # Explicit keyboard activation exits the no-focus session until the
+        # next presentation. Verify a fresh presentation still opens no-focus.
+        rpc('clip.window.hide')
+        wait_for(lambda: not report()['keyboard']['visible'], 'Unable to hide QA clipboard')
+        api('/api/clip/chrome', {'kind': 'mainHostCommand', 'command': 'openClipboard'})
+        wait_for(lambda: report()['keyboard']['visible'] and report()['keyboard']['noFocusSessionActive'],
+                 'Fresh presentation no longer uses no-focus mode')
+        print(f'PASS: real Add Text, native digits, unchanged list, Ctrl+Enter save, Escape cancel, no-focus reopen; {root}')
     finally:
         if hwnd and u.GetForegroundWindow() == hwnd and old_foreground and u.IsWindow(old_foreground):
             u.SetForegroundWindow(old_foreground)
