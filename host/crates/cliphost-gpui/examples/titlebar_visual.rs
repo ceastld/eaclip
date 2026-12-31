@@ -135,7 +135,7 @@ mod fixture {
                     }
                     "--help" | "-h" => {
                         println!("titlebar_visual --theme dark|light --width 300|420|700 --height 560 --view clipboard|favorites|gallery|gallery-filter --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership | --verify-gallery]");
-                        println!("--verify-gallery checks date previews, cancellation, confirmation, view switching and navigation on this fixture's HWND. --view gallery-filter leaves a seven-day range selected in the open popup. Gallery scenarios require Windows with fusion.");
+                        println!("--verify-gallery checks immediate date presets, cancellation, view switching and navigation on this fixture's HWND. --view gallery-filter applies seven days and reopens the popup. Gallery scenarios require Windows with fusion.");
                         println!("--capture-disabled hides the gallery entrance in the isolated profile.");
                         println!("--update-available draws a local example only. No update request or install.");
                         println!("--update-progress 0..100 previews the spinner at 0 or the download ring at 1..100.");
@@ -538,20 +538,20 @@ mod fixture {
                 add("open-filter", click("search-icon", 0, Some(0), false), "gallery");
             }
             if view == View::GalleryFilter {
-                add("preview-last-week", click("day7", 0, Some(7), false), "gallery");
+                add("apply-last-week", click("day7", 7, None, false), "gallery");
+                add("reopen-last-week", click("search-icon", 7, Some(7), false), "gallery");
             }
             if verify {
                 for (name, target, days, draft, list) in [
-                    ("preview-last-day", "day1", 0, Some(1), false),
-                    ("cancel-last-day", "cancel", 0, None, false),
-                    ("reopen-after-cancel", "search-icon", 0, Some(0), false),
-                    ("select-last-day", "day1", 0, Some(1), false),
-                    ("confirm-last-day", "confirm", 1, None, false),
+                    ("apply-today", "today", -2, None, false),
+                    ("reopen-today", "search-icon", -2, Some(-2), false),
+                    ("apply-last-day", "day1", 1, None, false),
+                    ("reopen-last-day", "search-icon", 1, Some(1), false),
+                    ("cancel-retains-last-day", "cancel", 1, None, false),
                     ("list", "history-list", 1, None, true),
                     ("thumbnails", "history-thumbnails", 1, None, false),
-                    ("reopen-after-confirm", "search-icon", 1, Some(1), false),
-                    ("preview-clear", "all", 1, Some(0), false),
-                    ("confirm-clear", "confirm", 0, None, false),
+                    ("reopen-after-cancel", "search-icon", 1, Some(1), false),
+                    ("apply-all", "all", 0, None, false),
                 ] {
                     add(name, click(target, days, draft, list), "gallery");
                 }
@@ -739,17 +739,24 @@ mod fixture {
                 let keyboard_paused = !keyboard_pause_required || keyboard_active == Some(false);
                 let gallery = &snapshot["main"]["gallery"];
                 let (page_ready, expected) = if let FocusAction::GalleryClick { days, draft, list, .. } = step.action {
-                    // One capture every four hours, newest five minutes ago.
-                    let count = if days == 0 { GALLERY_SHOTS } else { 6 };
-                    let ready = gallery["visibleCount"] == count
-                        && gallery["thumbnails"].as_u64().is_some_and(|n| n > 0 && n < GALLERY_SHOTS as u64)
+                    // Six captures per rolling day. Today can be empty just after midnight.
+                    let count = match days {
+                        -2 => None,
+                        0 => Some(GALLERY_SHOTS),
+                        n => Some(n as usize * 6),
+                    };
+                    let ready = gallery["visibleCount"].as_u64().is_some_and(|visible| {
+                        count.map_or(visible <= 7, |n| visible == n as u64)
+                            && gallery["thumbnails"].as_u64().is_some_and(|n|
+                                if visible == 0 { n == 0 } else { n > 0 && n < GALLERY_SHOTS as u64 })
+                    })
                         && gallery["list"] == list
                         && gallery["timeFilter"] == days
                         && gallery["filterOpen"] == draft.is_some()
                         && draft.is_none_or(|preset| {
                             // Wait for the popup's actual layout before sending the next click.
                             gallery["draftTimeFilter"] == preset
-                                && ["day1", "day7", "all", "cancel", "confirm"].iter().all(|&key|
+                                && ["today", "day1", "day7", "all", "cancel", "confirm"].iter().all(|&key|
                                     gallery["controls"][key].as_array().is_some_and(|p| p.len() == 2))
                         })
                         && snapshot["main"]["settings"].is_null();
@@ -1142,7 +1149,7 @@ mod fixture {
                     Ok(text.encode_utf16().count())
                 }
                 FocusAction::Click(name) | FocusAction::GalleryClick { target: name, .. } => {
-                    let (x, y) = if matches!(name, "day1" | "day7" | "all" | "cancel" | "confirm") {
+                    let (x, y) = if matches!(name, "today" | "day1" | "day7" | "all" | "cancel" | "confirm") {
                         let point = &snapshot["main"]["gallery"]["controls"][name];
                         (
                             point[0].as_f64().context("missing gallery control x")?,

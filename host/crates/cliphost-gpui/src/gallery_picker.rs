@@ -1,5 +1,5 @@
 //! Gallery-specific date/time controls. SearchInput retains the clipboard's
-//! IME and editing behavior. Only confirmation publishes a range to RustShot.
+//! IME and editing behavior. Presets apply immediately, custom ranges on confirmation.
 use super::{
     color,
     filter_popover::FilterPopoverGeometry,
@@ -116,8 +116,8 @@ impl ClipboardPreview {
             _subscriptions: subscriptions,
             #[cfg(debug_assertions)]
             controls: [
-                "day1", "day7", "all", "confirm", "cancel", "prev", "next", "start", "end",
-                "follow", "fromTime", "toTime",
+                "today", "day1", "day2", "day7", "day14", "day30", "all", "confirm", "cancel",
+                "prev", "next", "start", "end", "follow", "fromTime", "toTime",
             ]
             .into_iter()
             .map(|name| (name, super::ButtonAnchor::default()))
@@ -495,6 +495,7 @@ impl ClipboardPreview {
                     .child(preset.label())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit_dates(window, cx, |d| d.select_preset(preset));
+                        this.confirm_dates(window, cx);
                     }));
                 row = row.child(chip);
             }
