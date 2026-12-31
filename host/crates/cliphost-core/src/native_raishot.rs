@@ -14,8 +14,13 @@ fn macos_editor_image_checks_library_lease_and_revision_without_launching() {
     use std::{fs, os::unix::fs::symlink, path::Path};
 
     crate::clipboard::force_headless(true);
-    // A real, private directory avoids /var's link on macOS.
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
+    // The isolated host only accepts children of the repository's .tmp.
+    // This also avoids the /var symlink on macOS.
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
     fs::create_dir_all(&base).unwrap();
     let root = tempfile::Builder::new().prefix("macos-editor-").tempdir_in(base).unwrap();
     let data = root.path().join("data");

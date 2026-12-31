@@ -550,6 +550,9 @@ jobs:
       - name: Test deduplication, Mac clipboard, data roots and Windows-only Quicker launch restriction
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
+          cargo test --locked -p cliphost-core --lib --features fusion -- \
+            macos_history_transfer_native_exchange_roundtrip --test-threads=1 --nocapture | \
+            grep -oE 'EACLIP_SYNTHETIC_REPLY=[A-Za-z0-9+/=]+'
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ capture_switch_ clipboard_payload::macos::tests:: "$launch_test" \
@@ -693,9 +696,6 @@ jobs:
           grep -F 'macos_history_transfer_scope_checks_full_archive_and_only_stages_selected_media ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_excluded_image_never_enters_the_export_reader ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_editor_image_checks_library_lease_and_revision_without_launching ... ok' "$RUNNER_TEMP/core-tests.txt"
-          cargo test --locked -p cliphost-core --lib --features fusion -- \
-            macos_history_transfer_native_exchange_roundtrip --test-threads=1 --nocapture | \
-            grep -oE 'EACLIP_SYNTHETIC_REPLY=[A-Za-z0-9+/=]+'
           grep -F 'macos_history_transfer_requires_explicit_local_references_and_never_embeds_files ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_large_file_groups_match_before_plain_text_conversion ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_batches_recheck_late_changes_and_keep_duplicate_order ... ok' "$RUNNER_TEMP/core-tests.txt"
