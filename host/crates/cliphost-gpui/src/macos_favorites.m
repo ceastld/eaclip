@@ -86,12 +86,24 @@ bool eaclip_macos_favorite_menu(const uint8_t *json, size_t length,
 
 typedef void (*ECImageReply)(void *, int32_t, const uint8_t *, size_t);
 
-bool eaclip_macos_favorite_image_sheet(void *view, bool english,
+// Only one History confirmation may be pending. Never dismiss another
+// operation's sheet when a stale list retires its own confirmation.
+static uint64_t historyRequest;
+static __weak NSWindow *historySheet;
+void eaclip_cancel_history_image(uint64_t token) {
+    if (!NSThread.isMainThread || !token || token != historyRequest) return;
+    historyRequest = 0;
+    NSWindow *sheet = historySheet;
+    historySheet = nil;
+    if (sheet.sheetParent) [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseCancel];
+}
+
+bool eaclip_macos_favorite_image_sheet(void *view, bool english, uint64_t history,
                                       const uint8_t *png, size_t size,
                                       const uint8_t *detail, size_t length,
                                       void *context, ECImageReply reply) {
     if (!NSThread.isMainThread || !view || !reply || !context || size > 2 * 1024 * 1024
-        || length > 4096 || ((size == 0) != (length == 0)) || (size && (!png || !detail))) return false;
+        || length > 4096 || (history && (!size || historyRequest)) || ((size == 0) != (length == 0)) || (size && (!png || !detail))) return false;
     @autoreleasepool {
         @try {
             NSWindow *owner = [(__bridge NSView *)view window];
@@ -104,11 +116,16 @@ bool eaclip_macos_favorite_image_sheet(void *view, bool english,
             void (^finish)(int32_t, NSData *) = ^(int32_t result, NSData *path) {
                 if (delivered) return;
                 delivered = YES;
+                if (history && historyRequest == history) {
+                    historyRequest = 0;
+                    historySheet = nil;
+                }
                 reply(context, result, path.bytes, path.length);
             };
             dispatch_async(dispatch_get_main_queue(), ^{
                 @try {
-                    if (!owner.isVisible || owner.isMiniaturized || !owner.isKeyWindow || owner.attachedSheet) {
+                    if ((history && history != historyRequest) || !owner.isVisible ||
+                        owner.isMiniaturized || !owner.isKeyWindow || owner.attachedSheet) {
                         finish(-1, nil);
                         return;
                     }
@@ -141,16 +158,26 @@ bool eaclip_macos_favorite_image_sheet(void *view, bool english,
                     preview.imageScaling = NSImageScaleProportionallyUpOrDown;
                     preview.image = image;
                     NSAlert *alert = [NSAlert new];
-                    alert.messageText = english ? @"Import a copy into Favorites?" : @"将图片副本导入收藏？";
+                    alert.messageText = history
+                        ? (english ? @"Save an image copy to History?" : @"将图片副本保存到历史？")
+                        : (english ? @"Import a copy into Favorites?" : @"将图片副本导入收藏？");
                     alert.informativeText = message;
                     alert.accessoryView = preview;
                     [alert addButtonWithTitle:english ? @"Cancel" : @"取消"];
-                    [alert addButtonWithTitle:english ? @"Import Copy" : @"导入副本"];
+                    [alert addButtonWithTitle:history
+                        ? (english ? @"Save Copy" : @"保存副本")
+                        : (english ? @"Import Copy" : @"导入副本")];
+                    if (history) historySheet = alert.window;
                     [alert beginSheetModalForWindow:owner completionHandler:^(NSModalResponse result) {
+                        if (history && (history != historyRequest || !owner.isVisible || owner.isMiniaturized || !NSApp.isActive)) {
+                            finish(0, nil);
+                            return;
+                        }
                         finish(result == NSAlertSecondButtonReturn ? 2 : 0, nil);
                     }];
                 } @catch (NSException *error) { finish(-1, nil); }
             });
+            if (history) historyRequest = history;
             return true;
         } @catch (NSException *error) { return false; }
     }

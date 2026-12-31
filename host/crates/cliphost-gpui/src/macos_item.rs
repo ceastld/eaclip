@@ -185,6 +185,55 @@ fn offer_device_share(actions: &mut Vec<ItemAction>, favorite: bool, count: usiz
     }
 }
 
+async fn save_history_image(
+    host: &std::sync::Arc<cliphost_core::HostState>,
+    owner: gpui::AnyWindowHandle,
+    offer: cliphost_core::host::MacHistoryImageOffer,
+    clicked: std::time::Instant,
+    cx: &mut gpui::AsyncApp,
+    current: impl Fn(&mut gpui::AsyncApp) -> bool,
+) -> Result<bool, String> {
+    use crate::favorites::macos_favorites::local_image::HistoryConfirmation;
+    if !current(cx) {
+        return Ok(false);
+    }
+    let worker = host.clone();
+    let plan = cx
+        .background_executor()
+        .spawn(async move { offer.prepare(&worker, clicked) })
+        .await?;
+    if !current(cx) || !plan.current(host) {
+        return Ok(false);
+    }
+    let panel = owner
+        .update(cx, |_, window, _| HistoryConfirmation::show(window, &plan))
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            tr("请回到历史窗口重新确认。", "Return to History to confirm.").to_owned()
+        })?;
+    let approval = panel.approved();
+    tokio::pin!(approval);
+    let confirmed = loop {
+        tokio::select! {
+            result = &mut approval => break result?,
+            _ = cx.background_executor().timer(std::time::Duration::from_millis(250)) => {
+                if !current(cx) || !plan.current(host) {
+                    return Ok(false);
+                }
+            }
+        }
+    };
+    if !confirmed || !current(cx) {
+        return Ok(false);
+    }
+    let worker = host.clone();
+    cx.background_executor()
+        .spawn(async move { plan.commit(&worker) })
+        .await?;
+    Ok(true)
+}
+
 // Placement changes the history context menu only. It must not change the
 // payload kind, app menu, keyboard commands or a favorite's available tools.
 fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) -> Vec<ItemAction> {
@@ -827,6 +876,7 @@ impl ClipboardPreview {
         let owner = self.window;
         cx.spawn(async move |this, cx| {
             let mut prepared = None;
+            let mut save_image = None;
             if let Some(source) = item.file_preview.clone() {
                 let action = source.action();
                 prepared = source
@@ -842,6 +892,28 @@ impl ClipboardPreview {
                     .ok();
                 if prepared.is_none() {
                     actions.retain(|entry| *entry != action);
+                } else if !masked {
+                    if let Some(path) = item
+                        .file_preview
+                        .as_ref()
+                        .and_then(Candidate::history_image_path)
+                    {
+                        let (worker, id, path, ticket) = (
+                            host.clone(),
+                            item.id.clone(),
+                            path.to_owned(),
+                            request.clone(),
+                        );
+                        save_image = cx
+                            .background_executor()
+                            .spawn(async move {
+                                worker.macos_history_image_offer(&id, &path, lease, &ticket)
+                            })
+                            .await;
+                        if save_image.is_some() {
+                            actions.push(ItemAction::SaveImageToHistory);
+                        }
+                    }
                 }
             } else if truncated {
                 let worker = host.clone();
@@ -904,6 +976,35 @@ impl ClipboardPreview {
             let (choice, clicked) = rx
                 .await
                 .unwrap_or_else(|_| (None, std::time::Instant::now()));
+            if choice == Some(ItemAction::SaveImageToHistory) {
+                let current = |cx: &mut gpui::AsyncApp| {
+                    this.update(cx, |view, cx| {
+                        !macos_menu_url::masked(cx)
+                            && view.macos_selection(cx).as_ref() == Some(&item)
+                    })
+                    .unwrap_or(false)
+                };
+                let result = if let Some(offer) = save_image {
+                    save_history_image(&host, owner, offer, clicked, cx, current).await
+                } else {
+                    Ok(false)
+                };
+                if host.release_native_context_menu(lease)
+                    && host.is_native_clipboard_action_current(&request)
+                {
+                    let _ = this.update(cx, |view, cx| match result {
+                        Ok(true) => view.show_notice(
+                            tr("已将图片副本保存到历史。", "Image copy saved to History.").into(),
+                            cx,
+                        ),
+                        Err(error) if view.macos_selection(cx).as_ref() == Some(&item) => {
+                            view.show_notice(error, cx)
+                        }
+                        _ => {}
+                    });
+                }
+                return;
+            }
             let open_url = if choice == Some(ItemAction::OpenUrl) {
                 Some(macos_menu_url::claim(&host, link, masked, clicked, cx).await)
             } else {
@@ -1021,6 +1122,8 @@ impl ClipboardPreview {
                     return;
                 }
                 match action {
+                    // Completed above while the original menu lease was still held.
+                    ItemAction::SaveImageToHistory => {}
                     ItemAction::OpenUrl => {
                         if let Err(error) = macos_menu_url::open(&host, open_url, cx) {
                             this.show_notice(error, cx);
@@ -1440,6 +1543,7 @@ mod tests {
             assert!(actions.contains(&Copy) && actions.contains(&ImageMenuSettings));
         }
         assert!(!needs_capture(PreviewImage) && !needs_capture(PreviewVideo));
+        assert!(!needs_capture(SaveImageToHistory));
         assert!(!needs_capture(Unpin) && !needs_capture(MoveToTop));
     }
 

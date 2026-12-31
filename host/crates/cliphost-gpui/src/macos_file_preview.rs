@@ -22,6 +22,16 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
+    pub(crate) fn history_image_path(&self) -> Option<&str> {
+        if self.count != 1 || self.offer != Offer::Single(Kind::Image) {
+            return None;
+        }
+        let [path] = self.shown.as_slice() else {
+            return None;
+        };
+        Some(path.as_str())
+    }
+
     pub(crate) fn new(kind: &str, count: i32, paths: &[String]) -> Option<Self> {
         let count = usize::try_from(count).ok()?;
         if !(1..=MAX_GROUP_FILES).contains(&count)
@@ -316,6 +326,21 @@ pub(crate) fn show_read_only_text(title: &str, text: String) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_history_image_candidate_needs_one_complete_image_reference() {
+        let path = "/Users/example/Desktop/截图.Jpeg";
+        let candidate = |paths: &[&str]| {
+            let names: Vec<_> = paths.iter().map(|s| s.to_string()).collect();
+            Candidate::new("FileClipItem", names.len() as i32, &names)
+                .and_then(|candidate| candidate.history_image_path().map(str::to_owned))
+        };
+        assert_eq!(candidate(&[path]).as_deref(), Some(path));
+        assert_eq!(candidate(&[path, path]), None);
+        assert_eq!(candidate(&["/work/note.txt"]), None);
+        assert_eq!(candidate(&["/work/video.mp4"]), None);
+        assert_eq!(candidate(&["/Users/example/OneDrive/test.png"]), None);
+    }
 
     #[test]
     fn macos_file_preview_offers_only_one_typed_local_path_without_io() {

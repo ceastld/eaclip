@@ -154,6 +154,9 @@ jobs:
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_embedded_batch_limits_media_and_duplicate_keys ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_embedded_batch_order_atomic_stars_stale_files_and_cancel_without_finder ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_history_image_menu_requires_an_explicit_allowed_command ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_ocr_filter_classifies_only_matching_vision_lines ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_ocr_filter_separates_manual_erase_from_automatic_and_undo ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_favorite_region_delivers_only_the_current_result_once ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -456,6 +459,7 @@ jobs:
           cargo build --locked -p cliphost-gpui --example macos_workspace_visual --config 'profile.dev.package.gpui.opt-level=0'
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Embedded gallery grid and list multi-selection, Select All, copy guard and Escape passed.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI hovered links followed wrapped text and scrolling without opening a browser.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Embedded GPUI gallery loaded visible thumbnails, switched to list, filtered dates and retired stale actions.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI direct search switched sources, kept the query and toggled a single window.' "$RUNNER_TEMP/list-search.txt"
@@ -534,6 +538,9 @@ jobs:
             ceabox::tests:: ceabox_matcher::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_image_preserves_png_jpeg_and_animated_gif_without_replacing_the_file_row ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_image_rejects_stale_menu_masked_hidden_and_deleted_sources ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_image_confirmation_rechecks_file_identity_capacity_and_rollback ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_color_requires_complete_unmasked_plain_body ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_paste_binds_card_policy_revision_epoch_and_idle_output ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_paste_private_board_checks_target_version_and_single_press ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -857,7 +864,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_empty_history_ macos_embedded_gallery_ macos_favorite_capture_ gallery_time_range_ gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_time_range_ gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -870,6 +877,9 @@ jobs:
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_embedded_gallery_selection_tracks_anchor_order_and_exact_keys ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_embedded_gallery_batch_rejects_hidden_private_mixed_and_oversize_media ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_image_candidate_needs_one_complete_image_reference ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_notice_swatch_requires_matching_complete_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_notice_paste_is_explicit_session_only_and_never_for_masked_items ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorite_capture_requires_the_rendered_page_folder_and_feature_epoch ... ok' "$RUNNER_TEMP/mac-actions.txt"

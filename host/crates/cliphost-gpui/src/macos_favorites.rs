@@ -17,7 +17,7 @@ use std::{ffi::c_void, future::Future, time::Instant};
 use tokio::sync::oneshot;
 
 #[path = "macos_favorite_image.rs"]
-mod local_image;
+pub(crate) mod local_image;
 
 unsafe extern "C" {
     fn eaclip_macos_favorite_menu(

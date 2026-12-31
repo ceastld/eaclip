@@ -30,6 +30,33 @@ pub enum Action {
     Star = 100,
 }
 
+/// Unlike the one-row toggle, Star and Unstar specify an explicit target.
+/// Mixed selections and retries can never reverse an already-correct star.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BatchAction {
+    Reveal = 1,
+    Pin = 4,
+    Stitch = 10,
+    Pdf = 11,
+    Export = 12,
+    Inspect = 13,
+    Star = 101,
+    Unstar = 102,
+}
+
+// Native copies this fixed-size array synchronously. Never pass a caller's
+// filename, URL or a pointer to a Rust string into a queued operation.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BatchItem {
+    key: [u8; 64],
+    size: u64,
+    added: i64,
+    kind: u32,
+    starred: u32,
+}
+
 type RowSink = unsafe extern "C" fn(
     *mut c_void, *const u8, *const u8, usize, u32, i64, u64, bool,
 ) -> bool;
@@ -39,6 +66,7 @@ unsafe extern "C" {
     fn rustshot_embedded_list(context: *mut c_void, sink: RowSink) -> i32;
     fn rustshot_embedded_thumbnail(key: *const u8, context: *mut c_void, sink: PngSink);
     fn rustshot_embedded_perform(key: *const u8, kind: u32, starred: bool, action: u32) -> i32;
+    fn rustshot_embedded_batch(items: *const BatchItem, count: usize, action: u32) -> i32;
     fn rustshot_embedded_revision() -> u64;
     fn rustshot_embedded_cancel();
     fn rustshot_embedded_result() -> i32;
@@ -48,9 +76,8 @@ fn valid_key(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn checked(status: i32) -> Result<(), String> {
+fn failure(status: i32) -> String {
     let message = match status {
-        0 => return Ok(()),
         1 => tr!("请从截图页重试。", "Try again from the screenshot page."),
         2 => tr!("本机图库不可用。", "The local gallery is unavailable."),
         3 => tr!("记录或原文件已变化，请刷新。", "The entry or file changed. Refresh and try again."),
@@ -58,9 +85,20 @@ fn checked(status: i32) -> Result<(), String> {
         5 => tr!("图库正在处理其他操作。", "Another gallery action is in progress."),
         6 => tr!("剪贴板已变化，已取消复制。", "Clipboard changed. Copy cancelled."),
         7 => tr!("无法更新星标，请刷新后重试。", "Could not update the star. Refresh and try again."),
+        9 => tr!("请选择 1 至 128 个不同的项目。", "Select 1–128 distinct entries."),
+        10 => tr!("请检查静态图片的数量和大小限制。", "Check the still image count and size limits."),
+        11 => tr!("部分图片无法读取，整批已取消。", "One or more images could not be read. Batch cancelled."),
         _ => tr!("操作失败，请检查文件和大小限制。", "Action failed. Check the file and size limits."),
     };
-    Err(message.into())
+    message.into()
+}
+
+fn checked(status: i32) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(failure(status))
+    }
 }
 
 unsafe extern "C" fn receive(
@@ -143,6 +181,54 @@ pub fn perform(entry: &Entry, action: Action) -> Result<(), String> {
     })
 }
 
+fn batch_items(entries: &[Entry], action: BatchAction) -> Result<Vec<BatchItem>, String> {
+    if !(1..=128).contains(&entries.len()) {
+        return Err(failure(9));
+    }
+    if !matches!(
+        action,
+        BatchAction::Star | BatchAction::Unstar | BatchAction::Reveal
+    ) {
+        if entries.iter().any(|entry| entry.kind != Kind::Image) {
+            return Err(failure(4));
+        }
+        if (action == BatchAction::Inspect && entries.len() != 2)
+            || !super::accepts_images(action as u32, entries.iter().map(|e| e.size as usize))
+        {
+            return Err(failure(10));
+        }
+    }
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !valid_key(&entry.key) || entry.size == 0 {
+            return Err(failure(3));
+        }
+        if !seen.insert(&entry.key) {
+            return Err(failure(9));
+        }
+        let mut key = [0; 64];
+        key.copy_from_slice(entry.key.as_bytes());
+        items.push(BatchItem {
+            key,
+            size: entry.size,
+            added: entry.added,
+            kind: entry.kind as u32,
+            starred: u32::from(entry.starred),
+        });
+    }
+    Ok(items)
+}
+
+/// Main thread. Validate and hand off the entire selection in caller order.
+/// Star, Unstar and Reveal accept mixed media. The other actions take still
+/// images only (Inspect exactly two). Shares perform's one pending command,
+/// cancellation token and completion slot. Success here means accepted.
+pub fn perform_batch(entries: &[Entry], action: BatchAction) -> Result<(), String> {
+    let items = batch_items(entries, action)?;
+    checked(unsafe { rustshot_embedded_batch(items.as_ptr(), items.len(), action as u32) })
+}
+
 /// No I/O. Changes on installation, catalog updates and page cancellation.
 pub fn revision() -> u64 {
     unsafe { rustshot_embedded_revision() }
@@ -164,12 +250,100 @@ mod tests {
     use super::*;
 
     unsafe extern "C" {
+        fn rustshot_embedded_batch_fixture(
+            context: *mut c_void,
+            sink: RowSink,
+            select: unsafe extern "C" fn(*const c_void, *mut BatchItem, usize) -> bool,
+        ) -> i32;
         fn rustshot_embedded_fixture(
             context: *mut c_void,
             sink: RowSink,
             output: *mut c_void,
             png_sink: PngSink,
         ) -> i32;
+    }
+
+    #[test]
+    fn macos_embedded_batch_limits_media_and_duplicate_keys() {
+        use BatchAction::*;
+        let mut rows: Vec<_> = (0..129)
+            .map(|i| Entry {
+                key: format!("{i:064x}"),
+                name: "same.png".into(),
+                kind: Kind::Image,
+                added: 100,
+                size: 1024,
+                starred: i % 2 == 1,
+            })
+            .collect();
+        for action in [Reveal, Star, Unstar, Pin, Inspect, Export, Pdf, Stitch] {
+            assert!(batch_items(&[], action).is_err());
+            assert!(batch_items(&rows, action).is_err());
+            assert!(batch_items(&rows[..2], action).is_ok());
+        }
+        assert!(batch_items(&rows[..128], Pdf).is_ok());
+        assert!(batch_items(&rows[..128], Stitch).is_ok());
+        assert!(batch_items(&rows[..1], Export).is_ok());
+        assert!(batch_items(&rows[..1], Stitch).is_err());
+        assert!(batch_items(&rows[..1], Inspect).is_err());
+        assert!(batch_items(&rows[..3], Inspect).is_err());
+        assert!(batch_items(&rows[..24], Pin).is_ok());
+        assert!(batch_items(&rows[..25], Pin).is_err());
+        rows[0].size = 32 * 1024 * 1024;
+        rows[1].size = rows[0].size;
+        assert!(batch_items(&rows[..2], Export).is_ok());
+        assert!(batch_items(&rows[..3], Pdf).is_err());
+        rows[0].size += 1;
+        assert!(batch_items(&rows[..1], Export).is_err());
+        rows[0].kind = Kind::Gif;
+        rows[1].kind = Kind::Movie;
+        rows[1].size = 1 << 35;
+        for action in [Star, Unstar, Reveal] {
+            assert!(batch_items(&rows[..128], action).is_ok());
+        }
+        rows[1].size = 1024;
+        rows[0].size = 1024;
+        for action in [Export, Pdf, Pin, Inspect, Stitch] {
+            assert!(batch_items(&rows[..2], action).is_err());
+        }
+        rows[1].key = rows[0].key.clone();
+        assert!(perform_batch(&rows[..2], Star).is_err());
+        rows[1].key = "/private/tmp/file.png".into();
+        assert!(perform_batch(&rows[..2], Reveal).is_err());
+    }
+
+    // The native fixture sends three real catalog rows and receives a
+    // deliberately reordered, non-contiguous selection. No app or windows.
+    unsafe extern "C" fn select_pair(
+        context: *const c_void,
+        out: *mut BatchItem,
+        count: usize,
+    ) -> bool {
+        if context.is_null() || out.is_null() || count != 2 {
+            return false;
+        }
+        let rows = unsafe { &*context.cast::<Vec<Entry>>() };
+        if rows.len() != 3 {
+            return false;
+        }
+        let selected = [rows[2].clone(), rows[0].clone()];
+        let Ok(items) = batch_items(&selected, BatchAction::Export) else {
+            return false;
+        };
+        unsafe { out.copy_from_nonoverlapping(items.as_ptr(), count) };
+        true
+    }
+
+    #[test]
+    fn macos_embedded_batch_order_atomic_stars_stale_files_and_cancel_without_finder() {
+        assert_eq!(std::mem::size_of::<BatchItem>(), 88);
+        let mut rows = Vec::<Entry>::new();
+        let code = unsafe {
+            rustshot_embedded_batch_fixture((&raw mut rows).cast(), receive, select_pair)
+        };
+        assert_eq!(code, 0, "embedded batch fixture failed at step {code}");
+        assert_eq!(rows[0].name, "a.png");
+        assert!(rows[0].starred && !rows[2].starred);
     }
 
     #[test]

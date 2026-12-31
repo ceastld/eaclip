@@ -13,6 +13,10 @@ use std::{
 #[path = "macos_favorite_image.rs"]
 mod local_image;
 
+#[path = "macos_history_image.rs"]
+mod history_image;
+pub use history_image::{MacHistoryImage, MacHistoryImageOffer};
+
 #[path = "macos_favorite_capture.rs"]
 mod capture;
 pub use capture::MacFavoriteCapture;

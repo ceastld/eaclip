@@ -130,6 +130,34 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             assert_eq!(gallery["gallery"]["visibleCount"], 93);
             assert_eq!(gallery["gallery"]["list"], false);
             assert!((2..=72).contains(&gallery["gallery"]["thumbnails"].as_u64().unwrap()));
+            let selection = |cx: &mut gpui::AsyncApp| {
+                handle.update(cx, |view, _, cx| view.gallery_selection_visual(cx)).unwrap()
+            };
+            let gallery_click = |cx: &mut gpui::AsyncApp, x: f32, y: f32, command, shift| {
+                use gpui::{point, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+                target.update(cx, |_, window, app| {
+                    let position = point(px(x), px(editor_tokens.layout.title_bar_height + 36. + y));
+                    let modifiers = Modifiers { platform: command, shift, ..Default::default() };
+                    window.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                        position, modifiers, ..Default::default()
+                    }), app);
+                    window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                        position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default()
+                    }), app);
+                    window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                        position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default()
+                    }), app);
+                }).unwrap();
+            };
+            // The 440-point fixture lays out three grid columns. Click their
+            // interiors so this exercises the actual card hitboxes and modifiers.
+            assert_eq!(selection(cx), [0]);
+            gallery_click(cx, 220., 40., true, false);
+            assert_eq!(selection(cx), [0, 1]);
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_click(cx, 365., 40., false, true);
+            assert_eq!(selection(cx), [1, 2]);
+            Timer::after(Duration::from_millis(180)).await;
             // Click the actual list button at the right edge of the gallery toolbar.
             target.update(cx, |_, window, app| {
                 use gpui::{point, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
@@ -143,6 +171,18 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
                 }), app);
             }).unwrap();
             assert_eq!(report(cx)["gallery"]["list"], true);
+            Timer::after(Duration::from_millis(180)).await;
+            assert_eq!(selection(cx), [1, 2]);
+            gallery_click(cx, 185., 3. * 64. + 24., true, false);
+            assert_eq!(selection(cx), [1, 2, 3]);
+            Timer::after(Duration::from_millis(180)).await;
+            send(cx, "cmd-a", None);
+            assert_eq!(selection(cx), (0..93).collect::<Vec<_>>());
+            send(cx, "cmd-c", None);
+            assert_eq!(selection(cx).len(), 93);
+            send(cx, "escape", None);
+            assert!(selection(cx).is_empty());
+            println!("Embedded gallery grid and list multi-selection, Select All, copy guard and Escape passed.");
             send(cx, "cmd-f", None);
             Timer::after(Duration::from_millis(250)).await;
             send(cx, "x", Some("蓝色"));

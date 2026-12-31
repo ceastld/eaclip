@@ -13,7 +13,37 @@ impl Action {
             Self::Locate => ("desktop", tr("在屏幕上标出", "Locate on screen")),
             Self::Duplicate => ("plus", tr("再贴一张", "Pin another copy")),
             Self::Restore => ("history", tr("恢复贴图", "Restore pin")),
+            Self::Batch(command) => command.button(),
         }
+    }
+}
+
+impl Batch {
+    fn button(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Star => ("star", tr("全部加星标", "Star selection")),
+            Self::Unstar => ("star", tr("全部取消星标", "Unstar selection")),
+            Self::Reveal => ("folder", tr("在 Finder 中显示", "Show in Finder")),
+            Self::Inspect => ("panel-right", tr("对比两张图片", "Compare two images")),
+            Self::Stitch => ("grid", tr("按选择顺序拼接", "Stitch in selection order")),
+            Self::Pin => ("pin", tr("按选择顺序贴到屏幕", "Pin in selection order")),
+            Self::Pdf => (
+                "file",
+                tr("按选择顺序生成 PDF", "Create PDF in selection order"),
+            ),
+            Self::Export => ("image", tr("导出所选图片", "Export selected images")),
+        }
+    }
+
+    fn tool_label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Inspect => tr("对比", "Compare"),
+            Self::Stitch => tr("拼接", "Stitch"),
+            Self::Pin => tr("贴图", "Pin"),
+            Self::Pdf => "PDF",
+            Self::Export => tr("导出", "Export"),
+            _ => return None,
+        })
     }
 }
 
@@ -69,7 +99,8 @@ impl Panel {
 
     pub(super) fn keep_selection(&self) {
         if let Some(index) = self
-            .selected
+            .selection
+            .active
             .and_then(|i| self.visible.iter().position(|&x| x == i))
         {
             self.scroll
@@ -125,6 +156,7 @@ impl Panel {
                         }
                         this.focus.focus(window);
                         if this.category != category {
+                            this.stamp = None;
                             this.category = category;
                             this.reload(cx);
                         }
@@ -132,6 +164,33 @@ impl Panel {
             );
         }
         bar = bar.child(div().flex_1().min_w_0());
+        if !self.category.pins() && self.width >= 350. {
+            let generation = self.view_generation;
+            bar = bar.child(
+                button(
+                    tokens,
+                    t,
+                    "gallery-select-all",
+                    (
+                        "all",
+                        tr(
+                            "全选 ⌘A · ⌘点击多选 · ⇧点击选择范围",
+                            "Select all ⌘A · ⌘-click to toggle · ⇧-click for a range",
+                        ),
+                    ),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.view_generation == generation
+                        && this.current(cx)
+                        && !this.search.read(cx).is_composing()
+                    {
+                        this.focus.focus(window);
+                        this.select_all(generation, window, cx);
+                    }
+                })),
+            );
+        }
         for (list, name, label) in [
             (false, "grid", tr("缩略图", "Thumbnails")),
             (true, "list", tr("列表", "List")),
@@ -143,7 +202,10 @@ impl Panel {
                             return;
                         }
                         this.focus.focus(window);
-                        this.list = list;
+                        if this.list != list {
+                            this.view_generation = this.view_generation.wrapping_add(1);
+                            this.list = list;
+                        }
                         this.keep_selection();
                         cx.notify();
                     },
@@ -161,7 +223,8 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let row = &self.entries[index];
-        let selected = self.selected == Some(index);
+        let ordinal = self.selection.order.iter().position(|i| *i == index);
+        let selected = ordinal.is_some();
         let generation = self.view_generation;
         let hover = color(&t.hover);
         let mut image = div()
@@ -193,6 +256,23 @@ impl Panel {
                 if self.list { 19. } else { 26. },
                 color(&t.text_muted),
             ));
+        }
+        if let Some(n) = ordinal.filter(|_| self.selection.order.len() > 1) {
+            image = image.child(
+                div()
+                    .absolute()
+                    .left(px(3.))
+                    .top(px(3.))
+                    .rounded(px(5.))
+                    .px(px(5.))
+                    .min_w(px(18.))
+                    .bg(color(&t.accent))
+                    .text_color(gpui::rgb(0xffffff))
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_center()
+                    .child((n + 1).to_string()),
+            );
         }
         if row.starred {
             image = image.child(
@@ -256,7 +336,13 @@ impl Panel {
             .border_color(gpui::transparent_black())
             .when(selected, |e| {
                 e.bg(color(&t.selected))
-                    .border_color(color(&t.accent).opacity(0.62))
+                    .border_color(color(&t.accent).opacity(
+                        if self.selection.active == Some(index) {
+                            1.
+                        } else {
+                            0.55
+                        },
+                    ))
             })
             .when(!selected, |e| e.hover(move |s| s.bg(hover)))
             .child(image)
@@ -270,17 +356,15 @@ impl Panel {
                         return;
                     }
                     this.focus.focus(window);
-                    let twice = this.selected == Some(index) && event.click_count() == 2;
-                    if this.selected != Some(index) {
-                        this.cancel();
-                    }
-                    this.selected = Some(index);
-                    this.message = None;
+                    let modifiers = event.modifiers();
+                    let twice = this.selection.sole() == Some(index)
+                        && !modifiers.modified()
+                        && event.click_count() == 2;
+                    this.choose(index, modifiers.platform, modifiers.shift, cx);
                     if twice {
                         let action = this.entries[index].actions()[0];
                         this.perform(action, generation, index, window, cx);
                     }
-                    cx.notify();
                 }),
             )
             .into_any_element()
@@ -331,7 +415,94 @@ impl Panel {
             .collect()
     }
 
-    fn footer(&self, tokens: &DesignTokens, t: &ThemeTokens, cx: &mut Context<Self>) -> gpui::Div {
+    fn tool_strip(
+        &self,
+        t: &ThemeTokens,
+        choices: &[Batch],
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let n = self.selection.order.len();
+        if n <= 1 && !self.tools_open {
+            return None;
+        }
+        let generation = self.view_generation;
+        let mut strip = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_wrap()
+            .px(px(5.))
+            .py(px(3.))
+            .gap(px(3.))
+            .bg(color(&t.surface))
+            .text_size(px(12.))
+            .text_color(color(&t.text_secondary));
+        let mut any = false;
+        for &command in choices {
+            let Some(label) = command.tool_label() else {
+                continue;
+            };
+            any = true;
+            let hover = color(&t.hover);
+            strip = strip.child(
+                div()
+                    .id(("gallery-image-action", command as usize))
+                    .rounded(px(5.))
+                    .bg(color(&t.secondary))
+                    .px(px(if self.width < 360. { 6. } else { 10. }))
+                    .line_height(px(24.))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(move |e| e.bg(hover))
+                    .when(self.pending.is_some(), |e| e.opacity(0.45))
+                    .child(label)
+                    .tooltip(preference_tooltip(command.button().1.into(), t.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.batch(command, generation, window, cx);
+                    })),
+            );
+        }
+        if !any {
+            let note = if n > 128 {
+                tr(
+                    "每批最多 128 项，请缩小选择范围。",
+                    "Select up to 128 items per batch.",
+                )
+            } else if self.stamp.is_some_and(|s| s.masked) {
+                tr(
+                    "遮挡开启时仅可批量调整星标。",
+                    "While masking is on, only stars can be changed in bulk.",
+                )
+            } else if self
+                .selection
+                .order
+                .iter()
+                .all(|i| self.entries[*i].kind == Kind::Image)
+            {
+                tr(
+                    "图片工具每批最多 64 MB。",
+                    "Image tools accept up to 64 MB per batch.",
+                )
+            } else {
+                tr(
+                    "仅静态图片可拼接或导出。",
+                    "Select still images only to stitch or export.",
+                )
+            };
+            strip = strip.child(note);
+        }
+        Some(strip)
+    }
+
+    fn footer(
+        &self,
+        tokens: &DesignTokens,
+        t: &ThemeTokens,
+        choices: &[Batch],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let mut footer = div()
             .w_full()
             .flex()
@@ -343,7 +514,16 @@ impl Panel {
             .border_t_1()
             .border_color(color(&t.border))
             .bg(color(&t.surface));
-        let counter = format!("{} / {}", self.visible.len(), self.entries.len());
+        let n = self.selection.order.len();
+        let counter = if n > 1 {
+            if cliphost_core::i18n::is_english() {
+                format!("{n} selected")
+            } else {
+                format!("已选 {n} 项")
+            }
+        } else {
+            format!("{} / {}", self.visible.len(), self.entries.len())
+        };
         footer = footer
             .child(
                 button(
@@ -369,7 +549,7 @@ impl Panel {
                     .child(counter),
             );
         let generation = self.view_generation;
-        if let Some(index) = self.selected {
+        if let Some(index) = self.selection.sole() {
             let row = &self.entries[index];
             for &action in row.actions() {
                 let label = action.button(row.starred);
@@ -387,6 +567,58 @@ impl Panel {
                     })),
                 );
             }
+        }
+        for &command in choices.iter().filter(|op| op.tool_label().is_none()) {
+            let label = command.button();
+            footer = footer.child(
+                button(tokens, t, label.0, label, command == Batch::Unstar)
+                    .when(self.pending.is_some(), |e| e.opacity(0.45))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.batch(command, generation, window, cx);
+                    })),
+            );
+        }
+        if n == 1 && choices.contains(&Batch::Pdf) {
+            footer = footer.child(
+                button(
+                    tokens,
+                    t,
+                    "gallery-more",
+                    ("more", tr("图片工具", "Image tools")),
+                    self.tools_open,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.view_generation == generation
+                        && this.current(cx)
+                        && !this.search.read(cx).is_composing()
+                    {
+                        this.focus.focus(window);
+                        this.tools_open = !this.tools_open;
+                        this.view_generation = this.view_generation.wrapping_add(1);
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        if n > 1 {
+            footer = footer.child(
+                button(
+                    tokens,
+                    t,
+                    "gallery-clear",
+                    ("close", tr("取消选择 Esc", "Clear selection Esc")),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.view_generation == generation
+                        && this.current(cx)
+                        && !this.search.read(cx).is_composing()
+                    {
+                        this.focus.focus(window);
+                        this.select(Selection::default(), cx);
+                    }
+                })),
+            );
         }
         if !self.category.pins() {
             footer = footer.child(
@@ -441,7 +673,8 @@ impl Render for Panel {
         let t = tokens.theme(self.dark);
         #[cfg(target_os = "macos")]
         let body = body.when_some(
-            self.selected
+            self.selection
+                .sole()
                 .filter(|&i| self.entries[i].actions().contains(&Action::Copy)),
             |body, index| {
                 let generation = self.view_generation;
@@ -454,6 +687,15 @@ impl Render for Panel {
                 )
             },
         );
+        #[cfg(target_os = "macos")]
+        let body = body.when(!self.category.pins(), |body| {
+            let generation = self.view_generation;
+            body.on_action(
+                cx.listener(move |panel, _: &crate::input::SelectAll, window, cx| {
+                    panel.select_all(generation, window, cx);
+                }),
+            )
+        });
         let mut body = body.child(self.header(tokens, t, cx));
         if let Some(message) = self
             .message
@@ -534,6 +776,10 @@ impl Render for Panel {
                 .min_h_0(),
             );
         }
-        body.child(self.footer(tokens, t, cx))
+        let choices = self.choices();
+        if let Some(strip) = self.tool_strip(t, &choices, cx) {
+            body = body.child(strip);
+        }
+        body.child(self.footer(tokens, t, &choices, cx))
     }
 }

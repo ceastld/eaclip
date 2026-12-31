@@ -186,6 +186,10 @@ def disk_image(app, archive, run):
         "-format", "UDZO", "-o", archive)
 
 
+def zip_app(app, archive, run):
+    run("/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive)
+
+
 def package(app, archive, args, info, run):
     sign = ["/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp"]
     verify = ["/usr/bin/codesign", "--verify", "--strict", "--verbose=2"]
@@ -201,15 +205,14 @@ def package(app, archive, args, info, run):
             run("/usr/sbin/spctl", "--assess", "--type", "open", "--context", "context:primary-signature", archive)
             return log
     else:
-        zip_app = ["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app]
         if args.notarize:
             # ZIP files cannot be stapled. Submit once, then archive the stapled app.
             submission = app.parent.parent / "submission.zip"
-            run(*zip_app, submission)
+            zip_app(app, submission, run)
             log = notarize(submission, app, args.keychain_profile, run)
             run(*verify, "--deep", app)
             run("/usr/sbin/spctl", "--assess", "--type", "execute", app)
-        run(*zip_app, archive)
+        zip_app(app, archive, run)
         if args.notarize:
             return log
     return None

@@ -6,9 +6,11 @@ use std::path::PathBuf;
 
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {
+    fn eaclip_cancel_history_image(token: u64);
     fn eaclip_macos_favorite_image_sheet(
         view: *mut c_void,
         english: bool,
+        history: u64,
         png: *const u8,
         size: usize,
         detail: *const u8,
@@ -56,22 +58,63 @@ extern "C" fn reply(context: *mut c_void, status: i32, path: *const u8, len: usi
     let _ = sender.send(answer);
 }
 
+fn dimensions(ext: &str, width: u32, height: u32, size: usize) -> String {
+    let format = match ext {
+        "gif" => tr("GIF（预览首帧）", "GIF (first frame shown)"),
+        "jpg" => "JPEG",
+        _ => "PNG",
+    };
+    format!("{format} · {width} × {height} · {size} B")
+}
+
 fn detail(root: bool, ext: &str, width: u32, height: u32, size: usize) -> String {
     let target = if root {
         tr("收藏根目录", "Favorites root")
     } else {
         tr("当前收藏夹", "Current favorites folder")
     };
-    let format = match ext {
-        "gif" => tr("GIF（预览首帧）", "GIF (first frame shown)"),
-        "jpg" => "JPEG",
-        _ => "PNG",
-    };
+    let info = dimensions(ext, width, height, size);
     let warning = tr(
         "保存原图副本，移动原文件不影响收藏。图片可能含有位置等元数据。启用收藏同步后，图片和元数据也可能同步。",
         "A copy stays available if you move the original. It may include metadata such as location. Favorites sync may upload the image and its metadata.",
     );
-    format!("{target}\n{format} · {width} × {height} · {size} B\n\n{warning}")
+    format!("{target}\n{info}\n\n{warning}")
+}
+
+pub(crate) struct HistoryConfirmation {
+    token: u64,
+    answer: oneshot::Receiver<Answer>,
+}
+
+impl Drop for HistoryConfirmation {
+    fn drop(&mut self) {
+        unsafe { eaclip_cancel_history_image(self.token) };
+    }
+}
+
+impl HistoryConfirmation {
+    pub(crate) fn show(
+        window: &gpui::Window,
+        plan: &cliphost_core::host::MacHistoryImage,
+    ) -> Option<Self> {
+        let (png, ext, w, h, size) = plan.preview();
+        let info = dimensions(ext, w, h, size);
+        let warning = tr(
+            "另存原图到剪贴板历史，保留原文件记录，不更改系统剪贴板。原图可能含位置等元数据。副本也受历史清理设置影响。",
+            "The original file entry stays in History. The copy may include metadata such as location and is subject to history cleanup. The clipboard stays unchanged.",
+        );
+        let token = crate::menu::next_lease();
+        let answer = begin_sheet(window, token, png, &format!("{info}\n\n{warning}"))?;
+        Some(Self { token, answer })
+    }
+
+    pub(crate) async fn approved(mut self) -> Result<bool, String> {
+        match (&mut self.answer).await {
+            Ok(Answer::Approved) => Ok(true),
+            Ok(Answer::Cancel) => Ok(false),
+            _ => Err(tr("图片确认已失效。", "The image confirmation expired.").into()),
+        }
+    }
 }
 
 fn sheet(
@@ -79,12 +122,6 @@ fn sheet(
     root: bool,
     plan: Option<&MacClipboardFavorite>,
 ) -> Option<oneshot::Receiver<Answer>> {
-    if !window.is_window_active() {
-        return None;
-    }
-    let RawWindowHandle::AppKit(app) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
-        return None;
-    };
     let (png, message) = match plan {
         Some(plan) => {
             let (png, ext, w, h, size) = plan.local_image_preview()?;
@@ -92,12 +129,28 @@ fn sheet(
         }
         None => (&[][..], String::new()),
     };
+    begin_sheet(window, 0, png, &message)
+}
+
+fn begin_sheet(
+    window: &gpui::Window,
+    history: u64,
+    png: &[u8],
+    message: &str,
+) -> Option<oneshot::Receiver<Answer>> {
+    if !window.is_window_active() {
+        return None;
+    }
+    let RawWindowHandle::AppKit(app) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
     let (sender, receiver) = oneshot::channel::<Answer>();
     let raw = Box::into_raw(Box::new(sender));
     let started = unsafe {
         eaclip_macos_favorite_image_sheet(
             app.ns_view.as_ptr(),
             cliphost_core::i18n::is_english(),
+            history,
             png.as_ptr(),
             png.len(),
             message.as_ptr(),

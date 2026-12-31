@@ -27,8 +27,11 @@ use rustshot::{macos_gallery::embedded as files, macos_pin::embedded as pins};
 mod fixtures;
 #[path = "macos_gallery_rows.rs"]
 mod rows;
+#[path = "macos_gallery_selection.rs"]
+mod selection;
 #[cfg(any(test, debug_assertions))]
 use fixtures::{sample_image, sample_rows};
+use selection::{Batch, Selection};
 
 #[derive(Clone, Debug)]
 enum Origin {
@@ -196,6 +199,7 @@ enum Action {
     Locate,
     Duplicate,
     Restore,
+    Batch(Batch),
 }
 
 // Only visible rows and a single row of prefetch on both sides may request
@@ -267,7 +271,8 @@ pub(super) struct Panel {
     message: Option<String>,
     entries: Vec<Row>,
     visible: Vec<usize>,
-    selected: Option<usize>,
+    selection: Selection,
+    tools_open: bool,
     wanted: Vec<usize>,
     next_viewport: Option<(u64, Range<usize>)>,
     reading: HashSet<usize>,
@@ -333,7 +338,8 @@ impl Panel {
             message: None,
             entries: Vec::new(),
             visible: Vec::new(),
-            selected: None,
+            selection: Selection::default(),
+            tools_open: false,
             wanted: Vec::new(),
             next_viewport: None,
             reading: HashSet::new(),
@@ -419,7 +425,8 @@ impl Panel {
         self.loading = false;
         self.visible.clear();
         self.entries.clear();
-        self.selected = None;
+        self.selection = Selection::default();
+        self.tools_open = false;
         self.message = None;
         self.clear_images(cx);
     }
@@ -451,10 +458,24 @@ impl Panel {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        // A successful batch star changes the native revision. Preserve exact
+        // identities for that refresh, never positions or a partial batch.
         let selected = self
-            .selected
-            .and_then(|i| self.entries.get(i))
-            .map(|item| item.key.clone());
+            .stamp
+            .zip(self.stamp_now(cx))
+            .filter(|(old, new)| {
+                !self.entries.is_empty()
+                    && old.feature == new.feature
+                    && old.presentation == new.presentation
+                    && old.masked == new.masked
+            })
+            .map(|_| {
+                self.selection
+                    .order
+                    .iter()
+                    .map(|i| self.entries[*i].key.clone())
+                    .collect::<Vec<_>>()
+            });
         self.reset(cx);
         self.stamp = self.stamp_now(cx);
         cx.notify();
@@ -475,6 +496,7 @@ impl Panel {
                 return;
             }
             let generation = self.generation;
+            let view_generation = self.view_generation;
             self.loading = true;
             cx.spawn(async move |this, cx| {
                 let result = cx
@@ -493,15 +515,22 @@ impl Panel {
                         Ok(rows) => this.entries = rows,
                         Err(e) => this.message = Some(e),
                     }
-                    this.filter(selected.as_deref(), cx);
+                    let keep = (view_generation == this.view_generation)
+                        .then_some(selected)
+                        .flatten();
+                    this.filter(keep.as_deref(), cx);
                 });
             })
             .detach();
         }
     }
 
-    fn filter(&mut self, keep: Option<&str>, cx: &mut Context<Self>) {
+    fn filter(&mut self, keep: Option<&[String]>, cx: &mut Context<Self>) {
         self.cancel();
+        self.tools_open = false;
+        if !self.entries.is_empty() {
+            self.message = None;
+        }
         self.view_generation = self.view_generation.wrapping_add(1);
         let terms: Vec<_> = self
             .query
@@ -515,16 +544,12 @@ impl Panel {
             .filter(|(_, entry)| entry.matches(self.category, self.range, &terms))
             .map(|(i, _)| i)
             .collect();
-        self.selected = keep
-            .and_then(|key| {
-                self.visible
-                    .iter()
-                    .find(|&&i| self.entries[i].key == key)
-                    .copied()
-            })
-            .or_else(|| self.visible.first().copied());
+        self.selection = Selection::restore(keep, &self.entries, &self.visible);
         self.wanted.clear();
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        if keep.is_some() {
+            self.keep_selection();
+        }
         cx.notify();
     }
 
@@ -643,7 +668,8 @@ impl Panel {
     ) {
         if !window.is_window_active()
             || self.view_generation != generation
-            || self.selected != Some(index)
+            || self.selection.sole() != Some(index)
+            || !self.visible.contains(&index)
             || !self.current(cx)
             || self.pending.is_some()
             || self.search.read(cx).is_composing()
@@ -696,15 +722,43 @@ impl Panel {
         cx.notify();
     }
 
-    fn navigate(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn navigate(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.current(cx) {
             return false;
+        }
+        if key == "escape" && self.selection.order.len() > 1 {
+            self.select(Selection::default(), cx);
+            return true;
+        }
+        if key == "escape" && self.tools_open {
+            self.tools_open = false;
+            self.view_generation = self.view_generation.wrapping_add(1);
+            cx.notify();
+            return true;
         }
         if key == "escape" && !self.query.is_empty() {
             self.escape_search(window, cx);
             return true;
         }
-        let Some(index) = self.selected else {
+        let Some(index) = self.selection.active else {
+            if !self.visible.is_empty()
+                && matches!(key, "left" | "up" | "right" | "down" | "home" | "end")
+            {
+                let pos = if matches!(key, "end" | "up" | "left") {
+                    self.visible.len() - 1
+                } else {
+                    0
+                };
+                self.choose(self.visible[pos], false, false, cx);
+                self.keep_selection();
+                return true;
+            }
             return false;
         };
         let Some(pos) = self.visible.iter().position(|i| *i == index) else {
@@ -726,11 +780,7 @@ impl Panel {
             }
             _ => return false,
         };
-        if pos != next {
-            self.cancel();
-        }
-        self.selected = Some(self.visible[next]);
-        self.message = None;
+        self.choose(self.visible[next], false, shift, cx);
         self.scroll
             .scroll_to_item(next / columns, ScrollStrategy::Center);
         cx.notify();
@@ -909,17 +959,28 @@ impl ClipboardPreview {
         if !workspace.0.read(cx).focus.is_focused(window) {
             return false;
         }
+        if modifiers.platform && modifiers.number_of_modifiers() == 1 && key == "a" {
+            if !event.is_held {
+                workspace
+                    .0
+                    .update(cx, |p, cx| p.select_all(p.view_generation, window, cx));
+            }
+            return true;
+        }
         if modifiers.platform && modifiers.number_of_modifiers() == 1 && key == "c" {
             if !event.is_held {
                 workspace.0.update(cx, |p, cx| {
-                    if let Some(index) = p.selected {
+                    if let Some(index) = p.selection.sole() {
                         p.perform(Action::Copy, p.view_generation, index, window, cx);
                     }
                 });
             }
             return true;
         }
-        if modifiers.modified() {
+        let extend = modifiers.shift
+            && modifiers.number_of_modifiers() == 1
+            && matches!(key, "left" | "right" | "up" | "down" | "home" | "end");
+        if modifiers.modified() && !extend {
             return false;
         }
         if key == "backspace" {
@@ -930,7 +991,9 @@ impl ClipboardPreview {
         if event.is_held && matches!(key, "enter" | "space" | "escape") {
             return true;
         }
-        let handled = workspace.0.update(cx, |p, cx| p.navigate(key, window, cx));
+        let handled = workspace
+            .0
+            .update(cx, |p, cx| p.navigate(key, extend, window, cx));
         if !handled && key == "escape" {
             self.set_clipboard_route("/clipboard", window, cx);
             return true;
