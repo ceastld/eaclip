@@ -402,7 +402,13 @@ impl HostState {
             self.input_cancel_text_instruction(inner);
             return true;
         }
-        if self.input_dispatch_native_context_menu_escape(inner, ev) {
+        // During selection a fresh Escape belongs to the capture selector,
+        // not a context menu visible behind it. An already-held press still
+        // drains through its original owner.
+        if (!inner.capture_visibility.is_some_and(CaptureVisibility::holding_input)
+            || inner.native_context_menu_escape_down)
+            && self.input_dispatch_native_context_menu_escape(inner, ev)
+        {
             return true;
         }
         // Windows owns input during its move/resize loop. A partial external

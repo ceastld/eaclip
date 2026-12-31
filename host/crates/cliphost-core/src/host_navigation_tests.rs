@@ -167,6 +167,21 @@ fn accepted_capture_that_finishes_before_first_poll_uses_short_release_tail() {
 
 #[cfg(feature = "fusion")]
 #[test]
+fn capture_selector_escape_does_not_close_underlying_context_menu() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.set_window_runtime_ready(true);
+    host.request_show();
+    assert!(host.acquire_native_context_menu(1, "clipboard"));
+    host.prepare_fusion_capture(false).unwrap();
+    let esc = key(0x1B);
+    assert!(!host.dispatch_low_level_key(esc));
+    assert!(host.native_context_menu_is_current(1));
+    assert!(host.hide_snapshot().visible);
+}
+#[cfg(feature = "fusion")]
+#[test]
 fn capture_visibility_never_blocks_explicit_hide_or_reopens_retired_clipboard() {
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();
