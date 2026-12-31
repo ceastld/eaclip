@@ -76,6 +76,11 @@ mod list_settings;
 mod filter_popover;
 #[path = "clipboard_gallery.rs"]
 mod clipboard_gallery;
+#[path = "gallery_dates.rs"]
+mod gallery_dates;
+#[path = "gallery_picker.rs"]
+mod gallery_picker;
+use gallery_picker::FilterPanel;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), all(test, windows, feature = "fusion")))]
 #[path = "macos_clipboard_gallery.rs"]
 mod macos_clipboard_gallery;
@@ -488,8 +493,8 @@ pub struct ClipboardPreview {
     /// Category bar from `ClipFilterConfig`; `category` is the selected key.
     tabs: Vec<CategoryTab>,
     advanced: AdvancedFilter,
-    /// Open search-box filter popover with its (start, end, single) date fields.
-    filter_panel: Option<([Entity<SearchInput>; 3], Vec<Subscription>)>,
+    /// Only the active tab owns a filter popover and its input subscriptions.
+    filter_panel: Option<FilterPanel>,
     search_filter_anchor: ButtonAnchor,
     tag_editor: Option<(Entity<FilterTabsEditor>, Subscription)>,
     /// 「⋯」 category overflow and management menu.
@@ -4839,8 +4844,8 @@ impl ClipboardPreview {
             ..colors
         };
         self.search.update(cx, |input, cx| input.set_colors(search_colors, cx));
-        if let Some((fields, _)) = &self.filter_panel {
-            for input in fields { input.update(cx, |input, cx| input.set_colors(colors, cx)); }
+        if let Some(panel) = &self.filter_panel {
+            panel.set_colors(colors, cx);
         }
         if let Some((controls, _)) = &self.appearance_controls {
             controls.update(cx, |controls, cx| controls.set_design_tokens(tokens.clone(), dark, cx));
@@ -5911,17 +5916,16 @@ impl ClipboardPreview {
     fn toggle_filter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.gallery_overlay(cx) { return; }
         self.close_process_editor(window, cx);
-        if self.filter_panel.take().is_some() {
+        if self.filter_panel.is_some() {
             self.close_filter_panel(window, cx);
             return;
         }
         self.list_settings = None;
         if self.gallery_active() {
-            self.gallery.draft = self.gallery.filter.clone();
-            self.gallery.error = None;
-            self.focus.focus(window);
+            self.open_gallery_picker(window, cx);
+            return;
         }
-        let advanced = self.current_filter();
+        let advanced = &self.advanced;
         let fields = [
             self.make_field(
                 advanced.start.clone(),
@@ -5945,7 +5949,7 @@ impl ClipboardPreview {
         let mut subscriptions = Vec::new();
         for (index, field) in fields.iter().enumerate() {
             subscriptions.push(
-                cx.subscribe_in(field, window, move |this, _, event, window, cx| {
+                cx.subscribe_in(field, window, move |this, _, event, _, cx| {
                     if let SearchEvent::Changed(text) = event {
                         let text = text.trim().to_string();
                         this.set_advanced(|filter| match index {
@@ -5953,15 +5957,11 @@ impl ClipboardPreview {
                             1 => filter.end = text,
                             _ => filter.date = text,
                         }, cx);
-                    } else if this.gallery_active() && (matches!(event, SearchEvent::Escape)
-                        || matches!(event, SearchEvent::Submit) && this.gallery.error.is_none())
-                    {
-                        this.close_filter_panel(window, cx);
                     }
                 }),
             );
         }
-        self.filter_panel = Some((fields, subscriptions));
+        self.filter_panel = Some(FilterPanel::History { fields, _subscriptions: subscriptions });
         cx.notify();
     }
 
@@ -5981,12 +5981,6 @@ impl ClipboardPreview {
     }
 
     fn set_advanced(&mut self, update: impl FnOnce(&mut AdvancedFilter), cx: &mut Context<Self>) {
-        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
-        if self.gallery_active() {
-            self.gallery.set_filter(update, cx);
-            cx.notify();
-            return;
-        }
         let before = self.advanced.sort_type;
         update(&mut self.advanced);
         if self.advanced.sort_type != before {
@@ -6172,9 +6166,7 @@ impl ClipboardPreview {
             size.height.into(),
         );
         let compact = geometry.height < 240.0;
-        let advanced = self.current_filter();
-        let gallery = self.gallery_active();
-        let error = self.gallery.error.filter(|_| gallery);
+        let advanced = &self.advanced;
         let title = |text: &'static str| {
             rsx! {
                 <div pt={px(if compact { 3.0 } else { 8.0 })} pb={px(if compact { 1.0 } else { 4.0 })} text_size={px(12.0)}
@@ -6229,47 +6221,44 @@ impl ClipboardPreview {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let content =
             div().flex().flex_col().flex_none()
-                .when(!gallery, |body| {
-                    body
-                        .child(title(tr("粘贴行为", "Paste mode")))
+                .child(title(tr("粘贴行为", "Paste mode")))
+                .child(
+                    rsx! {
+                        <div id={"filter-sort"} flex items_center justify_between cursor_pointer
+                            text_size={px(13.0)}>
+                            {tr("粘贴后置顶", "Pin after paste")}
+                        </div>
+                    }
                         .child(
                             rsx! {
-                                <div id={"filter-sort"} flex items_center justify_between cursor_pointer
-                                    text_size={px(13.0)}>
-                                    {tr("粘贴后置顶", "Pin after paste")}
-                                </div>
+                                <div w={px(s.switch_width)} h={px(s.switch_height)} flex_none
+                                    rounded_full p={px(2.0)} flex />
                             }
-                                .child(
-                                    rsx! {
-                                        <div w={px(s.switch_width)} h={px(s.switch_height)} flex_none
-                                            rounded_full p={px(2.0)} flex />
-                                    }
-                                        .when(sort_on, |track| track.justify_end())
-                                        .bg(color(if sort_on {
-                                            &t.accent
-                                        } else {
-                                            &t.border_secondary
-                                        }))
-                                        .child(div().size(px(knob)).rounded_full().bg(gpui::white())),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_advanced(|a| a.sort_type = if sort_on { 0 } else { 1 }, cx)
-                                })),
-                        )
-                        .child(title(tr("按使用状态筛选", "Usage filter")))
-                        .child(div().flex().flex_wrap().gap(px(4.0)).children(usage.map(
-                            |(value, label)| {
-                                self.chip(
-                                    SharedString::from(format!("usage-{value}")),
-                                    label,
-                                    advanced.usage_filter == value,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_advanced(|a| a.usage_filter = value, cx)
+                                .when(sort_on, |track| track.justify_end())
+                                .bg(color(if sort_on {
+                                    &t.accent
+                                } else {
+                                    &t.border_secondary
                                 }))
-                            },
-                        )))
-                })
+                                .child(div().size(px(knob)).rounded_full().bg(gpui::white())),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_advanced(|a| a.sort_type = if sort_on { 0 } else { 1 }, cx)
+                        })),
+                )
+                .child(title(tr("按使用状态筛选", "Usage filter")))
+                .child(div().flex().flex_wrap().gap(px(4.0)).children(usage.map(
+                    |(value, label)| {
+                        self.chip(
+                            SharedString::from(format!("usage-{value}")),
+                            label,
+                            advanced.usage_filter == value,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_advanced(|a| a.usage_filter = value, cx)
+                        }))
+                    },
+                )))
                 .child(title(tr("按创建时间筛选", "Date filter")))
                 .child(div().flex().flex_wrap().gap(px(4.0)).children(created.map(
                     |(value, label)| {
@@ -6305,14 +6294,11 @@ impl ClipboardPreview {
                         },
                     )
                 })
-                .when_some(error, |body, message| {
-                    body.child(div().pt_1().text_size(px(12.)).text_color(color(&t.error)).child(message))
-                })
                 // Date fields need native keyboard activation in the no-focus window.
                 .capture_any_mouse_down(cx.listener(
                     |this, event: &gpui::MouseDownEvent, window, cx| {
                         if event.button == MouseButton::Left
-                            && matches!(this.current_filter().create_time_filter, -1 | -2)
+                            && matches!(this.advanced.create_time_filter, -1 | -2)
                         {
                             this.engage_keyboard(window, cx);
                         }
@@ -6332,7 +6318,7 @@ impl ClipboardPreview {
                                 for field in this
                                     .filter_panel
                                     .iter()
-                                    .flat_map(|(fields, _)| fields.clone())
+                                    .flat_map(FilterPanel::fields)
                                 {
                                     field.update(cx, |input, cx| {
                                         input.set_text(String::new(), window, cx)
@@ -6343,10 +6329,7 @@ impl ClipboardPreview {
                         ))
                         .child(div().flex_1())
                         .child(button("filter-done", tr("完成", "Done"), true)
-                            .when(error.is_some(), |done| done.opacity(0.5).cursor_default())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if error.is_none() { this.close_filter_panel(window, cx); }
-                            }))),
+                            .on_click(cx.listener(|this, _, window, cx| this.close_filter_panel(window, cx)))),
                 );
         div()
             .id("filter-backdrop")
@@ -7383,7 +7366,10 @@ impl ClipboardPreview {
             if let Some(workspace) = self.gallery.workspace.as_ref().filter(|_| self.gallery_active()) {
                 let (count, list, thumbnails) = workspace.gallery_diagnostics(cx);
                 report["gallery"] = json!({"visibleCount":count, "list":list, "thumbnails":thumbnails,
-                    "timeFilter": self.gallery.filter.create_time_filter, "filterOpen":self.filter_panel.is_some()});
+                    "timeFilter": self.gallery.filter.code(), "filterOpen":self.filter_panel.is_some()});
+                if let Some(FilterPanel::Gallery(picker)) = &self.filter_panel {
+                    picker.add_diagnostics(&mut report["gallery"]);
+                }
             }
             report["listSettings"] = self.list_settings_diagnostics(window, cx);
             report["filterPopover"] = self.filter_popover_diagnostics(window, cx);
@@ -7516,7 +7502,7 @@ impl Render for ClipboardPreview {
             self.search.update(cx, |input, cx| {
                 input.set_placeholder("", cx);
             });
-            if let Some((fields, _)) = &self.filter_panel {
+            if let Some(FilterPanel::History {fields, ..}) = &self.filter_panel {
                 for (field, (zh, en)) in fields.iter().zip([
                     ("开始 YYYY-MM-DD", "Start YYYY-MM-DD"),
                     ("结束 YYYY-MM-DD", "End YYYY-MM-DD"),
@@ -7672,7 +7658,9 @@ impl Render for ClipboardPreview {
                     this.refresh(cx);
                 });
             });
-        let filter_active = self.current_filter().is_active() || self.filter_panel.is_some();
+        let filter_active = self.filter_panel.is_some() || if self.gallery_active() {
+            self.gallery.filter.is_active()
+        } else { self.advanced.is_active() };
         #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let gallery_body = self.gallery_body(viewport_width, window, cx);
         #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
@@ -7735,7 +7723,7 @@ impl Render for ClipboardPreview {
                 }
                     .hover(move |style| style.bg(hover))
                     .child(self.icon(
-                        "filter",
+                        if self.gallery_active() { "calendar" } else { "filter" },
                         l.action_icon_size,
                         color(if filter_active { &t.text } else { &t.text_muted }),
                     ))
@@ -8183,9 +8171,11 @@ impl Render for ClipboardPreview {
         let filter_panel = self
             .filter_panel
             .as_ref()
-            .map(|(fields, _)| fields.clone())
             .zip(self.search_filter_anchor.bounds())
-            .map(|(fields, button)| self.filter_panel_view(fields, button, window, cx));
+            .map(|(panel, button)| match panel {
+                FilterPanel::History {fields, ..} => self.filter_panel_view(fields.clone(), button, window, cx),
+                FilterPanel::Gallery(picker) => self.gallery_picker_view(picker, button, window, cx),
+            });
         let tag_editor = self
             .tag_editor
             .as_ref()
@@ -8227,12 +8217,7 @@ impl Render for ClipboardPreview {
                 }
             }))
             .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {
-                if this.gallery_active() && this.filter_panel.is_some()
-                    && event.keystroke.key == "escape" && !event.is_held
-                    && !this.filter_panel.as_ref().is_some_and(|(fields, _)|
-                        fields.iter().any(|field| field.read(cx).is_composing()))
-                {
-                    this.close_filter_panel(window, cx);
+                if this.gallery_picker_key(event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }

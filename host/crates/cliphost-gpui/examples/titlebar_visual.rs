@@ -51,6 +51,7 @@ mod fixture {
         Clipboard,
         Favorites,
         Gallery,
+        GalleryFilter,
     }
 
     struct Options {
@@ -105,7 +106,8 @@ mod fixture {
                             Some("clipboard") => View::Clipboard,
                             Some("favorites") => View::Favorites,
                             Some("gallery") => View::Gallery,
-                            _ => bail!("--view requires clipboard, favorites or gallery"),
+                            Some("gallery-filter") => View::GalleryFilter,
+                            _ => bail!("--view requires clipboard, favorites, gallery or gallery-filter"),
                         }
                     }
                     "--capture-disabled" => value.capture_disabled = true,
@@ -132,8 +134,8 @@ mod fixture {
                             .parse()?
                     }
                     "--help" | "-h" => {
-                        println!("titlebar_visual --theme dark|light --width 300|420 --height 560 --view clipboard|favorites|gallery --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership | --verify-gallery]");
-                        println!("--verify-gallery clicks through clipboard, gallery and favorites on this fixture's HWND. --view gallery stops on the isolated sample gallery. Both require Windows with fusion.");
+                        println!("titlebar_visual --theme dark|light --width 300|420|700 --height 560 --view clipboard|favorites|gallery|gallery-filter --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership | --verify-gallery]");
+                        println!("--verify-gallery checks date previews, cancellation, confirmation, view switching and navigation on this fixture's HWND. --view gallery-filter leaves a seven-day range selected in the open popup. Gallery scenarios require Windows with fusion.");
                         println!("--capture-disabled hides the gallery entrance in the isolated profile.");
                         println!("--update-available draws a local example only. No update request or install.");
                         println!("--update-progress 0..100 previews the spinner at 0 or the download ring at 1..100.");
@@ -161,15 +163,15 @@ mod fixture {
             if value.verify_keyboard_ownership && (value.verify_focus || value.view != View::Clipboard) {
                 bail!("--verify-keyboard-ownership requires --view clipboard and cannot combine with --verify-focus");
             }
-            if value.verify_gallery || value.view == View::Gallery {
+            if value.verify_gallery || matches!(value.view, View::Gallery | View::GalleryFilter) {
                 if !cfg!(all(windows, feature = "fusion")) || value.capture_disabled {
                     bail!("gallery checks require Windows with fusion and capture enabled");
                 }
                 if value.verify_keyboard_ownership || value.verify_focus || value.view == View::Favorites {
                     bail!("gallery checks cannot combine with other checks or --view favorites");
                 }
-                if value.verify_gallery && value.view == View::Gallery {
-                    bail!("use --verify-gallery for a round trip or --view gallery to stay on the page");
+                if value.verify_gallery && value.view != View::Clipboard {
+                    bail!("use --verify-gallery for a round trip or --view gallery or gallery-filter to stay on the page");
                 }
             }
             #[cfg(not(windows))]
@@ -488,7 +490,13 @@ mod fixture {
         Observe,
         Tab,
         Click(&'static str),
-        GalleryClick { target: &'static str, days: i32, list: bool },
+        GalleryClick {
+            target: &'static str,
+            days: i32,
+            // None means the popup must be closed after this click.
+            draft: Option<i32>,
+            list: bool,
+        },
         Text(&'static str),
     }
 
@@ -512,7 +520,7 @@ mod fixture {
     }
 
     impl FocusScenario {
-        fn gallery(verify: bool) -> Self {
+        fn gallery(verify: bool, view: View) -> Self {
             let mut steps = Vec::new();
             let mut add = |name: &str, action, page: &'static str| {
                 steps.push(FocusStep {
@@ -524,23 +532,31 @@ mod fixture {
                 });
             };
             add("initial-history", FocusAction::Observe, "clipboard");
-            let click = |target, days, list| FocusAction::GalleryClick { target, days, list };
-            add("open-gallery", click("gallery", 0, false), "gallery");
+            let click = |target, days, draft, list| FocusAction::GalleryClick { target, days, draft, list };
+            add("open-gallery", click("gallery", 0, None, false), "gallery");
+            if verify || view == View::GalleryFilter {
+                add("open-filter", click("search-icon", 0, Some(0), false), "gallery");
+            }
+            if view == View::GalleryFilter {
+                add("preview-last-week", click("day7", 0, Some(7), false), "gallery");
+            }
             if verify {
-                for (name, target, days, list) in [
-                    ("open-filter", "search-icon", 0, false),
-                    ("last-day", "created-1", 1, false),
-                    ("close-filter", "drag", 1, false),
-                    ("list", "history-list", 1, true),
-                    ("thumbnails", "history-thumbnails", 1, false),
-                    ("reopen-filter", "search-icon", 1, false),
-                    ("clear-filter", "created-0", 0, false),
-                    ("dismiss-filter", "drag", 0, false),
+                for (name, target, days, draft, list) in [
+                    ("preview-last-day", "day1", 0, Some(1), false),
+                    ("cancel-last-day", "cancel", 0, None, false),
+                    ("reopen-after-cancel", "search-icon", 0, Some(0), false),
+                    ("select-last-day", "day1", 0, Some(1), false),
+                    ("confirm-last-day", "confirm", 1, None, false),
+                    ("list", "history-list", 1, None, true),
+                    ("thumbnails", "history-thumbnails", 1, None, false),
+                    ("reopen-after-confirm", "search-icon", 1, Some(1), false),
+                    ("preview-clear", "all", 1, Some(0), false),
+                    ("confirm-clear", "confirm", 0, None, false),
                 ] {
-                    add(name, click(target, days, list), "gallery");
+                    add(name, click(target, days, draft, list), "gallery");
                 }
                 add("open-favorites", FocusAction::Click("favorites"), "favorites");
-                add("reopen-gallery", click("gallery", 0, false), "gallery");
+                add("reopen-gallery", click("gallery", 0, None, false), "gallery");
                 add("return-to-history", FocusAction::Click("clipboard"), "clipboard");
             }
             Self::with_steps(steps)
@@ -722,15 +738,23 @@ mod fixture {
                 let keyboard_active = snapshot["main"]["keyboardPasteStatus"]["active"].as_bool();
                 let keyboard_paused = !keyboard_pause_required || keyboard_active == Some(false);
                 let gallery = &snapshot["main"]["gallery"];
-                let (page_ready, expected) = if let FocusAction::GalleryClick { days, list, .. } = step.action {
+                let (page_ready, expected) = if let FocusAction::GalleryClick { days, draft, list, .. } = step.action {
                     // One capture every four hours, newest five minutes ago.
                     let count = if days == 0 { GALLERY_SHOTS } else { 6 };
                     let ready = gallery["visibleCount"] == count
                         && gallery["thumbnails"].as_u64().is_some_and(|n| n > 0 && n < GALLERY_SHOTS as u64)
                         && gallery["list"] == list
                         && gallery["timeFilter"] == days
+                        && gallery["filterOpen"] == draft.is_some()
+                        && draft.is_none_or(|preset| {
+                            // Wait for the popup's actual layout before sending the next click.
+                            gallery["draftTimeFilter"] == preset
+                                && ["day1", "day7", "all", "cancel", "confirm"].iter().all(|&key|
+                                    gallery["controls"][key].as_array().is_some_and(|p| p.len() == 2))
+                        })
                         && snapshot["main"]["settings"].is_null();
-                    (ready, json!({"primaryPage":"gallery","visibleCount":count,"list":list,"timeFilter":days}))
+                    (ready, json!({"primaryPage":"gallery","visibleCount":count,"list":list,
+                        "timeFilter":days,"filterOpen":draft.is_some(),"draftTimeFilter":draft}))
                 } else {
                     let ready = list.as_bool() == Some(!step.search)
                         && search.as_bool() == Some(step.search)
@@ -1118,15 +1142,12 @@ mod fixture {
                     Ok(text.encode_utf16().count())
                 }
                 FocusAction::Click(name) | FocusAction::GalleryClick { target: name, .. } => {
-                    let (x, y) = if matches!(name, "created-0" | "created-1") {
-                        // Chinese fixture. The first two chips are on the first
-                        // row at all supported widths, under the date heading.
-                        let height = snapshot["viewport"]["height"].as_f64().context("missing height")?;
-                        let layout = &tokens.layout;
-                        let top = f64::from(layout.title_bar_height + layout.inline_icon_button_size) / 2. + 4.;
-                        let heading = if height - top - 8. < 240. { 22. } else { 30. };
-                        let x = if name == "created-0" { 44. } else { 88. };
-                        (x, top + heading + 12.)
+                    let (x, y) = if matches!(name, "day1" | "day7" | "all" | "cancel" | "confirm") {
+                        let point = &snapshot["main"]["gallery"]["controls"][name];
+                        (
+                            point[0].as_f64().context("missing gallery control x")?,
+                            point[1].as_f64().context("missing gallery control y")?,
+                        )
                     } else if matches!(name, "history-list" | "history-thumbnails") {
                         // Right-aligned mode buttons precede Tools and More.
                         let width = snapshot["viewport"]["width"].as_f64().context("missing width")?;
@@ -1189,7 +1210,7 @@ mod fixture {
         std::env::set_var("RUSTSHOT_DATA_DIR", &capture_root);
         std::env::set_var("RUSTSHOT_QA_NO_RESIDENT_NOTIFY", "1");
         let verify_gallery = options.verify_gallery;
-        let open_gallery = verify_gallery || options.view == View::Gallery;
+        let open_gallery = verify_gallery || matches!(options.view, View::Gallery | View::GalleryFilter);
         if open_gallery {
             seed_gallery(&capture_root)?;
         }
@@ -1280,7 +1301,7 @@ mod fixture {
                 let mut shown = false;
                 let mut download_percent = options.update_progress;
                 let mut focus_checks = if open_gallery {
-                    Some(FocusScenario::gallery(verify_gallery))
+                    Some(FocusScenario::gallery(verify_gallery, options.view))
                 } else {
                     verify_focus.then(|| FocusScenario::new(favorites))
                 };

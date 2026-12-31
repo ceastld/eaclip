@@ -423,18 +423,15 @@ impl ClipboardPreview {
             p.category = Category::Library;
             p.reload(cx);
         });
-        self.gallery.set_filter(
-            |f| {
-                f.create_time_filter = -2;
-                f.date = sample_rows()[0].date()[..10].to_owned();
-            },
-            cx,
-        );
+        let mut draft = self.gallery.filter.draft();
+        let sample_day = |i: usize| sample_rows()[i].date()[..10].to_owned();
+        draft.edit(0, sample_day(0));
+        draft.edit(2, sample_day(0));
+        self.gallery.apply_dates(&draft, cx).unwrap();
         let filtered = panel.read(cx).visible.clone();
         assert!(!filtered.is_empty() && filtered.len() <= 25 && filtered[0] == 0);
-        self.gallery
-            .set_filter(|f| f.date = "2026-02-30".into(), cx);
-        assert!(self.gallery.error.is_some());
+        draft.edit(0, "2026-02-30".into());
+        assert!(self.gallery.apply_dates(&draft, cx).is_err());
         assert_eq!(panel.read(cx).visible, filtered);
         assert_eq!(self.advanced.create_time_filter, 0);
         panel.update(cx, |p, cx| {
@@ -442,8 +439,9 @@ impl ClipboardPreview {
             p.filter(None, cx);
             assert_eq!(p.visible.contains(&2), filtered.contains(&2));
         });
-        self.gallery
-            .set_filter(|f| f.date = sample_rows()[2].date()[..10].to_owned(), cx);
+        draft.edit(0, sample_day(2));
+        draft.edit(2, sample_day(2));
+        self.gallery.apply_dates(&draft, cx).unwrap();
         assert_eq!(panel.read(cx).visible, [2]);
         self.gallery.suspend(window, cx);
         assert!(panel.read(cx).stamp.is_none());
@@ -456,43 +454,51 @@ impl ClipboardPreview {
         cx.notify();
     }
 
-    pub fn start_gallery_dimensions_visual(&self, cx: &mut Context<Self>) {
+    pub fn start_gallery_dimensions_visual(&mut self, cx: &mut Context<Self>) {
         assert!(cliphost_core::is_headless());
-        self.gallery
-            .workspace
-            .as_ref()
-            .unwrap()
-            .0
-            .update(cx, |panel, cx| {
-                assert!(panel.fixture && panel.host.is_none());
-                panel.query = "1280×800".into();
-                panel.filter(None, cx);
-                let old = panel.measurement.unwrap();
-                panel.query = "录屏 1920X1080".into();
-                panel.filter(None, cx);
-                assert_ne!(panel.measurement, Some(old));
-                assert!(panel.visible.is_empty() && panel.selection.order.is_empty());
-            });
+        let panel = self.gallery.workspace.as_ref().unwrap().0.clone();
+        let old = panel.update(cx, |panel, cx| {
+            assert!(panel.fixture && panel.host.is_none());
+            panel.query = "1280×800".into();
+            panel.filter(None, cx);
+            panel.measurement.unwrap()
+        });
+
+        // Change the range while the old image scan is pending. Include the
+        // video's last minute and exclude the other 92 media entries.
+        let minute = sample_rows()[2].date();
+        let mut draft = self.gallery.filter.draft();
+        for index in [0, 2] {
+            draft.edit(index, minute[..10].to_owned());
+            draft.edit(index + 1, minute[11..].to_owned());
+        }
+        self.gallery.apply_dates(&draft, cx).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.query = "录屏 1920X1080".into();
+            panel.filter(None, cx);
+            assert!(panel.measurement.is_some() && panel.measurement != Some(old));
+            assert!(panel.visible.is_empty() && panel.selection.order.is_empty());
+        });
     }
 
-    pub fn finish_gallery_dimensions_visual(&self, cx: &mut Context<Self>) {
+    pub fn finish_gallery_dimensions_visual(&mut self, cx: &mut Context<Self>) {
         assert!(cliphost_core::is_headless());
-        self.gallery
-            .workspace
-            .as_ref()
-            .unwrap()
-            .0
-            .update(cx, |panel, cx| {
-                assert!(panel.fixture && panel.host.is_none());
-                assert!(panel.measurement.is_none());
-                assert_eq!(panel.visible, [2]);
-                assert_eq!(panel.selection.sole(), Some(2));
-                assert_eq!(panel.dimensions.get(&2), Some(&(1920, 1080)));
-                panel.query.clear();
-                panel.filter(None, cx);
-                assert!(panel.dimensions.is_empty());
-                assert_eq!(panel.visible.len(), 93);
-            });
+        let panel = self.gallery.workspace.as_ref().unwrap().0.clone();
+        panel.update(cx, |panel, cx| {
+            assert!(panel.fixture && panel.host.is_none());
+            assert!(panel.measurement.is_none());
+            assert_eq!(panel.visible, [2]);
+            assert_eq!(panel.selection.sole(), Some(2));
+            assert_eq!(panel.dimensions.get(&2), Some(&(1920, 1080)));
+            panel.query.clear();
+            panel.filter(None, cx);
+            assert!(panel.dimensions.is_empty());
+            assert_eq!(panel.visible, [2]);
+        });
+        let mut draft = self.gallery.filter.draft();
+        draft.select_preset(super::super::gallery_dates::Preset::All);
+        self.gallery.apply_dates(&draft, cx).unwrap();
+        assert_eq!(panel.read(cx).visible.len(), 93);
     }
 
     pub fn gallery_selection_visual(&self, cx: &gpui::App) -> Vec<usize> {
