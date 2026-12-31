@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
                     | "--source-fixture"
                     | "--gallery-fixture"
                     | "--resize-fixture"
+                    | "--flow-fixture"
             )
             && matches!(args[1].as_str(), "light" | "dark")
             && uuid::Uuid::parse_str(&args[2])?.to_string() == args[2],
@@ -172,7 +173,25 @@ fn main() -> anyhow::Result<()> {
                 assert!(!capture::current(active) && !host.capture_enabled());
             }
             Timer::after(Duration::from_millis(1600)).await;
+            let flow = args[0] == "--flow-fixture";
+            if flow {
+                // Light shows the edited draft. Dark shows the saved action
+                // in the list. Both use the private in-memory runner.
+                for stage in 0..=u8::from(dark) {
+                    handle.update(cx, |view, window, cx| {
+                        view.verify_capture_flow(stage, window, cx);
+                    }).expect("Render capture action");
+                    Timer::after(Duration::from_millis(450)).await;
+                }
+            }
             if args[0] == "--resize-fixture" {
+                for stage in 0..3 {
+                    handle.update(cx, |view, window, cx| {
+                        view.verify_capture_flow(stage, window, cx);
+                    }).expect("Exercise capture actions");
+                    Timer::after(Duration::from_millis(240)).await;
+                }
+                println!("GPUI capture actions saved and dispatched the reviewed steps once and rejected retired or disabled rows.");
                 let expected = handle.update(cx, |_, window, _| {
                     assert!(cliphost_gpui::macos_window::tool_window_resizable(window));
                     let mut target = window.viewport_size();
@@ -205,7 +224,7 @@ fn main() -> anyhow::Result<()> {
                         "session": args[2], "pid": std::process::id(),
                         "language": i18n::displayed_language().wire_name(), "theme": args[1],
                         "isolated": isolated(&host),
-                        "capture": host.capture_enabled(),
+                        "capture": host.capture_enabled(), "flow": flow,
                         "active": info["activeCategory"],
                         "home": info["homePageRetained"],
                         "pages": info["sidebarPages"],

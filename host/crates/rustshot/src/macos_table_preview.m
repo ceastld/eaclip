@@ -146,6 +146,34 @@ static NSPasteboardItem *rsTableFormat(RSTableRows rows, NSIndexSet *indexes, BO
     return item;
 }
 
+static BOOL rsTableWrite(NSPasteboard *board, NSInteger expected, NSPasteboardItem *item,
+                         BOOL (^current)(void)) {
+    if (!board || expected < 0 || !item || (current && !current()) || board.changeCount != expected)
+        return NO;
+    NSInteger cleared = [board clearContents];
+    return cleared >= 0 && cleared != expected && board.changeCount == cleared && [board writeObjects:@[item]];
+}
+
+// Only a complete plain grid can bypass review. Blank slots may represent a
+// merged header or a missed observation. Never omit prose or silently change
+// a formula-like cell while running the direct action.
+bool rustshot_direct_table_copy(NSPasteboard *board, NSInteger expected, NSArray *document,
+                                BOOL (^current)(void)) {
+    if (!NSThread.isMainThread || !board || expected < 0 || !current) return false;
+    @try {
+        if (!current() || !rsTableValid(document) || document.count < 2 ||
+            [document.firstObject count] < 2) return false;
+        for (NSArray *row in document) {
+            for (NSString *cell in row) {
+                if (![cell stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+                    rsTableLiteral(cell)) return false;
+            }
+        }
+        NSIndexSet *all = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,document.count)];
+        return rsTableWrite(board,expected,rsTableFormat(document,all,NO,nil),current);
+    } @catch (NSException *error) { return false; }
+}
+
 @class RSTableReview;
 static RSTableReview *rsTableHistory;
 
@@ -165,6 +193,8 @@ bool rustshot_macos_table_preview_active(void) {
 @property(strong) NSTextField *instructions;
 @property(strong) NSTextField *message;
 @property BOOL lastCopyFailed;
+@property BOOL directReview;
+@property BOOL changedBoard;
 @property(copy) BOOL (^sourceCurrent)(void);
 - (instancetype)initWithRows:(NSArray *)document;
 - (NSIndexSet *)prepareCopy:(id)sender;
@@ -368,7 +398,10 @@ static NSTextView *rsTableBody(NSView *content, NSString *text, BOOL above, NSTe
             @"Text was found outside the table. Choose Mixed Markdown to review and copy it too.");
 }
 - (void)languageChanged:(NSNotification *)note {
-    self.window.title = rsTableLabel(@"识别表格",@"Recognized Table");
+    self.window.title = self.changedBoard ? rsTableLabel(@"剪贴板已变化或不可用 · 请核对后复制",
+        @"Clipboard Changed or Unavailable · Review Before Copying") :
+        self.directReview ? rsTableLabel(@"未自动复制 · 请核对表格",@"Review Table Before Copying") :
+        rsTableLabel(@"识别表格",@"Recognized Table");
     self.instructions.stringValue = [NSString stringWithFormat:
         rsTableLabel(@"%lu 行 × %lu 列    双击单元格修改，按住 ⌘ 可选多行。",
                      @"%lu rows × %lu columns    Double-click to edit. ⌘-click to select more rows."),
@@ -509,9 +542,7 @@ static NSTextView *rsTableBody(NSView *content, NSString *text, BOOL above, NSTe
         if (!prose.length) return NO;
     }
     NSPasteboardItem *item = rsTableFormat(self.values,indexes,self.format.indexOfSelectedItem > 0,prose);
-    if (!item || (self.sourceCurrent && !self.sourceCurrent()) || board.changeCount != expected) return NO;
-    NSInteger cleared = [board clearContents];
-    return cleared >= 0 && cleared != expected && board.changeCount == cleared && [board writeObjects:@[item]];
+    return rsTableWrite(board,expected,item,self.sourceCurrent);
 }
 - (void)copyTable:(id)sender {
     NSIndexSet *indexes = [self prepareCopy:sender];
@@ -533,7 +564,7 @@ static NSTextView *rsTableBody(NSView *content, NSString *text, BOOL above, NSTe
 @end
 
 static bool rsTablePreview(NSWindow *owner, NSArray *rows, BOOL (^sourceCurrent)(void),
-                           void (^pinFinished)(void)) {
+                           void (^pinFinished)(void), void (^directCopied)(void), BOOL changedBoard) {
     if (!NSThread.isMainThread || !NSApp || !rsTableDocumentValid(rows)) return false;
     if (owner && (owner.attachedSheet || !owner.isVisible)) return false;
     if (!owner && rsTableHistory) return false;
@@ -541,12 +572,18 @@ static bool rsTablePreview(NSWindow *owner, NSArray *rows, BOOL (^sourceCurrent)
         RSTableReview *review = [[RSTableReview alloc] initWithRows:rows];
         if (!review) return false;
         if (owner) {
+            if (directCopied) {
+                review.directReview = YES;
+                review.changedBoard = changedBoard;
+                [review languageChanged:nil];
+            }
             review.sourceCurrent = sourceCurrent;
             if (sourceCurrent && !sourceCurrent()) return false;
             __weak NSWindow *parent = owner;
             [owner beginSheet:review.window completionHandler:^(NSModalResponse result) {
                 [review.window orderOut:nil];
                 if (pinFinished) pinFinished();
+                else if (directCopied) { if (result == NSModalResponseOK) directCopied(); }
                 else if (result == NSModalResponseOK) [parent close];
             }];
         } else {
@@ -568,13 +605,18 @@ static bool rsTablePreview(NSWindow *owner, NSArray *rows, BOOL (^sourceCurrent)
 }
 
 bool rustshot_macos_table_preview(NSWindow *owner, NSArray *rows) {
-    return rsTablePreview(owner,rows,nil,nil);
+    return rsTablePreview(owner,rows,nil,nil,nil,NO);
+}
+
+bool rustshot_direct_table_review(NSWindow *owner, NSArray *document, BOOL changedBoard,
+                                  BOOL (^current)(void), void (^copied)(void)) {
+    return owner && current && copied && rsTablePreview(owner,document,current,nil,copied,changedBoard);
 }
 
 // A pin is a persistent reference. Only dismiss the review, even after Copy.
 bool rustshot_macos_pin_table_preview(NSWindow *owner, NSArray *rows,
                                      BOOL (^sourceCurrent)(void), void (^finished)(void)) {
-    return owner && sourceCurrent && finished && rsTablePreview(owner,rows,sourceCurrent,finished);
+    return owner && sourceCurrent && finished && rsTablePreview(owner,rows,sourceCurrent,finished,nil,NO);
 }
 
 static NSArray *rsTableRead(const uint8_t *bytes, size_t count) {
@@ -832,6 +874,24 @@ int rustshot_table_markdown_smoke(RSUITestSwitch choose) {
             pin.reply(NSModalResponseOK);
             if (pin.closeRequested || !pin.visible || finished != 1) return 26;
             pin.reply = nil;
+            // A stale direct action retains the result for an explicit review.
+            // Cancelling that review must neither close the owner nor publish.
+            __block NSUInteger copied = 0;
+            unchanged = board.changeCount;
+            if (!rustshot_direct_table_review(pin,rows,YES,^BOOL{ return current; },^{ ++copied; }) ||
+                !pin.review.changedBoard || !pin.review.directReview || !pin.reply ||
+                ![pin.review.values isEqual:rows] || pin.review.window.visible) return 54;
+            pin.reply(NSModalResponseCancel);
+            pin.reply = nil;
+            if (copied || pin.closeRequested || board.changeCount != unchanged) return 55;
+            if (!rustshot_direct_table_review(pin,rows,NO,^BOOL{ return current; },^{ ++copied; }) ||
+                pin.review.changedBoard || !pin.reply) return 56;
+            selected = [pin.review prepareCopy:pin.review.allButton];
+            if (![pin.review publishTo:board expected:unchanged indexes:selected from:pin.review.allButton] ||
+                ![[board stringForType:NSPasteboardTypeString] containsString:@"'=B2"]) return 57;
+            pin.reply(NSModalResponseOK);
+            pin.reply = nil;
+            if (copied != 1 || pin.closeRequested) return 58;
             int mixed = rsTableMixedSmoke(board,choose);
             if (mixed) return mixed;
             puts("Table preview edited cells and copied selected rows and the full table on a private pasteboard");

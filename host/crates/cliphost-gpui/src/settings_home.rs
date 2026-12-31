@@ -13,6 +13,9 @@ mod fusion_home;
 #[cfg(all(feature = "fusion", any(target_os = "macos", test)))]
 #[path = "macos_workspace_controls.rs"]
 mod mac_controls;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_flow_editor.rs"]
+mod flow_editor;
 
 /// Asks SettingsWindow to open another page through its save/leave barrier.
 pub(super) enum HomeEvent {
@@ -33,6 +36,8 @@ pub(super) struct HomeSettingsPage {
     switching_capture: bool,
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     session: Option<mac_controls::Session>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    flows: flow_editor::State,
     leave_locked: bool,
     request: u64,
     account: Option<Account>,
@@ -131,6 +136,8 @@ impl HomeSettingsPage {
             switching_capture: false,
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             session: mac_controls::Session::read(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            flows: flow_editor::State::default(),
             leave_locked: false,
             request: 0,
             _watch: watch,
@@ -663,6 +670,10 @@ impl Render for HomeSettingsPage {
         let t = self.tokens.theme(self.dark).clone();
         let s = self.tokens.settings.clone();
         let palette = self.palette.unwrap_or_else(|| SettingsPalette::new(&t));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.flows.open && self.host.capture_enabled() {
+            return self.flow_page(&t, palette, cx);
+        }
         let version = self.version();
         let title = rsx! {
             <div flex items_center flex_wrap gap={px(10.0)}>

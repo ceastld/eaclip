@@ -652,6 +652,13 @@ impl NativeFavoritesView {
             self.drag_ui.history_handoff.as_deref())
     }
 
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(crate) fn accepts_external_drag(&self, drag: &ContentDrag, cx: &gpui::App) -> bool {
+        self.active && !self.busy && !self.loading && !self.macos_drag_blocked(cx)
+            && self.macos_accepts_drag(drag)
+            && self.drag_ui.source.as_ref().is_some_and(|s| s.operation_id == drag.operation_id)
+    }
+
     pub(super) fn begin_content_drag(&mut self, drag: &ContentDrag, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if self.macos_drag_blocked(cx) || !self.macos_accepts_drag(drag)

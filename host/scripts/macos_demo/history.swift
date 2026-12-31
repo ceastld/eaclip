@@ -46,10 +46,10 @@ enum ListFrame: String {
 }
 
 func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
-                    clipboardOnly: Bool = false, list: ListFrame? = nil) throws -> Double {
+                    clipboardOnly: Bool = false, list: ListFrame? = nil, flow: Bool = false) throws -> Double {
     let session = UUID().uuidString.lowercased()
     let prefix = (list?.rawValue ?? (workspace ? "workspace" : "history")) + "-"
-    let name = clipboardOnly ? "workspace-clipboard" : prefix + theme
+    let name = flow ? "flows-" + theme : (clipboardOnly ? "workspace-clipboard" : prefix + theme)
     let query = theme == "light" ? "" : "快速复制"
     let output = root.appendingPathComponent("\(session).png")
     let app = Process()
@@ -60,7 +60,7 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
         app.executableURL = host.appendingPathComponent("target/debug/examples/macos_workspace_visual")
         let mode = list.map { "--\($0.rawValue)-fixture" }
             ?? (clipboardOnly ? "--clipboard-only-fixture" : "--workspace-fixture")
-        app.arguments = [mode, theme, session]
+        app.arguments = [flow ? "--flow-fixture" : mode, theme, session]
         var environment = ProcessInfo.processInfo.environment
         environment["EACLIP_MAC_WORKSPACE_VISUAL"] = "1"
         app.environment = environment
@@ -95,7 +95,7 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
             guard let capture = info["capture"] as? Bool, capture != clipboardOnly else {
                 throw ProbeFailure("Unexpected capture setting for \(name).")
             }
-            guard info["fixture"] as? String == "macos-workspace",
+            guard info["fixture"] as? String == "macos-workspace", info["flow"] as? Bool == flow,
                   info["pid"] as? Int32 == app.processIdentifier, info["session"] as? String == session,
                   info["isolated"] as? Bool == true,
                   info["active"] as? String == "home", info["home"] as? Bool == true,
@@ -165,6 +165,9 @@ func checkGPUI(in root: URL) throws {
         }
     }
     _ = try captureFixture(root: root, host: host, workspace: true, theme: "light", clipboardOnly: true)
+    for theme in ["light", "dark"] {
+        _ = try captureFixture(root: root, host: host, workspace: true, theme: theme, flow: true)
+    }
     for frame in [ListFrame.source, .gallery] {
         _ = try captureFixture(root: root, host: host, workspace: false, theme: "light", list: frame)
     }

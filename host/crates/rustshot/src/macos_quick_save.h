@@ -18,11 +18,14 @@ typedef NS_ENUM(NSInteger, RSQFinish) {
 RSQFinish rsqCurrentFinish(void);
 BOOL rsqBusy(void);
 RSQOptions *rsqCurrent(void);
+RSQOptions *rsqWithoutHistory(RSQOptions *options);
 NSString *rsqQuickTitle(RSQOptions *options, BOOL showPath);
 // Editor: supply a sheet parent. Pin: pass nil for a separate save panel.
 // The owner is checked again before starting the write. (nil,nil) = cancelled.
 void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
                     void (^completion)(NSURL *, NSString *));
+void rsqSaveImageAsPolicy(NSData *png, NSWindow *parent, BOOL allowHistory, BOOL (^current)(void),
+                          void (^completion)(NSURL *, NSString *));
 void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NSString *));
 // A rename can succeed before the destination fails its identity recheck.
 // A published but unverified file must not be written a second time on retry.

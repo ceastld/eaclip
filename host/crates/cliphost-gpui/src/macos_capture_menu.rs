@@ -4,7 +4,7 @@
 use cliphost_core::{ceabox::CeaBoxSource, host::MacPasteTarget, i18n::tr, HostState};
 use cliphost_gpui::{
     instance::macos_activation::SearchRequest,
-    macos_capture_feature as feature,
+    macos_capture_feature as feature, macos_flows as flows,
     macos_workspace::{
         AdjustImage, AnnotateClipboard, AnnotateFile, CaptureDesktop, CaptureRegion, ComposeImages,
         CopyAndSaveRegion, CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins,
@@ -83,6 +83,25 @@ enum CaptureMode {
     Annotate,
     Direct(editor::RegionAction),
     QuickSave,
+    Flow(flows::Plan, u64),
+}
+
+fn flow_output(output: flows::Output) -> editor::RegionAction {
+    use editor::RegionAction as R;
+    use flows::Output::*;
+    match output {
+        Image => R::CopyImage,
+        Text => R::CopyText,
+        Table => R::CopyTable,
+        Qr => R::CopyQr,
+        Open => R::OpenQr,
+        Save => R::QuickSave,
+        Pin => R::Pin,
+        CopyPin => R::CopyAndPin,
+        CopySave => R::CopyAndSave,
+        SavePin => R::SaveAndPin,
+        CopySavePin => R::CopySaveAndPin,
+    }
 }
 
 fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, cx: &mut App) {
@@ -111,6 +130,35 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, c
             Err(error) => return show_error(handle, error, cx),
         }
     };
+    // Bind a saved action to the original display and clipboard before the
+    // asynchronous capture. Recheck both before presenting the editor.
+    let flow = if let CaptureMode::Flow(plan, revision) = mode {
+        use rustshot::quick_action::Source;
+        if !flows::current(revision, cx) {
+            return;
+        }
+        let source = match plan.source {
+            Source::Region => editor::RegionSource::Region,
+            Source::LastRegion => editor::RegionSource::LastRegion,
+            Source::CurrentScreen => editor::RegionSource::CurrentScreen,
+            _ => return,
+        };
+        let guard = match editor::region_screen(display, source) {
+            Ok(guard) => guard,
+            Err(error) => return show_error(handle, error, cx),
+        };
+        let stamp = if plan.output.copies() {
+            match capture::clipboard_version() {
+                Ok(value) => Some(value),
+                Err(error) => return show_error(handle, error, cx),
+            }
+        } else {
+            None
+        };
+        Some((guard, source, stamp))
+    } else {
+        None
+    };
     busy.set(true);
     let busy = busy.clone();
     cx.spawn(async move |cx| {
@@ -133,6 +181,27 @@ fn begin_capture(handle: MainWindow, busy: &Rc<Cell<bool>>, mode: CaptureMode, c
                 }
             } else {
                 let result = match mode {
+                    CaptureMode::Flow(plan, revision) => {
+                        let Some((guard, source, stamp)) = flow else {
+                            return;
+                        };
+                        if !flows::current(revision, cx) {
+                            return;
+                        }
+                        if stamp.is_some() && capture::clipboard_version().ok() != stamp {
+                            return show_error(handle, CaptureError::ClipboardChanged, cx);
+                        }
+                        guard.check().and_then(|_| {
+                            editor::region_flow(
+                                &png,
+                                display,
+                                flow_output(plan.output),
+                                plan.edit,
+                                plan.keep_history,
+                                source,
+                            )
+                        })
+                    }
                     CaptureMode::QuickSave => editor::quick_region(&png, display),
                     CaptureMode::Direct(action) => editor::direct_region(&png, display, action),
                     CaptureMode::Annotate => editor::edit(&png, Some(display)),
@@ -366,6 +435,12 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                             cliphost_gpui::macos_return::show_search(handle, &host, token, cx);
                             return;
                         }
+                        flows::FIRST..=flows::LAST => {
+                            if received.elapsed() < Duration::from_secs(2) {
+                                flows::dispatch(command, token, cx);
+                            }
+                            return;
+                        }
                         23 => return show_workspace(&host, cx),
                         16 => {
                             host.show_web_route("/main/settings/clip");
@@ -446,6 +521,7 @@ fn apply_capture_change(host: &HostState, cx: &mut App) {
         bind_capture_keys(cx);
         install_capture_profile(host);
     } else {
+        editor::forget_last_region();
         // GPUI exposes only whole-keymap replacement. Retain all other
         // actions, contexts, precedence and explicit unbindings in order.
         let retained: Vec<_> = cx
@@ -501,6 +577,10 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         install_capture_profile(&host);
     }
     install_status(handle, host.clone(), busy.clone(), cx);
+    let recipe = busy.clone();
+    flows::install(cx, move |plan, revision, cx| {
+        begin_capture(handle, &recipe, CaptureMode::Flow(plan, revision), cx);
+    });
     let desktop = busy.clone();
     cx.on_action(move |_: &CaptureDesktop, cx| begin_multiscreen(handle, &desktop, cx));
     let selection = busy.clone();

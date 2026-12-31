@@ -22,6 +22,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");
         println!("cargo:rerun-if-changed=src/macos_pin_resume.h");
         println!("cargo:rerun-if-changed=src/macos_table.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_recognition_actions.h");
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");

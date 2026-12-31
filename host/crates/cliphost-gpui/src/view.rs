@@ -1233,6 +1233,8 @@ impl ClipboardPreview {
         }
         self.drag_tab_hover = None;
         self.history_content_drag=Some(drag.clone());
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        drag.prepare_export(self.history_shortcut_stamp.clone(), cx);
         self.native_suppress_click=Some(Instant::now()+Duration::from_millis(300));
         if let Some(host)=self.model.host() {
             let drag=drag.clone();
@@ -8240,6 +8242,29 @@ impl Render for ClipboardPreview {
             }))
             .on_drag_move(cx.listener(|this,event:&gpui::DragMoveEvent<crate::favorite_drag::ContentDrag>,window,cx| {
                 if crate::favorite_drag::route_drag_move(event,window,cx) {return;}
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                if let Some(drag) = event.dragged_item().downcast_ref::<crate::favorite_drag::ContentDrag>() {
+                    if drag.outside_for_export(&event.event, window)
+                        && !this.exit_pending && !this.list_overlay_open() && !this.editor_is_open(cx)
+                        && !this.lan_companion_is_open(cx)
+                        && match &drag.source {
+                            crate::favorite_drag::DragSource::History { .. } =>
+                                this.macos_history_drag_current(drag, window, cx),
+                            crate::favorite_drag::DragSource::Favorite { .. } =>
+                                this.favorites.as_ref().is_some_and(|v| v.read(cx).accepts_external_drag(drag, cx)),
+                        }
+                    {
+                        match drag.export_if_ready(window, cx) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                this.native_suppress_click=Some(Instant::now()+Duration::from_millis(300));
+                                cx.notify();
+                                return;
+                            }
+                            Err(error) => this.show_notice(error, cx),
+                        }
+                    }
+                }
                 let Some(source)=this.history_content_drag.clone().filter(|drag|drag.active()) else{return;};
                 if !event.dragged_item().downcast_ref::<crate::favorite_drag::ContentDrag>()
                     .is_some_and(|drag|source.operation_id==drag.operation_id) {return;}

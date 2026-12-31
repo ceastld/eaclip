@@ -55,6 +55,11 @@ mod transform;
 #[cfg(windows)]
 include!("windows_engine.rs");
 
+// Share the capture recipe format, validation and preset list. Platform
+// hotkeys and the capture loop are supplied by each desktop backend.
+#[cfg(target_os = "macos")]
+pub mod quick_action;
+
 #[cfg(target_os = "macos")]
 pub mod macos_capture;
 
@@ -68,6 +73,8 @@ pub mod macos_editor;
 mod macos_table;
 #[cfg(target_os = "macos")]
 pub mod macos_table_preview;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+pub mod macos_recognition_actions;
 #[cfg(target_os = "macos")]
 #[path = "recognition_model.rs"]
 mod recognition;

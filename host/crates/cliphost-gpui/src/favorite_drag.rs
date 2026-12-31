@@ -18,6 +18,10 @@ use gpui::{
 };
 use serde_json::{json, Value};
 
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+#[path = "macos_drag_out.rs"]
+mod drag_out;
+
 /// Use the modifier of the current event, including the final mouse-up.
 pub(crate) fn copy_requested(modifiers: &gpui::Modifiers) -> bool {
     copy_modifier(modifiers, cfg!(target_os = "macos"))
@@ -69,10 +73,14 @@ struct Session {
     preview: AtomicBool,
     revision: Mutex<Option<String>>,
     leases: Mutex<Vec<(Arc<HostState>, u64)>>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    export: Mutex<Option<Result<Arc<Mutex<cliphost_core::host::MacDragExport>>, String>>>,
 }
 
 impl Session {
     fn release(&self) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        self.export.lock().unwrap().take();
         for (host, lease) in self.leases.lock().unwrap().drain(..) {
             host.release_native_incoming_drag(lease);
         }
@@ -160,6 +168,8 @@ impl ContentDrag {
                 preview: AtomicBool::new(false),
                 revision: Mutex::new(None),
                 leases: Mutex::new(Vec::new()),
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                export: Mutex::new(None),
             }),
         }
     }
@@ -765,6 +775,10 @@ pub(crate) fn activate_drag(drag: &ContentDrag, window: &mut Window, cx: &mut Ap
         return;
     }
     cx.global_mut::<Routing>().current = Some((drag.clone(), window.window_handle()));
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    if matches!(&drag.source, DragSource::Favorite { .. }) {
+        drag.prepare_export(None, cx);
+    }
     // Set by GPUI only while an `on_drag` constructor runs: the dragged row.
     let source = cx.drag_source_bounds();
     if crate::drag_preview::begin(drag, source, window, cx) {

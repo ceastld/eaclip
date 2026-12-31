@@ -96,6 +96,7 @@ impl HomeSettingsPage {
         }
         div().flex().items_center().gap(px(8.)).flex_wrap()
             .children([
+                ("capture-flows", tr("截图动作流程", "Capture actions")),
                 (TEXT_ACTIONS_PAGE, tr("文本操作", "Text actions")),
                 ("quickPaste", tr("便捷粘贴设置", "Quick paste settings")),
                 (DEVICES_PAGE, tr("跨设备", "Devices")),
@@ -103,6 +104,11 @@ impl HomeSettingsPage {
                 self.button(SharedString::from(format!("home-page-{id}")), label, t, p)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.active && !this.leave_locked {
+                            if id == "capture-flows" {
+                                this.open_flows();
+                                cx.notify();
+                                return;
+                            }
                             cx.emit(HomeEvent::Open(id));
                         }
                     }))

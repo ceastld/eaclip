@@ -71,7 +71,7 @@ pub fn current(accepted: u64) -> bool {
 /// A queued Stop must not affect a newer recording after a mode change.
 /// An active recording prevents switching, so its live Stop remains available.
 pub fn accepts_status(command: u32, accepted: u64) -> bool {
-    !matches!(command, 2..=7 | 9..=11 | 18 | 20..=22 | 24) || current(accepted)
+    !matches!(command, 2..=7 | 9..=11 | 18 | 20..=22 | 24..=89) || current(accepted)
 }
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -274,7 +274,7 @@ mod tests {
         assert!(!gate.current(before));
         assert!(!gate.current(disabled));
         assert!(gate.current(gate.epoch()));
-        for command in 1..=24 {
+        for command in 1..=89 {
             let clipboard_or_cleanup = matches!(command, 1 | 8 | 12..=17 | 19 | 23);
             assert_eq!(
                 accepts_status(command, 0),

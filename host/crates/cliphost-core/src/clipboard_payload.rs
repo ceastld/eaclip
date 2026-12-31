@@ -383,7 +383,7 @@ impl Drop for ClipboardMemory {
 pub(crate) use macos::{prepare_gif_file, prepare_gif_snapshot, prepare_hover_snapshot};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    pasteboard_version, prepare_history_text, prepare_managed_image, prepare_pinned_records,
+    pasteboard_version, pinned_items, prepare_history_text, prepare_managed_image, prepare_pinned_records,
     prepare_reviewed_text,
 };
 #[cfg(all(test, target_os = "macos"))]

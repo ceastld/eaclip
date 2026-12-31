@@ -1,5 +1,7 @@
 //! 快捷动作纯模型；持久化和启动通道只使用固定的枚举编码。
-use crate::{hotkey::HotkeySpec, i18n::Text};
+#[cfg(not(target_os = "macos"))]
+use crate::hotkey::HotkeySpec;
+use crate::i18n::Text;
 use std::fmt;
 
 // 旧版 64 项中有 13 个内置动作。新增预设时保留全部 51 个自定义位置。
@@ -271,6 +273,7 @@ impl QuickRecipe {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickAction {
     pub id: String,
@@ -281,6 +284,7 @@ pub struct QuickAction {
     pub enabled: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionError {
     InvalidId,
@@ -293,6 +297,7 @@ pub enum ActionError {
     InvalidHotkey(crate::hotkey::HotkeyError),
     Recipe(RecipeError),
 }
+#[cfg(not(target_os = "macos"))]
 impl fmt::Display for ActionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -326,6 +331,7 @@ impl fmt::Display for ActionError {
         }
     }
 }
+#[cfg(not(target_os = "macos"))]
 impl std::error::Error for ActionError {}
 
 pub fn valid_id(id: &str) -> bool {
@@ -338,6 +344,7 @@ pub fn valid_id(id: &str) -> bool {
 pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control)
 }
+#[cfg(not(target_os = "macos"))]
 impl QuickAction {
     pub fn validate(&self) -> std::result::Result<(), ActionError> {
         if !valid_id(&self.id) {
@@ -546,6 +553,7 @@ pub const BUILTIN_PRESETS: [BuiltinPreset; 14] = [
         HistoryPolicy::Inherit,
     ),
 ];
+#[cfg(not(target_os = "macos"))]
 pub fn builtin_actions() -> Vec<QuickAction> {
     BUILTIN_PRESETS
         .iter()
@@ -559,16 +567,19 @@ pub fn builtin_actions() -> Vec<QuickAction> {
         })
         .collect()
 }
+#[cfg(not(target_os = "macos"))]
 pub fn builtin_action(id: &str) -> Option<QuickAction> {
     builtin_actions().into_iter().find(|action| action.id == id)
 }
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HotkeyOwner {
     Capture,
     ClipboardPin,
     Action(String),
 }
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyConflict {
     pub first: HotkeyOwner,
@@ -576,6 +587,7 @@ pub struct HotkeyConflict {
     pub hotkey: HotkeySpec,
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn hotkey_conflicts(
     actions: &[QuickAction],
     capture: Option<HotkeySpec>,

@@ -566,6 +566,17 @@ BOOL rsqBusy(void) { return rsqPreferencesBusy() || rsqActiveSave != nil || rsqP
 // A non-nil sentinel keeps the drag-to-save interaction recoverable even with
 // broken preferences. rsqEncode won't write until the user repairs the folder.
 RSQOptions *rsqCurrent(void) { return rsqSettings ?: [RSQOptions new]; }
+RSQOptions *rsqWithoutHistory(RSQOptions *options) {
+    if (!options.history) return options;
+    // Strip only this capture's automatic registration and recent directory.
+    // Never change the user's global history preference.
+    RSQOptions *copy = rsqWithFolder(options,options.directory);
+    copy.history = NO;
+    copy.recent = nil;
+    copy.revision = options.revision;
+    copy.historyEpoch = options.historyEpoch;
+    return copy ?: [RSQOptions new];
+}
 static BOOL rsqKeepHistory(void) { return !rsqRoot || rsqSettings.history; }
 
 // Only successfully applied privacy changes retire pending gallery work.
@@ -1067,6 +1078,11 @@ static RSQOptions *rsqChosenDefaults(RSQOptions *previous, NSString *folder, BOO
 
 void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
                     void (^completion)(NSURL *, NSString *)) {
+    rsqSaveImageAsPolicy(png,parent,YES,current,completion);
+}
+
+void rsqSaveImageAsPolicy(NSData *png, NSWindow *parent, BOOL allowHistory, BOOL (^current)(void),
+                          void (^completion)(NSURL *, NSString *)) {
     if (rsqActiveSave || rsqChoosing) {
         completion(nil,rsqText(@"请先完成当前的图片另存操作。",@"Finish the current Save As first."));
         return;
@@ -1075,9 +1091,10 @@ void rsqSaveImageAs(NSData *png, NSWindow *parent, BOOL (^current)(void),
     rsqActiveSave = session;
     session.current = current;
     session.completion = completion;
-    session.profile = rsqSettings;
+    // Standalone mode: no folder defaults, recent location or gallery writes.
+    session.profile = allowHistory ? rsqSettings : nil;
     session.revision = rsqRevision;
-    session.history = rsqKeepHistory();
+    session.history = allowHistory && rsqKeepHistory();
     dispatch_async(rsqOutputQueue(), ^{
         @autoreleasepool {
             RSQSource *source = nil;
@@ -1854,6 +1871,11 @@ static int rsqRecentSmoke(int dir, NSString *root, NSData *png) {
         RSQOptions *first = rsqUpdate(root,root,RSQImage,base,nil,url,manual);
         if (![rsqAlternate(first) isEqual:other] || ![rsqAlternate(rsqRead(dir,nil)) isEqual:other] ||
             !rsqMayRemember(base,first,0)) return 23;
+        RSQOptions *restricted = rsqWithoutHistory(first);
+        if (!restricted || restricted == first || restricted.history || restricted.recent || !first.history ||
+            !rsqSameOutput(first,restricted) || rsqMayRemember(restricted,first,0) ||
+            rsqMayRegister(restricted,first,YES) || rsqUpdate(root,root,RSQImage,restricted,nil,url,manual) ||
+            ![rsqRead(dir,nil).recent isEqual:other]) return 57;
         struct stat wrong = manual;
         wrong.st_ino ^= 1;
         if (rsqUpdate(root,root,RSQImage,first,nil,url,wrong)) return 24;
