@@ -73,7 +73,7 @@ pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
             {"key":"captureEnabled","label":tr("截图与录屏", "Screen capture"),"description":"功能选择 纯剪贴板 开启截图 关闭截图 录屏 剪贴板模式 enable capture disable capture screenshot recording clipboard only"},
             {"key":"capture","label":tr("截图与录屏", "Screen capture"),"description":"区域截图 截图标注 主屏 跨屏 快速保存 截图设置 保存与输出 录屏 贴图 识别并复制 OCR capture screenshot screen recording pin"},
             {"key":"tools","label":tr("素材与工具", "Media & tools"),"description":"图库 贴图管理 图片工具 拼图 GIF 调整图片 图片转 PDF library pins image tools"},
-            {"key":"windowBehavior","label":tr("本次快捷键与回贴", "Session shortcuts and paste back"),"description":"自定义全局快捷键 列表回贴 便捷粘贴 数字键 双击回贴 global shortcuts paste back quick paste"}
+            {"key":"windowBehavior","label":tr("本次快捷键与回贴", "Session shortcuts and paste back"),"description":"自定义全局快捷键 列表回贴 便捷粘贴 数字键 单击回贴 双击回贴 回车回贴 global shortcuts paste back quick paste click enter return"}
         ]);
     }
     if id == "quickPaste" {

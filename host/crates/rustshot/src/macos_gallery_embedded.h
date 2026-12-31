@@ -25,6 +25,7 @@ typedef struct {
 @property(nonatomic) RSGFileID parent, catalogID;
 @property(nonatomic,strong) dispatch_queue_t queue, thumbnails;
 @property(nonatomic,copy) NSDictionary<NSString *,GalleryEntry> *items;
+@property(nonatomic,strong) NSCache *pixelSizes;
 @property(nonatomic) uint64_t listed;
 @property(nonatomic) BOOL active;
 @property(nonatomic) int result;
@@ -45,6 +46,8 @@ static RSGEmbedded *geBind(NSString *root, int directory, dispatch_queue_t queue
     s.catalogID = (RSGFileID){(uint64_t)catalog.st_dev,(uint64_t)catalog.st_ino};
     s.path = [root stringByAppendingPathComponent:@"RustShotGallery"];
     s.queue = queue;
+    s.pixelSizes = [NSCache new];
+    s.pixelSizes.countLimit = MaxEntries;
     s.thumbnails = dispatch_queue_create("cc.alinko.gallery.host.thumbnails",DISPATCH_QUEUE_SERIAL);
     int copy = fcntl(directory,F_DUPFD_CLOEXEC,0);
     if (copy < 0) return nil;
@@ -179,6 +182,79 @@ static NSData *gePNG(id pixels, size_t limit) {
 
 static NSString *geDecodeKey(const uint8_t *key) {
     return key ? [[NSString alloc] initWithBytes:key length:64 encoding:NSASCIIStringEncoding] : nil;
+}
+
+// Keep orientation, metadata limits and resident file checks identical
+// to the full gallery. A cache hit cannot authorize a replaced file.
+static uint64_t geDimensions(RSGEmbedded *s, NSString *key, uint64_t epoch) {
+    __block GalleryEntry row = nil;
+    dispatch_sync(s.queue,^{ row = geLookup(s,epoch,key); });
+    if (!row || epoch != atomic_load(&s->epoch)) return 0;
+    NSString *size = gPixelSize(row,nil,s.pixelSizes);
+    NSArray<NSString *> *pair = [size componentsSeparatedByString:@"x"];
+    if (pair.count != 2 || epoch != atomic_load(&s->epoch) || !gStillCurrent(row)) return 0;
+    NSInteger width = pair.firstObject.integerValue, height = pair.lastObject.integerValue;
+    if (width <= 0 || height <= 0 || width > 65536 || height > 65536) return 0;
+    __block BOOL current = NO;
+    dispatch_sync(s.queue,^{ current = [row isEqual:geLookup(s,epoch,key)]; });
+    return current ? ((uint64_t)width << 32) | (uint64_t)height : 0;
+}
+
+uint64_t rustshot_embedded_dimensions(const uint8_t *bytes, uint64_t *observed) {
+    if (NSThread.isMainThread || !observed) return 0;
+    @autoreleasepool {
+        RSGEmbedded *s = geInstalled();
+        NSString *key = geDecodeKey(bytes);
+        if (!s || !key) return 0;
+        uint64_t epoch = atomic_load(&s->epoch);
+        __block uint64_t size = 0;
+        dispatch_sync(s.thumbnails,^{
+            @autoreleasepool {
+                @try { size = geDimensions(s,key,epoch); }
+                @catch (NSException *error) { size = 0; }
+            }
+        });
+        if (!size || epoch != atomic_load(&s->epoch)) return 0;
+        *observed = epoch;
+        return size;
+    }
+}
+
+// Later videos can take seconds to measure. Check the matched originals
+// together just before publication. Only file identity is needed here, not
+// another ImageIO/AVFoundation pass. Keep I/O off the catalog writer queue.
+static bool geCheckDimensionHits(RSGEmbedded *s, uint64_t epoch, const uint8_t *keys,
+                                 size_t count, uint8_t *valid) {
+    if (!s || !keys || !valid || !count || count > MaxEntries || epoch != atomic_load(&s->epoch))
+        return false;
+    __block NSDictionary<NSString *,GalleryEntry> *snapshot = nil;
+    __block NSString *stamp = nil;
+    dispatch_sync(s.queue,^{
+        snapshot = geSnapshot(s,epoch);
+        stamp = s.stamp;
+    });
+    if (!snapshot) return false;
+    for (size_t i=0; i<count; ++i) @autoreleasepool {
+        if (epoch != atomic_load(&s->epoch)) return false;
+        NSString *key = geDecodeKey(keys + 64*i);
+        GalleryEntry row = key ? snapshot[key] : nil;
+        valid[i] = row && gStillCurrent(row) ? 1 : 0;
+    }
+    __block BOOL current = NO;
+    dispatch_sync(s.queue,^{
+        current = geSnapshot(s,epoch) && [stamp isEqual:s.stamp];
+    });
+    return current && epoch == atomic_load(&s->epoch);
+}
+
+bool rustshot_embedded_check_dimensions(uint64_t epoch, const uint8_t *keys, size_t count, uint8_t *valid) {
+    if (NSThread.isMainThread) return false;
+    @autoreleasepool {
+        RSGEmbedded *s = geInstalled();
+        if (!s) return false;
+        @try { return geCheckDimensionHits(s,epoch,keys,count,valid); }
+        @catch (NSException *error) { return false; }
+    }
 }
 
 static NSData *geThumbnail(RSGEmbedded *s, NSString *key, uint64_t epoch) {

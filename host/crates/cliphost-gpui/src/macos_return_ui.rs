@@ -1,5 +1,5 @@
-//! Explicit one-shot return to the source app. Ordinary Enter and Copy never
-//! use this route. The host validates the actual records and target again.
+//! One-shot return to the source app. Plain Return requires explicit opt-in
+//! for this session. The host validates the records and target again.
 use super::ListEditTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +64,10 @@ fn shortcut(key: &str, modifiers: &gpui::Modifiers, held: bool) -> Option<bool> 
         .then_some(modifiers.shift)
 }
 
+fn bare_return(key: &str, modifiers: &gpui::Modifiers, held: bool) -> bool {
+    key == "enter" && !held && !modifiers.modified() && !modifiers.function
+}
+
 fn can_return<T: Eq>(shown: &T, current: Option<T>, mode: Mode, plain: bool) -> bool {
     current.as_ref() == Some(shown) && mode.permits(plain)
 }
@@ -114,6 +118,23 @@ fn click_step<T>(
     ClickStep::Select
 }
 
+// A single click belongs to the row and target under the original press.
+// If a new frame replaced either of them, consume the click without copying.
+fn single_step<T>(
+    pressed: Option<(HistoryHit, T)>,
+    released: Option<HistoryHit>,
+    count: usize,
+    ready: bool,
+) -> ClickStep<T> {
+    match (pressed, released) {
+        (None, None) => ClickStep::Ordinary,
+        (Some((before, stamp)), Some(after)) if ready && count == 1 && before == after => {
+            ClickStep::Paste(stamp)
+        }
+        _ => ClickStep::Select,
+    }
+}
+
 fn digit_matches(shown: &[String], index: usize, current: &str) -> bool {
     index < 10 && !current.is_empty() && shown.get(index).is_some_and(|id| id == current)
 }
@@ -140,7 +161,7 @@ pub(super) use native::{FirstClick, HistoryOffer};
 mod native {
     use super::super::{color, tr, ClipboardPreview, HostState};
     use super::*;
-    use crate::macos_return::{self, Destination};
+    use crate::macos_return::{self, Destination, HistoryGesture};
     use cliphost_core::host::MacHistoryShortcut;
     use gpui::{
         div, prelude::*, px, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton, Window,
@@ -153,18 +174,41 @@ mod native {
         generation: u64,
         session: u64,
         numbers: Vec<String>,
+        enter: Option<Selection>,
         stamp: Option<MacHistoryShortcut>,
     }
 
+    impl HistoryOffer {
+        fn hit(&self, index: usize, id: &str) -> HistoryHit {
+            HistoryHit {
+                target: self.target.token(),
+                session: self.session,
+                generation: self.generation,
+                index,
+                id: id.to_owned(),
+            }
+        }
+
+        pub(in crate::view) fn single_click(&self) -> bool {
+            self.target.shortcuts.single_click
+        }
+    }
+
+    type Press = (HistoryHit, Option<MacHistoryShortcut>);
+
     #[derive(Default)]
-    pub(in crate::view) struct FirstClick(Option<(HistoryHit, Option<MacHistoryShortcut>)>);
+    pub(in crate::view) struct FirstClick {
+        first: Option<Press>,
+        pressed: Option<Press>,
+    }
 
     impl FirstClick {
         pub(in crate::view) fn mouse_down(&mut self, down: &gpui::MouseDownEvent) {
             // A child control or a drag can swallow the eventual click. Clear
             // the old pair at the start of every new pointer sequence.
+            self.pressed = None;
             if !continues_double_click(down) {
-                self.0 = None;
+                self.first = None;
             }
         }
     }
@@ -214,7 +258,7 @@ mod native {
             target: Destination,
             plain: bool,
             batch: Option<cliphost_core::host::MacListPaste>,
-            shortcut: Option<MacHistoryShortcut>,
+            shortcut: Option<HistoryGesture>,
             cx: &mut App,
         ) -> Result<(), String> {
             if cx.has_active_drag()
@@ -251,7 +295,7 @@ mod native {
             let keys = target.shortcuts;
             if !self.history_active()
                 || self.lan_companion_is_open(cx)
-                || (!keys.numbers && !keys.double_click)
+                || (!keys.numbers && !keys.pointer() && !keys.enter)
             {
                 return None;
             }
@@ -275,6 +319,12 @@ mod native {
                 generation: self.page_generation,
                 session: self.native_session,
                 numbers,
+                enter: if keys.enter {
+                    self.return_selection(window, cx)
+                        .filter(|s| !s.favorite && s.mode.permits(false))
+                } else {
+                    None
+                },
                 stamp: self.history_shortcut_stamp.clone(),
             }))
         }
@@ -316,10 +366,48 @@ mod native {
                     self.refresh_with_delay(std::time::Duration::ZERO, cx);
                     return Err(stale());
                 };
-                selected.paste_checked(host, offer.target.clone(), false, None, Some(stamp), cx)
+                selected.paste_checked(
+                    host,
+                    offer.target.clone(),
+                    false,
+                    None,
+                    Some(HistoryGesture::Row(stamp)),
+                    cx,
+                )
             })();
             if let Err(message) = result {
                 self.error = Some(message);
+            }
+        }
+
+        pub(in crate::view) fn press_history_row(
+            &mut self,
+            offer: &HistoryOffer,
+            index: usize,
+            id: &str,
+            down: &gpui::MouseDownEvent,
+            window: &Window,
+            cx: &App,
+        ) {
+            if down.button == MouseButton::Left
+                && down.click_count == 1
+                && !down.modifiers.modified()
+                && window.is_window_active()
+                && !self.search.read(cx).is_composing()
+                && !self.list_overlay_open()
+                && !self.lan_companion_is_open(cx)
+                && !self.editor_is_open(cx)
+                && !cx.has_active_drag()
+                && self.history_active()
+                && self.native_session == offer.session
+                && self.generation == offer.generation
+                && self.page.rows.get(index).is_some_and(|r| r.item.id == id)
+                && self.model.host().is_some_and(|host| {
+                    macos_return::destination(&host).as_ref() == Some(&offer.target)
+                })
+            {
+                self.first_history_click.pressed =
+                    Some((offer.hit(index, id), offer.stamp.clone()));
             }
         }
 
@@ -335,30 +423,26 @@ mod native {
             let bare = matches!(event, ClickEvent::Mouse(mouse)
                 if mouse.down.button == MouseButton::Left && mouse.up.button == MouseButton::Left
                     && !mouse.down.modifiers.modified() && !mouse.up.modifiers.modified());
-            let shown = offer.filter(|s| s.target.shortcuts.double_click);
-            let hit = shown.map(|s| {
-                (
-                    HistoryHit {
-                        target: s.target.token(),
-                        session: s.session,
-                        generation: s.generation,
-                        index,
-                        id: id.into(),
-                    },
-                    s.stamp.clone(),
-                )
-            });
+            let shown = offer.filter(|s| s.target.shortcuts.pointer());
+            let hit = shown.map(|s| (s.hit(index, id), s.stamp.clone()));
             let ready = bare
                 && shown.is_some()
                 && self
                     .return_selection(window, cx)
                     .is_some_and(|s| !s.favorite && s.ids.len() == 1 && s.ids[0] == id);
-            match click_step(
-                &mut self.first_history_click.0,
-                hit,
-                event.click_count(),
-                ready,
-            ) {
+            let pressed = self.first_history_click.pressed.take();
+            let step = if pressed.is_some() || shown.is_some_and(HistoryOffer::single_click) {
+                self.first_history_click.first = None;
+                single_step(pressed, hit.map(|(hit, _)| hit), event.click_count(), ready)
+            } else {
+                click_step(
+                    &mut self.first_history_click.first,
+                    hit,
+                    event.click_count(),
+                    ready,
+                )
+            };
+            match step {
                 ClickStep::Ordinary => return false,
                 ClickStep::Select => {}
                 ClickStep::Paste(stamp) => {
@@ -398,6 +482,68 @@ mod native {
                     .into(),
                 );
             }
+            true
+        }
+
+        // This path is reached only from the history list's unmodified
+        // Return handler. The ordinary copy behavior remains the default.
+        pub(in crate::view) fn history_enter_return(
+            &mut self,
+            offer: Option<&HistoryOffer>,
+            event: &KeyDownEvent,
+            window: &Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            let Some(shown) = offer.filter(|s| s.target.shortcuts.enter) else {
+                return false;
+            };
+            if !bare_return(
+                &event.keystroke.key,
+                &event.keystroke.modifiers,
+                event.is_held,
+            ) || self.search.read(cx).is_composing()
+                || !self.focus.is_focused(window)
+            {
+                return true;
+            }
+            let stale = || {
+                tr(
+                    "历史选区或目标已变化，请重新选择。",
+                    "The selection or destination changed. Select the items again.",
+                )
+                .to_owned()
+            };
+            let result = (|| {
+                let host = self.model.host().ok_or_else(stale)?;
+                let selected = self
+                    .return_selection(window, cx)
+                    .filter(|s| {
+                        !s.favorite && s.mode.permits(false) && Some(s) == shown.enter.as_ref()
+                    })
+                    .ok_or_else(stale)?;
+                if self.generation != shown.generation
+                    || self.native_session != shown.session
+                    || self.lan_companion_is_open(cx)
+                {
+                    return Err(stale());
+                }
+                let Some(stamp) = shown.stamp.clone().filter(|page| page.current(&host)) else {
+                    self.refresh_with_delay(std::time::Duration::ZERO, cx);
+                    return Err(stale());
+                };
+                selected.paste_checked(
+                    host,
+                    shown.target.clone(),
+                    false,
+                    None,
+                    Some(HistoryGesture::Enter(stamp)),
+                    cx,
+                )
+            })();
+            if let Err(message) = result {
+                self.error = Some(message);
+            }
+            cx.notify();
             true
         }
 
@@ -485,10 +631,10 @@ mod native {
                     .macos_digit_copy(window, cx)
                     .inactive_reason()
                     .is_none();
-            let double = target.shortcuts.double_click
-                && self.history_active()
-                && !self.lan_companion_is_open(cx);
-            let title = if selection.is_some() || numbers || double {
+            let history = self.history_active() && !self.lan_companion_is_open(cx);
+            let pointer = target.shortcuts.pointer() && history;
+            let enter = target.shortcuts.enter && history;
+            let title = if selection.is_some() || numbers || pointer {
                 tr("粘贴到", "Paste to")
             } else {
                 tr("选中列表项后粘贴到", "Select an item to paste to")
@@ -519,26 +665,28 @@ mod native {
                             .child("1–9 / 0"),
                     )
                 })
-                .when(double, |bar| {
-                    bar.child(
-                        div()
-                            .flex_none()
-                            .text_color(color(&theme.accent))
-                            .child(tr("双击", "Double-click")),
-                    )
+                .when(pointer, |bar| {
+                    bar.child(div().flex_none().text_color(color(&theme.accent)).child(
+                        if target.shortcuts.single_click {
+                            tr("单击", "Click")
+                        } else {
+                            tr("双击", "Double-click")
+                        },
+                    ))
                 })
                 .when_some(selection, |bar, selection| {
                     bar.when(selection.mode.permits(false), |bar| {
-                        bar.child(
-                            div()
-                                .flex_none()
-                                .text_color(color(&theme.accent))
-                                .child("⌘↩"),
-                        )
+                        bar.child(div().flex_none().text_color(color(&theme.accent)).child(
+                            if enter && !selection.favorite {
+                                "↩"
+                            } else {
+                                "⌘↩"
+                            },
+                        ))
                     })
                     .when(
                         selection.mode.permits(true)
-                            && (!selection.mode.permits(false) || (!numbers && !double)),
+                            && (!selection.mode.permits(false) || (!numbers && !pointer)),
                         |bar| {
                             bar.child(div().flex_none().child(tr("纯文本 ⇧⌘↩", "Plain text ⇧⌘↩")))
                         },
@@ -568,6 +716,91 @@ mod tests {
         event.modifiers = Default::default();
         event.button = gpui::MouseButton::Right;
         assert!(!continues_double_click(&event));
+    }
+
+    #[test]
+    fn macos_return_single_click_keeps_the_pressed_target_row_and_page() {
+        let hit = HistoryHit {
+            target: 20,
+            session: 7,
+            generation: 8,
+            index: 4,
+            id: "row".into(),
+        };
+        let press = || Some((hit.clone(), 77));
+        assert_eq!(
+            single_step(press(), Some(hit.clone()), 1, true),
+            ClickStep::Paste(77)
+        );
+        for stale in [
+            None,
+            Some(HistoryHit {
+                target: 19,
+                ..hit.clone()
+            }),
+            Some(HistoryHit {
+                session: 6,
+                ..hit.clone()
+            }),
+            Some(HistoryHit {
+                generation: 9,
+                ..hit.clone()
+            }),
+            Some(HistoryHit {
+                index: 3,
+                ..hit.clone()
+            }),
+            Some(HistoryHit {
+                id: "other".into(),
+                ..hit.clone()
+            }),
+        ] {
+            assert_eq!(single_step(press(), stale, 1, true), ClickStep::Select);
+        }
+        for count in [0, 2, 3] {
+            assert_eq!(
+                single_step(press(), Some(hit.clone()), count, true),
+                ClickStep::Select
+            );
+        }
+        assert_eq!(
+            single_step(press(), Some(hit.clone()), 1, false),
+            ClickStep::Select
+        );
+        assert_eq!(
+            single_step::<u8>(None, Some(hit), 1, true),
+            ClickStep::Select
+        );
+        assert_eq!(single_step::<u8>(None, None, 1, true), ClickStep::Ordinary);
+    }
+
+    #[test]
+    fn macos_return_enter_is_distinct_from_command_return_and_ignores_repeats() {
+        let bare = gpui::Modifiers::default();
+        assert!(bare_return("enter", &bare, false));
+        assert!(!bare_return("enter", &bare, true));
+        assert!(!bare_return("space", &bare, false));
+        for modifier in [
+            gpui::Modifiers {
+                platform: true,
+                ..bare
+            },
+            gpui::Modifiers {
+                shift: true,
+                ..bare
+            },
+            gpui::Modifiers {
+                control: true,
+                ..bare
+            },
+            gpui::Modifiers {
+                function: true,
+                ..bare
+            },
+            gpui::Modifiers { alt: true, ..bare },
+        ] {
+            assert!(!bare_return("enter", &modifier, false));
+        }
     }
 
     #[test]

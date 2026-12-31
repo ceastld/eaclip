@@ -13,6 +13,8 @@ impl ClipboardPreview {
             std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(),
             Ok("1")
         );
+        side::Panel::smoke();
+        println!("Nonactivating image preview verified both toolbar layouts, copy-only mode and retirement offscreen.");
 
         struct TextProbe {
             body: String,

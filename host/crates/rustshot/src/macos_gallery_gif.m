@@ -1309,6 +1309,14 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
     return free;
 }
 
+// The recording worker must be able to reject a retired preview without
+// waiting on AppKit or touching the player/window on a background queue.
+@interface RSGRecordingLease : NSObject
+@property(atomic) BOOL expired;
+@end
+@implementation RSGRecordingLease
+@end
+
 @interface RSGMovieSession : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate> {
     struct stat _folder;
 }
@@ -1321,6 +1329,9 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic,strong) NSSlider *volume;
 @property(nonatomic,strong) NSTextField *volumeLabel, *volumeValue, *speedLabel;
 @property(nonatomic,strong) NSButton *fileCopyButton, *saveButton, *revealButton, *framesButton, *externalButton;
+@property(nonatomic,strong) NSButton *againButton;
+@property(nonatomic,copy) RSGRecordAgain again;
+@property(nonatomic,strong) RSGRecordingLease *againLease;
 @property(nonatomic,copy) NSString *playbackHint;
 @property(nonatomic,strong) NSTextField *timeLabel, *status;
 @property(nonatomic,strong) NSSlider *timeline;
@@ -1341,6 +1352,7 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 - (void)open;
 - (BOOL)canReuse:(NSDictionary *)candidate;
 - (void)openAsset:(AVURLAsset *)prepared lease:(id)source;
+- (void)offerRecordAgain:(RSGRecordAgain)again;
 - (void)pausePlayback;
 - (void)playbackEnded;
 - (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping;
@@ -1359,6 +1371,10 @@ bool rustshot_gallery_media_idle(void) {
 void rsgPauseMovie(void) {
     [movieSession pausePlayback];
     [gifSession pause];
+}
+
+void rsgRetireRecordAgain(void) {
+    if (NSThread.isMainThread && movieSession.again) [movieSession offerRecordAgain:nil];
 }
 
 @implementation RSGMovieSession
@@ -1390,6 +1406,7 @@ void rsgPauseMovie(void) {
     for (NSView *item in _window.contentView.subviews)
         if ([item isKindOfClass:NSButton.class]) ((NSButton *)item).enabled = enabled;
     BOOL playable = [self canPlay];
+    _againButton.enabled = _again && playable && !_seeking && !rsgGIFBusy();
     _timeline.enabled = _speed.enabled = playable && !_seeking;
     _play.enabled = playable && (!_seeking || _wantsPlay);
     _loopButton.enabled = playable;
@@ -1417,6 +1434,10 @@ void rsgPauseMovie(void) {
     _seeking = NO;
 }
 - (void)dispose {
+    _againLease.expired = YES;
+    _againLease = nil;
+    _again = nil;
+    _againButton.hidden = YES;
     [_clock invalidate];
     _clock = nil;
     if (_playbackFailure) [NSNotificationCenter.defaultCenter removeObserver:_playbackFailure];
@@ -1445,9 +1466,40 @@ void rsgPauseMovie(void) {
     [self changed];
     return NO;
 }
+- (void)offerRecordAgain:(RSGRecordAgain)again {
+    _againLease.expired = YES;
+    _againLease = again ? [RSGRecordingLease new] : nil;
+    self.again = again;
+    _againButton.hidden = !again;
+    _status.frame = NSMakeRect(18,62,again ? 528 : 704,23);
+    [self controls];
+}
+- (void)recordAgain:(NSButton *)sender {
+    if (sender != _againButton || !_again || ![self hasPlaybackFocus] || _seeking ||
+        ![self canPlay] || rsgGIFBusy() || ![self available]) return;
+    [self pausePlayback];
+    RSGRecordAgain action = _again;
+    RSGRecordingLease *lease = _againLease;
+    NSDictionary *entry = _entry;
+    NSFileHandle *file = _file;
+    __weak RSGMovieSession *weak = self;
+    NSString *problem = action(^BOOL{
+        if (!lease || lease.expired) return NO;
+        if (!NSThread.isMainThread) return rsgHeldMovieCurrent(entry,file) && !lease.expired;
+        RSGMovieSession *session = weak;
+        // A save panel or a permission prompt can outlive its originating
+        // preview. Reopening the same path from the gallery is a new intent.
+        return session && session.againLease == lease && session.again &&
+            session.ready && !session.failed &&
+            [session available];
+    });
+    if (problem && movieSession == self && !_stale) [self message:problem];
+    [self controls];
+}
 - (void)playbackFailed {
     if (_failed || _stale) return;
     _failed = YES;
+    if (_again) [self offerRecordAgain:nil];
     _ready = NO;
     [self pausePlayback];
     if (!_writing) [self message:gifText(@"播放失败，可从图库重新打开或尝试系统播放器。仍可复制文件和另存副本。",
@@ -1729,6 +1781,9 @@ void rsgPauseMovie(void) {
     _revealButton.title = gifText(@"在访达中显示",@"Show in Finder");
     _framesButton.title = gifText(@"截帧 / GIF…",@"Frame / GIF…");
     _externalButton.title = gifText(@"系统播放器",@"Open Externally");
+    _againButton.title = gifText(@"原区域再录…",@"Record Again…");
+    _againButton.toolTip = gifText(@"沿用本次显示器和录制范围，重新确认设置及新文件名。原视频保留。",
+        @"Reuse this display and area. Review settings and choose a new filename. The original video is kept.");
     _speedLabel.stringValue = gifText(@"倍速",@"Speed");
     _speed.accessibilityLabel = gifText(@"播放速度",@"Playback speed");
     _speed.toolTip = gifText(@"仅调整预览速度，不改变原视频和 GIF 时间轴。",
@@ -1829,6 +1884,8 @@ void rsgPauseMovie(void) {
     _status.frame = NSMakeRect(18,62,704,23);
     _status.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [_window.contentView addSubview:_status];
+    _againButton = [self button:@"" x:554 y:57 width:178 action:@selector(recordAgain:)];
+    _againButton.hidden = YES;
     _fileCopyButton = [self button:@"" x:10 y:15 width:104 action:@selector(copyFile:)];
     _fileCopyButton.keyEquivalent = @"c";
     _fileCopyButton.keyEquivalentModifierMask = NSEventModifierFlagCommand;
@@ -1851,7 +1908,7 @@ void rsgPauseMovie(void) {
 @end
 
 static BOOL rsgShowMovie(NSDictionary *entry, BOOL saveCopy, NSFileHandle *held,
-                         AVURLAsset *prepared, id lease) {
+                         AVURLAsset *prepared, id lease, RSGRecordAgain again) {
     if (!NSThread.isMainThread || !entry || rustshot_movie_busy() || rsgGIFBusy()) return NO;
     @try {
         if (![movieSession canReuse:entry]) {
@@ -1869,6 +1926,7 @@ static BOOL rsgShowMovie(NSDictionary *entry, BOOL saveCopy, NSFileHandle *held,
             movieSession = session;
         }
         if (movieSession.stale || (!held && !rsgHeldMovieCurrent(entry,movieSession.file))) return NO;
+        [movieSession offerRecordAgain:again];
         [gifSession pause];
         [NSApp activateIgnoringOtherApps:YES];
         if (movieSession.window.miniaturized) [movieSession.window deminiaturize:nil];
@@ -1882,21 +1940,21 @@ static BOOL rsgShowMovie(NSDictionary *entry, BOOL saveCopy, NSFileHandle *held,
 }
 
 BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy) {
-    return rsgShowMovie(entry,saveCopy,nil,nil,nil);
+    return rsgShowMovie(entry,saveCopy,nil,nil,nil,nil);
 }
 
 // The embedded gallery already checked the file and opened the descriptor-
 // backed asset on its worker. Never reopen a path to present this window.
 BOOL rsgOpenHeldMovie(NSDictionary *entry, NSFileHandle *file, AVURLAsset *asset, id lease, BOOL saveCopy) {
-    return file && asset && lease && rsgShowMovie(entry,saveCopy,file,asset,lease);
+    return file && asset && lease && rsgShowMovie(entry,saveCopy,file,asset,lease,nil);
 }
 
-void rsgPreviewRecording(NSURL *url, struct stat published) {
+void rsgPreviewRecording(NSURL *url, struct stat published, RSGRecordAgain again) {
     if (!NSThread.isMainThread) return;
     @try {
         NSDictionary *entry = rsgVideoEntry(url);
         if (entry && gifSamePath(url.path,published)) {
-            if (rsgOpenMovie(entry,NO)) return;
+            if (rsgShowMovie(entry,NO,nil,nil,nil,again)) return;
             // Never displace an existing export sheet. Reveal only the exact
             // recording we published and only if that identity is still live.
             if (rsgVideoCurrent(entry) && gifSamePath(url.path,published)) {
@@ -1998,6 +2056,19 @@ static BOOL movieProbeWait(RSGMovieProbe *s, BOOL (^ready)(void)) {
 }
 
 extern int rustshot_movie_silent_fixture(NSURL *url);
+
+static BOOL repeatWorkerMatches(RSGRecordingCurrent current, BOOL expected) {
+    if (!current) return NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL valid = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            valid = current();
+            dispatch_semaphore_signal(done);
+        }
+    });
+    return !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) && valid == expected;
+}
 
 static int movieProbeSound(NSURL *url) {
     RSGMovieProbe *s = [RSGMovieProbe new];
@@ -2106,10 +2177,43 @@ int rustshot_movie_playback_smoke(void) {
             [s togglePlay:s.play];
             rsgPauseMovie();
             if (s.wantsPlay || s.player.rate || s.playbackEnd) return 20;
+            if (!s.againButton.hidden || s.again || s.againButton.enabled) return 30;
+            __block RSGRecordingCurrent check = nil;
+            __block int requests = 0;
+            RSGRecordAgain repeat = ^NSString *(RSGRecordingCurrent current) {
+                ++requests;
+                check = [current copy];
+                return nil;
+            };
+            [s offerRecordAgain:repeat];
+            [s languageChanged:nil];
+            if (s.againButton.hidden || !s.againButton.enabled || !s.againButton.title.length ||
+                NSIntersectsRect(s.status.frame,s.againButton.frame) ||
+                s.againButton.action != @selector(recordAgain:) || s.againButton.target != s) return 31;
+            s.focused = NO;
+            [s recordAgain:s.againButton];
+            s.focused = YES;
+            s.writing = [RSGifJob new];
+            [s recordAgain:s.againButton];
+            s.writing = nil;
+            if (requests || ![s.againButton sendAction:s.againButton.action to:s] ||
+                requests != 1 || !check || !check() || s.wantsPlay || s.player.rate) return 32;
+            RSGRecordingCurrent retired = check;
+            rsgRetireRecordAgain();
+            [s recordAgain:s.againButton];
+            if (!s.againButton.hidden || s.againButton.enabled || retired() || requests != 1) return 33;
+            [s offerRecordAgain:repeat];
+            [s recordAgain:s.againButton];
+            if (requests != 2 || retired() || !check() || !repeatWorkerMatches(retired,NO) ||
+                !repeatWorkerMatches(check,YES)) return 34;
             if (renameat(dir,"silent.mp4",dir,"moved.mp4")) return 21;
+            if (!repeatWorkerMatches(check,NO)) return 36;
             [s togglePlay:s.play];
             if (!s.stale || s.player || s.play.enabled || s.loopButton.enabled || s.volume.enabled ||
                 s.speed.enabled || s.window.isVisible) return 22;
+            [s recordAgain:s.againButton];
+            if (requests != 2 || check() || !s.againButton.hidden || s.againButton.enabled) return 35;
+            puts("Record Again preview rejected busy, retired and replaced recordings");
             puts("Movie playback speed, volume, mute and loop checks passed.");
             return 0;
         } @catch (NSException *error) {

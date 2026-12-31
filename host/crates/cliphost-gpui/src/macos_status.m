@@ -199,7 +199,7 @@ static BOOL ecEnable(void) {
 @property(weak) ECShortcutForm *shortcutForm;
 @property(strong) NSArray<NSMenuItem *> *shortcutHints;
 @property(strong) NSMenuItem *keysToggle, *quickToggle, *noticeToggle;
-@property(strong) NSMenuItem *returnToggle, *historyActions, *numberReturn, *doubleReturn;
+@property(strong) NSMenuItem *returnToggle, *historyActions, *numberReturn, *doubleReturn, *singleReturn, *enterReturn;
 @property NSUInteger next, total;
 @end
 
@@ -366,6 +366,7 @@ static BOOL ecEnable(void) {
         if (sender == self.returnToggle) {
             self.historyActions.enabled = enabled;
             self.numberReturn.state = self.doubleReturn.state = NSControlStateValueOff;
+            self.singleReturn.state = self.enterReturn.state = NSControlStateValueOff;
         }
     } else {
         NSAlert *alert = [NSAlert new];
@@ -378,11 +379,16 @@ static BOOL ecEnable(void) {
 }
 - (void)toggleHistoryAction:(NSMenuItem *)sender {
     if (self.returnToggle.state != NSControlStateValueOn ||
-        (sender != self.numberReturn && sender != self.doubleReturn)) return;
+        !sender || (sender != self.numberReturn && sender != self.doubleReturn &&
+                    sender != self.singleReturn && sender != self.enterReturn)) return;
     // A change applies to the next invocation only. Don't turn a click on
     // the still-visible list into a paste by changing an open session.
     ec_return_clear();
     sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+    if (sender.state == NSControlStateValueOn) {
+        if (sender == self.singleReturn) self.doubleReturn.state = NSControlStateValueOff;
+        if (sender == self.doubleReturn) self.singleReturn.state = NSControlStateValueOff;
+    }
 }
 - (void)toggleQuick:(NSMenuItem *)sender {
     bool enabled = sender.state != NSControlStateValueOn;
@@ -419,6 +425,14 @@ static BOOL ecEnable(void) {
     self.numberReturn.toolTip = self.chinese ?
         @"需开启数字键复制。聚焦历史列表并清空搜索后，按 1–9 或 0 回贴到上方显示的应用。" :
         @"Requires number-key copy. With history focused and search empty, press 1–9 or 0 to paste to the app shown above the list.";
+    self.enterReturn.title = self.chinese ? @"回车回贴" : @"Paste Back with Return";
+    self.enterReturn.toolTip = self.chinese ?
+        @"聚焦历史列表且上方显示目标应用时，按回车按选择顺序回贴，最多 50 条。" :
+        @"With history focused and a destination shown, press Return to paste up to 50 items in selection order.";
+    self.singleReturn.title = self.chinese ? @"单击回贴" : @"Single-Click to Paste Back";
+    self.singleReturn.toolTip = self.chinese ?
+        @"上方显示目标应用时，单击一条历史即可回贴。按住 ⌘ 或 ⇧ 选择多条。启用时会关闭双击回贴。" :
+        @"Click one history item to paste to the app shown. Use ⌘ or ⇧ to select multiple items. Turns off double-click paste.";
     self.doubleReturn.title = self.chinese ? @"双击回贴" : @"Double-Click to Paste Back";
     self.doubleReturn.toolTip = self.chinese ?
         @"上方显示目标应用时，单击选择历史记录，双击回贴。其他时候仍按列表复制方式操作。" :
@@ -463,8 +477,11 @@ static BOOL ecEnable(void) {
     NSMenu *actions = [[NSMenu alloc] initWithTitle:self.historyActions.title];
     actions.autoenablesItems = NO;
     self.numberReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
+    self.enterReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
+    self.singleReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
     self.doubleReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
     self.numberReturn.target = self.doubleReturn.target = self;
+    self.enterReturn.target = self.singleReturn.target = self;
     self.historyActions.submenu = actions;
     self.noticeToggle = [self entry:0 action:@selector(toggleReturn:) zh:@"本次启用复制提示粘贴"
              en:@"Enable Paste from Copy Notices for This Session"];
@@ -503,7 +520,8 @@ static EaClipStatus *ecStatus;
 // Keep the menu as the single owner of registrations and paste permissions.
 // GPUI can read status without resolving a pasteboard item or prompting.
 enum { ECWorkspaceKeys = 1, ECWorkspaceQuick = 2, ECWorkspaceReturn = 4,
-       ECWorkspaceNumbers = 8, ECWorkspaceDouble = 16, ECWorkspaceCustomize = 32, ECWorkspaceNotice = 64 };
+       ECWorkspaceNumbers = 8, ECWorkspaceDouble = 16, ECWorkspaceCustomize = 32, ECWorkspaceNotice = 64,
+       ECWorkspaceSingle = 128, ECWorkspaceEnter = 256 };
 typedef struct {
     uint32_t flags;
     char clipboard[32], capture[32];
@@ -519,6 +537,8 @@ bool eaclip_workspace_state(ECWorkspaceState *state) {
         state->flags |= ECWorkspaceReturn;
         if (ecStatus.numberReturn.state == NSControlStateValueOn) state->flags |= ECWorkspaceNumbers;
         if (ecStatus.doubleReturn.state == NSControlStateValueOn) state->flags |= ECWorkspaceDouble;
+        if (ecStatus.singleReturn.state == NSControlStateValueOn) state->flags |= ECWorkspaceSingle;
+        if (ecStatus.enterReturn.state == NSControlStateValueOn) state->flags |= ECWorkspaceEnter;
     }
     for (int i = 0; ecHandler && i < ECKeyCount; ++i) {
         ECShortcut key = ecKeys[i];
@@ -536,7 +556,7 @@ static bool ecWorkspaceMatches(uint32_t action, uint32_t expected) {
         case ECWorkspaceKeys: case ECWorkspaceQuick: case ECWorkspaceReturn: case ECWorkspaceCustomize:
         case ECWorkspaceNotice:
             return true;
-        case ECWorkspaceNumbers: case ECWorkspaceDouble:
+        case ECWorkspaceNumbers: case ECWorkspaceDouble: case ECWorkspaceSingle: case ECWorkspaceEnter:
             return (state.flags & ECWorkspaceReturn) != 0;
         default: return false;
     }
@@ -555,6 +575,8 @@ bool eaclip_workspace_action(uint32_t action, uint32_t expected) {
             case ECWorkspaceNotice: [ecStatus toggleReturn:ecStatus.noticeToggle]; break;
             case ECWorkspaceNumbers: [ecStatus toggleHistoryAction:ecStatus.numberReturn]; break;
             case ECWorkspaceDouble: [ecStatus toggleHistoryAction:ecStatus.doubleReturn]; break;
+            case ECWorkspaceSingle: [ecStatus toggleHistoryAction:ecStatus.singleReturn]; break;
+            case ECWorkspaceEnter: [ecStatus toggleHistoryAction:ecStatus.enterReturn]; break;
             case ECWorkspaceCustomize: [ecStatus customizeKeys:nil]; break;
         }
     });
@@ -565,7 +587,9 @@ uint32_t ec_history_return_shortcuts(void) {
     if (!NSThread.isMainThread || ecToken || ecStatus.returnToggle.state != NSControlStateValueOn)
         return 0;
     return (ecStatus.numberReturn.state == NSControlStateValueOn ? 1u : 0u) |
-           (ecStatus.doubleReturn.state == NSControlStateValueOn ? 2u : 0u);
+           (ecStatus.doubleReturn.state == NSControlStateValueOn ? 2u : 0u) |
+           (ecStatus.singleReturn.state == NSControlStateValueOn ? 4u : 0u) |
+           (ecStatus.enterReturn.state == NSControlStateValueOn ? 8u : 0u);
 }
 
 void eaclip_macos_status_language(bool chinese) {
@@ -845,7 +869,7 @@ static int ecShortcutSmoke(void) {
     if (status.numberReturn.state == NSControlStateValueOn) return 49;
     [status toggleReturn:pasteBack];
     if (!status.historyActions.enabled || ec_history_return_shortcuts() ||
-        status.historyActions.submenu.numberOfItems != 2) return 50;
+        status.historyActions.submenu.numberOfItems != 4) return 50;
     calls = sends;
     captured = captures;
     cleared = clears;
@@ -876,9 +900,25 @@ static int ecShortcutSmoke(void) {
     ecToken = 0;
     [status toggleHistoryAction:status.numberReturn];
     if (ec_history_return_shortcuts() != 2 || clears != cleared+3) return 55;
+    if (![status.singleReturn.title hasPrefix:@"Single-Click"] ||
+        ![status.enterReturn.title hasSuffix:@"Return"]) return 120;
+    [status toggleHistoryAction:status.enterReturn];
+    if (ec_history_return_shortcuts() != 10 || !eaclip_workspace_state(&state) ||
+        !(state.flags & ECWorkspaceEnter) || !ecWorkspaceMatches(ECWorkspaceSingle,state.flags))
+        return 121;
+    [status toggleHistoryAction:status.singleReturn];
+    if (ec_history_return_shortcuts() != 12 || clears != cleared+5 ||
+        eaclip_workspace_action(ECWorkspaceEnter,state.flags) ||
+        !eaclip_workspace_state(&state) || !(state.flags & ECWorkspaceSingle) ||
+        state.flags & ECWorkspaceDouble) return 122;
+    [status toggleHistoryAction:status.doubleReturn];
+    if (ec_history_return_shortcuts() != 10 || clears != cleared+6) return 123;
+    ecToken = 42;
+    if (ec_history_return_shortcuts()) return 124;
+    ecToken = 0;
     [status toggleReturn:pasteBack];
     if (!eaclip_workspace_state(&state) || ecWorkspaceMatches(ECWorkspaceNumbers, state.flags) ||
-        (state.flags & (ECWorkspaceReturn | ECWorkspaceNumbers | ECWorkspaceDouble)) ||
+        (state.flags & (ECWorkspaceReturn | ECWorkspaceNumbers | ECWorkspaceDouble | ECWorkspaceSingle | ECWorkspaceEnter)) ||
         state.clipboard[0] || state.capture[0] ||
         ![[menu itemWithTag:ECWorkspace].title isEqual:@"Workspace…"] ||
         ![[menu itemWithTag:ECCopySaveRegion].title isEqual:@"Copy and Quick Save Region"]) return 58;
@@ -888,7 +928,11 @@ static int ecShortcutSmoke(void) {
     if (noticeEnabled || !eaclip_workspace_state(&state) ||
         (state.flags & (ECWorkspaceNotice | ECWorkspaceReturn))) return 114;
     puts("Copy notice paste stayed independent of list shortcuts and rejected stale toggles.");
-    // Re-enabling the parent restores neither opt-in history action.
+    [status toggleHistoryAction:status.enterReturn];
+    [status toggleHistoryAction:status.singleReturn];
+    if (ec_history_return_shortcuts() || ecWorkspaceMatches(ECWorkspaceEnter,state.flags) ||
+        ecWorkspaceMatches(ECWorkspaceSingle,state.flags)) return 125;
+    // Re-enabling the parent never restores opt-in history actions.
     [status toggleReturn:pasteBack];
     if (ec_history_return_shortcuts() || calls != sends || captured != captures) return 56;
     if (!eaclip_workspace_state(&state) || !(state.flags & ECWorkspaceReturn) ||
@@ -896,6 +940,7 @@ static int ecShortcutSmoke(void) {
         !ecWorkspaceMatches(ECWorkspaceDouble, state.flags)) return 61;
     ecStatus = nil;
     if (eaclip_workspace_state(&state) || eaclip_workspace_action(ECWorkspaceReturn, 0)) return 59;
+    puts("Single-click and Return paste back required explicit session choices and rejected stale changes.");
     puts("Workspace mirrors the active Mac session and rejects stale shortcut changes.");
     return 0;
 }

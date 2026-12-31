@@ -4,10 +4,11 @@ pub(super) fn sample_rows() -> Vec<Row> {
     (0..96)
         .map(|i| Row {
             key: format!("sample-{i}"),
-            label: if i == 0 {
-                "蓝色窗口.png".into()
-            } else {
-                format!("Capture-{i} 窗口.png")
+            label: match i {
+                0 => "蓝色窗口.png".into(),
+                1 => "Capture-1 窗口.gif".into(),
+                2 => "Capture-2 窗口.mp4".into(),
+                _ => format!("Capture-{i} 窗口.png"),
             },
             kind: match i {
                 1 => Kind::Gif,
@@ -27,7 +28,28 @@ pub(super) fn sample_rows() -> Vec<Row> {
 
 pub(super) fn sample_image(i: usize) -> Option<Arc<RenderImage>> {
     let mut data = std::io::Cursor::new(Vec::new());
-    let source = image::RgbaImage::from_pixel(54, 36, image::Rgba([24, 80 + i as u8, 182, 255]));
+    // Distinct synthetic thumbnails make selection order and recycled
+    // cards visible even on a narrow list. No real media is opened.
+    let (width, height) = match i {
+        0 => (144, 90),
+        2 => (160, 90),
+        _ => (120, 90),
+    };
+    let source = image::RgbaImage::from_fn(width, height, |x, y| {
+        let tint = (i * 47 % 120) as u8;
+        let rgb = if y < 12 {
+            [32 + tint, 70, 158]
+        } else if x < width / 4 {
+            [180 + tint / 2, 204, 248]
+        } else if y > 21 && y < 48 && x > width / 3 && x < width - 10 {
+            [26 + tint, 133 + tint / 2, 201]
+        } else if y > 54 && y % 8 < 3 && x > width / 3 && x < width - 22 {
+            [91, 113, 150]
+        } else {
+            [234, 240, 250]
+        };
+        image::Rgba([rgb[0], rgb[1], rgb[2], 255])
+    });
     source.write_to(&mut data, image::ImageFormat::Png).ok()?;
     thumbnail(data.into_inner())
 }
@@ -50,6 +72,9 @@ mod tests {
         assert!(!row.matches(Category::Library, (None, Some(dt)), &[]));
         assert!(!row.matches(Category::Library, all, &["蓝色".into(), "无匹配".into()]));
         assert!(samples[1].matches(Category::Library, all, &["gif".into(), "capture".into()]));
+        assert!(samples[0].matches(Category::Library, all, &["星标".into()]));
+        assert!(!samples[1].matches(Category::Library, all, &["starred".into()]));
+        assert!(samples[2].matches(Category::Videos, all, &[".mp4".into()]));
         assert!(samples[0].matches(Category::Starred, all, &[]));
         assert!(!samples[1].matches(Category::Starred, all, &[]));
         assert!(samples[93].matches(Category::Pins, all, &[]));
@@ -427,6 +452,53 @@ impl ClipboardPreview {
         self.gallery.enabled = false;
         self.focus.focus(window);
         cx.notify();
+    }
+
+    pub fn start_gallery_dimensions_visual(&mut self, cx: &mut Context<Self>) {
+        assert!(cliphost_core::is_headless());
+        let panel = self.gallery.workspace.as_ref().unwrap().0.clone();
+        let old = panel.update(cx, |panel, cx| {
+            assert!(panel.fixture && panel.host.is_none());
+            panel.query = "1280×800".into();
+            panel.filter(None, cx);
+            panel.measurement.unwrap()
+        });
+
+        // Change the range while the old image scan is pending. Include the
+        // video's last minute and exclude the other 92 media entries.
+        let minute = sample_rows()[2].date();
+        let mut draft = self.gallery.filter.draft();
+        for index in [0, 2] {
+            draft.edit(index, minute[..10].to_owned());
+            draft.edit(index + 1, minute[11..].to_owned());
+        }
+        self.gallery.apply_dates(&draft, cx).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.query = "录屏 1920X1080".into();
+            panel.filter(None, cx);
+            assert!(panel.measurement.is_some() && panel.measurement != Some(old));
+            assert!(panel.visible.is_empty() && panel.selection.order.is_empty());
+        });
+    }
+
+    pub fn finish_gallery_dimensions_visual(&mut self, cx: &mut Context<Self>) {
+        assert!(cliphost_core::is_headless());
+        let panel = self.gallery.workspace.as_ref().unwrap().0.clone();
+        panel.update(cx, |panel, cx| {
+            assert!(panel.fixture && panel.host.is_none());
+            assert!(panel.measurement.is_none());
+            assert_eq!(panel.visible, [2]);
+            assert_eq!(panel.selection.sole(), Some(2));
+            assert_eq!(panel.dimensions.get(&2), Some(&(1920, 1080)));
+            panel.query.clear();
+            panel.filter(None, cx);
+            assert!(panel.dimensions.is_empty());
+            assert_eq!(panel.visible, [2]);
+        });
+        let mut draft = self.gallery.filter.draft();
+        draft.select_preset(super::super::gallery_dates::Preset::All);
+        self.gallery.apply_dates(&draft, cx).unwrap();
+        assert_eq!(panel.read(cx).visible.len(), 93);
     }
 
     pub fn gallery_selection_visual(&self, cx: &gpui::App) -> Vec<usize> {

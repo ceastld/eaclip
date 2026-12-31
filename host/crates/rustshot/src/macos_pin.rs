@@ -77,6 +77,17 @@ unsafe extern "C" fn rustshot_macos_pin_barcodes(
 unsafe extern "C" {
     fn rustshot_macos_pin_png(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_image(bytes: *const u8, len: usize) -> i32;
+    fn rustshot_macos_prepare_preview_image(
+        bytes: *const u8,
+        len: usize,
+        out: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn rustshot_macos_release_preview_image(image: *mut std::ffi::c_void);
+    fn rustshot_macos_pin_preview_image(
+        image: *mut std::ffi::c_void,
+        frame: *const f64,
+        edit: bool,
+    ) -> i32;
     fn rustshot_macos_pin_images(images: *const PinImage, count: usize) -> i32;
     fn rustshot_macos_pin_text(bytes: *const u8, len: usize) -> i32;
     fn rustshot_macos_pin_clipboard() -> i32;
@@ -103,6 +114,8 @@ unsafe extern "C" {
     ) -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_geometry() -> bool;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_preview_geometry() -> bool;
     #[cfg(test)]
     fn rustshot_macos_pin_test_compact() -> bool;
     #[cfg(test)]
@@ -190,6 +203,64 @@ pub fn pin_image(bytes: &[u8]) -> Result<(), PinError> {
         return Err(PinError::InvalidContent);
     }
     check(unsafe { rustshot_macos_pin_image(bytes.as_ptr(), bytes.len()) })
+}
+
+// One detached raster may wait for a final authorization check. A cancelled
+// task releases its reservation even if it never returns to the UI thread.
+static PREVIEW_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct PreviewSlot;
+
+impl Drop for PreviewSlot {
+    fn drop(&mut self) {
+        PREVIEW_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// An independent, orientation-corrected still. No file or pasteboard handle.
+pub struct PreparedPreviewImage {
+    image: std::ptr::NonNull<std::ffi::c_void>,
+    _slot: PreviewSlot,
+}
+
+// SAFETY: the retained payload contains only a CGImage and immutable PNG data.
+// It has one owner, has no AppKit objects, and can be released on either thread.
+unsafe impl Send for PreparedPreviewImage {}
+
+impl Drop for PreparedPreviewImage {
+    fn drop(&mut self) {
+        unsafe { rustshot_macos_release_preview_image(self.image.as_ptr()) };
+    }
+}
+
+/// Worker thread only. Call after obtaining an authorized, full-size image.
+/// Recheck the source, visibility and feature epoch before publishing the pin.
+pub fn prepare_preview_image(bytes: &[u8]) -> Result<PreparedPreviewImage, PinError> {
+    if bytes.is_empty() {
+        return Err(PinError::InvalidContent);
+    }
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err(PinError::TooLarge);
+    }
+    if PREVIEW_BUSY.swap(true, std::sync::atomic::Ordering::Acquire) {
+        return Err(PinError::LimitReached);
+    }
+    let slot = PreviewSlot;
+    let mut raw = std::ptr::null_mut();
+    check(unsafe { rustshot_macos_prepare_preview_image(bytes.as_ptr(), bytes.len(), &mut raw) })?;
+    Ok(PreparedPreviewImage {
+        image: std::ptr::NonNull::new(raw).ok_or(PinError::Unavailable)?,
+        _slot: slot,
+    })
+}
+
+impl PreparedPreviewImage {
+    /// Main thread only. The optional image rectangle uses global AppKit points
+    /// [x, y, width, height] with the origin at the lower left. Editing targets
+    /// only this new pin. An unavailable display or editor aborts the operation.
+    pub fn pin(self, frame: Option<[f64; 4]>, edit: bool) -> Result<(), PinError> {
+        let rect = frame.as_ref().map_or(std::ptr::null(), |r| r.as_ptr());
+        check(unsafe { rustshot_macos_pin_preview_image(self.image.as_ptr(), rect, edit) })
+    }
 }
 
 fn check_batch(lengths: impl ExactSizeIterator<Item = usize>) -> Result<(), PinError> {
@@ -772,6 +843,46 @@ mod tests {
     fn offscreen_pins_fit_visible_bounds_including_negative_origins() {
         // Pure AppKit geometry math, no NSScreen or application instance.
         assert!(unsafe { rustshot_macos_pin_test_geometry() });
+    }
+
+    #[test]
+    fn macos_pin_preview_fits_offset_displays_and_rejects_stale_bounds() {
+        assert!(unsafe { rustshot_macos_pin_test_preview_geometry() });
+    }
+
+    #[test]
+    fn macos_pin_preview_worker_owns_one_still_and_releases_cancelled_requests() {
+        let mut input = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut input, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255, 0, 0, 255, 0])
+                .unwrap();
+        }
+        let (prepared, input) = std::thread::spawn(move || {
+            assert!(matches!(
+                prepare_preview_image(b"not an image"),
+                Err(PinError::InvalidContent)
+            ));
+            let pending = prepare_preview_image(&input).unwrap();
+            assert!(matches!(
+                prepare_preview_image(&input),
+                Err(PinError::LimitReached)
+            ));
+            (pending, input)
+        })
+        .join()
+        .unwrap();
+        drop(prepared);
+        std::thread::spawn(move || {
+            let next = prepare_preview_image(&input).unwrap();
+            assert_eq!(next.pin(None, true), Err(PinError::MainThread));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

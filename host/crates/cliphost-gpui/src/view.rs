@@ -7107,6 +7107,20 @@ impl ClipboardPreview {
         let drag_enabled = !self.snapshot && matches!(&self.model, UiModel::Live(service) if !service.isolated());
         #[cfg(not(target_os = "macos"))]
         let drag_enabled = self.model.host().is_some() && cfg!(windows);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let element = element.when_some(
+            history_offer.as_ref().filter(|offer| offer.single_click()),
+            |element, offer| {
+                let owner = view.clone();
+                let row_id = click_id.clone();
+                let offer = Rc::clone(offer);
+                element.on_mouse_down(MouseButton::Left, move |down, window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.press_history_row(&offer, index, &row_id, down, window, cx);
+                    });
+                })
+            },
+        );
         let element = element
         .cursor_pointer()
         .when(drag_enabled, |row| {
@@ -8447,6 +8461,12 @@ impl Render for ClipboardPreview {
                 {
                     if !event.is_held && !this.search.read(cx).is_composing() {
                         if event.keystroke.key == "enter" {
+                            #[cfg(all(target_os = "macos", feature = "fusion"))]
+                            if this.history_enter_return(history_offer.as_deref(), event, window, cx) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
                             this.execute_selected("paste", cx);
                         } else {
                             this.dismiss(window);
