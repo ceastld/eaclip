@@ -2135,7 +2135,7 @@ impl HostState {
             crate::global_hotkey::apply_win32_results(&mut statuses, &results);
         }
         let enabled = crate::global_hotkey::quick_paste_enabled(&statuses);
-        let machine = match crate::global_hotkey::try_to_native(&hotkeys.hotkey_quick_paste)
+        let mut machine = match crate::global_hotkey::try_to_native(&hotkeys.hotkey_quick_paste)
         {
             Some((mods, vk)) => {
                 QuickPasteMachine::with_required(vk, mods.ctrl, mods.alt, mods.shift, mods.win)
@@ -2143,6 +2143,7 @@ impl HostState {
             None => QuickPasteMachine::default(),
         };
         let mut inner = self.inner.lock();
+        machine.set_action_keys(&inner.qp_config.effective_action_keys());
         let mouse_button = QuickPasteMouseButton::parse_config(&inner.qp_config.mouse_wheel_trigger);
         let mouse_changed = inner.qp.mouse.configure(mouse_button);
         if mouse_changed || enabled != inner.qp_hook_enabled || !inner.qp.machine.has_same_binding(&machine) {
@@ -5548,6 +5549,18 @@ impl HostState {
                 let mut hotkeys = prev_hotkeys.clone();
                 settings_form::apply_quick_paste(&mut qp, &values);
                 settings_form::apply_hotkeys(&mut hotkeys, &values);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    settings_form::apply_quick_paste_keys(
+                        &mut qp, &values, &hotkeys.hotkey_quick_paste,
+                        hotkeys.hotkey_quick_paste != prev_hotkeys.hotkey_quick_paste,
+                    )?;
+                    let win_v = values.get("UseWinVShortcut").and_then(Value::as_bool).unwrap_or(prev_win_v);
+                    if win_v && crate::global_hotkey::normalize(&hotkeys.hotkey_quick_paste) == crate::global_hotkey::WIN_V_CHORD
+                        && (!prev_win_v || hotkeys.hotkey_quick_paste != prev_hotkeys.hotkey_quick_paste) {
+                        return Err(crate::i18n::tr("Win+V 已分配给剪贴板系统快捷键，请先停用该设置。", "Win+V is assigned to the clipboard system shortcut. Turn that setting off first.").into());
+                    }
+                }
                 #[cfg(feature = "fusion")]
                 {
                     let (validator, previous_wheel) = {
@@ -16193,6 +16206,8 @@ fn qp_detail_without_items(inner: &HostInner) -> Value {
             0,
         )
     };
+    let keys = inner.qp_config.effective_action_keys().labels(inner.qp.machine.trigger_vk());
+    let keyboard_hint = crate::quick_paste::keyboard_hint(&keys, &inner.hotkeys.hotkey_quick_paste);
     let mut detail = json!({
         "visible": inner.qp.overlay_visible,
         "activeIndex": inner.qp.active_index,
@@ -16225,9 +16240,9 @@ fn qp_detail_without_items(inner: &HostInner) -> Value {
         "enableDeleteShortcut": inner.qp_config.enable_delete_shortcut,
         "enablePasteEnterShortcut": inner.qp_config.enable_paste_enter_shortcut,
         "overlayHint": match inner.qp.session_source {
-            QuickPasteInputSource::Mouse(QuickPasteMouseButton::X1) => "滚轮切换 · 松开 X1 粘贴 · 右键 / Esc 取消",
-            QuickPasteInputSource::Mouse(QuickPasteMouseButton::X2) => "滚轮切换 · 松开 X2 粘贴 · 右键 / Esc 取消",
-            QuickPasteInputSource::Keyboard => "按 1/2 选择操作 · D 删除 · E 粘贴并回车 · F 连续粘贴 · Esc 取消 · 松开 Alt 执行 · ` 下一条 / Q 上一条",
+            QuickPasteInputSource::Mouse(QuickPasteMouseButton::X1) => crate::i18n::tr("滚轮切换 · 松开 X1 粘贴 · 右键 / Esc 取消", "Wheel to select · Release X1 to paste · Right click / Esc cancel").to_string(),
+            QuickPasteInputSource::Mouse(QuickPasteMouseButton::X2) => crate::i18n::tr("滚轮切换 · 松开 X2 粘贴 · 右键 / Esc 取消", "Wheel to select · Release X2 to paste · Right click / Esc cancel").to_string(),
+            QuickPasteInputSource::Keyboard => keyboard_hint,
         },
         "fifoArmed": inner.fifo.as_ref().is_some_and(|ids| !ids.is_empty()),
         "fifoRemainingCount": inner.fifo.as_ref().map(|ids| ids.len()).unwrap_or(0),
@@ -16240,6 +16255,7 @@ fn qp_detail_without_items(inner: &HostInner) -> Value {
         "snipasteAvailable": snipaste,
         "pixPinAvailable": pixpin,
     });
+    detail["actionKeyLabels"] = json!(keys);
     detail["sessionRevision"] = json!(inner.qp.session_revision);
     detail["enableFifoShortcut"] = json!(inner.qp_config.enable_fifo_shortcut);
     detail
@@ -26184,6 +26200,56 @@ mod tests {
         });
         assert_eq!(verdict["verdict"], "Swallow");
         assert_eq!(verdict["command"], "BeginSession");
+    }
+
+
+    #[test]
+    fn quick_paste_win_v_form_changes_reach_native_input_and_retire_suspended_release() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
+        host.set_window_runtime_ready(true);
+        host.add_text(&json!({"text": "win-v fixture"})).unwrap();
+        let form = host.settings_form_update(&json!({
+            "configId": "quickPaste",
+            "values": {"HotkeyQuickPaste": "Win+V", "QuickPastePrimaryKey": "A",
+                "QuickPasteDeleteKey": "X", "QuickPasteEnterKey": "T"}
+        })).unwrap();
+        assert!(form["fields"].as_array().unwrap().iter().any(|f|
+            f["key"] == "QuickPastePrimaryKey" && f["value"] == "A"));
+        assert_eq!(host.hotkey_binding_statuses()[2]["chord"], "Win+V");
+        assert!(host.settings_form_update(&json!({
+            "configId": "quickPaste", "values": {"QuickPastePrimaryKey": "F"}
+        })).is_err());
+        let event = |vk, down, win, now_ms| KeyEvent { vk, down, win, now_ms, alt: false, ctrl: false, shift: false };
+        assert!(!host.dispatch_low_level_key(event(crate::quick_paste::VK_LWIN, true, false, 1)));
+        assert!(host.dispatch_low_level_key(event(0x56, true, true, 2)));
+        assert!(host.dispatch_low_level_key(event(0x56, false, false, 3)));
+        assert!(host.dispatch_low_level_key(event(0x41, true, false, 4)));
+        host.dispatch_low_level_key(event(0x41, false, false, 5));
+        assert!(!host.dispatch_low_level_key(event(crate::quick_paste::VK_1, true, false, 6)));
+        host.dispatch_low_level_key(event(crate::quick_paste::VK_1, false, false, 7));
+        {
+            let inner = host.inner.lock();
+            assert!(inner.qp.pending_commands.iter().any(|pending|
+                pending.command == QuickPasteCommand::ArmRowAction { shortcut: 1 }));
+        }
+        let detail = host.qp_state_detail();
+        assert_eq!(detail["actionKeyLabels"][0], "A");
+        assert_eq!(detail["actionKeyLabels"][2], "X");
+        assert!(detail["overlayHint"].as_str().unwrap().contains("Win"));
+        // A new foreground modal supersedes this paste before Win releases.
+        host.inner.lock().window_runtime_ready = false;
+        assert!(!host.dispatch_low_level_key(event(crate::quick_paste::VK_LWIN, false, false, 8)));
+        {
+            let inner = host.inner.lock();
+            assert_eq!(inner.qp.machine.phase, QuickPastePhase::Idle);
+            assert!(inner.qp.pending_commands.is_empty());
+        }
+        host.settings_form_update(&json!({
+            "configId": "quickPaste", "values": {"ResetQuickPasteKeys": true}
+        })).unwrap();
+        assert_eq!(host.qp_state_detail()["actionKeyLabels"][0], "1");
     }
 
     #[test]

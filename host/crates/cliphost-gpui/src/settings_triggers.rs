@@ -169,7 +169,7 @@ fn check_edit(
         let Some((mods, vk)) = global_hotkey::try_to_native(&chord) else {
             return Err(tr("无法识别这个按键。", "This key is unsupported.").into());
         };
-        if chord == WIN_V_CHORD {
+        if chord == WIN_V_CHORD && key != "HotkeyQuickPaste" {
             return Err(tr(
                 "请在「系统快捷键」中单独启用 Win + V。",
                 "Enable Win + V under Windows shortcut.",
@@ -188,6 +188,9 @@ fn check_edit(
     };
     for field in fields {
         let other = field["key"].as_str().unwrap_or_default();
+        if chord == WIN_V_CHORD && key != "UseWinVShortcut" && other == "UseWinVShortcut" && field["value"] == true {
+            return Err(conflict(&chord, field["label"].as_str().unwrap_or(other)));
+        }
         if !capture_enabled && super::capture_field(config_id, other) {
             continue;
         }
@@ -630,6 +633,29 @@ impl SettingsForm {
         value: &Value,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        if cliphost_core::quick_paste::QUICK_PASTE_KEY_FIELDS.contains(&key) || key == "ResetQuickPasteKeys" {
+            // Validate the entire local map against the current draft (not just
+            // the last disk receipt) so duplicate keys never enter the queue.
+            let mut config = cliphost_core::settings_form::QuickPasteConfig::default();
+            let mut trigger = cliphost_core::global_hotkey::DEFAULT_QUICK_PASTE.to_string();
+            for field in &self.fields {
+                let field_key = field["key"].as_str().unwrap_or_default();
+                if field_key == "HotkeyQuickPaste" {
+                    trigger = text_value(field);
+                }
+                config.action_keys.set_field(field_key, &text_value(field));
+            }
+            if let Err(error) = cliphost_core::settings_form::apply_quick_paste_keys(
+                &mut config, &json!({(key): value}), &trigger, false,
+            ) {
+                self.trigger_issue = Some((key.to_string(), error));
+                cx.notify();
+                return false;
+            }
+            self.trigger_issue = None;
+            return true;
+        }
         #[cfg(all(windows, feature = "fusion"))]
         if let Err(message) = self.check_embedded_binding(key, value) {
             if key == "MouseWheelTrigger" {
@@ -915,6 +941,7 @@ impl SettingsForm {
         let value = text_value(field);
         let default = global_hotkey::shortcut(&key)
             .map(|s| s.default_chord())
+            .or_else(|| cliphost_core::quick_paste::QuickPasteKeys::default_for_field(&key))
             .unwrap_or_default();
         let palette = self.palette(t);
         let id = SharedString::from(format!("hotkey-{key}"));
@@ -1052,6 +1079,15 @@ mod tests {
             assert!(check("HotkeyClipToggle", json!(valid)).is_ok());
         }
         assert!(check("UseWinVShortcut", json!(true)).is_ok());
+        let mut fields = fields.clone();
+        for f in &mut fields {
+            if f["key"] == "UseWinVShortcut" { f["value"] = json!(false); }
+        }
+        assert!(check_edit("trigger", &fields, true, "HotkeyQuickPaste", &json!("Win+V")).is_ok());
+        for f in &mut fields {
+            if f["key"] == "UseWinVShortcut" { f["value"] = json!(true); }
+        }
+        assert!(check_edit("trigger", &fields, true, "HotkeyQuickPaste", &json!("Win+V")).is_err());
         assert_eq!(
             hotkey_chord("left", &Default::default()).as_deref(),
             Some("Left")

@@ -5059,7 +5059,8 @@ impl SettingsForm {
                         ),
                 )
             });
-        let title = if field["key"] == "UseWinVShortcut" {
+        let title = if field["key"] == "UseWinVShortcut"
+            || (self.config_id == "quickPaste" && kind(field) == Kind::Hotkey) {
             if let Some(error) = self.shortcut_issue(field) {
                 title.child(widgets::description(palette).text_color(color(&t.error)).child(error))
             } else { title }
@@ -5267,9 +5268,25 @@ impl Render for SettingsForm {
                     _ => {}
                 }
             }
-            let rows: Vec<AnyElement> = fields.iter().enumerate()
+            let mut rows: Vec<AnyElement> = fields.iter().enumerate()
                 .map(|(index, field)| self.row(field, index == 0, t, window, cx).into_any_element())
                 .collect();
+            #[cfg(not(target_os = "macos"))]
+            if self.config_id == "quickPaste" && self.search_keys.is_none()
+                && fields.iter().any(|field| field["key"] == "QuickPastePrimaryKey") {
+                let error = self.trigger_issue.as_ref().filter(|(key, _)| key == "ResetQuickPasteKeys").map(|(_, error)| error.clone());
+                rows.push(widgets::row(false, self.compact, s)
+                    .child(div().min_w_0().flex_1().flex().flex_col()
+                        .child(widgets::description(palette).child(tr(
+                            "仅在便捷粘贴期间生效；Esc 取消，方向键切换。",
+                            "Only active in Quick Paste. Escape cancels; arrows navigate.",
+                        )))
+                        .when_some(error, |col, error| col.child(widgets::description(palette).text_color(color(&t.error)).child(error))))
+                    .child(self.small_button("quick-paste-reset-action-keys".into(),
+                        tr("恢复默认", "Restore defaults"), t, cx)
+                        .on_click(cx.listener(|this, _, window, cx| this.save("ResetQuickPasteKeys", json!(true), window, cx))))
+                    .into_any_element());
+            }
             if self.compact {
                 root = root.child(rsx! {
                     <div w_full min_w_0 flex_none flex flex_col />

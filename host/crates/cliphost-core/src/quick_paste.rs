@@ -224,6 +224,147 @@ impl QuickPasteMouseGesture {
     }
 }
 
+
+/// Local single-key bindings used only while the Quick Paste overlay owns a
+/// gesture. Empty strings disable an optional binding; arrows and Escape
+/// remain fixed navigation/cancel controls.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct QuickPasteKeys {
+    pub primary: String,
+    pub secondary: String,
+    pub delete: String,
+    pub paste_enter: String,
+    pub fifo: String,
+    pub previous: String,
+    pub next: String,
+}
+
+pub const QUICK_PASTE_KEY_FIELDS: [&str; 7] = [
+    "QuickPastePrimaryKey", "QuickPasteSecondaryKey", "QuickPasteDeleteKey",
+    "QuickPasteEnterKey", "QuickPasteFifoKey", "QuickPastePreviousKey", "QuickPasteNextKey",
+];
+
+impl Default for QuickPasteKeys {
+    fn default() -> Self {
+        Self {
+            primary: "D1".into(), secondary: "D2".into(), delete: "D".into(),
+            paste_enter: "E".into(), fifo: "F".into(), previous: "Q".into(), next: "Down".into(),
+        }
+    }
+}
+
+impl QuickPasteKeys {
+    pub fn values(&self) -> [&str; 7] {
+        [&self.primary, &self.secondary, &self.delete, &self.paste_enter,
+            &self.fifo, &self.previous, &self.next]
+    }
+
+    pub fn default_for_field(key: &str) -> Option<&'static str> {
+        QUICK_PASTE_KEY_FIELDS.iter().position(|name| *name == key)
+            .map(|i| ["D1", "D2", "D", "E", "F", "Q", "Down"][i])
+    }
+
+    pub fn set_field(&mut self, key: &str, value: &str) {
+        let fields = [&mut self.primary, &mut self.secondary, &mut self.delete,
+            &mut self.paste_enter, &mut self.fifo, &mut self.previous, &mut self.next];
+        if let Some(index) = QUICK_PASTE_KEY_FIELDS.iter().position(|name| *name == key) {
+            *fields.into_iter().nth(index).unwrap() = value.into();
+        }
+    }
+
+    fn key_vk(index: usize, value: &str) -> Result<u32, String> {
+        use crate::i18n::tr;
+        if value.trim().is_empty() { return Ok(0); }
+        let Some((mods, vk)) = crate::global_hotkey::try_to_native(value) else {
+            return Err(tr("请输入单个字母、数字、功能键或标点键。", "Choose a single letter, digit, function key or punctuation key.").into());
+        };
+        let modded = mods.alt || mods.ctrl || mods.shift || mods.win;
+        let supported = (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk)
+            || (0x60..=0x69).contains(&vk) || (0x70..=0x87).contains(&vk) || matches!(vk, 0x20 | 0xBA..=0xC0 | 0xDB..=0xDF)
+            || (index == 5 && vk == VK_UP) || (index == 6 && vk == VK_DOWN);
+        if modded || value.contains('+') || !supported {
+            return Err(tr("仅支持单键；Esc、方向键及修饰键保留给导航和取消。", "Use one key; Escape, navigation arrows and modifiers are reserved.").into());
+        }
+        Ok(vk)
+    }
+
+    /// Validate the entire proposed map before any persisted edit; the
+    /// trigger's own main key always advances selection, so cannot also
+    /// identify an action.
+    pub fn validate(&self, trigger: &str) -> Result<(), String> {
+        use crate::i18n::tr;
+        let trigger_vk = crate::global_hotkey::try_to_native(trigger).map(|(_, vk)| vk);
+        let mut seen = HashSet::new();
+        for (index, value) in self.values().into_iter().enumerate() {
+            let vk = Self::key_vk(index, value)?;
+            if vk == 0 { continue; }
+            let display = crate::global_hotkey::format_display(value);
+            if trigger_vk == Some(vk) {
+                return Err(format!("{}: {display}", tr("与便捷粘贴触发键冲突", "Conflicts with the Quick Paste trigger")));
+            }
+            if !seen.insert(vk) {
+                return Err(format!("{}: {display}", tr("便捷粘贴操作键重复", "Duplicate Quick Paste action key")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Old or manually edited invalid values never take over another key.
+    /// A legacy trigger may already equal a default action; trigger wins.
+    pub fn resolved(&self, trigger_vk: u32) -> [u32; 7] {
+        let mut seen = HashSet::new();
+        let mut resolved = [0; 7];
+        for (index, value) in self.values().into_iter().enumerate() {
+            let vk = Self::key_vk(index, value).unwrap_or(0);
+            if vk != 0 && vk != trigger_vk && seen.insert(vk) {
+                resolved[index] = vk;
+            }
+        }
+        resolved
+    }
+
+    pub fn labels(&self, trigger_vk: u32) -> [String; 7] {
+        let resolved = self.resolved(trigger_vk);
+        std::array::from_fn(|i| if resolved[i] == 0 { String::new() }
+            else { crate::global_hotkey::format_display(self.values()[i]) })
+    }
+}
+
+
+pub fn keyboard_hint(labels: &[String; 7], trigger: &str) -> String {
+    use crate::i18n::tr;
+    let display = crate::global_hotkey::format_display(trigger);
+    let (release, main) = display.rsplit_once('+').unwrap_or((&display, &display));
+    let mut parts = Vec::new();
+    let actions = labels[..2].iter().filter(|label| !label.is_empty()).cloned().collect::<Vec<_>>();
+    if !actions.is_empty() {
+        parts.push(format!("{} {}", actions.join("/"), tr("选择操作", "select action")));
+    }
+    for (label, description) in [
+        (&labels[2], tr("删除", "delete")),
+        (&labels[3], tr("粘贴并回车", "paste and Enter")),
+        (&labels[4], tr("顺序粘贴", "sequential paste")),
+    ] {
+        if !label.is_empty() { parts.push(format!("{label} {description}")); }
+    }
+    let mut next = vec![tr("↓", "↓").to_string()];
+    for key in [main, labels[6].as_str()] {
+        if !key.is_empty() && key != "Down" && !next.iter().any(|old| old == key) { next.push(key.into()); }
+    }
+    let prev = if labels[5].is_empty() || labels[5] == "Up" {
+        "↑".into()
+    } else {
+        format!("↑/{}", labels[5])
+    };
+    parts.push(format!("{prev} {} / {} {}", tr("上一项", "previous"), next.join("/"), tr("下一项", "next")));
+    parts.push(tr("Esc 取消", "Esc cancel").into());
+    if !release.is_empty() {
+        parts.push(crate::trf!("松开 {} 执行", "Release {} to execute", release));
+    }
+    parts.join(" · ")
+}
+
 #[derive(Debug, Clone)]
 pub struct QuickPasteMachine {
     pub phase: QuickPastePhase,
@@ -231,6 +372,10 @@ pub struct QuickPasteMachine {
     pub trigger_released_during_session: bool,
     pub paste_enter_armed: bool,
     paste_enter_shortcut_enabled: bool,
+    action_keys: [u32; 7],
+    // Win may be absent from GetAsyncKeyState while a swallowed system chord
+    // is active. Keep the observed physical Down until its actual hook Up.
+    observed_win_down: bool,
     #[allow(dead_code)]
     last_mod_down_ms: Option<u64>,
     last_mod_up_ms: Option<u64>,
@@ -273,6 +418,8 @@ impl QuickPasteMachine {
             trigger_released_during_session: false,
             paste_enter_armed: false,
             paste_enter_shortcut_enabled: true,
+            action_keys: QuickPasteKeys::default().resolved(trigger_vk),
+            observed_win_down: false,
             last_mod_down_ms: None,
             last_mod_up_ms: None,
             trigger_vk,
@@ -306,6 +453,7 @@ impl QuickPasteMachine {
         self.trigger_release_owned = false;
         self.session_keys_down.clear();
         self.passed_session_keys_down.clear();
+        self.observed_win_down = false;
     }
 
     /// C# `QuickPasteCommitPolicy.ShouldSwallowTriggerKeyUp`.
@@ -328,6 +476,21 @@ impl QuickPasteMachine {
 
     pub fn requires_alt(&self) -> bool {
         self.require_alt
+    }
+
+    /// A Win Up can arrive while a newer modal/capture owns input. In that
+    /// case the former gesture must retire without pasting; don't leave the
+    /// physical hold latched until its hard timeout.
+    pub(crate) fn release_win_while_suspended(&mut self, ev: &KeyEvent) -> bool {
+        if self.require_win && !ev.down && matches!(ev.vk, VK_LWIN | VK_RWIN) {
+            self.observed_win_down = false;
+            return self.phase != QuickPastePhase::Idle;
+        }
+        false
+    }
+
+    pub fn set_action_keys(&mut self, keys: &QuickPasteKeys) {
+        self.action_keys = keys.resolved(self.trigger_vk);
     }
 
     pub fn set_paste_enter_shortcut_enabled(&mut self, enabled: bool) {
@@ -353,6 +516,7 @@ impl QuickPasteMachine {
             && self.require_alt == other.require_alt
             && self.require_shift == other.require_shift
             && self.require_win == other.require_win
+            && self.action_keys == other.action_keys
     }
 
     /// Keep the configured chord; drop session/chord flags (C# EndSession).
@@ -363,6 +527,8 @@ impl QuickPasteMachine {
         let trigger_release_owned = self.trigger_release_owned;
         let passed_session_keys_down = std::mem::take(&mut self.passed_session_keys_down);
         let paste_enter_shortcut_enabled = self.paste_enter_shortcut_enabled;
+        let action_keys = self.action_keys;
+        let observed_win_down = self.observed_win_down;
         *self = Self::with_required(
             self.trigger_vk,
             self.require_ctrl,
@@ -374,6 +540,8 @@ impl QuickPasteMachine {
         self.trigger_release_owned = trigger_release_owned;
         self.passed_session_keys_down = passed_session_keys_down;
         self.paste_enter_shortcut_enabled = paste_enter_shortcut_enabled;
+        self.action_keys = action_keys;
+        self.observed_win_down = observed_win_down;
     }
 
     pub fn begin_mouse_session(&mut self) {
@@ -428,6 +596,7 @@ impl QuickPasteMachine {
         // A swallowed bare trigger is not observable through GetAsyncKeyState.
         // Its hook Up commits directly; an input gap cancels the uncertain press.
         if !self.has_required_modifiers()
+            || (self.require_win && self.observed_win_down)
             || self.phase != QuickPastePhase::SessionActive
             || !self.trigger_released_during_session
         {
@@ -439,7 +608,15 @@ impl QuickPasteMachine {
         QuickPasteCommand::None
     }
 
-    pub fn handle(&mut self, ev: KeyEvent) -> (HookVerdict, QuickPasteCommand) {
+    pub fn handle(&mut self, mut ev: KeyEvent) -> (HookVerdict, QuickPasteCommand) {
+        if self.require_win && matches!(ev.vk, VK_LWIN | VK_RWIN) {
+            self.observed_win_down = ev.down;
+        }
+        // A genuine release follows the existing commit/cancel path below.
+        // Never infer a new Win gesture from this latch while idle.
+        if self.require_win && self.observed_win_down && self.phase != QuickPastePhase::Idle {
+            ev.win = true;
+        }
         if self.is_required_modifier(ev.vk) {
             if ev.down {
                 self.last_mod_down_ms = Some(ev.now_ms);
@@ -490,7 +667,7 @@ impl QuickPasteMachine {
     }
 
     fn remember_passed_session_key(&mut self, vk: u32) {
-        if matches!(vk, VK_ESCAPE | VK_E | VK_D | VK_F | VK_Q | VK_1 | VK_2 | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+        if matches!(vk, VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) || self.action_keys.contains(&vk) {
             // A chord passed to the foreground owns its repeats until Up,
             // even if its modifiers change or quick paste becomes ready.
             self.passed_session_keys_down.insert(vk);
@@ -498,7 +675,7 @@ impl QuickPasteMachine {
     }
 
     fn handle_session_key_down(&mut self, vk: u32) -> (HookVerdict, QuickPasteCommand) {
-        if vk == VK_E && !self.paste_enter_shortcut_enabled {
+        if vk == self.action_keys[3] && !self.paste_enter_shortcut_enabled {
             // A previously accepted press keeps its repeats, but a disabled
             // fresh E belongs to the foreground until its matching release.
             if self.session_keys_down.contains(&vk) {
@@ -507,15 +684,19 @@ impl QuickPasteMachine {
             self.remember_passed_session_key(vk);
             return (HookVerdict::Pass, QuickPasteCommand::None);
         }
+        let mapped = self.action_keys.iter().position(|&key| key != 0 && key == vk);
+        if mapped.is_none() && !matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+            return (HookVerdict::Pass, QuickPasteCommand::None);
+        }
         let first = self.session_keys_down.insert(vk);
-        if vk == VK_E {
+        if mapped == Some(3) {
             if first {
                 self.paste_enter_armed = true;
                 return (HookVerdict::Swallow, QuickPasteCommand::ArmPasteEnter);
             }
             return (HookVerdict::Swallow, QuickPasteCommand::None);
         }
-        if vk == VK_D {
+        if mapped == Some(2) {
             return (
                 HookVerdict::Swallow,
                 if first {
@@ -525,7 +706,7 @@ impl QuickPasteMachine {
                 },
             );
         }
-        if vk == VK_F {
+        if mapped == Some(4) {
             return (
                 HookVerdict::Swallow,
                 if first {
@@ -535,19 +716,19 @@ impl QuickPasteMachine {
                 },
             );
         }
-        if vk == VK_1 || vk == VK_2 {
+        if matches!(mapped, Some(0 | 1)) {
             return (
                 HookVerdict::Swallow,
                 if first {
                     QuickPasteCommand::ArmRowAction {
-                        shortcut: (vk - VK_1 + 1) as usize,
+                        shortcut: mapped.unwrap() + 1,
                     }
                 } else {
                     QuickPasteCommand::None
                 },
             );
         }
-        if vk == VK_UP || vk == VK_Q {
+        if vk == VK_UP || mapped == Some(5) {
             return (
                 HookVerdict::Swallow,
                 if first {
@@ -557,7 +738,7 @@ impl QuickPasteMachine {
                 },
             );
         }
-        if vk == VK_DOWN {
+        if vk == VK_DOWN || mapped == Some(6) {
             return (
                 HookVerdict::Swallow,
                 if first {
@@ -1618,6 +1799,79 @@ mod tests {
             (HookVerdict::Swallow, QuickPasteCommand::ArmPasteEnter));
         assert_eq!(win.handle(ev_mods(VK_LWIN, false, false, false, false, false, 3)),
             (HookVerdict::Pass, QuickPasteCommand::Commit { paste_enter: true }));
+    }
+
+
+    #[test]
+    fn win_v_keeps_observed_win_hold_when_async_readback_drops() {
+        let mut machine = QuickPasteMachine::with_required(0x56, false, false, false, true);
+        assert_eq!(machine.handle(ev_mods(VK_LWIN, true, false, false, false, false, 1)).0, HookVerdict::Pass);
+        assert_eq!(machine.handle(ev_mods(0x56, true, false, false, false, true, 2)).1,
+            QuickPasteCommand::BeginSession);
+        machine.on_session_ui_ready();
+        machine.handle(ev_mods(0x56, false, false, false, false, false, 3));
+        // Some combinations suppress the system's asynchronous Win state.
+        // This is neither an Up event nor evidence of a released gesture.
+        assert_eq!(machine.poll_backup_modifiers(false), QuickPasteCommand::None);
+        for (vk, expected) in [
+            (VK_1, QuickPasteCommand::ArmRowAction { shortcut: 1 }),
+            (VK_2, QuickPasteCommand::ArmRowAction { shortcut: 2 }),
+            (VK_D, QuickPasteCommand::DeleteActive),
+            (VK_F, QuickPasteCommand::ArmFifo),
+            (VK_Q, QuickPasteCommand::MoveSelection { delta: -1 }),
+            (VK_E, QuickPasteCommand::ArmPasteEnter),
+        ] {
+            assert_eq!(machine.handle(ev_mods(vk, true, false, false, false, false, 4)), (HookVerdict::Swallow, expected));
+            machine.handle(ev_mods(vk, false, false, false, false, false, 5));
+        }
+        assert_eq!(machine.handle(ev_mods(VK_D, true, false, true, false, false, 6)), (HookVerdict::Pass, QuickPasteCommand::None));
+        machine.handle(ev_mods(VK_D, false, false, false, false, false, 7));
+        assert_eq!(machine.handle(ev_mods(VK_LWIN, false, false, false, false, false, 8)),
+            (HookVerdict::Pass, QuickPasteCommand::Commit { paste_enter: true }));
+        assert_eq!(machine.handle(ev_mods(VK_D, true, false, false, false, true, 9)), (HookVerdict::Pass, QuickPasteCommand::None));
+        assert_eq!(machine.phase, QuickPastePhase::Idle);
+    }
+
+    #[test]
+    fn remapped_keys_share_keyboard_and_mouse_actions_and_old_keys_pass() {
+        let keys = QuickPasteKeys {
+            primary: "A".into(), secondary: "S".into(), delete: "X".into(),
+            paste_enter: "T".into(), fifo: "R".into(), previous: "J".into(), next: "K".into(),
+        };
+        keys.validate("Win+V").unwrap();
+        for mouse in [false, true] {
+            let mut machine = QuickPasteMachine::with_required(0x56, false, false, false, true);
+            machine.set_action_keys(&keys);
+            if mouse { machine.begin_mouse_session(); } else {
+                machine.handle(ev_mods(0x56, true, false, false, false, true, 1));
+            }
+            machine.on_session_ui_ready();
+            for (vk, command) in [
+                (0x41, QuickPasteCommand::ArmRowAction { shortcut: 1 }),
+                (0x53, QuickPasteCommand::ArmRowAction { shortcut: 2 }),
+                (0x58, QuickPasteCommand::DeleteActive),
+                (0x54, QuickPasteCommand::ArmPasteEnter),
+                (0x52, QuickPasteCommand::ArmFifo),
+                (0x4A, QuickPasteCommand::MoveSelection { delta: -1 }),
+                (0x4B, QuickPasteCommand::MoveSelection { delta: 1 }),
+                (VK_UP, QuickPasteCommand::MoveSelection { delta: -1 }),
+                (VK_DOWN, QuickPasteCommand::MoveSelection { delta: 1 }),
+            ] {
+                let event = ev_mods(vk, true, false, false, false, !mouse, 2);
+                let result = if mouse { machine.handle_mouse_key(event) } else { machine.handle(event) };
+                assert_eq!(result, (HookVerdict::Swallow, command), "vk={vk}");
+                let release = ev_mods(vk, false, false, false, false, !mouse, 3);
+                if mouse { machine.handle_mouse_key(release); } else { machine.handle(release); }
+            }
+            let old = ev_mods(VK_D, true, false, false, false, !mouse, 4);
+            assert_eq!(if mouse { machine.handle_mouse_key(old) } else { machine.handle(old) },
+                (HookVerdict::Pass, QuickPasteCommand::None));
+            machine.reset_session();
+            assert_eq!(machine.action_keys, keys.resolved(0x56));
+        }
+        let hint = keyboard_hint(&keys.labels(0x56), "Win+V");
+        assert!(hint.contains("A/S") && hint.contains("Win") && hint.contains("J") && hint.contains("K"));
+        assert!(!hint.contains("Alt"));
     }
 
     #[test]

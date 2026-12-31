@@ -71,6 +71,10 @@ fn layout() -> &'static Layout {
             term.aliases = Some("常用设置 Frequently used 点击操作 单击复制 双击复制 鼠标 click double click".into());
         }
         #[cfg(target_os = "macos")]
+        if let Some(sections) = layout.sections.get_mut("quickPaste") {
+            sections.retain(|s| !s.keys.iter().any(|key| key == "QuickPastePrimaryKey"));
+        }
+        #[cfg(target_os = "macos")]
         if let Some(list) = layout.sections.get_mut("quickPaste").and_then(|sections| {
             sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ListLimit"))
         }) {
@@ -136,7 +140,7 @@ pub(super) struct Disclosure<'a> {
 fn quick_help() -> Disclosure<'static> {
     Disclosure {
         id: "quick-help",
-        title: tr("快捷操作", "Quick actions"),
+        title: tr("默认操作键说明", "Default-key guide"),
         hint: tr(
             "选取、连续粘贴与取消的按键说明",
             "Selecting, queuing and cancelling",

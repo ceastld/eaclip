@@ -5,6 +5,7 @@ import { pinOverlayProviderLabel, runQuickPastePinOverlay } from "../core/quickP
 import type { QuickPasteArmedAction } from "../core/quickPasteArmedAction";
 import {
   getQuickPasteRowActionLabel,
+  quickPasteActionKeyLabel,
   listQuickPasteRowActions,
   type QuickPasteOpenTarget,
   type QuickPasteRowAction,
@@ -84,11 +85,12 @@ export function QuickPasteActionChip({
       <div className="quick-paste-action-chip" role="group" aria-label="快捷操作">
         {actions.map((action) => {
           const label = getQuickPasteRowActionLabel(action);
+          const shortcutLabel = quickPasteActionKeyLabel(rowActionsConfig, action.shortcutKey);
           const armed = isActionArmed(itemId, armedAction, action);
           const title =
             action.kind === "pin"
               ? `${pinOverlayProviderLabel(action.provider)} ${label}`
-              : `${action.shortcutKey} ${label}`;
+              : `${shortcutLabel} ${label}`.trim();
 
           const onClick = (): void => {
             if (!itemId) {
@@ -125,9 +127,11 @@ export function QuickPasteActionChip({
               aria-pressed={armed}
               onClick={onClick}
             >
-              <span className="quick-paste-action-chip__shortcut" aria-hidden="true">
-                {action.shortcutKey}
-              </span>
+              {shortcutLabel && (
+                <span className="quick-paste-action-chip__shortcut" aria-hidden="true">
+                  {shortcutLabel}
+                </span>
+              )}
               <ClipListItemFaIcon glyph={actionIcon(action)} className="quick-paste-action-chip__icon" />
               <span className="quick-paste-action-chip__label">{label}</span>
             </button>

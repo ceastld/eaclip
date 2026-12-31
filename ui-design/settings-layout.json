@@ -47,6 +47,7 @@
     ],
     "quickPaste": [
       { "title": ["快捷键与鼠标", "Keyboard & mouse"], "keys": ["HotkeyQuickPaste", "MouseWheelTrigger"] },
+      { "title": ["操作键", "Action keys"], "keys": ["QuickPastePrimaryKey", "QuickPasteSecondaryKey", "QuickPasteDeleteKey", "QuickPasteEnterKey", "QuickPasteFifoKey", "QuickPastePreviousKey", "QuickPasteNextKey"] },
       { "title": ["列表与选择记忆", "List & selection memory"], "keys": ["ListLimit", "RememberSelection", "SelectionMemorySeconds"] },
       { "title": ["连续粘贴", "Paste queue"], "hint": ["间隔、队列上限、空闲超时", "Burst gap, queue limit, timeout"], "keys": ["BurstGapSeconds", "MaxQueueLength", "SessionIdleSeconds"] }
     ],

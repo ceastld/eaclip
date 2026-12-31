@@ -23,6 +23,8 @@ pub struct QuickPasteConfig {
     pub enable_delete_shortcut: bool,
     pub enable_paste_enter_shortcut: bool,
     pub enable_fifo_shortcut: bool,
+    #[serde(default)]
+    pub action_keys: crate::quick_paste::QuickPasteKeys,
     pub burst_gap_seconds: i32,
     pub max_queue_length: i32,
     pub session_idle_seconds: i32,
@@ -40,10 +42,21 @@ impl Default for QuickPasteConfig {
             enable_delete_shortcut: true,
             enable_paste_enter_shortcut: true,
             enable_fifo_shortcut: true,
+            action_keys: Default::default(),
             burst_gap_seconds: DEFAULT_BURST_GAP_SECONDS as i32,
             max_queue_length: DEFAULT_MAX_QUEUE_LENGTH as i32,
             session_idle_seconds: DEFAULT_SESSION_IDLE_SECONDS as i32,
         }
+    }
+}
+
+impl QuickPasteConfig {
+    pub fn effective_action_keys(&self) -> crate::quick_paste::QuickPasteKeys {
+        let mut keys = self.action_keys.clone();
+        if !self.enable_delete_shortcut { keys.delete.clear(); }
+        if !self.enable_paste_enter_shortcut { keys.paste_enter.clear(); }
+        if !self.enable_fifo_shortcut { keys.fifo.clear(); }
+        keys
     }
 }
 
@@ -688,7 +701,7 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
     // triggers into the single shortcut editor.
     let mut quick = shortcut_field(crate::global_hotkey::shortcut("HotkeyQuickPaste").unwrap(), hotkeys, 1);
     quick["group"] = json!(tr("快捷键", "Shortcuts"));
-    vec![
+    let mut fields = vec![
         quick,
         wheel_field(cfg, 2),
         number_field(
@@ -765,7 +778,28 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
             9,
             json!(cfg.enable_delete_shortcut),
         ),
-    ]
+    ];
+    #[cfg(not(target_os = "macos"))]
+    {
+        let entries = [
+            (tr("主要操作", "Primary action"), tr("选中项目的第一项操作，松开触发键执行。", "Select the first available item action.")),
+            (tr("次要操作", "Secondary action"), tr("选中项目的第二项操作，松开触发键执行。", "Select the second available item action.")),
+            (tr("删除当前项", "Delete item"), tr("立即删除当前选中的历史项。", "Immediately delete the selected history item.")),
+            (tr("粘贴并回车", "Paste and Enter"), tr("松开触发键后粘贴，再发送 Enter。", "Paste and send Enter on release.")),
+            (tr("顺序粘贴", "Sequential paste"), tr("准备以选中项为末尾的队列。", "Prepare a paste queue ending at the selected item.")),
+            (tr("上一项", "Previous item"), tr("方向键 ↑ 始终可用。", "Up Arrow is always available.")),
+            (tr("下一项", "Next item"), tr("方向键 ↓、重复触发键始终可用。", "Down Arrow and repeating the trigger remain available.")),
+        ];
+        for (index, (label, description)) in entries.into_iter().enumerate() {
+            let key = crate::quick_paste::QUICK_PASTE_KEY_FIELDS[index];
+            let mut entry = field(key, label, description, tr("操作键", "Action keys"), "text",
+                10 + index as i32, json!(cfg.effective_action_keys().values()[index]));
+            // Reuse the existing keyboard recorder, focus, per-key restore and clear.
+            entry["formEditor"] = json!("hotkey");
+            fields.push(entry);
+        }
+    }
+    fields
 }
 
 fn trigger_fields(
@@ -878,6 +912,38 @@ pub fn apply_quick_paste(cfg: &mut QuickPasteConfig, values: &Value) {
     if let Some(v) = values.get("SessionIdleSeconds").and_then(|v| v.as_i64()) {
         cfg.session_idle_seconds = crate::fifo::clamp_session_idle_seconds(v as u32) as i32;
     }
+}
+
+
+/// Apply a settings edit atomically, including the trigger's main key.
+pub fn apply_quick_paste_keys(
+    cfg: &mut QuickPasteConfig, values: &Value, trigger: &str, trigger_changed: bool,
+) -> Result<(), String> {
+    let mut pending = cfg.effective_action_keys();
+    let reset = values.get("ResetQuickPasteKeys").and_then(Value::as_bool) == Some(true);
+    if reset { pending = Default::default(); }
+    let mut touched = reset;
+    for key in crate::quick_paste::QUICK_PASTE_KEY_FIELDS {
+        if let Some(raw) = values.get(key) {
+            let value = raw.as_str().ok_or_else(|| tr("操作键必须是单键。", "Action key must be a single key.").to_string())?;
+            pending.set_field(key, value);
+            touched = true;
+        }
+    }
+    if touched || trigger_changed {
+        pending.validate(trigger)?;
+    }
+    if touched {
+        for (key, value) in crate::quick_paste::QUICK_PASTE_KEY_FIELDS.into_iter()
+            .zip(pending.values().map(crate::global_hotkey::normalize)) {
+            pending.set_field(key, &value);
+        }
+        cfg.enable_delete_shortcut = !pending.delete.is_empty();
+        cfg.enable_paste_enter_shortcut = !pending.paste_enter.is_empty();
+        cfg.enable_fifo_shortcut = !pending.fifo.is_empty();
+        cfg.action_keys = pending;
+    }
+    Ok(())
 }
 
 pub fn apply_hotkeys(hotkeys: &mut GlobalHotkeys, values: &Value) {
@@ -1144,6 +1210,20 @@ mod tests {
                 "SessionIdleSeconds",
                 #[cfg(target_os = "macos")]
                 "EnableDeleteShortcut",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPastePrimaryKey",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPasteSecondaryKey",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPasteDeleteKey",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPasteEnterKey",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPasteFifoKey",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPastePreviousKey",
+                #[cfg(not(target_os = "macos"))]
+                "QuickPasteNextKey",
             ]
         );
         assert_eq!(form["fields"][0]["formEditor"], "hotkey");
@@ -1175,6 +1255,38 @@ mod tests {
         let mut restored_json = serde_json::to_value(restored).unwrap();
         restored_json.as_object_mut().unwrap().remove("MouseWheelTrigger");
         assert_eq!(restored_json, old_json, "adding the trigger must preserve all existing settings");
+    }
+
+
+    #[test]
+    fn quick_paste_keymap_is_compatible_and_validated_as_a_transaction() {
+        let original = QuickPasteConfig::default();
+        let mut old_json = serde_json::to_value(&original).unwrap();
+        old_json.as_object_mut().unwrap().remove("ActionKeys");
+        let mut cfg: QuickPasteConfig = serde_json::from_value(old_json).unwrap();
+        assert_eq!(cfg.action_keys, original.action_keys);
+        for values in [
+            json!({"QuickPastePrimaryKey": "Ctrl+A"}),
+            json!({"QuickPastePrimaryKey": "Escape"}),
+            json!({"QuickPastePrimaryKey": "D"}),
+            json!({"QuickPastePrimaryKey": "V"}),
+            json!({"QuickPastePrimaryKey": "Up"}),
+        ] {
+            assert!(apply_quick_paste_keys(&mut cfg, &values, "Win+V", false).is_err(), "{values}");
+            assert_eq!(cfg.action_keys, original.action_keys);
+        }
+        apply_quick_paste_keys(&mut cfg,
+            &json!({"QuickPastePrimaryKey": "2", "QuickPasteSecondaryKey": "1", "QuickPasteDeleteKey": ""}),
+            "Win+V", false).unwrap();
+        assert_eq!(cfg.action_keys.primary, "D2");
+        assert_eq!(cfg.action_keys.secondary, "D1");
+        assert!(!cfg.enable_delete_shortcut);
+        let saved: QuickPasteConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.action_keys, cfg.action_keys);
+        apply_quick_paste_keys(&mut cfg, &json!({"ResetQuickPasteKeys": true}), "Win+V", false).unwrap();
+        assert_eq!(cfg.action_keys, original.action_keys);
+        assert!(cfg.enable_delete_shortcut);
+        assert!(apply_quick_paste_keys(&mut cfg, &json!({}), "Win+D", true).is_err());
     }
 
     #[test]

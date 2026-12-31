@@ -373,6 +373,12 @@ impl HostState {
         };
         let input_suspended =
             input_suspended || hwnds.into_iter().any(crate::window_chrome::is_in_move_size);
+        if input_suspended && inner.qp.hook_source == QuickPasteInputSource::Keyboard
+            && inner.qp.machine.release_win_while_suspended(&ev) {
+            // Capture/modal now owns input. A release must never commit the
+            // old paste into that new target, or keep its Win hold latched.
+            Self::input_qp_end_session_locked(inner, true, None);
+        }
         if self.input_dispatch_native_fifo_held_key(inner, ev, foreground, input_suspended, repeat)
         {
             self.input_cancel_text_instruction(inner);

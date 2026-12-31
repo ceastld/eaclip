@@ -48,6 +48,7 @@ type QuickPasteStateDetail = {
   openTargetValue?: string;
   shortcut1Action?: string | null;
   shortcut2Action?: string | null;
+  actionKeyLabels?: readonly string[];
   enableDeleteShortcut?: boolean;
   overlayHint?: string;
   fifoArmed?: boolean;
@@ -604,7 +605,11 @@ export function QuickPasteOverlayPage(): JSX.Element | null {
     }
 
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "1" && event.key !== "2") {
+      const labels = rowActionsConfig.actionKeyLabels ?? ["1", "2"];
+      const shortcutKey = labels.slice(0, 2).findIndex(
+        (label) => label !== "" && label.toLowerCase() === event.key.toLowerCase()
+      ) + 1;
+      if (!shortcutKey) {
         return;
       }
 
@@ -613,7 +618,6 @@ export function QuickPasteOverlayPage(): JSX.Element | null {
         return;
       }
 
-      const shortcutKey = Number(event.key);
       const action = listQuickPasteRowActions(item, rowActionsConfig, { pinProvider }).find(
         (entry) => entry.shortcutKey === shortcutKey
       );

@@ -1345,6 +1345,8 @@ impl QuickPasteOverlay {
                 actions::RowActionKind::Open { .. } => tr("打开", "Open"),
             };
             let shortcut = action.shortcut;
+            let shortcut_label = self.state["actionKeyLabels"].get(shortcut.saturating_sub(1))
+                .and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| shortcut.to_string());
             let now = Instant::now();
             let motion_key = format!("action-{shortcut}");
             let armed_progress = self.motion.borrow_mut().value(
@@ -1387,17 +1389,17 @@ impl QuickPasteOverlay {
                 }
                     .when(pending, |button| button.opacity(0.5))
                     .cursor_pointer()
-                    .child(
+                    .when(!shortcut_label.is_empty(), |button| button.child(
                         rsx! {
                             <div min_w={px(20.0)} h={px(20.0)} px={px(5.0)} flex items_center
                                 justify_center flex_shrink_0 rounded={px(6.0)} border_1
                                 border_color={palette.shortcut_border}
                                 bg={palette.shortcut_background} text_size={px(11.0)}
                                 font_weight={gpui::FontWeight::BOLD}>
-                                {shortcut.to_string()}
+                                {shortcut_label}
                             </div>
                         },
-                    )
+                    ))
                     .child(
                         crate::crisp_svg::svg()
                             .path(icon)

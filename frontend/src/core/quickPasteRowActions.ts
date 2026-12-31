@@ -61,6 +61,7 @@ export type QuickPasteShortcutActionKind = "auto" | "simulate" | "open" | "none"
 export type QuickPasteRowActionsConfig = {
   shortcut1: QuickPasteShortcutActionKind;
   shortcut2: QuickPasteShortcutActionKind;
+  actionKeyLabels?: readonly string[];
 };
 
 export const DEFAULT_QUICK_PASTE_ROW_ACTIONS_CONFIG: QuickPasteRowActionsConfig = {
@@ -85,11 +86,18 @@ export function normalizeQuickPasteShortcutActionKind(
 export function parseQuickPasteRowActionsConfig(detail: {
   shortcut1Action?: string | null;
   shortcut2Action?: string | null;
+  actionKeyLabels?: readonly string[];
 } | null | undefined): QuickPasteRowActionsConfig {
   return {
     shortcut1: normalizeQuickPasteShortcutActionKind(detail?.shortcut1Action),
-    shortcut2: normalizeQuickPasteShortcutActionKind(detail?.shortcut2Action)
+    shortcut2: normalizeQuickPasteShortcutActionKind(detail?.shortcut2Action),
+    ...(Array.isArray(detail?.actionKeyLabels) ? { actionKeyLabels: detail.actionKeyLabels } : {})
   };
+}
+
+/** Display label for a stable action slot; empty is explicitly unbound. */
+export function quickPasteActionKeyLabel(config: QuickPasteRowActionsConfig, slot: number): string {
+  return config.actionKeyLabels?.[slot - 1] ?? String(slot);
 }
 
 export type QuickPasteRowAction =
