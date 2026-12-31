@@ -26,8 +26,12 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");
         println!("cargo:rerun-if-changed=src/macos_editor_colour.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_presets.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_preset_store.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
         println!("cargo:rerun-if-changed=src/macos_editor_find.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_ocr_filter.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_ocr_filter_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_document.h");
         println!("cargo:rerun-if-changed=src/macos_editor_groups.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_style.h");

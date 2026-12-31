@@ -19,6 +19,9 @@ struct Display {
     pinnable: bool,
     masked: bool,
     link: bool,
+    paste: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swatch: Option<[u8; 4]>,
 }
 
 fn label(raw: &str, max: usize) -> String {
@@ -77,6 +80,8 @@ impl Display {
             pinnable: false,
             masked: false,
             link: false,
+            paste: false,
+            swatch: None,
         })
     }
 
@@ -110,7 +115,28 @@ impl Display {
             pinnable: !masked && pinnable && tools,
             masked,
             link: false,
+            paste: false,
+            swatch: None,
         }
+    }
+
+    fn with_paste(mut self, enabled: bool) -> Self {
+        self.paste = enabled && self.copy && !self.masked;
+        self
+    }
+
+    fn with_color(mut self, candidate: Option<&str>) -> Self {
+        if self.copy && !self.masked && !self.image && !self.link {
+            self.swatch = candidate
+                .filter(|raw| {
+                    raw.len() <= 120
+                        && !raw.chars().any(char::is_control)
+                        && raw.trim() == self.summary
+                })
+                .and_then(crate::native_content::colors::parse_swatch_color)
+                .map(|color| [color.red, color.green, color.blue, color.alpha]);
+        }
+        self
     }
 
     fn with_address(mut self, address: Option<&str>) -> Self {
@@ -142,6 +168,7 @@ enum Action {
     History,
     Edit,
     OpenLink,
+    Paste,
 }
 
 impl Action {
@@ -151,6 +178,7 @@ impl Action {
 
     fn success(self) -> &'static str {
         match self {
+            Self::Paste => tr("已请求粘贴", "Paste requested"),
             Self::Copy => tr("已复制", "Copied"),
             Self::Favorite => tr("已收藏到总目录", "Saved to Favorites"),
             Self::PinImage | Self::PinText => tr("已发送到贴图", "Sent to Pins"),
@@ -172,6 +200,7 @@ enum State {
 struct Controls {
     state: State,
     edit: bool,
+    paste: bool,
     link: bool,
     image: bool,
     annotate: bool,
@@ -183,6 +212,7 @@ impl Controls {
         display.copy.then_some(Self {
             state: State::Ready,
             edit: !display.masked,
+            paste: display.paste && !display.masked,
             link: display.link && !display.masked && !display.image,
             image: display.image,
             annotate: display.annotate,
@@ -203,6 +233,7 @@ impl Controls {
             5 => Action::History,
             6 if self.edit => Action::Edit,
             7 if self.link => Action::OpenLink,
+            8 if self.paste => Action::Paste,
             _ => return None,
         };
         self.state = State::Busy(action);
@@ -229,7 +260,10 @@ pub(crate) use native::{hide_status, set_exit_pending, show_status};
 mod native {
     use super::*;
     use crate::{editor::NoticeEdit, view::ClipboardPreview};
-    use cliphost_core::{host::MacCopyNotice, HostState};
+    use cliphost_core::{
+        host::{MacCopyNotice, MacPasteTarget},
+        HostState,
+    };
     use gpui::{App, AsyncApp, Timer, WindowHandle};
     use std::{
         cell::RefCell,
@@ -246,6 +280,9 @@ mod native {
             len: usize,
             event: extern "C" fn(u64, u32),
         ) -> bool;
+        fn ec_notice_paste_epoch() -> u64;
+        fn ec_notice_paste_target(token: u64, epoch: u64) -> *mut std::ffi::c_void;
+        fn ec_notice_hide_paste(token: u64);
         fn ec_notice_preview(token: u64, bytes: *const u8, len: usize);
         fn ec_notice_opening(token: u64, address: *const u8, len: usize) -> bool;
         #[cfg(feature = "fusion")]
@@ -255,12 +292,20 @@ mod native {
         fn ec_notice_close_all();
     }
 
+    // The final AX check may hold host locks. No AppKit or GPUI access here.
+    fn paste_current(epoch: u64) -> bool {
+        epoch & 1 != 0 && unsafe { ec_notice_paste_epoch() } == epoch
+    }
+
     struct Card {
+        paste_epoch: u64,
         notice: Arc<MacCopyNotice>,
         controls: Controls,
         capture_epoch: u64,
     }
     struct Request {
+        paste_epoch: u64,
+        target: Option<MacPasteTarget>,
         token: u64,
         action: Action,
         received: Instant,
@@ -342,31 +387,62 @@ mod native {
             removed(token);
             return;
         }
+        let received = Instant::now();
         let request = with_stack(|stack| {
             if stack.exiting {
                 return None;
             }
             let card = stack.cards.get_mut(&token)?;
             let action = card.controls.begin(command)?;
-            Some((stack.actions.clone(), action, card.capture_epoch))
+            Some((
+                stack.actions.clone(),
+                action,
+                card.capture_epoch,
+                card.paste_epoch,
+            ))
         })
         .flatten();
-        if let Some((sender, action, capture_epoch)) = request {
+        if let Some((sender, action, capture_epoch, paste_epoch)) = request {
             if action.needs_capture() && !capture_current(capture_epoch) {
                 close(token);
                 return;
             }
             // Bind event-time changeCount before a busy worker could stall.
-            let version = if action == Action::Copy {
+            let version = if matches!(action, Action::Copy | Action::Paste) {
                 HostState::macos_quick_version()
+            } else {
+                None
+            };
+            let target = if action == Action::Paste {
+                if !paste_current(paste_epoch) {
+                    close(token);
+                    return;
+                }
+                let raw = unsafe { ec_notice_paste_target(token, paste_epoch) };
+                if raw.is_null() {
+                    finish(
+                        token,
+                        action,
+                        Err(tr(
+                            "请在其他应用的普通文本框中定位光标，并检查辅助功能权限。",
+                            "Focus a text field in another app and check Accessibility access.",
+                        )
+                        .to_owned()),
+                    );
+                    return;
+                }
+                // Take ownership of the retained receiver even if the queue is full.
+                Some(unsafe { MacPasteTarget::from_raw(raw) })
             } else {
                 None
             };
             if sender
                 .try_send(Request {
+                    paste_epoch,
+                    target,
                     token,
                     action,
-                    received: Instant::now(),
+                    received,
                     version,
                     capture_epoch,
                 })
@@ -452,6 +528,7 @@ mod native {
         let capture_epoch = crate::macos_capture_feature::epoch();
         #[cfg(not(feature = "fusion"))]
         let capture_epoch = 0;
+        let paste_epoch = unsafe { ec_notice_paste_epoch() };
         let display = Display::saved(
             &notice.title,
             &notice.summary,
@@ -461,7 +538,9 @@ mod native {
             notice.masked,
             capture_current(capture_epoch),
         )
-        .with_address(notice.link_address());
+        .with_address(notice.link_address())
+        .with_color(notice.color_candidate())
+        .with_paste(paste_current(paste_epoch));
         let Some(controls) = Controls::for_display(&display) else {
             return;
         };
@@ -472,6 +551,7 @@ mod native {
                 Card {
                     notice: Arc::new(notice),
                     controls,
+                    paste_epoch,
                     capture_epoch,
                 },
             );
@@ -523,8 +603,8 @@ mod native {
             Action::PinText | Action::PinImage | Action::Annotate => {
                 return Err(tr("图片工具不可用", "Image tools unavailable").into())
             }
-            // UI-only commands are handled by run before queuing worker work.
-            Action::History | Action::OpenLink => {
+            // These commands have a dedicated path in run.
+            Action::History | Action::OpenLink | Action::Paste => {
                 return Err(tr("操作已过期。", "Action expired.").into())
             }
         }
@@ -573,6 +653,8 @@ mod native {
         cx: &mut AsyncApp,
     ) {
         let Request {
+            paste_epoch,
+            target,
             token,
             action,
             received,
@@ -600,6 +682,7 @@ mod native {
             finish(token, action, notice.open_link(host, received));
             return;
         }
+        let paste_card = (action == Action::Paste).then(|| notice.clone());
         let worker = host.clone();
         let result = cx
             .background_executor()
@@ -607,15 +690,52 @@ mod native {
                 if action.needs_capture() && !capture_current(capture_epoch) {
                     return Ok(Output::Done);
                 }
+                if action == Action::Paste {
+                    let (Some(target), Some(version)) = (target, version) else {
+                        return Err(tr("剪贴板不可用。", "Clipboard unavailable.").to_owned());
+                    };
+                    worker.macos_paste_notice(
+                        notice,
+                        target,
+                        version,
+                        received,
+                        paste_epoch,
+                        paste_current,
+                    )?;
+                    return Ok(Output::Done);
+                }
                 execute(&worker, &notice, action, version)
             })
             .await;
+        // The card can disappear while the other app handles the menu
+        // action. Never redisplay its content or infer success from dismissal.
+        let uncertain = result.is_err() && paste_card.is_some_and(|card| card.paste_attempted());
         let Some(notice) = current(host, token) else {
+            if uncertain {
+                show_status(&serde_json::json!({
+                    "kind": "warning",
+                    "title": tr("请勿重复粘贴", "Do not paste again"),
+                    "message": tr(
+                        "剪贴板可能已更新，请先检查目标应用。",
+                        "The clipboard may have changed. Check the destination app first.",
+                    ),
+                    "durationMs": 6000,
+                }));
+            }
             return;
         };
         if action.needs_capture() && !capture_current(capture_epoch) {
             close(token);
             return;
+        }
+        if action == Action::Paste && notice.paste_attempted() {
+            // A handoff with an uncertain result must never offer a second press.
+            with_stack(|stack| {
+                if let Some(card) = stack.cards.get_mut(&token) {
+                    card.controls.paste = false;
+                }
+            });
+            unsafe { ec_notice_hide_paste(token) };
         }
         let result = result.and_then(|out| display_result(owner, &notice, action, out, cx));
         finish(token, action, result);
@@ -822,6 +942,66 @@ mod tests {
             .unwrap()
             .with_address(Some(url));
         assert!(!status.link && Controls::for_display(&status).is_none());
+    }
+
+    #[test]
+    fn macos_notice_paste_is_explicit_session_only_and_never_for_masked_items() {
+        for image in [true, false] {
+            let card = Display::saved("title", "text", "top-right", image, true, false, false);
+            assert_eq!(Controls::for_display(&card).unwrap().begin(8), None);
+            let mut buttons = Controls::for_display(&card.with_paste(true)).unwrap();
+            assert_eq!(buttons.begin(8), Some(Action::Paste));
+            assert_eq!(buttons.begin(8), None);
+            assert!(buttons.finish(Action::Paste, false));
+            buttons.paste = false;
+            assert_eq!(buttons.begin(8), None);
+            assert_eq!(buttons.begin(1), Some(Action::Copy));
+            let masked = Display::saved("title", "text", "top-right", image, true, true, true)
+                .with_paste(true);
+            assert!(!masked.paste);
+            assert_eq!(Controls::for_display(&masked).unwrap().begin(8), None);
+        }
+        let status = Display::status(&json!({"message":"status","paste":true}))
+            .unwrap()
+            .with_paste(true);
+        assert!(!status.paste);
+    }
+
+    #[test]
+    fn macos_notice_swatch_requires_matching_complete_plain_text() {
+        let saved = |summary: &str, image, masked| {
+            Display::saved("#abc", summary, "top-right", image, true, masked, true)
+        };
+        for (value, rgba) in [
+            (" #abc ", [170, 187, 204, 255]),
+            ("#11223380", [17, 34, 51, 128]),
+            ("rgba(255,0,0,0.5)", [255, 0, 0, 128]),
+            ("hsl(120,100%,50%)", [0, 255, 0, 255]),
+        ] {
+            let display = saved(value, false, false).with_color(Some(value));
+            assert_eq!(display.swatch, Some(rgba));
+            assert_eq!(
+                serde_json::to_value(display).unwrap()["swatch"],
+                json!(rgba)
+            );
+        }
+        for display in [
+            saved("#abc", false, false).with_color(None),
+            saved("title", false, false).with_color(Some("#abc")),
+            saved("#abc", true, false).with_color(Some("#abc")),
+            saved("#abc", false, true).with_color(Some("#abc")),
+            saved("#abc", false, false).with_color(Some("#abc\n")),
+            saved("text #abc", false, false).with_color(Some("text #abc")),
+            saved("#abc", false, false).with_color(Some(&format!("#abc{}", " ".repeat(120)))),
+            Display::status(&json!({"message":"#abc"}))
+                .unwrap()
+                .with_color(Some("#abc")),
+        ] {
+            assert!(serde_json::to_value(display)
+                .unwrap()
+                .get("swatch")
+                .is_none());
+        }
     }
 
     #[test]

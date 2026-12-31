@@ -3,6 +3,7 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     #[cfg(target_os = "macos")]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/macos_swatch.h");
         let mut sources = vec![
             "src/macos_editor_paste.m",
             "src/macos_instance.m",

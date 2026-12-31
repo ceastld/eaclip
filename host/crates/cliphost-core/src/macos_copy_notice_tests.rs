@@ -1,6 +1,6 @@
 use super::*;
 
-fn fixture() -> (tempfile::TempDir, HostState, Receiver<MacCopyNotice>) {
+pub(in crate::host) fn fixture() -> (tempfile::TempDir, HostState, Receiver<MacCopyNotice>) {
     crate::clipboard::force_headless(true);
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -31,7 +31,7 @@ fn send(host: &HostState, item: &ClipRecord) {
     }
 }
 
-fn save(host: &HostState, item: &ClipRecord) -> ClipRecord {
+pub(in crate::host) fn save(host: &HostState, item: &ClipRecord) -> ClipRecord {
     let saved = host
         .store()
         .lock()
@@ -44,6 +44,64 @@ fn save(host: &HostState, item: &ClipRecord) -> ClipRecord {
 fn enable(host: &HostState) {
     host.config_update(&json!({"showCopyMessage":true}))
         .unwrap();
+}
+
+#[test]
+fn macos_notice_color_requires_complete_unmasked_plain_body() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let raw = "  #ff00ff80 ";
+    save(&host, &ClipRecord::new_text(raw, "fixture"));
+    let mut card = rx.try_recv().unwrap();
+    assert_eq!(card.color_candidate(), Some(raw));
+    card.summary = "#ffffff".into();
+    assert_eq!(card.color_candidate(), None);
+    card.summary = raw.into();
+    card.cancel();
+    assert_eq!(card.color_candidate(), None);
+
+    let candidate = |item: &ClipRecord| notice_color(item, &labels(item, false).1);
+    let limit = format!("#abc{}", "é".repeat(58));
+    assert_eq!(limit.len(), 120);
+    assert_eq!(
+        candidate(&ClipRecord::new_text(&limit, "fixture")),
+        Some(limit.clone())
+    );
+    for text in [
+        "",
+        "#aaa\n",
+        "red\t",
+        "#ccc\u{202e}",
+        &format!("{limit} "),
+        &"x".repeat(121),
+    ] {
+        assert_eq!(candidate(&ClipRecord::new_text(text, "fixture")), None);
+    }
+    let plain = ClipRecord::new_text("red", "fixture");
+    for kind in [
+        ClipKind::HtmlClipItem,
+        ClipKind::LinkClipItem,
+        ClipKind::QQRichTextItem,
+    ] {
+        let mut other = plain.clone();
+        other.kind = kind;
+        assert_eq!(candidate(&other), None);
+    }
+    let mut rich = plain.clone();
+    rich.html_data = Some("<b>red</b>".into());
+    assert_eq!(candidate(&rich), None);
+    let mut fallback = plain.clone();
+    fallback.title = fallback.body_text.take();
+    assert_eq!(candidate(&fallback), None);
+
+    host.config_update(&json!({"maskSensitiveText":true}))
+        .unwrap();
+    save(&host, &plain);
+    let mut hidden = rx.try_recv().unwrap();
+    hidden.summary = "red".into();
+    hidden.masked = false;
+    assert_eq!(hidden.color_candidate(), None);
+    assert!(!hidden.paste_current(&host, &host.inner.lock()));
 }
 
 #[test]

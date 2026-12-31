@@ -39,6 +39,7 @@ struct Live {
     cancelled: AtomicBool,
     favorited: AtomicBool,
     opened: AtomicBool,
+    paste_attempted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -105,6 +106,13 @@ struct Policy {
 }
 
 fn policy(inner: &HostInner) -> Option<Policy> {
+    policy_with_session(inner, Center::session)
+}
+
+fn policy_with_session(
+    inner: &HostInner,
+    session: impl FnOnce(&Center) -> Option<u64>,
+) -> Option<Policy> {
     let center = &inner.macos_notices;
     if !inner.config.show_copy_message
         || !inner.config.clip_monitor_on
@@ -115,7 +123,7 @@ fn policy(inner: &HostInner) -> Option<Policy> {
     }
     Some(Policy {
         generation: center.generation.load(Ordering::Relaxed),
-        session: center.session()?,
+        session: session(center)?,
         masked: inner.config.mask_sensitive_text,
     })
 }
@@ -129,6 +137,7 @@ pub struct MacCopyNotice {
     pub pinnable: bool,
     pub masked: bool,
     address: Option<String>,
+    color: Option<String>,
     owner: Weak<host_lock::HostLock<HostInner>>,
     live: Arc<Live>,
     policy: Policy,
@@ -212,7 +221,60 @@ fn notice_address(item: &ClipRecord, summary: &str) -> Option<String> {
     crate::macos_link::validated_url(summary).filter(|value| value.len() <= SUMMARY_CHARS)
 }
 
+// The display string alone cannot establish whether a value came from a
+// complete plain-text record. Never turn a shortened prefix into a swatch.
+fn notice_color(item: &ClipRecord, summary: &str) -> Option<String> {
+    let text = item.body_text.as_deref()?;
+    (item.kind == ClipKind::TextClipItem
+        && item.html_data.is_none()
+        && item.html_source_url.is_none()
+        && item.qq_rich_text.is_none()
+        && item.image_path.is_none()
+        && item.file_paths.is_empty()
+        && !text.is_empty()
+        && text.len() <= 120
+        && text == summary
+        && !text.chars().any(char::is_control))
+    .then(|| text.to_owned())
+}
+
 impl MacCopyNotice {
+    pub fn color_candidate(&self) -> Option<&str> {
+        let text = self.color.as_deref()?;
+        (!self.masked
+            && !self.policy.masked
+            && text == self.summary
+            && !self.live.cancelled.load(Ordering::Acquire)
+            && Instant::now() < self.expires)
+            .then_some(text)
+    }
+
+    /// A write or the subsequent AX press may have reached its destination.
+    /// Keep the card live for feedback, but never issue a second paste.
+    pub fn paste_attempted(&self) -> bool {
+        self.live.paste_attempted.load(Ordering::Acquire)
+    }
+
+    pub(super) fn claim_publication(&self) -> bool {
+        !self.live.paste_attempted.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn paste_id(&self) -> &str {
+        &self.live.id
+    }
+
+    pub(super) fn matches_paste_row(&self, row: &ClipRecord) -> bool {
+        row.id == self.live.id && supported(row) && revision(row) == Some(self.revision)
+    }
+
+    pub(super) fn paste_current(&self, host: &HostState, inner: &HostInner) -> bool {
+        #[cfg(test)]
+        let observed = policy(inner);
+        #[cfg(not(test))]
+        let observed = policy_with_session(inner, |_| crate::clipboard::macos_try_notice_session());
+        !self.masked && !self.policy.masked && self.current_for_policy(host, inner, observed)
+    }
+
     pub fn link_address(&self) -> Option<&str> {
         if self.masked || self.policy.masked {
             return None;
@@ -285,10 +347,19 @@ impl MacCopyNotice {
     }
 
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
+        self.current_for_policy(host, inner, policy(inner))
+    }
+
+    fn current_for_policy(
+        &self,
+        host: &HostState,
+        inner: &HostInner,
+        observed: Option<Policy>,
+    ) -> bool {
         self.owner.ptr_eq(&Arc::downgrade(&host.inner))
             && Instant::now() < self.expires
             && !self.live.cancelled.load(Ordering::Acquire)
-            && policy(inner) == Some(self.policy)
+            && observed == Some(self.policy)
             && inner
                 .deferred_hidden
                 .try_lock()
@@ -385,6 +456,7 @@ impl HostState {
                 cancelled: AtomicBool::new(false),
                 favorited: AtomicBool::new(false),
                 opened: AtomicBool::new(false),
+                paste_attempted: AtomicBool::new(false),
             });
             inner.macos_notices.track(&live);
             (
@@ -422,6 +494,11 @@ impl HostState {
                 None
             } else {
                 notice_address(&item, &summary)
+            },
+            color: if initial.masked {
+                None
+            } else {
+                notice_color(&item, &summary)
             },
             summary,
             placement: placement.into(),
@@ -667,3 +744,6 @@ impl HostState {
 #[cfg(test)]
 #[path = "macos_copy_notice_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::{fixture as test_fixture, save as test_save};

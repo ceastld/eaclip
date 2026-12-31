@@ -5,6 +5,7 @@
 @interface RSEFindPass : NSObject
 @property(weak) RSECanvas *owner;
 @property(strong) id source;
+@property(strong) id render;
 @property(strong) NSArray<RSEMark *> *marks;
 @property(strong) RSShape *shape;
 @property(strong) RSWatermark *watermark;
@@ -31,7 +32,8 @@
     RSECanvas *v = self.owner;
     return v && v.source == _source && v.marks == _marks && v.shape == _shape &&
         v.watermark == _watermark && v.editRevision == _revision && CGRectEqualToRect(v.selection,_crop) &&
-        !v.working && !v.saving && !v.scrolling && !v.draft && !v.shapeDraft && !v.editingDrag && !v.selecting;
+        !v.pinAccess.revoked && !v.working && !v.saving && !v.scrolling &&
+        !v.draft && !v.shapeDraft && !v.editingDrag && !v.selecting;
 }
 @end
 
@@ -42,6 +44,7 @@
 @property(strong) RSPinHits *hits;
 @property NSUInteger index;
 @property CGRect focus;
+@property(copy) NSArray<NSValue *> *erasePreview;
 - (NSRect)imageFrame;
 @end
 @implementation RSEFindImage
@@ -73,6 +76,19 @@
     CGContextClipToRect(c,NSIntersectionRect(frame,self.bounds));
     CGContextDrawImage(c,frame,(__bridge CGImageRef)_pixels);
     [_hits drawInFrame:frame current:_index];
+    if (_erasePreview.count) {
+        CGFloat sx = frame.size.width/CGImageGetWidth((__bridge CGImageRef)_pixels);
+        CGFloat sy = frame.size.height/CGImageGetHeight((__bridge CGImageRef)_pixels);
+        CGContextSetRGBFillColor(c,1,.15,.08,.24);
+        CGContextSetRGBStrokeColor(c,.84,.07,0,1);
+        for (NSValue *value in _erasePreview) {
+            CGRect b = value.rectValue;
+            CGRect preview = CGRectMake(NSMinX(frame)+b.origin.x*sx,NSMaxY(frame)-CGRectGetMaxY(b)*sy,
+                                        b.size.width*sx,b.size.height*sy);
+            CGContextFillRect(c,preview);
+            CGContextStrokeRect(c,preview);
+        }
+    }
     CGContextRestoreGState(c);
 }
 @end
@@ -165,12 +181,14 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
 }
 @end
 
+@class RSEOCRFilter;
 @interface RSEFindForm : NSView <NSTextFieldDelegate, NSTextViewDelegate>
 @property(strong) RSEFindPass *pass;
 @property(strong) RSPinReading *reading;
 @property(strong) RSEFindImage *image;
 @property(strong) RSERecognitionField *body;
 @property(strong) RSERecognitionCopy *publisher;
+@property(strong) RSEOCRFilter *filter;
 @property(strong) NSTextField *search, *count, *status;
 @property(strong) NSButton *previous, *nextHit, *highlight, *overview;
 @property(copy) NSString *query;
@@ -178,9 +196,13 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
 - (instancetype)initWithFrame:(NSRect)frame pass:(RSEFindPass *)pass pixels:(id)pixels
                        reading:(RSPinReading *)reading text:(NSString *)text plan:(NSData *)plan;
 - (void)refreshQuery;
+- (BOOL)matchesOriginal;
+- (BOOL)composing;
 - (BOOL)applyHighlights;
 - (void)discard;
 @end
+
+#import "macos_editor_ocr_filter.h"
 
 @implementation RSEFindForm
 - (NSButton *)button:(NSString *)title frame:(NSRect)frame action:(SEL)action {
@@ -210,10 +232,10 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     _previous.toolTip = @"⇧↩  ·  ⇧⌘G";
     _nextHit.toolTip = @"↩  ·  ⌘G";
     _overview = [self button:rseBarText(@"全图",@"Fit Image") frame:NSMakeRect(w-106,h-46,94,32) action:@selector(fit:)];
-    _image = [[RSEFindImage alloc] initWithFrame:NSMakeRect(16,94,split-22,h-150)];
+    _image = [[RSEFindImage alloc] initWithFrame:NSMakeRect(16,129,split-22,h-185)];
     _image.pixels = pixels;
     [self addSubview:_image];
-    NSScrollView *pane = [[NSScrollView alloc] initWithFrame:NSMakeRect(split+6,94,w-split-22,h-150)];
+    NSScrollView *pane = [[NSScrollView alloc] initWithFrame:NSMakeRect(split+6,129,w-split-22,h-185)];
     pane.hasVerticalScroller = YES;
     _body = [[RSERecognitionField alloc] initWithFrame:pane.bounds];
     _body.richText = NO;
@@ -265,6 +287,8 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     copy.target = _publisher;
     copy.toolTip = rseBarText(@"复制右侧全文并关闭。仅复制选中文字请用 ⌘C。",
         @"Copy the full text and close. For selected text only, use ⌘C.");
+    _filter = [[RSEOCRFilter alloc] initWithForm:self text:text plan:plan];
+    if (_filter) [self addSubview:_filter];
     [self refreshQuery];
     return self;
 }
@@ -297,6 +321,7 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
         (unsigned long)hits.count,hits.truncated ? @"+" : @""];
 }
 - (void)refreshQuery {
+    [_filter resetPreview];
     if (_image.hits && !self.composing && NSEqualRanges(_body.selectedRange,_reading.selectionRange))
         _body.selectedRange = NSMakeRange(_body.selectedRange.location,0);
     _image.hits = nil;
@@ -308,6 +333,7 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     _count.stringValue = @"";
     _previous.enabled = _nextHit.enabled = _highlight.enabled = _overview.enabled = NO;
     [_reading clearSelection];
+    [_filter refresh];
     NSString *input = self.input;
     if (!_pass.current || _reading.reviewing)
         _status.stringValue = rseBarText(@"画面已变化，请返回后重新识别。",@"The image changed. Return to the editor and recognize it again.");
@@ -347,6 +373,7 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
 }
 - (void)controlTextDidChange:(NSNotification *)note { [self refreshQuery]; }
 - (void)textDidChange:(NSNotification *)note { [self refreshQuery]; }
+- (void)textViewDidChangeSelection:(NSNotification *)note { [_filter updateSelection]; }
 - (void)controlTextDidBeginEditing:(NSNotification *)note {
     NSTextView *editor = (NSTextView *)_search.currentEditor;
     if (![editor isKindOfClass:NSTextView.class]) return;
@@ -355,6 +382,7 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     editor.continuousSpellCheckingEnabled = editor.automaticTextReplacementEnabled = NO;
 }
 - (void)step:(id)sender {
+    if (_filter.batch) { [self refreshQuery]; return; }
     if (!self.matchesQuery) { [self refreshQuery]; return; }
     NSUInteger n = _image.hits.count;
     _image.index = (_image.index + (sender == _previous ? n-1 : 1)) % n;
@@ -394,6 +422,7 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     if (self.composing || !sender.enabled) return;
     if (![self.window makeFirstResponder:nil]) return;
     if (sender == _highlight && !self.matchesQuery) { [self refreshQuery]; return; }
+    [_filter resetPreview];
     [self.window.sheetParent endSheet:self.window returnCode:sender.tag];
 }
 - (BOOL)applyHighlights {
@@ -406,6 +435,9 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     return [canvas.marks isEqualToArray:next];
 }
 - (void)discard {
+    [_filter resetPreview];
+    [_filter removeFromSuperview];
+    _filter = nil;
     _body.delegate = nil;
     _search.delegate = nil;
     _image.pixels = nil;

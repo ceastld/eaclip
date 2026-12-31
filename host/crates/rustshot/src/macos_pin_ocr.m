@@ -47,6 +47,10 @@ static RSPinSpan *span(NSRange range, CGRect box) {
 @property(nonatomic) NSRange selected;
 @property(nonatomic) BOOL reviewing;
 @property(nonatomic,readwrite) BOOL incomplete;
+@property(nonatomic,strong) id editorPixels;
+@property(nonatomic,copy) NSArray<NSValue *> *editorRects;
+@property(nonatomic,copy) NSData *suggestions;
+@property(nonatomic) BOOL editorTextOnly;
 @end
 
 @interface RSPinHits ()
@@ -135,6 +139,41 @@ static RSPinSpan *span(NSRange range, CGRect box) {
         range:NSMakeRange(next,end-next)].location != NSNotFound)) return nil;
     return result.copy;
 }
+- (NSString *)editorText { return self.reviewing ? nil : _text; }
+- (NSData *)editorSuggestions { return _suggestions; }
+- (NSArray<NSValue *> *)editorLineRectsForPixels:(id)pixels {
+    return pixels && pixels == _editorPixels && !self.reviewing ? _editorRects : nil;
+}
+- (RSPinReading *)editorVisible:(NSData *)hidden {
+    if (self.reviewing || !_text.length || !hidden.length) return nil;
+    NSArray<NSString *> *lines = [_text componentsSeparatedByString:@"\n"];
+    if (hidden.length != lines.count) return nil;
+    const uint8_t *flags = hidden.bytes;
+    RSPinReading *reading = [RSPinReading new];
+    NSMutableString *text = [NSMutableString string];
+    NSUInteger base = 0, next = 0;
+    for (NSUInteger i = 0; i < lines.count; ++i) {
+        NSString *line = lines[i];
+        if (!line.length) return nil;
+        if (!flags[i] && text.length) [text appendString:@"\n"];
+        NSUInteger end = base+line.length;
+        while (next < _words.count && _words[next].range.location < end) {
+            RSPinSpan *word = _words[next++];
+            NSRange r = word.range;
+            if (r.location < base || !r.length || r.length > end-r.location) return nil;
+            if (!flags[i]) {
+                r.location = text.length+(r.location-base);
+                [reading.words addObject:span(r,word.box)];
+            }
+        }
+        if (!flags[i]) [text appendString:line];
+        base = end+1;
+    }
+    if (next != _words.count) return nil;
+    reading.text = text;
+    reading.editorTextOnly = _editorTextOnly;
+    return reading;
+}
 - (RSPinHits *)findLiteral:(NSString *)query {
     if (self.reviewing || !self.text.length || !query.length || query.length > RSMaxFindQuery ||
         ![query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return nil;
@@ -152,6 +191,10 @@ static RSPinSpan *span(NSRange range, CGRect box) {
         cursor = NSMaxRange([self.text rangeOfComposedCharacterSequenceAtIndex:range.location]);
         if (!NSEqualRanges(range,[self.text rangeOfComposedCharacterSequencesForRange:range])) continue;
         if (ranges.count == RSMaxFindHits) { result.truncated = YES; break; }
+        if (_editorTextOnly) {
+            [ranges addObject:[NSValue valueWithRange:range]];
+            continue;
+        }
         while (first < self.words.count && NSMaxRange(self.words[first].range) <= range.location) ++first;
         if (first >= self.words.count || self.words[first].range.location >= NSMaxRange(range)) {
             result.truncated = YES;
@@ -496,6 +539,66 @@ RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request) {
     return readImage(image,request,NO);
 }
 
+typedef struct { uint32_t x, y, width, height; } RSOCRArea;
+extern bool rustshot_ocr_suggestions(const uint8_t *,size_t,const RSOCRArea *,size_t,uint8_t *);
+
+static void bindEditorLines(RSPinReading *reading, id pixels, NSArray<NSValue *> *rects) {
+    CGImageRef image = (__bridge CGImageRef)pixels;
+    if (!image || !reading.text.length || !rects.count ||
+        rects.count != [reading.text componentsSeparatedByString:@"\n"].count) return;
+    CGRect bounds = CGRectMake(0,0,CGImageGetWidth(image),CGImageGetHeight(image));
+    NSMutableData *areas = [NSMutableData data];
+    for (NSValue *value in rects) {
+        CGRect b = value.rectValue;
+        if (CGRectIsEmpty(b) || !CGRectContainsRect(bounds,b) || !CGRectEqualToRect(b,CGRectIntegral(b))) return;
+        RSOCRArea box = {(uint32_t)b.origin.x,(uint32_t)b.origin.y,(uint32_t)b.size.width,(uint32_t)b.size.height};
+        [areas appendBytes:&box length:sizeof(box)];
+    }
+    NSData *text = [reading.text dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *flags = [NSMutableData dataWithLength:rects.count];
+    if (!rustshot_ocr_suggestions(text.bytes,text.length,areas.bytes,rects.count,flags.mutableBytes)) return;
+    reading.editorPixels = pixels;
+    reading.editorRects = rects;
+    reading.suggestions = flags;
+}
+
+RSPinReading *rsEditorTextOnly(NSString *text) {
+    if (!text.length || text.length > RSMaxPinCharacters) return nil;
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    if (lines.count > 4096 || [lines containsObject:@""]) return nil;
+    RSPinReading *reading = [RSPinReading new];
+    reading.text = text;
+    reading.editorTextOnly = YES;
+    return reading;
+}
+
+RSPinReading *rsEditorRead(CGImageRef image, VNRecognizeTextRequest *request) {
+    RSPinReading *reading = rsPinRead(image,request);
+    if (!reading) return nil;
+    // Keep the complete observation rectangles from this same request. A
+    // clipped, partial or multi-line observation is usable for text only.
+    @try {
+        NSMutableArray *rects = [NSMutableArray array];
+        CGSize size = CGSizeMake(CGImageGetWidth(image),CGImageGetHeight(image));
+        NSUInteger base = 0;
+        for (VNRecognizedTextObservation *item in request.results) {
+            NSString *line = [item topCandidates:1].firstObject.string;
+            if (!line.length) continue;
+            if (base) ++base;
+            CGRect box = item.boundingBox;
+            if (base+line.length > reading.text.length ||
+                ![line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+                [reading.text compare:line options:NSLiteralSearch range:NSMakeRange(base,line.length)] != NSOrderedSame ||
+                [line rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound ||
+                CGRectIsEmpty(validBox(box)) || !CGRectContainsRect(CGRectMake(0,0,1,1),box)) return reading;
+            [rects addObject:[NSValue valueWithRect:paragraphPixels(box,size)]];
+            base += line.length;
+        }
+        if (base == reading.text.length) bindEditorLines(reading,(__bridge id)image,rects);
+    } @catch (NSException *error) { /* Preserve the verbatim result without fill authority. */ }
+    return reading;
+}
+
 RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request) {
     return readImage(image,request,YES);
 }
@@ -519,6 +622,23 @@ static RSPinReading *directWords(void) {
 }
 #ifdef RUSTSHOT_SMOKE
 RSPinReading *rsDirectReadingFixture(void) { return directWords(); }
+
+RSPinReading *rsEditorReadingFixture(NSString *text, id pixels, NSArray<NSValue *> *rects) {
+    RSPinReading *reading = [RSPinReading new];
+    reading.text = text;
+    bindEditorLines(reading,pixels,rects);
+    if (!reading.editorRects) return nil;
+    CGImageRef image = (__bridge CGImageRef)pixels;
+    CGFloat width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    NSUInteger offset = 0, i = 0;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        CGRect b = rects[i++].rectValue;
+        CGRect box = CGRectMake(b.origin.x/width,1-CGRectGetMaxY(b)/height,b.size.width/width,b.size.height/height);
+        [reading.words addObject:span(NSMakeRange(offset,line.length),box)];
+        offset += line.length+1;
+    }
+    return reading;
+}
 
 // Only Vision's observations are synthetic. Exercise the real Rust matcher,
 // UTF-16 ranges, outward padding and review state without any model or text file.

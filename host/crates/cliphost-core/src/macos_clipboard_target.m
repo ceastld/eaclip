@@ -2,6 +2,7 @@
 // but AX never restores a field, reads its contents or synthesizes keystrokes.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <unistd.h>
 
@@ -9,6 +10,8 @@ enum { ECReady, ECTrust, ECNoTarget, ECChanged, ECUnavailable, ECBoardChanged, E
 
 @interface ECQueueReceiver : NSObject
 @property(nonatomic) pid_t pid;
+@property(nonatomic) BOOL notice;
+@property(nonatomic) CFRange selection;
 @property(nonatomic,strong) id application, window, field, paste;
 @property(nonatomic) int status;
 @end
@@ -111,6 +114,26 @@ static BOOL ecMatchesFocus(id window, id field, NSArray *pair) {
     return pair.count == 2 && ecMatches(window,pair[0]) && ecMatches(field,pair[1]);
 }
 
+static BOOL ecNoticeRole(id role) {
+    return [role isEqual:(__bridge NSString *)kAXTextFieldRole] ||
+        [role isEqual:(__bridge NSString *)kAXTextAreaRole] ||
+        [role isEqual:(__bridge NSString *)kAXComboBoxRole];
+}
+
+// Capture only the offsets, never the selection contents. Controls which
+// cannot supply a caret/selection are ineligible for a notice paste.
+static BOOL ecSelection(id value, CFRange *range) {
+    if (!value || CFGetTypeID((__bridge CFTypeRef)value) != AXValueGetTypeID()) return NO;
+    AXValueRef ax = (__bridge AXValueRef)value;
+    return AXValueGetType(ax) == kAXValueTypeCFRange && AXValueGetValue(ax,kAXValueTypeCFRange,range) &&
+        range->location >= 0 && range->length >= 0 && range->length <= LONG_MAX - range->location;
+}
+
+static BOOL ecSameSelection(CFRange expected,id value) {
+    CFRange range;
+    return ecSelection(value,&range) && expected.location == range.location && expected.length == range.length;
+}
+
 static BOOL ecSafeField(ECQueueReceiver *r) {
     if (!AXIsProcessTrusted() || !ecHasPid(r.application,r.pid)) return NO;
     // Inspect the captured field first. A Tab during these potentially slow
@@ -122,13 +145,15 @@ static BOOL ecSafeField(ECQueueReceiver *r) {
     id detail = CFBridgingRelease(subrole);
     if (status != kAXErrorSuccess && status != kAXErrorAttributeUnsupported && status != kAXErrorNoValue)
         return NO;
-    return ecSafeRole(ecRead(field,kAXRoleAttribute),detail);
+    id role = ecRead(field,kAXRoleAttribute);
+    return ecSafeRole(role,detail) && (!r.notice || ecNoticeRole(role));
 }
 
 static BOOL ecSameFocus(ECQueueReceiver *r) {
     if (!ecSafeField(r)) return NO;
     id system = CFBridgingRelease(AXUIElementCreateSystemWide());
     if (!ecHasPid(ecRead(system,kAXFocusedApplicationAttribute),r.pid)) return NO;
+    if (r.notice && !ecSameSelection(r.selection,ecRead(r.field,kAXSelectedTextRangeAttribute))) return NO;
     return ecMatchesFocus(r.window,r.field,ecFocusPair(r)) &&
         NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == r.pid;
 }
@@ -166,6 +191,26 @@ void *eaclip_list_snapshot(int32_t pid) {
         @try {
             ECQueueReceiver *r = CFBridgingRelease(eaclip_queue_snapshot(pid));
             if (!r || r.status != ECReady || !ecSafeField(r)) return NULL;
+            return (__bridge_retained void *)r;
+        } @catch (NSException *e) { return NULL; }
+    }
+}
+
+// A non-activating panel must bind the current external target at click time.
+// Unlike a list, this path never activates or restores another application.
+void *eaclip_notice_snapshot(int32_t pid) {
+    if (!NSThread.isMainThread || pid <= 0 || pid == getpid()) return NULL;
+    @autoreleasepool {
+        @try {
+            ECQueueReceiver *r = CFBridgingRelease(eaclip_queue_snapshot(pid));
+            if (!r || r.status != ECReady ||
+                AXUIElementSetMessagingTimeout(ecElement(r.field),.060f) != kAXErrorSuccess) return NULL;
+            r.notice = YES;
+            CFRange selection;
+            if (!ecSafeField(r) || !ecSelection(ecRead(r.field,kAXSelectedTextRangeAttribute),&selection) ||
+                !ecMatchesFocus(r.window,r.field,ecFocusPair(r)) ||
+                NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return NULL;
+            r.selection = selection;
             return (__bridge_retained void *)r;
         } @catch (NSException *e) { return NULL; }
     }
@@ -226,7 +271,16 @@ bool eaclip_queue_test_command(void) {
         id menu = (__bridge NSString *)kAXMenuItemRole;
         id role = (__bridge NSString *)kAXTextFieldRole;
         id secure = (__bridge NSString *)kAXSecureTextFieldSubrole;
-        return !eaclip_queue_snapshot(0) && !eaclip_list_snapshot(0) && eaclip_queue_begin(NULL) == ECNoTarget &&
+        CFRange caret = CFRangeMake(4,0), overflow = CFRangeMake(LONG_MAX,1);
+        id spot = CFBridgingRelease(AXValueCreate(kAXValueTypeCFRange,&caret));
+        id invalid = CFBridgingRelease(AXValueCreate(kAXValueTypeCFRange,&overflow));
+        return !eaclip_notice_snapshot(0) && !eaclip_notice_snapshot(getpid()) &&
+            ecNoticeRole(role) && ecNoticeRole((__bridge NSString *)kAXTextAreaRole) &&
+            !ecNoticeRole(menu) && !ecNoticeRole(secure) && !ecNoticeRole(nil) &&
+            ecSameSelection(caret,spot) && !ecSameSelection(CFRangeMake(5,0),spot) &&
+            !ecSameSelection(CFRangeMake(4,1),spot) && !ecSameSelection(overflow,invalid) &&
+            !ecSameSelection(caret,@"") && !ecSameSelection(caret,nil) &&
+            !eaclip_queue_snapshot(0) && !eaclip_list_snapshot(0) && eaclip_queue_begin(NULL) == ECNoTarget &&
             ecMatchesFocus(@"window", @"field", @[@"window", @"field"]) &&
             !ecMatchesFocus(@"window", @"field", @[@"window", @"another field"]) &&
             !ecMatchesFocus(@"window", @"field", @[@"other window", @"field"]) &&

@@ -33,6 +33,12 @@ enum { RSMaxFindHits = 512, RSMaxFindBoxes = 4096, RSMaxFindQuery = 256 };
 - (void)drawSelectionInFrame:(NSRect)frame;
 - (NSArray<NSValue *> *)checkedBoxes;
 - (RSPinHits *)findLiteral:(NSString *)query;
+// Editor projections keep the original character boxes but get new UTF-16
+// offsets. Only the original Vision pass can authorize a fill on its render.
+- (NSString *)editorText;
+- (RSPinReading *)editorVisible:(NSData *)hidden;
+- (NSArray<NSValue *> *)editorLineRectsForPixels:(id)pixels;
+- (NSData *)editorSuggestions;
 @end
 
 // Contains only ranges and measured geometry. Do not retain the reading
@@ -46,6 +52,8 @@ enum { RSMaxFindHits = 512, RSMaxFindBoxes = 4096, RSMaxFindQuery = 256 };
 @end
 
 extern RSPinReading *rsPinRead(CGImageRef image, VNRecognizeTextRequest *request);
+extern RSPinReading *rsEditorRead(CGImageRef image, VNRecognizeTextRequest *request);
+extern RSPinReading *rsEditorTextOnly(NSString *text);
 // Decisions only, indexed by the original NSString. These must never
 // replace Vision's selection, find or sensitive-data coordinates.
 extern NSData *rsParagraphPlan(VNRecognizeTextRequest *request, NSString *text, CGSize pixels);
@@ -55,6 +63,7 @@ extern NSString *rsParagraphCopy(NSString *text, NSData *plan, NSRange range);
 extern RSPinReading *rsReadSensitive(CGImageRef image, VNRecognizeTextRequest *request);
 #ifdef RUSTSHOT_SMOKE
 extern RSPinReading *rsDirectReadingFixture(void);
+extern RSPinReading *rsEditorReadingFixture(NSString *text, id pixels, NSArray<NSValue *> *rects);
 extern RSPinReading *rsSensitiveFixture(NSString *text, CGSize size, NSDictionary<NSValue *, NSValue *> *boxes);
 #endif
 extern CGImageRef rsPinRedact(CGImageRef image, NSArray<NSValue *> *boxes) CF_RETURNS_RETAINED;

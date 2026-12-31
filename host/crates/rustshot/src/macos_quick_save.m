@@ -642,6 +642,8 @@ void rsqSavePNG(NSData *png, RSQOptions *options, void (^completion)(NSURL *, NS
     });
 }
 
+#import "macos_editor_preset_store.h"
+
 int rustshot_quick_save_install(const uint8_t *root, size_t len) {
     if (!NSThread.isMainThread) return 1;
     if (!root || !len || len > 16384) return 2;
@@ -657,6 +659,7 @@ int rustshot_quick_save_install(const uint8_t *root, size_t len) {
                 rsqDefault = [pictures.path stringByAppendingPathComponent:@"RaiShot"];
                 rsqSettings = rsqRead(dir,rsqDefault);
                 rsqRoot = [path copy];
+                rustshot_editor_presets_install(path,dir);
                 return 0;
             } @finally { close(dir); }
         } @catch (NSException *error) { return 2; }

@@ -1786,6 +1786,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 }
 @end
 
+#import "macos_editor_presets.h"
+
 @interface RSEWindow : NSPanel
 @property(strong) RSECanvas *parked;
 @end
@@ -1829,6 +1831,9 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSTextField *hint;
 @property(strong) NSArray<NSColor *> *palette;
 @property(strong) NSColor *sample;
+@property(strong) RSEToolPresets *toolPresets;
+@property(strong) NSMutableDictionary *pendingParameters;
+@property(strong) NSColor *pickedInk, *canvasInk;
 @property NSUInteger inkOpacity, highlighterOpacity, editRevision;
 @property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
@@ -1838,7 +1843,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property BOOL regionDragging, subtract;
 @property NSRect regionPreview;
 @property NSPoint anchor;
-@property RSETool tool;
+@property(nonatomic) RSETool tool;
 @property uint32_t displayID;
 @property CGFloat zoom;
 @property NSPoint focusFraction;
@@ -1858,6 +1863,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 - (void)refresh;
 - (void)refreshControlsResuming:(BOOL)resume;
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks;
+- (int)checkFill:(CGRect)target sample:(CGRect *)sample;
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
 - (void)editColour;
@@ -1935,7 +1941,7 @@ static NSString *rseRecognize(id pixels, BOOL codes, NSData **plan, RSPinReading
         if (reading) {
             // The pin reader performs this request exactly once. Keep plain
             // text available even if bounds are missing or exceed its limits.
-            *reading = rsPinRead(image,request);
+            *reading = rsEditorRead(image,request);
             if (!request.results) return nil;
         } else if (![handler performRequests:@[request] error:nil]) return nil;
         for (VNRecognizedTextObservation *item in request.results) {
@@ -1944,6 +1950,9 @@ static NSString *rseRecognize(id pixels, BOOL codes, NSData **plan, RSPinReading
         }
         if (plan) {
             NSString *text = [lines componentsJoinedByString:@"\n"];
+            if (reading && text.length && ((*reading).editorText.length != text.length ||
+                [text compare:(*reading).editorText options:NSLiteralSearch] != NSOrderedSame))
+                *reading = rsEditorTextOnly(text);
             *plan = rsParagraphPlan(request,text,CGSizeMake(CGImageGetWidth(image),CGImageGetHeight(image)));
             return text;
         }
@@ -2075,6 +2084,66 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 
 @implementation RSECanvas
+@synthesize tool = _tool;
+
+// Only explicit changes to the drawing defaults enter the profile. Selecting,
+// transforming or undoing an object never samples its style into another tool.
+- (void)rememberParameters:(NSDictionary *)changes {
+    if (self.picks.count || !changes.count) return;
+    if (rsepKeys()[@(self.tool)] && (!changes[@"filled"] || rseFigure(self.tool))) {
+        [self.toolPresets remember:self.tool changes:changes];
+        return;
+    }
+    // A color/size can also be chosen before selecting a drawing tool.
+    if (!self.pendingParameters) self.pendingParameters = [NSMutableDictionary dictionary];
+    if (changes[@"rgb"]) [self.pendingParameters removeObjectForKey:@"palette"];
+    if (changes[@"palette"]) [self.pendingParameters removeObjectForKey:@"rgb"];
+    [self.pendingParameters addEntriesFromDictionary:changes];
+}
+- (void)setTool:(RSETool)tool {
+    if (tool == _tool) return;
+    _tool = tool;
+    if (!self.toolPresets || !rsepKeys()[@(tool)]) return;
+    if (self.pendingParameters.count) {
+        NSMutableDictionary *next = [NSMutableDictionary dictionary];
+        for (NSString *field in self.pendingParameters) {
+            NSNumber *value = self.pendingParameters[field];
+            if (rsepValidField(tool,field,value.unsignedIntegerValue)) next[field] = value;
+        }
+        [self.pendingParameters removeObjectsForKeys:next.allKeys];
+        // A solid cover consumes the pending color choice, including any
+        // opacity it must ignore. Do not transfer it to a later pen.
+        if (tool == RSECover) [self.pendingParameters removeObjectForKey:@"opacity"];
+        [self.toolPresets remember:tool changes:next];
+    }
+    if (rsepInk(tool)) {
+        self.canvasInk = self.pickedInk;
+        self.pickedInk = nil;
+    }
+    [self syncToolStyle];
+}
+- (void)syncToolStyle {
+    RSETool tool = self.tool;
+    if (!self.toolPresets || !rsepKeys()[@(tool)]) return;
+    NSDictionary *s = [self.toolPresets style:tool];
+    self.weightIndex = s[@"weight"] ? [s[@"weight"] unsignedIntegerValue] : 1;
+    if (rsepInk(tool)) {
+        self.colourIndex = [s[@"palette"] unsignedIntegerValue];
+        self.sample = self.canvasInk ?: (s[@"rgb"] ? rseRGBColour([s[@"rgb"] unsignedIntValue]) : nil);
+        if (rseHighlighter(tool)) self.highlighterOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 35;
+        else self.inkOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 100;
+    }
+    if (rseArrowTool(tool)) {
+        self.arrowKind = [s[@"arrow"] integerValue];
+        self.dashed = [s[@"dashed"] boolValue];
+    }
+    if (rseFigure(tool)) self.figureFilled = [s[@"filled"] boolValue];
+    if (tool == RSELens) self.lensFactor = [s[@"level"] unsignedIntegerValue];
+    if (tool == RSESpotlight) self.dimPercent = [s[@"level"] unsignedIntegerValue];
+    if (tool == RSEEraser) self.objectSize = [s[@"diameter"] integerValue] ?: 48;
+    if (tool == RSEPixelEraser) self.pixelSize = [s[@"diameter"] integerValue] ?: 16;
+    if (tool == RSEFillBrush) self.fillSize = [s[@"diameter"] integerValue] ?: 16;
+}
 - (RSEMark *)picked { return self.picks.lastObject; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -2116,6 +2185,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
+    [self.toolPresets flush];
     self.marquee = nil;
     self.regionAction = nil;
     self.selecting = NO;
@@ -2524,6 +2594,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)configure {
     self.zoom = 1;
+    if (!self.toolPresets) self.toolPresets = [RSEToolPresets new];
     self.focusFraction = NSMakePoint(.5,.5);
     self.marks = @[];
     self.history = [NSMutableArray array];
@@ -2753,8 +2824,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 rseColourRGB(button.contentTintColor),(unsigned long)self.currentOpacity];
             button.accessibilityHelp = value;
             button.toolTip = [NSString stringWithFormat:@"%@   %@",value,
-                rseBarText(@"点按切换颜色，右键或 ⇧⌘K 自定义颜色与不透明度",
-                    @"Click to cycle colors. Right-click or press ⇧⌘K for custom color and opacity.")];
+                rseBarText(@"点按切换颜色，右键或 ⇧⌘K 自定义颜色与不透明度。按工具记忆样式，修改已有标注不影响默认值。",
+                    @"Click to cycle colors. Right-click or press ⇧⌘K for custom color and opacity. Each tool remembers its style. Editing existing annotations leaves defaults unchanged.")];
         }
         if (i == RSEWeight) {
             if (self.tool == RSEHighlightBox || (self.picks.count == 1 && self.picked.tool == RSEHighlightBox))
@@ -2762,6 +2833,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             RSETool kind = self.picked ? self.picked.tool : self.tool;
             BOOL text = kind == RSEText || kind == RSENumber;
             CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
+            if (!self.picked && kind == RSEText)
+                size = [[self.toolPresets style:kind][@"font"] doubleValue] ?: size;
             button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
                 [NSString stringWithFormat:@"%.0f px",self.picked ? self.picked.weight : self.weight];
             button.toolTip = kind == RSENumber ?
@@ -3304,6 +3377,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     BOOL fill = action == RSEFilled;
     if (!self.picks.count) {
         self.figureFilled = fill;
+        [self rememberParameters:@{@"filled":@((int)fill)}];
         if (self.draft) self.draft.filled = fill;
         [self refresh];
         return;
@@ -3379,6 +3453,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             if (action == RSEADart) self.dashed = NO;
             [self.window invalidateCursorRectsForView:self];
         } else if (self.tool == RSELine || self.arrowKind != RSEADart) self.dashed = action == RSEADashed;
+        if (self.tool == RSEArrow)
+            [self rememberParameters:@{@"arrow":@(self.arrowKind),@"dashed":@((int)self.dashed)}];
+        else if (action == RSEASolid || action == RSEADashed)
+            [self rememberParameters:@{@"dashed":@((int)self.dashed)}];
         [self refresh];
         return;
     }
@@ -3452,8 +3530,12 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (tool == RSESelect || tool != [sender.representedObject integerValue] || self.draft || self.working ||
         self.editingDrag || self.selecting || self.shapeDraft || self.window.attachedSheet) return;
     NSUInteger level = sender.tag;
-    if (tool == RSELens) self.lensFactor = level;
-    else self.dimPercent = level;
+    if (!rsepValidField(tool,@"level",level)) return;
+    if (!self.picks.count) {
+        if (tool == RSELens) self.lensFactor = level;
+        else self.dimPercent = level;
+        [self rememberParameters:@{@"level":@(level)}];
+    }
     // Dimming is one shared layer. Lens zoom is per object; without a
     // selection the value applies only to subsequently drawn lenses.
     NSMutableArray *next = [self.marks mutableCopy];
@@ -3704,6 +3786,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         owner.contentView = next;
         owner.delegate = next;
         owner.title = next.stitchBase ? rseEditorTitle(YES,NO) : (self.stitchBase.title ?: @"");
+        // Both documents share the preset file. Reload the active defaults
+        // while preserving this canvas's own temporary eyedropper sample.
+        [next syncToolStyle];
         [next refresh];
         [next layoutSubtreeIfNeeded];
         [owner invalidateCursorRectsForView:next];
@@ -3786,6 +3871,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             // Carry the setting, not a baked-in frame. A later crop or reset
             // therefore never leaves an old border inside the stitched image.
             result.finishStyle = base.finishStyle;
+            result.toolPresets = self.toolPresets;
             [result configure];
             if ([self switchCanvas:result]) return YES;
         } @catch (NSException *e) {}
@@ -3966,6 +4052,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (void)applyInkToMark:(RSEMark *)mark {
     mark.colour = self.sample ?: self.palette[self.colourIndex];
     mark.opacity = @(rseProtected(mark) ? 100 : (rseHighlighter(mark.tool) ? self.highlighterOpacity : self.inkOpacity));
+    if (mark.tool == RSEText) rsepApplyText(mark,[self.toolPresets style:RSEText]);
 }
 - (BOOL)allowsCustomColour {
     if (!self.source || NSIsEmptyRect(self.selection) || self.working || self.selecting ||
@@ -3998,13 +4085,16 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return YES;
     }
     if (colour) {
+        self.canvasInk = self.pickedInk = nil;
         self.sample = colour;
         self.draft.colour = colour;
+        [self rememberParameters:@{@"rgb":@(rgb)}];
     }
     if (setOpacity) {
         if (rseHighlighter(self.tool)) self.highlighterOpacity = opacity;
         else self.inkOpacity = opacity;
         self.draft.opacity = @(opacity);
+        [self rememberParameters:@{@"opacity":@(opacity)}];
     }
     [self refresh];
     return YES;
@@ -4118,6 +4208,17 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [form refreshDraft:nil];
     return form;
 }
+- (void)rememberNewText:(RSEMark *)result seed:(RSEMark *)seed {
+    // Save only controls actually changed on a newly accepted text label.
+    // Editing a prior label, cancelling, or failing validation never enters here.
+    NSDictionary *before = rsepTextFields(seed);
+    NSMutableDictionary *delta = [rsepTextFields(result) mutableCopy];
+    for (NSString *field in before)
+        if ([before[field] isEqual:delta[field]]) [delta removeObjectForKey:field];
+    if (delta[@"opacity"]) self.inkOpacity = rseMarkOpacity(result);
+    [self.toolPresets remember:RSEText changes:delta];
+    if (delta.count) [self refresh];
+}
 - (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
     NSWindow *owner = self.window;
     if (!owner || owner.contentView != self || owner.attachedSheet || self.working) return;
@@ -4141,8 +4242,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [owner makeFirstResponder:self];
         RSEMark *result = [form result:response];
         if (result && self.editRevision == revision && self.marks == marks && self.shape == shape &&
-            NSEqualRects(self.selection,crop) && !self.working)
+            NSEqualRects(self.selection,crop) && !self.working) {
             [self applyText:result replacing:editing ? mark : nil];
+            if (!editing && self.marks.count == marks.count+1) [self rememberNewText:result seed:mark];
+        }
     }];
     [sheet makeFirstResponder:form.input];
     if (editing) [form.input selectAll:nil];
@@ -4375,12 +4478,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [m.path addObject:self.vertexRedo.lastObject];
         [self.vertexRedo removeLastObject];
     } else if (action == RSEColour) {
-        self.sample = nil;
+        self.canvasInk = self.sample = nil;
         self.colourIndex = (self.colourIndex+1)%self.palette.count;
         m.colour = self.palette[self.colourIndex];
+        [self rememberParameters:@{@"palette":@(self.colourIndex)}];
     } else if (action == RSEWeight) {
         self.weightIndex = (self.weightIndex+1)%RSEWeightCount;
         m.weight = self.weight;
+        [self rememberParameters:@{@"weight":@(self.weightIndex)}];
     }
     m.end = rseLastVertex(m);
     self.draftPointer = m.end;
@@ -4436,6 +4541,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.tool == RSEFillBrush) self.fillSize = size;
     else if (local) self.pixelSize = size;
     else self.objectSize = size;
+    [self rememberParameters:@{@"diameter":@((NSUInteger)size)}];
     [self refresh];
 }
 - (void)drawEraserCursor:(CGContextRef)c {
@@ -4647,6 +4753,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             int g = MIN(255,(rgba[1]*255 + a/2)/a);
             int b = MIN(255,(rgba[2]*255 + a/2)/a);
             self.sample = [NSColor colorWithSRGBRed:r/255.0 green:g/255.0 blue:b/255.0 alpha:1];
+            // A sampled pixel can color the next tool on this canvas only.
+            self.pickedInk = self.sample;
+            [self.pendingParameters removeObjectsForKeys:@[@"rgb",@"palette"]];
             [self refresh];
             NSString *hex = [NSString stringWithFormat:@"#%02X%02X%02X",r,g,b];
             BOOL copied = event.clickCount == 2 && rseCopyString(hex);
@@ -5200,6 +5309,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     return;
                 }
                 if (findPixels) {
+                    find.render = findPixels;
                     [canvas showFind:find reading:reading pixels:findPixels text:text paragraphPlan:paragraphPlan];
                     return;
                 }
@@ -5456,12 +5566,20 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             break;
         }
         case RSEColour:
+            self.canvasInk = self.pickedInk = nil;
             self.sample = nil;
             self.colourIndex = (self.colourIndex + 1) % self.palette.count;
+            [self rememberParameters:@{@"palette":@(self.colourIndex)}];
             break;
         case RSEWeight:
             if (rseEraser(self.tool) || self.tool == RSEFillBrush) { [self adjustEraser:0]; return; }
-            self.weightIndex = (self.weightIndex + 1) % RSEWeightCount;
+            if (self.tool == RSEText && [self.toolPresets style:RSEText][@"font"]) {
+                CGFloat font = [[self.toolPresets style:RSEText][@"font"] doubleValue];
+                NSUInteger i = 0;
+                while (i < RSEWeightCount && MAX(14,rseWeights[i]*5) <= font) ++i;
+                self.weightIndex = i % RSEWeightCount;
+            } else self.weightIndex = (self.weightIndex + 1) % RSEWeightCount;
+            [self rememberParameters:@{@"weight":@(self.weightIndex)}];
             break;
         case RSECopy: case RSESave: case RSEQuickSave: case RSEPin: case RSEApplyPin:
         case RSERecognize: case RSECode: case RSETable: {
@@ -5971,6 +6089,7 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
     canvas.pinAccess = access;
     canvas.source = source;
     canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    canvas.toolPresets = rsepProfile;
     [canvas configure];
     if (document && apply) rseResumePin(canvas,document);
     window.contentView = canvas;
@@ -8107,6 +8226,206 @@ static int rseSmokeColour(id source) {
     return 0;
 }
 
+static int rseSmokePresets(id source) {
+    char directory[] = "/private/tmp/eaclip-presets-XXXXXX";
+    if (!mkdtemp(directory)) return 1150;
+    const char *name = "RustShotToolPresets.json";
+    NSString *path = [NSString stringWithUTF8String:directory];
+    int dir = open(directory,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    @try {
+        if (dir < 0 || mkdirat(dir,"profile",0700)) return 1151;
+        NSString *root = [path stringByAppendingPathComponent:@"profile"];
+        int profile = openat(dir,"profile",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (profile < 0) return 1152;
+        @try {
+            RSEToolPresets *styles = rsepLoad(root,profile);
+            if (!styles.storage || styles.styles.count || styles.dirty) return 1153;
+            RSECanvas *(^canvas)(RSEToolPresets *) = ^RSECanvas *(RSEToolPresets *p) {
+                RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+                v.source = source;
+                v.toolPresets = p;
+                [v configure];
+                return v;
+            };
+            RSEToolPresets *shared = [RSEToolPresets new];
+            RSECanvas *other = canvas(shared);
+            [other invoke:RSEEdit];
+            [other rememberParameters:@{@"rgb":@0x112233,@"opacity":@0}];
+            [other invoke:RSECover];
+            if (other.currentOpacity != 100 || rseColourRGB(other.sample) != 0x112233 ||
+                other.pendingParameters[@"opacity"]) return 1186;
+            [other invoke:RSEPen];
+            if (other.currentOpacity != 100 || [shared style:RSEPen][@"opacity"]) return 1187;
+            [other invoke:RSEText];
+            [shared remember:RSEText changes:@{@"rgb":@0x123456,@"opacity":@72,@"font":@29}];
+            [other syncToolStyle];
+            RSEMark *glyph = rseEffectFixture(RSEText,CGPointMake(50,50),CGPointMake(50,50));
+            [other applyInkToMark:glyph];
+            if (rseColourRGB(glyph.colour) != 0x123456 || glyph.opacity.integerValue != 72 ||
+                glyph.fontSize != 29) return 1188;
+            RSECanvas *v = canvas(styles);
+            [v invoke:RSEColour];
+            [v invoke:RSEWeight];
+            [v chooseArrow:[v.arrowMenu itemWithTag:RSEAFilledDouble]];
+            [v chooseArrow:[v.arrowMenu itemWithTag:RSEADashed]];
+            if (v.colourIndex != 1 || v.weight != 8 || v.arrowKind != RSEAFilledDouble || !v.dashed)
+                return 1154;
+            [v invoke:RSEBox];
+            if (v.colourIndex || v.weight != 4 || v.sample || v.currentOpacity != 100) return 1155;
+            RSEColourForm *form = [[RSEColourForm alloc] initWithColour:NSColor.blackColor opacity:100 cover:NO];
+            form.hex.stringValue = @"#ff0000";
+            [form controlTextDidChange:nil];
+            form.opacity.integerValue = 50;
+            [form slide:form.opacity];
+            if (![v applyColour:form]) return 1156;
+            [v chooseFigure:[v.figureMenu itemWithTag:RSEFilled]];
+            [v invoke:RSEHighlight];
+            if (v.currentOpacity != 35 || v.sample) return 1157;
+            [v invoke:RSEBox];
+            if (!v.figureFilled || v.currentOpacity != 50 || rseColourRGB(v.sample) != 0xff0000) return 1158;
+            RSEMark *box = rseEffectFixture(RSEBox,CGPointMake(12,14),CGPointMake(90,74));
+            [v applyInkToMark:box];
+            [v beginMark:box shift:NO];
+            [v dragMarkTo:CGPointMake(90,74) shift:NO];
+            [v commit:box];
+            NSDictionary *before = styles.styles.copy;
+            [v invoke:RSEEdit];
+            v.picks = @[box];
+            [v invoke:RSEColour];
+            [v invoke:RSEWeight];
+            [v invoke:RSEUndo];
+            [v invoke:RSERedo];
+            if (v.picked == box || !v.picked || ![before isEqual:styles.styles]) return 1159;
+            [v invoke:RSEText];
+            RSEMark *seed = rseEffectFixture(RSEText,CGPointMake(120,40),CGPointMake(120,40));
+            seed.weight = v.weight;
+            [v applyInkToMark:seed];
+            RSETextForm *label = [v textFormFor:seed replacing:NO];
+            label.input.string = @"PRIVATE-LABEL";
+            label.italic.state = NSControlStateValueOn;
+            label.sizeSlider.doubleValue = 31;
+            label.background.toggle.state = NSControlStateValueOn;
+            label.alignment.selectedSegment = 1;
+            [label refreshDraft:nil];
+            if ([label result:NSModalResponseCancel] || [styles style:RSEText]) return 1160;
+            RSEMark *text = [label result:NSModalResponseOK];
+            if (!text || text.fontSize != 31) return 1161;
+            [v applyText:text replacing:nil];
+            if (v.marks.count != 2) return 1162;
+            [v rememberNewText:text seed:seed];
+            [v invoke:RSEEdit];
+            v.picks = @[v.marks.lastObject];
+            RSEMark *changed = [v.picked copy];
+            changed.fontSize = 25;
+            [v applyText:changed replacing:v.picked];
+            if (v.picked.fontSize != 25 || [[styles style:RSEText][@"font"] integerValue] != 31) return 1163;
+            [v invoke:RSEFillBrush];
+            [v adjustEraser:1];
+            [v invoke:RSELens];
+            [v chooseLevel:[v.effectMenu itemWithTag:4]];
+            [v invoke:RSEPicker];
+            v.sample = v.pickedInk = rseRGBColour(0x012345);
+            [v invoke:RSEPen];
+            [v invoke:RSEWeight];
+            [v syncToolStyle];
+            if (rseColourRGB(v.sample) != 0x012345 || !styles.dirty) return 1164;
+            struct stat info;
+            if (!fstatat(profile,name,&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 1165;
+            [v windowWillClose:nil];
+            dispatch_sync(rsepQueue(),^{});
+            id token = nil;
+            NSData *bytes = rseReadToolFile(root,profile,&token);
+            NSString *json = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+            if (!token || !json.length || [json containsString:@"PRIVATE"] || [json containsString:path] ||
+                [json containsString:@"74565"] || ![rsepDecode(bytes) isEqual:styles.styles]) return 1166;
+            RSEToolPresets *again = rsepLoad(root,profile);
+            RSECanvas *next = canvas(again);
+            if (next.colourIndex != 1 || next.weight != 8 || !next.dashed ||
+                next.arrowKind != RSEAFilledDouble || again.dirty) return 1167;
+            [next invoke:RSEBox];
+            RSEMark *restored = rseEffectFixture(RSEBox,CGPointMake(12,14),CGPointMake(90,74));
+            [next applyInkToMark:restored];
+            [next beginMark:restored shift:NO];
+            [next dragMarkTo:CGPointMake(90,74) shift:NO];
+            [next commit:restored];
+            NSData *output = rseWatermarkPixels(source,CGRectMake(0,0,128,96),next.marks,nil);
+            if (!restored.filled || !rseEffectPixel(output,36,30,255,128,128)) return 1168;
+            [next invoke:RSECover];
+            if (next.currentOpacity != 100 || next.sample) return 1169;
+            [next invoke:RSEText];
+            RSEMark *fresh = [RSEMark new];
+            fresh.tool = RSEText;
+            [next applyInkToMark:fresh];
+            if (fresh.label || fresh.fontSize != 31 || !fresh.italic ||
+                fresh.alignment != NSTextAlignmentCenter || !fresh.decoration.background) return 1170;
+            [next invoke:RSEPen];
+            if (next.weight != 8 || next.sample) return 1171;
+            [next invoke:RSEFillBrush];
+            if (next.fillSize != 17 || next.pixelSize != 16) return 1172;
+            [next invoke:RSELens];
+            if ([next levelFor:RSELens] != 4 || again.dirty) return 1173;
+            [next invoke:RSEText];
+            [next invoke:RSEWeight];
+            [again flush];
+            dispatch_sync(rsepQueue(),^{});
+            if ([[rsepLoad(root,profile) style:RSEText][@"weight"] integerValue] != 2 ||
+                [again style:RSEText][@"font"]) return 1174;
+
+            for (NSDictionary *bad in @[@{@"box":@{@"weight":@0}},@{@"cover":@{@"opacity":@0}},
+                    @{@"arrow":@{@"weight":@100}},@{@"arrow":@{@"rgb":@(-1)}},
+                    @{@"pen":@{@"opacity":@YES}},@{@"text":@{@"font":@8.5}},
+                    @{@"text":@{@"label":@"PRIVATE"}},@{@"triangle":@{@"path":path}},
+                    @{@"arrow":@{@"arrow":@(RSEADart),@"dashed":@1}}]) {
+                NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"tools":bad}
+                    options:0 error:NULL];
+                if (!invalid || rsepDecode(invalid)) return 1175;
+            }
+            if (fchmodat(profile,name,0400,0)) return 1176;
+            RSEToolPresets *readOnly = rsepLoad(root,profile);
+            if (readOnly.storage || ![readOnly.styles isEqual:again.styles]) return 1177;
+            if (unlinkat(profile,name,0)) return 1178;
+            NSData *broken = [@"{\"broken\":true}" dataUsingEncoding:NSUTF8StringEncoding];
+            int fd = openat(profile,name,O_CREAT|O_WRONLY|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+            if (fd < 0) return 1179;
+            ssize_t n = write(fd,broken.bytes,broken.length);
+            close(fd);
+            RSEToolPresets *invalid = rsepLoad(root,profile);
+            if (n != broken.length || invalid.storage || invalid.styles.count) return 1180;
+            [invalid remember:RSEArrow changes:@{@"weight":@2}];
+            [invalid flush];
+            [again remember:RSEArrow changes:@{@"weight":@0}];
+            [again flush];
+            dispatch_sync(rsepQueue(),^{});
+            if (![rseReadToolFile(root,profile,&token) isEqual:broken] ||
+                ![invalid style:RSEArrow]) return 1181;
+            if (renameat(profile,name,profile,"original") || symlinkat("original",profile,name) ||
+                rsepLoad(root,profile).storage || rseReadToolFile(root,profile,&token)) return 1182;
+            if (unlinkat(profile,name,0)) return 1183;
+            RSEToolPresets *moved = rsepLoad(root,profile);
+            if (!moved.storage || renameat(dir,"profile",dir,"old") || mkdirat(dir,"profile",0700)) return 1184;
+            [moved remember:RSEArrow changes:@{@"weight":@2}];
+            [moved flush];
+            dispatch_sync(rsepQueue(),^{});
+            if (!fstatat(profile,name,&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT ||
+                !fstatat(dir,"profile/RustShotToolPresets.json",&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+                return 1185;
+        } @finally {
+            unlinkat(profile,name,0);
+            unlinkat(profile,"original",0);
+            close(profile);
+        }
+        puts("Per-tool annotation presets, safe storage and isolated edits passed.");
+        return 0;
+    } @finally {
+        if (dir >= 0) {
+            unlinkat(dir,"profile",AT_REMOVEDIR);
+            unlinkat(dir,"old",AT_REMOVEDIR);
+            close(dir);
+        }
+        rmdir(directory);
+    }
+}
+
 static int rseSmokeFinish(id source) {
     RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
     view.source = source;
@@ -8350,6 +8669,8 @@ static int rseSmokeFindCopy(RSEFindPass *pass, id pixels, NSString *text) {
     return 0;
 }
 
+#import "macos_editor_ocr_filter_smoke.h"
+
 // Synthetic measured ranges cover the whole path after Vision. No screen,
 // pasteboard, external image, permission prompt, or visible window.
 static int rseSmokeFind(id source) {
@@ -8442,7 +8763,7 @@ static int rseSmokeFind(id source) {
     if (form.reading || form.image.pixels || form.image.hits || form.body.string.length ||
         form.search.stringValue.length || form.highlights || form.pass) return 729;
     puts("Screenshot OCR find, navigation and undoable highlights passed.");
-    return 0;
+    return rseSmokeOCRFilter();
 }
 
 static int rseSmokeSmart(id source) {
@@ -10018,6 +10339,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (finish) return finish;
             int colour = rseSmokeColour(source);
             if (colour) return colour;
+            int presets = rseSmokePresets(source);
+            if (presets) return presets;
             int multiline = rseSmokeMultiline(source);
             if (multiline) return multiline;
             int textStyle = rseSmokeTextStyle(source);
