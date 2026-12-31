@@ -77,10 +77,12 @@ mod history_ocr;
 #[path = "macos_local_paths.rs"]
 mod macos_local_paths;
 #[cfg(target_os = "macos")]
+pub(crate) use macos_local_paths::macos_history_presence;
+#[cfg(target_os = "macos")]
 #[path = "macos_favorite_clipboard.rs"]
 mod macos_favorite_clipboard;
 #[cfg(target_os = "macos")]
-pub use macos_favorite_clipboard::MacClipboardFavorite;
+pub use macos_favorite_clipboard::{MacClipboardFavorite, MacFavoriteCapture};
 #[cfg(target_os = "macos")]
 #[path = "macos_history_share.rs"]
 mod macos_history_share;

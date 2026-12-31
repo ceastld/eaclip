@@ -363,6 +363,66 @@ struct Scope {
 }
 
 impl Scope {
+    fn accepts_capture(&self, session: u64, rendered: u64, generation: u64) -> bool {
+        self.full_page
+            && self.session == session
+            && !self.revision.is_empty()
+            && rendered == generation
+    }
+
+    async fn capture(
+        &self,
+        view: &gpui::WeakEntity<NativeFavoritesView>,
+        lease: u64,
+        ticket: &NativeClipboardActionRequest,
+        generation: u64,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<bool, String> {
+        use crate::macos_capture_feature as feature;
+
+        let current = |this: &NativeFavoritesView, cx: &gpui::App| {
+            feature::current(generation) && self.current_add(this, lease, ticket, cx)
+        };
+        let host = view
+            .update(cx, |this, cx| current(this, cx).then(|| this.host.clone()))
+            .ok()
+            .flatten()
+            .ok_or_else(changed)?;
+        let worker = host.clone();
+        let (parent, revision, request) =
+            (self.folder.clone(), self.revision.clone(), ticket.clone());
+        let capture = cx
+            .background_executor()
+            .spawn(async move {
+                worker.macos_prepare_favorite_capture(
+                    parent.as_deref(),
+                    &revision,
+                    &request,
+                    lease,
+                    generation,
+                    feature::current,
+                )
+            })
+            .await?;
+        let valid =
+            |cx: &mut gpui::AsyncApp| view.update(cx, |v, cx| current(v, cx)).unwrap_or(false);
+        if !valid(cx) {
+            return Err(changed());
+        }
+        // AppKit may prompt for Screen Recording access. Hold no GPUI borrow
+        // while presenting it or while the user selects a region.
+        let Some(png) = feature::capture_for_favorite(&host, generation, cx).await? else {
+            return Ok(false);
+        };
+        if !valid(cx) {
+            return Err(changed());
+        }
+        cx.background_executor()
+            .spawn(async move { host.macos_commit_favorite_capture(capture, png) })
+            .await?;
+        Ok(true)
+    }
+
     fn owns_add_menu(&self, held: Option<&(u64, String)>, lease: u64, live: Option<&Self>) -> bool {
         self.full_page
             && held.is_some_and(|(active, id)| *active == lease && id.is_empty())
@@ -451,6 +511,77 @@ impl Scope {
 }
 
 impl NativeFavoritesView {
+    pub(super) fn capture_macos_to_folder(
+        &mut self,
+        session: u64,
+        rendered: u64,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::macos_capture_feature as feature;
+
+        let generation = feature::epoch();
+        if !interactive()
+            || !feature::current(generation)
+            || !self.host.capture_enabled()
+            || self.menu_lease.is_some()
+            || self.sidebar.is_some()
+            || self.drag_ui.active()
+        {
+            return;
+        }
+        let Some(scope) = self.macos_menu_scope("", cx) else {
+            return;
+        };
+        if !scope.accepts_capture(session, rendered, generation) {
+            return;
+        }
+        let host = self.host.clone();
+        let lease = crate::menu::next_lease();
+        if !host.acquire_native_context_menu(lease, "clipboard") {
+            return;
+        }
+        let Ok(ticket) = host.capture_native_clipboard_action(None) else {
+            host.release_native_context_menu(lease);
+            return;
+        };
+        self.menu_lease = Some((lease, String::new()));
+        self.cancel_native_hover();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = scope.capture(&this, lease, &ticket, generation, cx).await;
+            let released = host.release_native_context_menu(lease);
+            let _ = this.update(cx, |view, cx| {
+                if view.menu_lease.take_if(|(id, _)| *id == lease).is_none() {
+                    return;
+                }
+                cx.notify();
+                if !released || !view.active {
+                    return;
+                }
+                match result {
+                    Ok(true) => {
+                        host.show_host_toast(
+                            tr("已添加截图到收藏夹", "Screenshot added to favorites"),
+                            "success",
+                            None,
+                            Some(2300),
+                            None,
+                        );
+                        view.refresh(cx);
+                    }
+                    Err(message)
+                        if host.is_native_clipboard_action_current(&ticket)
+                            && view.macos_menu_scope("", cx).as_ref() == Some(&scope) =>
+                    {
+                        view.error = Some(message);
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn macos_return_selected_id(&self) -> &str {
         &self.selected
     }
@@ -1044,6 +1175,37 @@ mod tests {
         for kind in ["text", "action", "unknown", "/Users/hidden/example.png"] {
             assert!(media_prompt(kind, 1, true).is_none());
         }
+    }
+
+    #[test]
+    fn macos_favorite_capture_requires_the_rendered_page_folder_and_feature_epoch() {
+        let scope = || Scope {
+            file_preview: None,
+            session: 17,
+            generation: 1,
+            dialog_generation: 42,
+            full_page: true,
+            folder: Some("work".into()),
+            revision: "revision".into(),
+            selected_path: vec!["work".into(), "entry".into()],
+        };
+        let mut shown = scope();
+        assert!(shown.accepts_capture(17, 5, 5));
+        assert!(!shown.accepts_capture(16, 5, 5));
+        assert!(!shown.accepts_capture(17, 5, 13));
+        let held = (32, String::new());
+        let mut live = scope();
+        assert!(shown.owns_add_menu(Some(&held), 32, Some(&live)));
+        live.folder = None;
+        assert!(!shown.owns_add_menu(Some(&held), 32, Some(&live)));
+        live.folder = Some("work".into());
+        live.generation += 1;
+        assert!(!shown.owns_add_menu(Some(&held), 32, Some(&live)));
+        shown.full_page = false;
+        assert!(!shown.accepts_capture(17, 5, 5));
+        shown.full_page = true;
+        shown.revision.clear();
+        assert!(!shown.accepts_capture(17, 5, 5));
     }
 
     #[test]

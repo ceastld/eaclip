@@ -152,6 +152,7 @@ jobs:
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_favorite_region_delivers_only_the_current_result_once ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_batch_naming_uses_shared_templates_and_verified_source_leaves ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_batch_naming_preview_matches_files_and_cleans_up ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_gif_palette_limits_decoded_colors_and_preserves_timing ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -274,12 +275,16 @@ jobs:
           grep -F 'stitch_regression_aa_text_continues_multiple_frames_without_losing_stable_ink_or_blank_rows ... ok' "$RUNNER_TEMP/rustshot.txt"
 
       - name: Exercise the offscreen AppKit editor, pins and recording countdown on the main thread
+        id: appkit
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
-            -- "$RUSTSHOT_LONG_FIXTURE" | tee "$RUNNER_TEMP/workspace-smoke.txt"
+            -- "$RUSTSHOT_LONG_FIXTURE" 2>&1 | tee "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Annotation marquee selection, scoped Select All and protected groups passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Duplicate pins kept editable text and layers independent and blocked stale or private copies.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Favorite capture cropped only the selected screen and delivered PNG or cancellation once.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation rotation, reset, protected areas and layered pins passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Layered pin comparison, output isolation and OCR guards passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Batch output names followed format, dimensions and naming controls.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -299,6 +304,24 @@ jobs:
             stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels \
             | tee "$RUNNER_TEMP/scroll-roundtrip.txt"
           grep -F 'stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels ... ok' "$RUNNER_TEMP/scroll-roundtrip.txt"
+
+      # Make only the failing fixture names and numeric codes available while
+      # the rest of the host is still building. Never upload the full log.
+      - name: Extract offscreen failure codes
+        if: ${{ !cancelled() && steps.appkit.outcome == 'failure' }}
+        run: |
+          grep -E '^::error::Offscreen [a-z -]+ check failed with code [0-9]+$|^Favorite crop pixel [01]: [0-9 ]+$' \
+            "$RUNNER_TEMP/workspace-smoke.txt" > "$RUNNER_TEMP/appkit-codes.txt" || true
+          if ! test -s "$RUNNER_TEMP/appkit-codes.txt"; then
+            echo 'No fixture code. See the failed AppKit step.' > "$RUNNER_TEMP/appkit-codes.txt"
+          fi
+      - name: Keep offscreen failure codes for one day
+        if: ${{ !cancelled() && steps.appkit.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appkit-codes-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/appkit-codes.txt
+          retention-days: 1
 
       - name: Record isolated Mac interactions using synthetic content
         id: demos
@@ -483,6 +506,7 @@ jobs:
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ capture_switch_ clipboard_payload::macos::tests:: "$launch_test" \
+            file_history::tests:: file_history_host::tests:: \
             edge_hide_keeps_window_visible_like_csharp edge_hide_paste_tuck_does_not_set_still_visible_like_csharp \
             hide_snapshot_can_apply_edge_tuck_only_in_edge_hide_like_csharp edge_hover_restores_without_starting_a_new_fake_focus_session \
             poll_decision_cannot_apply_after_a_concurrent_reopen reopen_discards_obsolete_policy_hide \
@@ -506,6 +530,16 @@ jobs:
           grep -F 'macos_table_css_html_only_fallback_excludes_hidden_rows_and_entire_tables ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_table_css_private_pasteboard_writes_selected_html_and_rtf_only ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_table_css_private_pasteboard_hidden_cells_never_supply_missing_body ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_probe_requires_local_parent_and_never_follows_links ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_retains_disconnected_files_and_clears_old_missing_observations ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_keeps_visible_temporary_images_as_finder_references ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'confirmed_missing_is_removed_after_24h_and_emits_delta ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'partial_loss_and_unknown_interrupt_grace_and_pins_are_protected ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'metadata_probe_preserves_unknown_paths_and_detects_local_missing ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_saves_png_to_folder_or_explicit_root_without_history ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_cancel_invalid_png_and_isolated_runtime_leave_no_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_rechecks_epoch_page_and_lease_at_commit ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_deleted_or_changed_folder_never_falls_back_to_root ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_document_binds_pages_and_chosen_link_to_history_and_favorites ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_document_stops_on_route_mask_hidden_or_rich_substitution ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_inline_addresses_preserve_unicode_ranges_and_normalized_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -817,6 +851,7 @@ jobs:
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_capture_requires_the_rendered_page_folder_and_feature_epoch ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_pages_preserve_graphemes_line_breaks_and_exact_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_pages_mask_complete_boundary_lines_and_bound_multibyte_work ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_pages_offer_only_whole_plain_addresses_on_the_active_page ... ok' "$RUNNER_TEMP/mac-actions.txt"

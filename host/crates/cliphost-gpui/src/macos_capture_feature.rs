@@ -78,6 +78,9 @@ pub fn accepts_status(command: u32, accepted: u64) -> bool {
 pub use interactive::{install, set_enabled};
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use interactive::capture_for_favorite;
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
 pub fn refresh_presentations() {
     if !cliphost_core::is_headless() {
         crate::macos_quick::capture_feature_changed();
@@ -130,6 +133,60 @@ mod interactive {
             "Capture settings changed. Try again.",
         )
         .to_owned()
+    }
+
+    struct PendingCapture(Rc<Cell<bool>>);
+
+    impl Drop for PendingCapture {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    pub(crate) async fn capture_for_favorite(
+        host: &Arc<HostState>,
+        generation: u64,
+        cx: &mut AsyncApp,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use rustshot::{macos_capture as capture, macos_editor as editor};
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cx.update(|cx| {
+            let session = cx.try_global::<Session>().ok_or_else(unavailable)?;
+            if !session.host.ptr_eq(&Arc::downgrade(host))
+                || !current(generation)
+                || !host.capture_enabled()
+                || cliphost_core::is_headless()
+            {
+                return Err(unavailable());
+            }
+            if editor::is_active() || session.pending_capture.replace(true) {
+                return Err(editor::EditorError::Busy.to_string());
+            }
+            let pending = PendingCapture(session.pending_capture.clone());
+            let display = editor::pointer_display().map_err(|e| e.to_string())?;
+            if !capture::has_permission() && !capture::request_permission() {
+                return Err(capture::CaptureError::PermissionDenied.to_string());
+            }
+            if !current(generation) {
+                return Err(unavailable());
+            }
+            // The panel may outlive the originating view. Release the shared
+            // capture slot on completion even if the receiver has gone away.
+            editor::capture_favorite_region(display, move |answer| {
+                drop(pending);
+                let _ = tx.send(answer);
+            })
+            .map_err(|e| e.to_string())
+        })
+        .map_err(|_| unavailable())??;
+        let result = rx.await.map_err(|_| unavailable())?;
+        if !current(generation) {
+            return Err(unavailable());
+        }
+        result.map_err(|_| tr(
+            "未能截取选区，请检查屏幕录制权限或缩小选区后重试。",
+            "Could not capture the selection. Check Screen Recording access or select a smaller area.",
+        ).to_owned())
     }
 
     // Never hold the core's settings lock while waiting for the AppKit thread.

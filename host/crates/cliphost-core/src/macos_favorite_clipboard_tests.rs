@@ -160,6 +160,183 @@ fn published(host: &HostState) -> Vec<PathBuf> {
         .collect()
 }
 
+fn capture_plan(
+    host: &HostState,
+    folder: Option<&str>,
+    current: fn(u64) -> bool,
+) -> Result<MacFavoriteCapture, String> {
+    assert!(host.acquire_native_context_menu(45, "clipboard"));
+    MacFavoriteCapture::prepare(
+        host,
+        folder,
+        &host.favorite_drag_revision()?,
+        &host.capture_native_clipboard_action(None)?,
+        45,
+        9,
+        current,
+    )
+}
+
+#[test]
+fn macos_favorite_capture_saves_png_to_folder_or_explicit_root_without_history() {
+    fn assert_send<T: Send>() {}
+    assert_send::<MacFavoriteCapture>();
+    let (_root, host, board) = fixture();
+    let folder = host
+        .favor_folder_create(&json!({"title":"工作截图"}))
+        .unwrap();
+    let parent = folder["id"].as_str().unwrap();
+    let board_contents = png(9);
+    for (value, target) in [(5, Some(parent)), (11, None)] {
+        let capture = capture_plan(&host, target, |g| g == 9).unwrap();
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 1);
+        assert!(host.hide_snapshot().has_open_host_overlay);
+        // Changes to a protected private board have no bearing on the PNG.
+        let version = board.set(
+            &board_contents,
+            &[],
+            false,
+            Some("org.nspasteboard.ConcealedType"),
+        );
+        let data = png(value);
+        let saved = capture.save(&host, data.clone(), || {}).unwrap();
+        assert!(FavoriteBoard::private(board.0).current(version));
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+        assert!(host.release_native_context_menu(45));
+        assert_eq!(saved["count"], 1);
+        let child = saved["createdIds"][0].as_str().unwrap();
+        let store = host.store();
+        let db = store.lock();
+        let row = db.get_favor(child).unwrap();
+        assert_eq!(row.parent_id.as_deref(), target);
+        assert_eq!(row.kind, ClipKind::ImageClipItem);
+        assert!(row.name.starts_with("截图 ") || row.name.starts_with("Screenshot "));
+        assert!(row.source_clip_id.is_none() && row.file_paths.is_empty());
+        assert_eq!(fs::read(row.image_path.unwrap()).unwrap(), data);
+        assert_eq!(
+            db.get_favor(parent)
+                .unwrap()
+                .children
+                .iter()
+                .any(|s| s == child),
+            target.is_some()
+        );
+        assert!(db.list_clips().unwrap().is_empty());
+    }
+    assert_eq!(published(&host).len(), 2);
+}
+
+#[test]
+fn macos_favorite_capture_cancel_invalid_png_and_isolated_runtime_leave_no_assets() {
+    let (_root, host, _board) = fixture();
+    let prepare = || capture_plan(&host, None, |_| true).unwrap();
+    let pending = prepare();
+    let revision = host.favorite_drag_revision().unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    assert!(host
+        .macos_prepare_favorite_capture(None, &revision, &ticket, 45, 9, |_| true)
+        .is_err());
+    drop(pending);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    assert!(host
+        .macos_commit_favorite_capture(prepare(), png(8))
+        .is_err());
+    let mut broken = png(2);
+    // Retain a valid envelope but break the compressed pixel stream.
+    let idat = broken.windows(4).position(|tag| tag == b"IDAT").unwrap();
+    broken[idat + 4] = 0;
+    assert!(crate::invocation::favorite_png_dimensions(&broken).is_ok());
+    let mut huge = png(4);
+    huge[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+    huge[20..24].copy_from_slice(&10_000u32.to_be_bytes());
+    for invalid in [
+        Vec::new(),
+        animation(),
+        broken,
+        huge,
+        [png(1), png(2)].concat(),
+    ] {
+        assert!(prepare().save(&host, invalid, || panic!()).is_err());
+    }
+    let ready = prepare();
+    host.inner.lock().macos_isolated_core = true;
+    assert!(ready.save(&host, png(5), || panic!()).is_err());
+    assert!(published(&host).is_empty());
+    assert!(host.store().lock().list_favors().unwrap().is_empty());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_favorite_capture_rechecks_epoch_page_and_lease_at_commit() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ACTIVE: AtomicU64 = AtomicU64::new(9);
+    let (_root, host, _board) = fixture();
+    let prepare = || capture_plan(&host, None, |g| g == ACTIVE.load(Ordering::Acquire));
+    let revision = host.favorite_drag_revision().unwrap();
+    assert!(prepare()
+        .unwrap()
+        .save(&host, png(4), || host.retire_native_clipboard_list_input())
+        .is_err());
+    assert!(prepare()
+        .unwrap()
+        .save(&host, png(5), || assert!(
+            host.release_native_context_menu(45)
+        ))
+        .is_err());
+    assert!(prepare()
+        .unwrap()
+        .save(&host, png(7), || {
+            assert_eq!(published(&host).len(), 1);
+            ACTIVE.store(17, Ordering::Release); // Off then on again.
+        })
+        .is_err());
+    assert!(prepare().is_err());
+    assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+    assert!(published(&host).is_empty());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_favorite_capture_deleted_or_changed_folder_never_falls_back_to_root() {
+    let (_root, host, _board) = fixture();
+    // The first favorites folder is protected by the normal delete command.
+    // Use a second folder so the test exercises a real deletion and recreation.
+    let home = host.favor_folder_create(&json!({"title":"主页"})).unwrap();
+    let params = json!({"title":"暂存", "parentId":home["id"]});
+    let folder = host.favor_folder_create(&params).unwrap();
+    let parent = folder["id"].as_str().unwrap();
+    let prepare = |id: &str| capture_plan(&host, Some(id), |_| true);
+    assert!(prepare("").is_err());
+    assert!(prepare(crate::panel::ROOT_FOLDER_ID).is_err());
+    assert!(prepare(crate::panel::DETACHED_ORPHANS_FOLDER_ID).is_err());
+    assert!(prepare("missing").is_err());
+    let selected = prepare(parent).unwrap();
+    host.favor_delete(&json!({"id":parent})).unwrap();
+    assert!(host
+        .store()
+        .lock()
+        .get_favor(home["id"].as_str().unwrap())
+        .is_ok());
+    assert!(host.store().lock().get_favor(parent).is_err());
+    let other = host.favor_folder_create(&params).unwrap();
+    assert_ne!(other["id"], parent);
+    assert!(selected.save(&host, png(1), || panic!()).is_err());
+    assert!(prepare(parent).is_err());
+    let stale = prepare(other["id"].as_str().unwrap()).unwrap();
+    host.favor_folder_create(&json!({"title":"changed"}))
+        .unwrap();
+    assert!(stale.save(&host, png(2), || panic!()).is_err());
+    assert!(host
+        .store()
+        .lock()
+        .list_favors()
+        .unwrap()
+        .iter()
+        .all(|item| item.is_folder));
+    assert!(published(&host).is_empty());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
 #[test]
 fn macos_favorite_clipboard_private_images_preserve_order_without_monitoring() {
     fn assert_send<T: Send>() {}

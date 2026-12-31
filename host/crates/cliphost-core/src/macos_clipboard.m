@@ -54,6 +54,19 @@ int eaclip_open_local_child(int parent, const char *name, bool file, bool metada
     return fd;
 }
 
+// History retention is stricter than an explicit Finder action. Only ENOENT
+// for the final name on the startup disk counts as a missing local file.
+int eaclip_history_leaf_presence(int parent, const char *leaf) {
+    struct statfs volume;
+    struct stat entry;
+    if (parent < 0 || !leaf || !*leaf || strchr(leaf, '/') ||
+        fstatfs(parent, &volume) != 0 || !(volume.f_flags & MNT_LOCAL) ||
+        (strcmp(volume.f_mntonname, "/") && strcmp(volume.f_mntonname, "/System/Volumes/Data"))) return -1;
+    if (fstatat(parent, leaf, &entry, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT ? 0 : -1;
+    return availableLocalEntry(&entry, !S_ISDIR(entry.st_mode)) ? 1 : -1;
+}
+
 int eaclip_outbox_child(int parent, const char *leaf, bool exclusive) {
     if (parent < 0 || !leaf || !*leaf || strchr(leaf, '/') || leaf[0] == '.') return -1;
     if (mkdirat(parent, leaf, 0700) && (exclusive || errno != EEXIST)) return -1;

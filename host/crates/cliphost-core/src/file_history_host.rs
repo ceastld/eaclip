@@ -72,7 +72,10 @@ impl HostState {
                     continue;
                 }
                 let key = format!("{MISSING_KEY_PREFIX}{}", item.id);
-                let snapshot_candidate = crate::volatile_images::is_volatile_image_record(&item);
+                // A Finder file is always a path reference, even for temporary
+                // images. Scrolling into view is not permission to import it.
+                let snapshot_candidate = !cfg!(target_os = "macos")
+                    && crate::volatile_images::is_volatile_image_record(&item);
                 if snapshot_candidate && snapshot_attempted {
                     queue.lock().defer(&item.id);
                     continue;
@@ -218,6 +221,9 @@ mod tests {
     use super::*;
     use crate::file_history::MISSING_GRACE_MS;
     fn setup() -> (tempfile::TempDir, HostState, ClipRecord) {
+        #[cfg(target_os = "macos")]
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        #[cfg(not(target_os = "macos"))]
         let dir = tempfile::tempdir().unwrap();
         let host =
             HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
@@ -338,6 +344,74 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_history_retains_disconnected_files_and_clears_old_missing_observations() {
+        for mixed in [false, true] {
+            let (dir, host, mut item) = setup();
+            item.file_paths = vec!["/Volumes/Offline/photos/a.png".into()];
+            if mixed {
+                let missing = dir.path().canonicalize().unwrap().join("gone.txt");
+                assert_eq!(local_presence(&missing), Presence::Missing);
+                item.file_paths
+                    .insert(0, missing.to_string_lossy().into_owned());
+            }
+            let store = host.store();
+            store.lock().save_clip(&item).unwrap();
+            let key = format!("{MISSING_KEY_PREFIX}{}", item.id);
+            store
+                .lock()
+                .kv_set(
+                    &key,
+                    &serde_json::to_string(&MissingObservation::first(&item, 0)).unwrap(),
+                )
+                .unwrap();
+            for day in 1..=2 {
+                let now = Instant::now() + std::time::Duration::from_secs(day * 86400);
+                enqueue(&host, &item, now);
+                host.poll_visible_file_history_with(
+                    now,
+                    day as i64 * MISSING_GRACE_MS,
+                    local_presence,
+                );
+                assert_eq!(
+                    store.lock().get_clip(&item.id).unwrap().file_paths,
+                    item.file_paths
+                );
+                assert!(store.lock().kv_get(&key).unwrap().is_none());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_history_keeps_visible_temporary_images_as_finder_references() {
+        let (dir, host, mut item) = setup();
+        let cache = dir.path().canonicalize().unwrap().join("PixPin/Temp");
+        std::fs::create_dir_all(&cache).unwrap();
+        let source = cache.join("shot.png");
+        image::RgbaImage::new(2, 2).save(&source).unwrap();
+        item.file_paths = vec![source.to_string_lossy().into_owned()];
+        assert!(crate::volatile_images::is_volatile_image_record(&item));
+        assert_eq!(local_presence(&source), Presence::Present);
+        host.store().lock().save_clip(&item).unwrap();
+        let now = Instant::now();
+        enqueue(&host, &item, now);
+        host.poll_visible_file_history_with(now, 1000, local_presence);
+        let stored = host.store().lock().get_clip(&item.id).unwrap();
+        assert_eq!(stored.kind, ClipKind::FileClipItem);
+        assert_eq!(stored.file_paths, item.file_paths);
+        assert!(stored.image_path.is_none());
+        assert!(source.is_file());
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("data/Image/Temp"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn visible_temporary_image_is_preserved_and_uncommitted_copy_is_reclaimed() {
         for conflict in [false, true] {

@@ -1,8 +1,11 @@
 // One frozen borderless window per display. AppKit keeps mouse tracking in
 // the original view during a drag; all views share one global selection.
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import "macos_display_filter.h"
+#import "macos_language.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdbool.h>
 
 enum { RSMMaxScreens = 16 };
@@ -11,6 +14,11 @@ typedef struct { CGRect source, destination; } RSMTile;
 typedef struct { uint32_t width, height, pieces; double scale; } RSMCanvas;
 extern int rustshot_multiscreen_plan(const RSMDisplay *, size_t, CGRect, RSMTile *, RSMCanvas *);
 typedef void (^RSMReply)(id,NSString *);
+extern NSData *rustshot_favorite_encode(id);
+
+static NSString *rsmText(NSString *zh, NSString *en) {
+    return rsUIIsChinese() ? zh : en;
+}
 
 static uint32_t rsmID(NSScreen *screen) {
     return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
@@ -46,6 +54,13 @@ static id rsmComposite(NSArray *images, const RSMTile *tiles, RSMCanvas canvas) 
     return CFBridgingRelease(result);
 }
 
+static id rsmRender(NSArray *images, const RSMTile *tiles, RSMCanvas canvas, BOOL favorite) {
+    @try {
+        id image = rsmComposite(images,tiles,canvas);
+        return image && favorite ? rustshot_favorite_encode(image) : image;
+    } @catch (NSException *exception) { return nil; }
+}
+
 @interface RSMPanel : NSPanel
 @end
 @implementation RSMPanel
@@ -67,7 +82,7 @@ static id rsmComposite(NSArray *images, const RSMTile *tiles, RSMCanvas canvas) 
 @property(nonatomic,copy) RSMReply reply;
 @property(nonatomic) NSPoint anchor, pointer;
 @property(nonatomic) NSRect selection;
-@property(nonatomic) BOOL dragging, rendering, ready;
+@property(nonatomic) BOOL dragging, rendering, ready, favorite;
 @property(nonatomic,copy) NSString *message;
 @property(nonatomic) NSInteger remaining;
 - (void)closeWithImage:(id)image error:(NSString *)error;
@@ -110,7 +125,11 @@ bool rustshot_multiscreen_idle(void) { return NSThread.isMainThread && !rsmCurre
     }
     NSDictionary *style = @{ NSForegroundColorAttributeName:NSColor.whiteColor,
         NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightMedium] };
-    NSString *text = session.message ?: @"跨屏拖选，松开标注    ⌘A 全部屏幕    Esc 取消";
+    NSString *text = session.message ?: (session.favorite ?
+        rsmText(@"拖选区域，松开收藏    ⌘A 全屏    Esc 取消",
+                @"Drag and release to save to Favorites    ⌘A Full screen    Esc Cancel") :
+        rsmText(@"跨屏拖选，松开标注    ⌘A 全部屏幕    Esc 取消",
+                @"Drag across screens to annotate    ⌘A All screens    Esc Cancel"));
     NSSize size = [text sizeWithAttributes:style];
     CGFloat y = NSHeight(self.bounds)-89;
     if (NSMouseInRect(session.pointer,self.desktop,NO) && session.pointer.y-NSMinY(self.desktop) > y-30) y = 44;
@@ -126,7 +145,7 @@ bool rustshot_multiscreen_idle(void) { return NSThread.isMainThread && !rsmCurre
     session.anchor = [event.window convertPointToScreen:event.locationInWindow];
     session.pointer = session.anchor;
     session.selection = NSZeroRect;
-    if (event.clickCount == 2) {
+    if (event.clickCount == 2 && !session.favorite) {
         session.dragging = NO;
         session.selection = self.desktop;
         [session captureSelection];
@@ -193,19 +212,40 @@ bool rustshot_multiscreen_idle(void) { return NSThread.isMainThread && !rsmCurre
         RSMScreen *screen = self.screens[i];
         screens[i] = (RSMDisplay){screen.frame,screen.width,screen.height};
     }
-    return rustshot_multiscreen_plan(screens,self.screens.count,self.selection,tiles,canvas);
+    NSRect selection = self.selection;
+    if (self.favorite) {
+        if (self.screens.count != 1) return 3;
+        selection = NSIntersectionRect(selection,self.screens.firstObject.frame);
+    }
+    int status = rustshot_multiscreen_plan(screens,self.screens.count,selection,tiles,canvas);
+    if (!status && self.favorite && (uint64_t)canvas->width * canvas->height > 32000000) return 2;
+    return status;
 }
 - (void)refresh {
     if (!self.ready) return;
     RSMCanvas canvas = {0};
     RSMTile tiles[RSMMaxScreens] = {0};
     int status = [self layoutTiles:tiles canvas:&canvas];
-    if (self.rendering) self.message = @"正在合成选区…";
+    if (self.rendering) self.message = rsmText(@"正在合成选区…",@"Rendering selection…");
     else if (status == 1) self.message = nil;
-    else if (status == 2) self.message = @"选区过大，请缩小到 4000 万像素以内。";
-    else if (status) self.message = @"无法匹配显示器坐标，请检查显示设置。";
-    else self.message = [NSString stringWithFormat:@"%u × %u px    %u 块屏幕    %@    Esc 取消",
-                         canvas.width,canvas.height,canvas.pieces,self.dragging ? @"松开标注" : @"回车标注"];
+    else if (status == 2 && self.favorite) self.message = rsmText(@"收藏选区过大，请缩小到 3200 万像素以内。",
+                                                @"Select up to 32 megapixels for Favorites.");
+    else if (status == 2) self.message = rsmText(@"选区过大，请缩小到 4000 万像素以内。",
+                                                @"Select an area up to 40 megapixels.");
+    else if (status) self.message = rsmText(@"无法匹配显示器坐标，请检查显示设置。",
+                                             @"Check the display layout and try again.");
+    else if (self.favorite) {
+        NSString *action = self.dragging ? rsmText(@"松开收藏",@"Release to save to Favorites")
+                                         : rsmText(@"回车收藏",@"Return to save to Favorites");
+        self.message = [NSString stringWithFormat:@"%@ × %@ px    %@    %@",
+                        @(canvas.width),@(canvas.height),action,rsmText(@"Esc 取消",@"Esc Cancel")];
+    } else {
+        NSString *action = self.dragging ? rsmText(@"松开标注",@"Release to annotate")
+                                         : rsmText(@"回车标注",@"Return to annotate");
+        self.message = [NSString stringWithFormat:rsmText(@"%u × %u px    %u 块屏幕    %@    Esc 取消",
+                         @"%u × %u px    %u display(s)    %@    Esc Cancel"),
+                         canvas.width,canvas.height,canvas.pieces,action];
+    }
     for (NSPanel *panel in self.panels) panel.contentView.needsDisplay = YES;
 }
 - (void)selectDesktop {
@@ -223,11 +263,12 @@ bool rustshot_multiscreen_idle(void) { return NSThread.isMainThread && !rsmCurre
     if ([self layoutTiles:data.mutableBytes canvas:&canvas]) { [self refresh]; return; }
     NSMutableArray *images = [NSMutableArray array];
     for (RSMScreen *screen in self.screens) [images addObject:screen.pixels];
+    BOOL favorite = self.favorite;
     self.rendering = YES;
     [self refresh];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
-            id image = rsmComposite(images,data.bytes,canvas);
+            id image = rsmRender(images,data.bytes,canvas,favorite);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self closeWithImage:image error:image ? nil : @"无法合成截图，请缩小选区。"];
             });
@@ -324,9 +365,12 @@ bool rustshot_multiscreen_idle(void) { return NSThread.isMainThread && !rsmCurre
 }
 @end
 
-void rustshot_start_multiscreen(RSMReply reply) {
+// Zero is reserved for the explicit multi-display annotation command. A
+// favorite only freezes the display under the pointer at invocation.
+void rustshot_start_selection(uint32_t display, RSMReply reply) {
     if (rsmCurrent || !NSThread.isMainThread) { reply(nil,@"请先结束当前截图。"); return; }
     RSMSession *session = [RSMSession new];
+    session.favorite = display != 0;
     session.reply = reply;
     rsmCurrent = session;
     @try {
@@ -339,6 +383,7 @@ void rustshot_start_multiscreen(RSMReply reply) {
         NSMutableArray *screens = [NSMutableArray array];
         for (NSScreen *native in NSScreen.screens) {
             uint32_t number = rsmID(native);
+        if (display && number != display) continue;
             if (!number || CGDisplayMirrorsDisplay(number) != kCGNullDirectDisplay) continue;
             RSMScreen *screen = [RSMScreen new];
             screen.number = number;
@@ -383,6 +428,95 @@ static id rsmTestFrame(size_t w, size_t h, BOOL left) {
     id frame = CFBridgingRelease(CGBitmapContextCreateImage(c));
     CGContextRelease(c);
     return frame;
+}
+
+static int rsmCheckFavoritePixels(NSData *png) {
+    if (![png isKindOfClass:NSData.class] || !png.length) return 4;
+    CGImageSourceRef reader = CGImageSourceCreateWithData((__bridge CFDataRef)png,NULL);
+    if (!reader) return 5;
+    CGImageRef image = CGImageSourceCreateImageAtIndex(reader,0,NULL);
+    CFRelease(reader);
+    if (!image) return 6;
+    if (CGImageGetWidth(image) != 2 || CGImageGetHeight(image) != 1) {
+        CGImageRelease(image);
+        return 7;
+    }
+    uint8_t row[8] = {0};
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(row,2,1,8,sizeof(row),rgb,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (context) {
+        CGContextDrawImage(context,CGRectMake(0,0,2,1),image);
+        CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    if (!context) return 8;
+    for (int offset=0; offset<8; offset+=4) {
+        const uint8_t *pixel = &row[offset];
+        if (pixel[0] > 5 || pixel[1] > 5 || pixel[2] < 250 || pixel[3] != 255) {
+            fprintf(stderr,"Favorite crop pixel %d: %u %u %u %u\n",offset/4,
+                    pixel[0],pixel[1],pixel[2],pixel[3]);
+            return 9;
+        }
+    }
+    return 0;
+}
+
+static int rsmFavoriteCheck(void) {
+    if (rsmCurrent || !NSThread.isMainThread) return 1;
+    RSMScreen *screen = [RSMScreen new];
+    screen.width = 4;
+    screen.height = 4;
+    screen.frame = NSMakeRect(-4,0,4,4);
+    screen.pixels = rsmTestFrame(4,4,NO);
+    if (!screen.pixels) return 2;
+    RSMSession *session = [RSMSession new];
+    session.favorite = YES;
+    session.screens = @[screen];
+    // Drag past the right edge. Only two pixels of the blue bottom row
+    // belong to the chosen screen. Nothing from the green rows may escape.
+    session.selection = NSMakeRect(-2,0,6,1);
+    RSMTile tile = {0};
+    RSMCanvas canvas = {0};
+    int status = [session layoutTiles:&tile canvas:&canvas];
+    if (status || canvas.width!=2 || canvas.height!=1 ||
+        !CGRectEqualToRect(tile.source,CGRectMake(2,3,2,1))) {
+        fprintf(stderr,"Favorite crop %d, %u x %u, source %s\n",
+                status,canvas.width,canvas.height,NSStringFromRect(tile.source).UTF8String);
+        return 3;
+    }
+    NSData *png = rsmRender(@[screen.pixels],&tile,canvas,YES);
+    int pixels = rsmCheckFavoritePixels(png);
+    if (pixels) return pixels;
+    screen.width = 8000; screen.height = 4001;
+    screen.frame = NSMakeRect(0,0,8000,4001);
+    session.selection = screen.frame;
+    if ([session layoutTiles:&tile canvas:&canvas] != 2) return 10;
+    session.favorite = NO;
+    if ([session layoutTiles:&tile canvas:&canvas] != 0) return 11;
+    for (int cancel=0; cancel<=1; ++cancel) {
+        RSMSession *attempt = [RSMSession new];
+        __block NSUInteger replies = 0;
+        __block BOOL valid = NO;
+        attempt.reply = ^(id result, NSString *error) {
+            ++replies;
+            valid = !error && result == (cancel ? nil : png);
+        };
+        rsmCurrent = attempt;
+        [attempt closeWithImage:cancel ? nil : png error:nil];
+        [attempt closeWithImage:png error:nil];
+        if (!valid || replies != 1 || rsmCurrent || attempt.reply) return 12 + cancel;
+    }
+    puts("Favorite capture cropped only the selected screen and delivered PNG or cancellation once.");
+    return 0;
+}
+
+int rustshot_favorite_region_check(void) {
+    @autoreleasepool {
+        @try { return rsmFavoriteCheck(); }
+        @catch (NSException *exception) { return 14; }
+    }
 }
 
 bool rustshot_multiscreen_check(void) {

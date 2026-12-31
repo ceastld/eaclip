@@ -43,6 +43,7 @@ fn check_languages() {
 fn main() {
     unsafe extern "C" {
         fn rustshot_movie_countdown_smoke() -> i32;
+        fn rustshot_favorite_region_check() -> i32;
         fn rustshot_inspect_controls_smoke() -> i32;
         fn rustshot_batch_naming_controls_smoke() -> i32;
         fn rustshot_read_only_video_smoke() -> i32;
@@ -73,6 +74,7 @@ fn main() {
             rustshot::macos_capture::check_offscreen_capture_switch(),
         ),
         ("canvas", rustshot::macos_editor::check_offscreen_canvas()),
+        ("favorite selection", unsafe { rustshot_favorite_region_check() }),
         ("pins", rustshot::macos_pin::check_offscreen_pin_shortcuts()),
         ("comparison", unsafe { rustshot_inspect_controls_smoke() }),
         ("batch naming", unsafe { rustshot_batch_naming_controls_smoke() }),
