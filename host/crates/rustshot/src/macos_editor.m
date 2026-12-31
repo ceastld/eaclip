@@ -6962,13 +6962,19 @@ static BOOL rseSmokeQuickSave(void) {
 }
 
 // Check the actual image-pixel composition, not the small panel preview.
-static NSData *rseWatermarkPixels(id source, CGRect crop, NSArray *marks, RSWatermark *watermark) {
-    id output = rseRenderSelection((__bridge CGImageRef)source,crop,marks,nil,watermark);
+// Read the RGBA backing produced by rseBitmap directly. rsfDraw is for
+// the finish engine and converts to BGRA, including on Apple Silicon.
+static NSData *rseCompositePixels(id output, CGRect crop) {
     CGImageRef image = (__bridge CGImageRef)output;
     if (!image || CGImageGetWidth(image) != crop.size.width || CGImageGetHeight(image) != crop.size.height ||
         CGImageGetBytesPerRow(image) != crop.size.width*4) return nil;
     NSData *data = CFBridgingRelease(CGDataProviderCopyData(CGImageGetDataProvider(image)));
     return data.length == crop.size.width*crop.size.height*4 ? data : nil;
+}
+
+static NSData *rseWatermarkPixels(id source, CGRect crop, NSArray *marks, RSWatermark *watermark) {
+    id output = rseRenderSelection((__bridge CGImageRef)source,crop,marks,nil,watermark);
+    return rseCompositePixels(output,crop);
 }
 
 // Nonzero crop origin, original image coordinates and a white source. Sample
@@ -7704,7 +7710,7 @@ static int rseSmokeTextStyle(id source) {
     RSEPinDocument *document = nil;
     id flat = rsePinPixels((__bridge CGImageRef)source,crop,@[styled],nil,nil,(RSFStyle){0},
                            RSEPin,YES,RSEPinDocumentLimit,&document);
-    if (!flat || document || !rseEffectPixel(rseFinishPixels(flat),x,y,127,127,255)) return 888;
+    if (!flat || document || ![pixels isEqual:rseCompositePixels(flat,crop)]) return 888;
     RSEMark *cover = rseEffectFixture(RSECover,box.origin,CGPointMake(CGRectGetMaxX(box),CGRectGetMaxY(box)));
     if (!rseEffectPixel(rseWatermarkPixels(source,crop,@[cover,styled],nil),x,y,0,0,0)) return 889;
     [canvas invoke:RSEUndo];

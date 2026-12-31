@@ -483,6 +483,17 @@ fn frost_raster(decoded: &image::DynamicImage) -> image::DynamicImage {
     image::DynamicImage::ImageRgba8(image::DynamicImage::ImageRgba32F(pixels).to_rgba8())
 }
 
+// GPUI only schedules animation frames for an image with its own element
+// ID. Key it by the loaded bytes so a replacement starts on its first frame.
+fn wallpaper_image(image: Arc<Image>) -> impl gpui::Element {
+    let id = image.id();
+    img(image)
+        .size_full()
+        .object_fit(ObjectFit::Cover)
+        .with_fallback(|| div().into_any_element())
+        .id(("window-background", id))
+}
+
 /// Passive full-client Cover layer. Image layout fills the parent and may
 /// enlarge/crop naturally; it never uses the list image's 1/DPI sizing rule.
 /// Put this first in a relative window root, before the translucent shell.
@@ -490,11 +501,7 @@ pub fn render_background_image(
     image: &Arc<PreparedBackground>,
     options: &WindowBackgroundOptions,
 ) -> AnyElement {
-    let child = img(image.image.clone())
-        .size_full()
-        .object_fit(ObjectFit::Cover)
-        .with_fallback(|| div().into_any_element())
-        .into_any_element();
+    let child = wallpaper_image(image.image.clone()).into_any_element();
     div()
         .absolute()
         .inset_0()
@@ -828,6 +835,32 @@ mod tests {
         let frosted = frost_raster(&transparent).to_rgba8();
         assert_eq!((frosted.width(), frosted.height()), (4, 4));
         assert!(frosted.pixels().all(|pixel| pixel.0 == [0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn macos_background_keeps_gif_frames_and_resets_playback_for_replacements() {
+        use image::{codecs::gif::{GifDecoder, GifEncoder}, AnimationDecoder, Frame, Rgba, RgbaImage};
+        let prepare = |colors: &[u8]| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = GifEncoder::new(&mut bytes);
+                for &red in colors {
+                    let pixels = RgbaImage::from_pixel(10, 6, Rgba([red, 32, 128, 255]));
+                    encoder.encode_frame(Frame::new(pixels)).unwrap();
+                }
+            }
+            prepare_background("same.gif", true, bytes).unwrap()
+        };
+        let first = prepare(&[10, 220]);
+        let frames = GifDecoder::new(Cursor::new(&first.image.bytes)).unwrap()
+            .into_frames().collect_frames().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_ne!(frames[0].buffer(), frames[1].buffer());
+        let id = |bg: &PreparedBackground| {
+            gpui::Element::id(&wallpaper_image(bg.image.clone())).unwrap()
+        };
+        assert_eq!(id(&first), id(&prepare(&[10, 220])));
+        assert_ne!(id(&first), id(&prepare(&[10])));
     }
 
     #[test]

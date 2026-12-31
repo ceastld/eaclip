@@ -20689,6 +20689,15 @@ mod tests {
         assert!(matches!(host.take_chrome_command(), Some(ChromeCommand::Fold)));
     }
 
+    fn assert_edge_dismissal(host: &HostState) {
+        let dock = !cfg!(target_os = "macos");
+        assert_eq!(host.inner.lock().window_visible, dock);
+        assert!(!host.inner.lock().still_visible_after_edge_hide);
+        assert_eq!(host.inner.lock().edge_tucked, dock);
+        let expected = if dock { ChromeCommand::EdgeHide } else { ChromeCommand::Hide };
+        assert_eq!(host.take_chrome_command(), Some(expected));
+    }
+
     #[test]
     fn edge_hide_keeps_window_visible_like_csharp() {
         crate::clipboard::force_headless(true);
@@ -20707,10 +20716,7 @@ mod tests {
         }
         while host.take_chrome_command().is_some() {}
         host.notify_outside_click();
-        assert_eq!(host.inner.lock().window_visible, true);
-        assert_eq!(host.inner.lock().still_visible_after_edge_hide, false);
-        assert_eq!(host.inner.lock().edge_tucked, true);
-        assert!(matches!(host.take_chrome_command(), Some(ChromeCommand::EdgeHide)));
+        assert_edge_dismissal(&host);
         host.notify_outside_click();
         assert!(host.take_chrome_command().is_none());
     }
@@ -20743,10 +20749,7 @@ mod tests {
         }
         while host.take_chrome_command().is_some() {}
         let _ = host.paste_item(&json!({ "id": id }));
-        assert_eq!(host.inner.lock().window_visible, true);
-        assert_eq!(host.inner.lock().still_visible_after_edge_hide, false);
-        assert_eq!(host.inner.lock().edge_tucked, true);
-        assert!(matches!(host.take_chrome_command(), Some(ChromeCommand::EdgeHide)));
+        assert_edge_dismissal(&host);
     }
 
     #[test]
@@ -20824,7 +20827,7 @@ mod tests {
         }
         assert!(!host.hide_snapshot().can_apply_edge_tuck);
         host.inner.lock().config.dismiss_behavior = "EdgeHide".into();
-        assert!(host.hide_snapshot().can_apply_edge_tuck);
+        assert_eq!(host.hide_snapshot().can_apply_edge_tuck, !cfg!(target_os = "macos"));
     }
 
     #[test]

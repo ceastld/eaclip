@@ -271,6 +271,16 @@ fn edge_hover_restores_without_starting_a_new_fake_focus_session() {
     }
     host.set_pointer_in_host(false);
     host.poll_hide();
+    if cfg!(target_os = "macos") {
+        assert!(!host.hide_snapshot().visible);
+        assert!(!host.inner.lock().edge_tucked);
+        assert_eq!(pending(&host), vec![ChromeCommand::Hide]);
+        host.set_pointer_in_host(true);
+        host.poll_hide();
+        assert!(!host.hide_snapshot().visible);
+        assert!(pending(&host).is_empty());
+        return;
+    }
     assert!(host.inner.lock().edge_tucked);
     pending(&host);
     let no_focus = host.clipboard_no_activate();

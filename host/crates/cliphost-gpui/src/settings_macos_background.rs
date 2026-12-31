@@ -39,8 +39,18 @@ impl SettingsForm {
             || cliphost_core::NATIVE_ACCEPTANCE_BUILD
             || cliphost_core::is_headless()
             || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
-            || !self.host.native_path_dialogs_enabled()
         {
+            return;
+        }
+        if !self.host.native_path_dialogs_enabled() {
+            self.message = Some(FormMessage::Raw(
+                true,
+                tr(
+                    "当前数据环境不允许选择本机图片。请检查数据目录设置。",
+                    "Local images are unavailable in this session. Check the data folder settings.",
+                ).into(),
+            ));
+            cx.notify();
             return;
         }
         let Some(input) = self.inputs.get(KEY) else {

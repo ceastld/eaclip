@@ -288,7 +288,8 @@ jobs:
           grep -F 'stitch_regression_user_report_png_square_viewports_keep_full_source_height_and_pixels ... ok' "$RUNNER_TEMP/scroll-roundtrip.txt"
 
       - name: Record isolated Mac interactions using synthetic content
-        if: inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')
+        id: demos
+        if: ${{ !cancelled() && steps.features.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
         env:
           EACLIP_DEMO_FRAMES: ${{ runner.temp }}/mac-demo
           RUSTSHOT_LANGUAGE: zh-CN
@@ -316,7 +317,7 @@ jobs:
           exit "$status"
 
       - name: Keep synthetic Quick Paste, Quick Save, annotation and pin manager previews
-        if: ${{ !cancelled() && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
+        if: ${{ !cancelled() && steps.demos.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-feature-previews
@@ -325,7 +326,7 @@ jobs:
           if-no-files-found: error
 
       - name: Keep only synthetic AppKit frames for review
-        if: ${{ !cancelled() && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
+        if: ${{ !cancelled() && steps.demos.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-appkit-frames
@@ -466,6 +467,9 @@ jobs:
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ capture_switch_ clipboard_payload::macos::tests:: "$launch_test" \
+            edge_hide_keeps_window_visible_like_csharp edge_hide_paste_tuck_does_not_set_still_visible_like_csharp \
+            hide_snapshot_can_apply_edge_tuck_only_in_edge_hide_like_csharp edge_hover_restores_without_starting_a_new_fake_focus_session \
+            poll_decision_cannot_apply_after_a_concurrent_reopen \
             image_menu_has_unique_tools_and_safe_defaults image_menu_form_saves_individual_choices_and_updates_the_live_menu \
             i18n::tests:: language_changes_preserve_unrelated_global_preferences ui_language_config_and_settings_persist_restart_and_publish_changes \
             text_actions::tests:: text_actions_ui::tests:: clipboard::tests::monitor_capture_ remember_clipboard_tab_ \
@@ -669,6 +673,11 @@ jobs:
           grep -F 'macos_fold_settings_survive_restart_and_hover_never_requests_focus ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_fold_rejects_obsolete_frames_and_preserves_busy_windows ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_fold_resolves_legacy_edge_mode_without_changing_the_saved_preference ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'edge_hide_keeps_window_visible_like_csharp ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'edge_hide_paste_tuck_does_not_set_still_visible_like_csharp ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'hide_snapshot_can_apply_edge_tuck_only_in_edge_hide_like_csharp ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'edge_hover_restores_without_starting_a_new_fake_focus_session ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'poll_decision_cannot_apply_after_a_concurrent_reopen ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_background_accepts_only_declared_local_rasters_and_normalizes_stills ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_background_gif_keeps_all_frames_and_checks_animation_limits ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_background_config_paths_are_confined_to_the_managed_folder ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -779,6 +788,7 @@ jobs:
           grep -F 'macos_fold_keyboard_show_waits_for_entry_or_deactivation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_background_picker_is_single_cancelable_and_never_displays_a_path ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_background_schema_keeps_picker_blend_and_frost_on_the_global_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_background_keeps_gif_frames_and_resets_playback_for_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_text_menu_allows_mixed_plain_copy_and_only_explicit_return ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_text_multi_selection_requires_the_original_return_target ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_text_return_accepts_media_without_granting_extra_file_access ... ok' "$RUNNER_TEMP/mac-actions.txt"
