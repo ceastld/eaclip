@@ -210,6 +210,35 @@ int main(void) {
         ecDemoFrame(view,@"preview",1,outside,NO);
         CHECK(confirmations == 4 && !unexpected);
         ec_quick_panel_close(701);
+        // The same remaining rows are shown for a head and a non-head
+        // choice. The panel receives synthetic display data and no target.
+        NSDictionary *source = [NSJSONSerialization JSONObjectWithData:model options:0 error:NULL];
+        NSMutableArray *rest = [source[@"items"] mutableCopy];
+        rest[3] = item(@"text",@"主会场地址",@"海岸艺术中心  ·  青屿路 12 号",NO);
+        rest[4] = @{@"kind":@"image",@"pinned":@NO,@"title":@"",@"preview":@"",@"rowImage":@YES};
+        [rest removeLastObject];
+        NSData *queue = wireData(@{@"items":rest,@"selected":@0,@"queueNext":@3,@"actionKeys":@[@0,@0,@81,@40]});
+        CHECK(ec_quick_panel_show(702,queue.bytes,queue.length,false,true,showSelection));
+        ECQuickSurface *list = surface();
+        CHECK(list && !list.allowPin && list.queueNext == 3 && !activePanel.visible);
+        NSBitmapImageRep *small = testBitmap(60,48);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:small];
+        [[[NSImage alloc] initWithData:poster] drawInRect:NSMakeRect(0,0,60,48)];
+        [NSGraphicsContext restoreGraphicsState];
+        uint32_t first;
+        uint16_t visible, loaded;
+        uint64_t revision = ec_quick_panel_rows(702,&first,&visible,&loaded);
+        CHECK(revision && !first && (visible & 16) && !loaded);
+        CHECK(ec_quick_panel_row(702,revision,4,60,48,small.bitmapData,60*48*4));
+        showSelection(702,ECQuickPanelChanged,0);
+        CHECK(list.richText);
+        ecDemoFrame(list,@"queue",0,outside,NO);
+        [list changeTo:4];
+        CHECK(waitForPreview() && list.preview && !list.canPin && list.selected == 4);
+        ecDemoFrame(list,@"queue",1,fixturePoint([list rowRect:4]),NO);
+        CHECK(!unexpected && confirmations == 4 && !activePanel.visible);
+        ec_quick_panel_close(702);
         return 0;
     }
 }

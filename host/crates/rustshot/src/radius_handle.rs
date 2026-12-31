@@ -2,10 +2,6 @@
 //! 不改变已有 resize/node handle 的索引和对象位置。
 use crate::annotation::{Annotation, Point};
 
-const MIN_DIAGONAL_INSET: f32 = 18.;
-const HANDLE_GAP: f32 = 2.;
-const HANDLE_RADIUS: f32 = 5.;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadiusControl {
     /// 0=左上，1=右上，2=右下，3=左下；是对象局部角，旋转不改编号。
@@ -25,18 +21,7 @@ impl RadiusControl {
         let start = annotation.to_local(start);
         let point = annotation.to_local(point);
         let (dx, dy) = (point.x - start.x, point.y - start.y);
-        let delta = match self.corner {
-            0 => dx + dy,
-            1 => -dx + dy,
-            2 => -dx - dy,
-            3 => dx - dy,
-            _ => return 0.,
-        } * std::f32::consts::FRAC_1_SQRT_2;
-        if delta.is_finite() {
-            delta
-        } else {
-            0.
-        }
+        crate::rectangle_corners::drag_delta(self.corner, dx, dy)
     }
 }
 
@@ -50,52 +35,11 @@ pub(crate) fn controls(annotation: &Annotation, tolerance: f32) -> Vec<RadiusCon
         return Vec::new();
     }
     let b = annotation.local_bounds();
-    if [b.x, b.y, b.width, b.height].iter().any(|v| !v.is_finite())
-        || b.width <= 0.
-        || b.height <= 0.
-    {
+    let radii = std::array::from_fn(|i| annotation.radius_at_corner(i));
+    let Some((positions, separation)) = crate::rectangle_corners::positions(b, radii, tolerance)
+    else {
         return Vec::new();
-    }
-    // 与现有 6 DIP resize 命中容差同源，GPUI 的视口缩放/DPI 不另行猜测。
-    let scale = tolerance / 6.;
-    let minimum = MIN_DIAGONAL_INSET * scale;
-    let separation = tolerance * 2. + HANDLE_GAP * scale;
-    let shortest = b.width.min(b.height);
-    // 四个柄在大圆角时也不能挤到中心：相邻柄命中范围之间留 2 DIP。
-    let maximum = (shortest / 2. - separation / 2.) * std::f32::consts::SQRT_2;
-    if maximum < minimum {
-        return Vec::new();
-    }
-    let insets = [0, 1, 2, 3].map(|corner| {
-        let radius = annotation
-            .radius_at_corner(corner)
-            .max(0.)
-            .min(shortest / 2.);
-        let diagonal = (minimum + radius).min(maximum);
-        diagonal * std::f32::consts::FRAC_1_SQRT_2
-    });
-    // 可见点整体留在对象内部，10 DIP 菱形不会穿过对面的边。
-    if insets.iter().any(|&inset| inset < HANDLE_RADIUS * scale) {
-        return Vec::new();
-    }
-    let positions = [
-        Point {
-            x: b.x + insets[0],
-            y: b.y + insets[0],
-        },
-        Point {
-            x: b.x + b.width - insets[1],
-            y: b.y + insets[1],
-        },
-        Point {
-            x: b.x + b.width - insets[2],
-            y: b.y + b.height - insets[2],
-        },
-        Point {
-            x: b.x + insets[3],
-            y: b.y + b.height - insets[3],
-        },
-    ];
+    };
     let rotation = annotation.rotation_transform();
     let controls: Vec<_> = positions
         .into_iter()
@@ -110,10 +54,10 @@ pub(crate) fn controls(annotation: &Annotation, tolerance: f32) -> Vec<RadiusCon
     for (i, control) in controls.iter().enumerate() {
         if resize
             .iter()
-            .any(|&p| control.position.distance(p) < separation - 0.001 * scale)
+            .any(|&p| control.position.distance(p) < separation)
             || controls[..i]
                 .iter()
-                .any(|p| control.position.distance(p.position) < separation - 0.001 * scale)
+                .any(|p| control.position.distance(p.position) < separation)
         {
             // 小对象统一隐藏，避免绘制与优先命中只留下碰撞的一部分柄。
             return Vec::new();
@@ -140,14 +84,7 @@ fn radius_after_value_delta(annotation: &Annotation, before: f32, delta: f32) ->
         return before;
     }
     let b = annotation.local_bounds();
-    if !b.width.is_finite() || !b.height.is_finite() {
-        return before;
-    }
-    let before = before.max(0.);
-    let limit = b.width.min(b.height).max(0.) / 2.;
-    // 缩放可留下 >50 或超过实际半边的值；不在按下或反向首帧突然截断。
-    // 普通值受 50 与短边限制，已有大值向外不增大、向内逐步回调。
-    (before + delta).clamp(0., before.max(limit.min(50.)))
+    crate::rectangle_corners::drag_radius(b, before, delta)
 }
 
 #[cfg(test)]

@@ -151,7 +151,8 @@ fn encode(
     can_arm: bool,
     can_delete: bool,
     can_pin: bool,
-    action_keys: [u8; 4],
+    mut action_keys: [u8; 4],
+    queue: Option<(u32, u32)>,
 ) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -162,9 +163,23 @@ fn encode(
         can_delete: bool,
         can_pin: bool,
         action_keys: [u8; 4],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queue_next: Option<u32>,
     }
     if selected >= rows.len() || rows.len() > MAX_ROWS {
         return None;
+    }
+    // The panel sees only the 1-based position of the first remaining row.
+    // The capability and source receipts never cross the display boundary.
+    if let Some((next, total)) = queue {
+        if next == 0 || next > total || total > cliphost_core::fifo::MAX_MAX_QUEUE_LENGTH as u32
+            || rows.len() != (total - next + 1) as usize || selected != 0
+            || can_arm || can_delete || can_pin
+            || rows.iter().any(|row| row.can_open || row.can_preview_file)
+        {
+            return None;
+        }
+        action_keys[..2].fill(0);
     }
     let bytes = serde_json::to_vec(&Display {
         items: rows,
@@ -173,6 +188,7 @@ fn encode(
         can_delete,
         can_pin,
         action_keys,
+        queue_next: queue.map(|(next, _)| next),
     })
     .ok()?;
     (bytes.len() <= MAX_JSON).then_some(bytes)
@@ -221,7 +237,7 @@ mod native {
 
     unsafe extern "C" {
         fn ec_quick_install(
-            send: extern "C" fn(u64, u32, u32, i64, *mut c_void) -> bool,
+            send: extern "C" fn(u64, u32, u32, i64, u64, *mut c_void) -> bool,
             keys: extern "C" fn() -> u64,
             english: bool,
         );
@@ -283,6 +299,7 @@ mod native {
 
     struct Gesture {
         id: u64,
+        queue: u64,
         version: i64,
         capture_epoch: u64,
         cancelled: Arc<AtomicBool>,
@@ -294,7 +311,7 @@ mod native {
 
     impl Gesture {
         fn can_pin(&self) -> bool {
-            crate::macos_capture_feature::current(self.capture_epoch)
+            self.queue == 0 && crate::macos_capture_feature::current(self.capture_epoch)
         }
 
         fn live(&self) -> bool {
@@ -390,10 +407,13 @@ mod native {
             action: u32,
             index: usize,
             version: i64,
+            queue: u64,
             target: Option<MacPasteTarget>,
         ) -> bool {
             let received = Instant::now();
-            if id == 0 {
+            if id == 0 || (action == PASTE) != target.is_some()
+                || (queue != 0 && !matches!(action, START | CANCEL | PREVIEW | PASTE))
+            {
                 return false;
             }
             if action == START {
@@ -405,6 +425,7 @@ mod native {
                 }
                 self.active = Some(Arc::new(Gesture {
                     id,
+                    queue,
                     version,
                     capture_epoch: crate::macos_capture_feature::epoch(),
                     data: OnceLock::new(),
@@ -414,7 +435,7 @@ mod native {
                     committing: AtomicBool::new(false),
                 }));
             }
-            let Some(gesture) = self.active.as_ref().filter(|g| g.id == id).cloned() else {
+            let Some(gesture) = self.active.as_ref().filter(|g| g.id == id && g.queue == queue).cloned() else {
                 return false;
             };
             if matches!(action, CANCEL | REMEMBER) {
@@ -428,7 +449,7 @@ mod native {
                 self.active = None;
                 return true;
             }
-            if !gesture.live() || gesture.committing.load(Ordering::Acquire) {
+            if version != gesture.version || !gesture.live() || gesture.committing.load(Ordering::Acquire) {
                 return false;
             }
             if action != START && !gesture.data.get().is_some_and(|s| index < s.rows.len()) {
@@ -531,7 +552,9 @@ mod native {
         }).ok().flatten().is_some()
     }
 
-    extern "C" fn send(id: u64, action: u32, index: u32, version: i64, raw: *mut c_void) -> bool {
+    extern "C" fn send(
+        id: u64, action: u32, index: u32, version: i64, queue: u64, raw: *mut c_void,
+    ) -> bool {
         // Consume the retained focus snapshot on every path, even if no work
         // can be queued. A null paste receiver cannot become a Copy action.
         let target = (!raw.is_null()).then(|| unsafe { MacPasteTarget::from_raw(raw) });
@@ -541,12 +564,19 @@ mod native {
             };
             bridge
                 .as_mut()
-                .is_some_and(|b| b.accept(id, action, index as usize, version, target))
+                .is_some_and(|b| b.accept(id, action, index as usize, version, queue, target))
         })
     }
 
     fn start(host: &HostState, g: &Gesture) -> Result<Vec<u8>, String> {
-        let data = host.macos_quick_start(g.version, g.cancelled.clone())?;
+        let data = if g.queue == 0 {
+            host.macos_quick_start(g.version, g.cancelled.clone())?
+        } else {
+            host.macos_quick_queue_start(g.queue, g.version, g.cancelled.clone())?
+        };
+        if data.queue_progress.is_some() != (g.queue != 0) {
+            return Err(tr("连续粘贴已变化，请重试。", "The paste queue changed. Try again.").into());
+        }
         let rows = (0..data.rows.len())
             .map(|index| visible_row(&data, index))
             .collect::<Option<Vec<_>>>()
@@ -558,6 +588,7 @@ mod native {
             data.can_delete,
             g.can_pin(),
             (data.key_snapshot as u32).to_le_bytes(),
+            data.queue_progress,
         )
         .ok_or_else(|| {
             tr(
@@ -581,7 +612,9 @@ mod native {
             row.preview_truncated,
             session.mask_sensitive,
         )?;
-        visible.can_preview_file = visible.kind == "file" && session.can_preview_file(index);
+        visible.can_open &= session.queue_progress.is_none();
+        visible.can_preview_file = session.queue_progress.is_none()
+            && visible.kind == "file" && session.can_preview_file(index);
         visible.row_image &= session.can_preview_row(index);
         if visible.kind == "file" && (1..=50).contains(&row.file_count) {
             visible.file_count = Some(row.file_count);
@@ -666,6 +699,9 @@ mod native {
             .ok_or_else(|| tr("便捷粘贴已取消。", "Quick Paste was cancelled."))?;
         match work.action {
             Action::Copy => host.macos_quick_commit(data, work.index, None, work.received)?,
+            Action::Paste(target) if g.queue != 0 => {
+                host.macos_quick_queue_commit(data, work.index, target, work.received)?
+            }
             Action::Paste(target) => {
                 host.macos_quick_commit(data, work.index, Some(target), work.received)?
             }
@@ -1132,6 +1168,7 @@ mod native {
     fn macos_quick_file_thumbnail_expires_on_hide_switch_and_commit() {
         let gesture = Arc::new(Gesture {
             id: 12,
+            queue: 0,
             version: 4,
             capture_epoch: crate::macos_capture_feature::epoch(),
             data: OnceLock::new(),
@@ -1160,6 +1197,7 @@ mod native {
     fn macos_quick_gif_rejects_stale_selection_revision() {
         let gesture = Gesture {
             id: 10,
+            queue: 0,
             version: 3,
             capture_epoch: crate::macos_capture_feature::epoch(),
             data: OnceLock::new(),
@@ -1188,13 +1226,58 @@ mod tests {
     use super::*;
 
     fn encode(rows: &[DisplayRow<'_>], selected: usize, arm: bool, delete: bool, pin: bool) -> Option<Vec<u8>> {
-        super::encode(rows, selected, arm, delete, pin, [b'D', b'F', b'Q', 0x28])
+        super::encode(rows, selected, arm, delete, pin, [b'D', b'F', b'Q', 0x28], None)
+    }
+
+    #[test]
+    fn macos_quick_queue_preview_encodes_only_remaining_progress_and_navigation() {
+        let rows = [
+            display_row(["name", "private", "token=abc123"], "TextClipItem", false, false, false, true).unwrap(),
+            display_row(["image", "", "Notes"], "ImageClipItem", true, false, false, false).unwrap(),
+        ];
+        let bytes = super::encode(&rows, 0, false, false, false, *b"DFJK", Some((2, 3))).unwrap();
+        let json = String::from_utf8(bytes).unwrap();
+        let model: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(model["queueNext"], 2);
+        assert_eq!(model["items"].as_array().unwrap().len(), 2);
+        assert_eq!(model["items"][0]["kind"], "masked");
+        assert_eq!(model["items"][1]["kind"], "image");
+        assert_eq!(model["actionKeys"], serde_json::json!([0, 0, 74, 75]));
+        for key in ["canPin", "canDelete", "canArm"] {
+            assert_eq!(model[key], false);
+        }
+        for hidden in ["private", "abc123", "Notes", "source", "recordId", "queueToken", "receipt"] {
+            assert!(!json.contains(hidden));
+        }
+        let normal = encode(&rows, 0, true, true, true).unwrap();
+        let model: serde_json::Value = serde_json::from_slice(&normal).unwrap();
+        assert!(model.get("queueNext").is_none());
+    }
+
+    #[test]
+    fn macos_quick_queue_preview_rejects_bad_progress_and_actions() {
+        let row = || display_row(["a", "b", ""], "TextClipItem", false, false, false, false).unwrap();
+        let mut rows = [row(), row()];
+        let queue = Some((2, 3));
+        let keys = *b"DFJK";
+        for bounds in [(0, 1), (3, 2), (1, 3), (2, 2), (50, 51), (1, u32::MAX)] {
+            assert!(super::encode(&rows, 0, false, false, false, keys, Some(bounds)).is_none());
+        }
+        assert!(super::encode(&rows, 1, false, false, false, keys, queue).is_none());
+        assert!(super::encode(&rows, 0, true, false, false, keys, queue).is_none());
+        assert!(super::encode(&rows, 0, false, true, false, keys, queue).is_none());
+        assert!(super::encode(&rows, 0, false, false, true, keys, queue).is_none());
+        rows[1].can_open = true;
+        assert!(super::encode(&rows, 0, false, false, false, keys, queue).is_none());
+        rows[1].can_open = false;
+        rows[0].can_preview_file = true;
+        assert!(super::encode(&rows, 0, false, false, false, keys, queue).is_none());
     }
 
     #[test]
     fn macos_quick_keys_panel_receives_only_four_labels() {
         let row = display_row(["t", "text", ""], "TextClipItem", false, false, false, false).unwrap();
-        let json = super::encode(&[row], 0, true, false, false, [0, 0x83, b'A', 0x28]).unwrap();
+        let json = super::encode(&[row], 0, true, false, false, [0, 0x83, b'A', 0x28], None).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(value["actionKeys"], serde_json::json!([0, 131, 65, 40]));
         assert_eq!(value["canDelete"], false);

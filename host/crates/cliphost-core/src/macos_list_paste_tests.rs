@@ -138,6 +138,130 @@ mod outgoing {
     }
 
     #[test]
+    fn macos_drag_out_mixed_promises_follow_selection_and_publish_exact_images_once() {
+        let (root, host) = fixture();
+        let local = tempfile::tempdir_in(root.path().parent().unwrap()).unwrap();
+        let a = local.path().join("a 甲.txt");
+        let b = local.path().join("b.txt");
+        fs::write(&a, "one").unwrap();
+        fs::write(&b, "two").unwrap();
+        let mut files = ClipRecord::new_text("", "fixture");
+        files.kind = ClipKind::FileClipItem;
+        files.file_paths = vec![a.to_str().unwrap().into(), b.to_str().unwrap().into()];
+        let image = |name: &str, format| {
+            let path = host.inner.lock().paths.image_temp.join(name);
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(5, 7).write_to(&mut buffer, format).unwrap();
+            let bytes = buffer.into_inner();
+            fs::write(&path, &bytes).unwrap();
+            let mut row = ClipRecord::new_text("", "fixture");
+            row.kind = ClipKind::ImageClipItem;
+            row.image_path = Some(path.to_str().unwrap().into());
+            row.content_hash = crate::model::sha256_hex(&bytes);
+            (row, bytes)
+        };
+        let (png, original_png) = image("drag.png", image::ImageFormat::Png);
+        let (jpeg, original_jpeg) = image("drag.jpg", image::ImageFormat::Jpeg);
+        let ids = [png.id.clone(), files.id.clone(), jpeg.id.clone()];
+        host.store().lock().insert_clips(&[jpeg, files, png]).unwrap();
+        let lease = start(&host);
+        let mut export = history(&host, lease, &ids).unwrap();
+        assert_eq!(export.items().len(), 4);
+        assert_eq!(export.items()[0].len(), 1);
+        assert_eq!(export.items()[0][0].0, c"public.png");
+        assert_eq!(export.items()[1][0].0, c"public.file-url");
+        assert!(export.items()[1][0].1.ends_with(b"a%20%E7%94%B2.txt"));
+        assert!(export.items()[2][0].1.ends_with(b"b.txt"));
+        assert_eq!(export.items()[3].len(), 1);
+        assert_eq!(export.items()[3][0].0, c"public.jpeg");
+        assert!(export.promise_name(1).is_none() && export.promise_name(2).is_none());
+        let destination = |index| local.path().join(export.promise_name(index).unwrap().to_str().unwrap());
+        let first = destination(0);
+        let last = destination(3);
+        assert!(first.file_name().unwrap().to_str().unwrap().starts_with("EaClip-01-"));
+        assert!(last.file_name().unwrap().to_str().unwrap().starts_with("EaClip-04-"));
+        assert_eq!(last.extension().unwrap(), "jpg");
+        assert!(export.verify() && export.accept_promises());
+        assert!(!export.accept_promises());
+        assert!(host.release_native_incoming_drag(lease));
+        assert!(!export.current() && !first.exists() && !last.exists());
+        // Receivers may request the items out of order, after mouse-up.
+        export.write_promise(3, &last).unwrap();
+        export.write_promise(0, &first).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), original_png);
+        assert_eq!(fs::read(&last).unwrap(), original_jpeg);
+        fs::remove_file(&first).unwrap();
+        assert!(export.write_promise(0, &first).is_err() && !first.exists());
+        assert_eq!(fs::read_to_string(a).unwrap(), "one");
+        assert_eq!(fs::read_to_string(b).unwrap(), "two");
+    }
+
+    #[test]
+    fn macos_drag_out_mixed_promises_reject_cancel_mask_replacement_and_unsafe_targets() {
+        let (root, host) = fixture();
+        let local = tempfile::tempdir_in(root.path().parent().unwrap()).unwrap();
+        let source = local.path().join("source.txt");
+        let target = local.path().join("target");
+        fs::write(&source, "original").unwrap();
+        fs::create_dir(&target).unwrap();
+        let mut files = ClipRecord::new_text("", "fixture");
+        files.kind = ClipKind::FileClipItem;
+        files.file_paths = vec![source.to_str().unwrap().into()];
+        let path = host.inner.lock().paths.image_temp.join("drag.png");
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 3).write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+        let bytes = buffer.into_inner();
+        fs::write(&path, &bytes).unwrap();
+        let mut row = ClipRecord::new_text("", "fixture");
+        row.kind = ClipKind::ImageClipItem;
+        row.image_path = Some(path.to_str().unwrap().into());
+        row.content_hash = crate::model::sha256_hex(&bytes);
+        let ids = [files.id.clone(), row.id.clone()];
+        host.store().lock().insert_clips(&[files, row]).unwrap();
+        let offer = |accept: bool| {
+            let lease = start(&host);
+            let mut export = history(&host, lease, &ids).unwrap();
+            let leaf = export.promise_name(1).unwrap().to_str().unwrap().to_owned();
+            assert!(export.verify());
+            if accept {
+                assert!(export.accept_promises());
+            }
+            assert!(host.release_native_incoming_drag(lease));
+            (export, leaf)
+        };
+        let (mut cancelled, name) = offer(false);
+        assert!(!cancelled.accept_promises());
+        assert!(cancelled.write_promise(1, &target.join(name)).is_err());
+        let (mut conflict, name) = offer(true);
+        let existing = target.join(name);
+        fs::write(&existing, "untouched").unwrap();
+        assert!(conflict.write_promise(1, &existing).is_err());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "untouched");
+        fs::remove_file(existing).unwrap();
+        let (mut renamed, _) = offer(true);
+        assert!(renamed.write_promise(1, &target.join("other.png")).is_err());
+        let (mut private, name) = offer(true);
+        assert!(private.write_promise(1, &path.with_file_name(name)).is_err());
+        let (mut linked, name) = offer(true);
+        let link = local.path().join("linked");
+        symlink(&target, &link).unwrap();
+        assert!(linked.write_promise(1, &link.join(name)).is_err());
+        let (mut masked, name) = offer(true);
+        host.inner.lock().macos_mask_epoch += 2;
+        assert!(masked.write_promise(1, &target.join(name)).is_err());
+        let (mut replaced, name) = offer(true);
+        fs::rename(&source, local.path().join("old")).unwrap();
+        fs::write(&source, "original").unwrap();
+        assert!(replaced.write_promise(1, &target.join(name)).is_err());
+        let (mut changed, name) = offer(true);
+        let later = ClipRecord::new_text("later", "fixture");
+        host.store().lock().insert_clip(&later, true).unwrap();
+        assert!(changed.write_promise(1, &target.join(name)).is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
+
+    #[test]
     fn macos_drag_out_binds_favorite_revision_history_page_and_image_bytes() {
         let (_root, host) = fixture();
         let path = host.inner.lock().paths.image_temp.join("drag.png");

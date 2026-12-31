@@ -853,10 +853,8 @@ fn open_view<V: 'static + Render>(
     build: fn(Entity<FileLine>, &mut Context<V>) -> V,
 ) -> Result<WindowHandle<V>, String> {
     cx.open_window(WindowOptions {
-        titlebar: None, focus: false, show: false, is_resizable: false, is_minimizable: false,
         window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(80.0))))),
-        window_background: gpui::WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+        ..crate::platform::popup::passive_options()
     }, move |window, cx| {
         window.set_window_title(tr("文件晾衣绳", "File line"));
         cx.new(|cx| build(line, cx))

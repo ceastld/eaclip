@@ -28,6 +28,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) uint64_t rowRevision;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSImage *> *rowImages;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
+@property(nonatomic) NSUInteger queueNext;
 @property(nonatomic) BOOL pinHovered, allowPin;
 @property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
 @property(nonatomic) BOOL filePainted, fileExpanded;
@@ -136,7 +137,13 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
     if (keys && (!validActionKeys(keys) ||
         ([model[@"canArm"] boolValue] && ![keys[1] unsignedIntegerValue]) ||
         ([model[@"canDelete"] boolValue] && ![keys[0] unsignedIntegerValue]))) return nil;
-    NSArray *types = @[@"text", @"html", @"image", @"link", @"file", @"masked", @"queue"];
+    NSNumber *next = model[@"queueNext"];
+    if (next && (!richNumber(next,50) || next.unsignedIntegerValue < 1 ||
+        next.unsignedIntegerValue + items.count - 1 > 50 || selected.unsignedIntegerValue ||
+        [model[@"canArm"] boolValue] || [model[@"canDelete"] boolValue] ||
+        [model[@"canPin"] boolValue] || !keys || [keys[0] unsignedIntegerValue] ||
+        [keys[1] unsignedIntegerValue])) return nil;
+    NSArray *types = @[@"text", @"html", @"image", @"link", @"file", @"masked"];
     for (NSDictionary *item in items) {
         if (![item isKindOfClass:NSDictionary.class] || !isFlag(item[@"pinned"]) ||
             !validString(item[@"title"], 200) || !validString(item[@"preview"], 4096) ||
@@ -167,9 +174,7 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         }
         if ([item[@"kind"] isEqual:@"masked"] &&
             ([item[@"title"] length] || [item[@"preview"] length])) return nil;
-        if ([item[@"kind"] isEqual:@"queue"] &&
-            (items.count != 1 || [item[@"preview"] length] || [model[@"canArm"] boolValue] ||
-             [model[@"canDelete"] boolValue])) return nil;
+        if (next && ([item[@"canPreviewFile"] boolValue] || [item[@"canOpen"] boolValue])) return nil;
     }
     return model;
 }
@@ -379,7 +384,6 @@ static void drawSymbol(NSString *name, NSRect box, NSColor *tint) {
 
 static NSString *kindName(NSString *type, BOOL english) {
     if ([type isEqualToString:@"image"]) return english ? @"Image" : @"图片";
-    if ([type isEqualToString:@"queue"]) return english ? @"Paste Queue" : @"连续粘贴";
     if ([type isEqualToString:@"html"]) return english ? @"Rich text" : @"富文本";
     if ([type isEqualToString:@"link"]) return english ? @"Link" : @"链接";
     if ([type isEqualToString:@"file"]) return english ? @"File" : @"文件";
@@ -391,8 +395,6 @@ static NSString *kindName(NSString *type, BOOL english) {
 static NSString *rowTitle(NSDictionary *item, BOOL english) {
     NSString *kind = item[@"kind"];
     if ([kind isEqual:@"masked"]) return english ? @"Hidden content" : @"已隐藏内容";
-    if ([kind isEqual:@"queue"])
-        return [NSString stringWithFormat:@"%@   %@",kindName(kind,english),item[@"title"]];
     NSUInteger count = [item[@"fileCount"] unsignedIntegerValue];
     if ([kind isEqual:@"file"] && count > 1)
         return [NSString stringWithFormat:english ? @"%lu files · %@" : @"%lu 个文件 · %@",
@@ -404,9 +406,6 @@ static NSString *rowPreview(NSDictionary *item, BOOL english) {
     if ([item[@"kind"] isEqual:@"masked"])
         return english ? @"Sensitive text masking is on. Check this item in history." :
                          @"已开启敏感文字遮挡。请在历史里核对内容。";
-    if ([item[@"kind"] isEqual:@"queue"])
-        return english ? @"Release ⌥ to paste next. Esc cancels the queue." :
-                         @"松开 ⌥ 粘贴下一项。按 Esc 取消队列。";
     if ([item[@"preview"] length]) return item[@"preview"];
     if ([item[@"title"] length]) return item[@"title"];
     return english ? @"No preview" : @"暂无预览";
@@ -727,7 +726,7 @@ static NSString *kindSymbol(NSString *type) {
         }
     }
     if ((NSPointInRect(point, self.fileRect) && (_staleAction || (self.fileRow && !_filePainted))) ||
-        (NSPointInRect(point, self.pinRect) && self.imageRow && (!_imagePainted || !_allowPin))) {
+        (!_queueNext && NSPointInRect(point, self.pinRect) && self.imageRow && (!_imagePainted || !_allowPin))) {
         // Pin, Open and Preview share this slot. A click on an old button, or before
         // the matching image and button are painted, must consume the gesture
         // now so that a later Option-up cannot turn it into a paste. Reserve
@@ -737,6 +736,20 @@ static NSString *kindSymbol(NSString *type) {
         return;
     }
     _pressed = [self hit:point];
+    // The Option release timer must never outrun a click on a later
+    // queue row. Otherwise it could paste and consume the previous head.
+    if (_queueNext && _pressed >= 0) {
+        NSInteger row = _pressed;
+        _pressed = noHit;
+        [self changeTo:row];
+        return;
+    }
+    // The Option release timer must never outrun an explicit close.
+    if (_paste && _pressed == closeHit) {
+        _pressed = noHit;
+        [self emit:ECQuickPanelCancel];
+        return;
+    }
     if (_pressed == fileHit) {
         _pressed = noHit;
         _fileExpanded = !_fileExpanded;
@@ -788,9 +801,20 @@ static NSString *kindSymbol(NSString *type) {
     NSString *title = rowTitle(item, _english);
     title = [[title componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
         componentsJoinedByString:@" "];
-    BOOL pinned = [item[@"pinned"] boolValue];
-    NSRect name = NSMakeRect(NSMaxX(badge) + 10, row.origin.y,
-                             row.size.width - (pinned ? 74 : 56), rowHeight);
+    BOOL head = _queueNext && index == 0;
+    BOOL pinned = [item[@"pinned"] boolValue] && (!head || row.size.width >= 198);
+    CGFloat trailing = NSMaxX(row) - (pinned ? 26 : 8);
+    if (head) {
+        NSString *next = _english ? @"Next" : @"下一项";
+        NSFont *font = [NSFont systemFontOfSize:10 weight:NSFontWeightSemibold];
+        CGFloat w = ceil([next sizeWithAttributes:@{NSFontAttributeName:font}].width) + 12;
+        NSRect label = NSMakeRect(trailing - w, NSMidY(row) - 10, w, 20);
+        fillRound(label, 5, [accent colorWithAlphaComponent:.11]);
+        drawLine(next,label,font,accent,NSTextAlignmentCenter);
+        trailing -= w + 6;
+    }
+    CGFloat left = NSMaxX(badge) + 10;
+    NSRect name = NSMakeRect(left,row.origin.y,MAX(0,trailing-left-2),rowHeight);
     if ([item[@"rowImage"] boolValue]) {
         // Reserve space while loading. Row height, pin, click and scroll
         // geometry are independent of late thumbnail delivery.
@@ -1005,16 +1029,25 @@ static NSString *kindSymbol(NSString *type) {
         [parts addObject:[NSString stringWithFormat:@"↑%@ ↓%@%@", previous, next,
             compact ? @"" : (_english ? @" Select" : @" 选择")]];
     }
-    [parts addObject:_english ? @"Esc Cancel" : @"Esc 取消"];
+    if (_queueNext && _selected && !compact)
+        [parts addObject:_english ? @"Queue stays in place" : @"队列不前进"];
+    if (_queueNext) [parts addObject:_english ? @"Esc Cancel queue" : @"Esc 取消队列"];
+    else [parts addObject:_english ? @"Esc Cancel" : @"Esc 取消"];
     if (_canArm) [parts addObject:[actionLabel(_actionKeys[1]) stringByAppendingString:_english ? @" Queue" : @" 连续粘贴"]];
     if (_canDelete) [parts addObject:[actionLabel(_actionKeys[0]) stringByAppendingString:_english ? @" Delete" : @" 删除"]];
     return [parts componentsJoinedByString:compact ? @"  " : @"    "];
 }
 
+- (NSString *)primaryHint {
+    if (_queueNext && _selected) return _english ? @"Release ⌥ to paste once" : @"松开 ⌥ 仅粘贴此项";
+    if (_queueNext) return _english ? @"Release ⌥ for next" : @"松开 ⌥ 粘贴下一项";
+    return _paste ? (_english ? @"Release ⌥ to paste" : @"松开 ⌥ 粘贴") :
+                    (_english ? @"Click an item to copy" : @"单击条目复制");
+}
+
 - (void)drawFooter:(NSRect)area {
     BOOL narrow = area.size.height > 50;
-    NSString *main = _paste ? (_english ? @"Release ⌥ to paste" : @"松开 ⌥ 粘贴") :
-                              (_english ? @"Click an item to copy" : @"单击条目复制");
+    NSString *main = self.primaryHint;
     NSRect leading = NSMakeRect(16, NSMinY(area), narrow ? area.size.width - 32 : 168, narrow ? 30 : 42);
     NSRect trailing = NSMakeRect(narrow ? 16 : 186, NSMinY(area) + (narrow ? 27 : 0),
                                 area.size.width - (narrow ? 32 : 202), narrow ? 28 : 42);
@@ -1038,11 +1071,14 @@ static NSString *kindSymbol(NSString *type) {
     [NSColor.separatorColor setStroke];
     border.lineWidth = hairline;
     [border stroke];
-    NSString *mode = _paste ? (_english ? @"Quick Paste" : @"便捷粘贴") :
+    NSString *mode = _queueNext ? (_english ? @"Paste Queue" : @"连续粘贴") :
+                     _paste ? (_english ? @"Quick Paste" : @"便捷粘贴") :
                               (_english ? @"Quick Copy" : @"便捷复制");
-    drawLine(mode, NSMakeRect(17, 0, split - 91, 44),
+    drawLine(mode, NSMakeRect(17, 0, split - 86, 44),
              [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], NSColor.labelColor, NSTextAlignmentLeft);
-    NSString *count = [NSString stringWithFormat:@"%ld / %ld", (long)_selected + 1, (long)_items.count];
+    NSInteger start = _queueNext ? (NSInteger)_queueNext : 1;
+    NSString *count = [NSString stringWithFormat:@"%ld / %ld", (long)(start + _selected),
+                       (long)(start + _items.count - 1)];
     drawLine(count, NSMakeRect(split - 78, 0, 63, 44),
              [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
              NSColor.secondaryLabelColor, NSTextAlignmentRight);
@@ -1451,7 +1487,7 @@ bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
     if (!NSThread.isMainThread || !event) return false;
     @autoreleasepool {
         NSDictionary *model = readModel(json, len);
-        if (!model) return false;
+        if (!model || (!paste && model[@"queueNext"])) return false;
         NSInteger selected = [model[@"selected"] integerValue];
         NSArray *items = model[@"items"];
         NSPoint pointer = NSEvent.mouseLocation;
@@ -1481,6 +1517,7 @@ bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
         ECQuickSurface *view = [[ECQuickSurface alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         view.session = session;
         view.items = items;
+        view.queueNext = [model[@"queueNext"] unsignedIntegerValue];
         view.rowRevision = 1;
         view.rowImages = [NSMutableDictionary dictionary];
         view.english = english;
@@ -2344,18 +2381,36 @@ int main(void) {
         [pinView releaseAt:pinPoint];
         CHECK(!activePanel && testCount == 11 && testAction == ECQuickPanelPin &&
               testSession == 56 && testIndex == 1 && NSApp.keyWindow == key);
-        NSDictionary *queue = @{@"selected":@0, @"items":@[
-            @{@"kind":@"queue", @"pinned":@NO, @"title":@"2/5", @"preview":@""}]};
+        NSDictionary *queue = @{@"selected":@0, @"queueNext":@2, @"actionKeys":@[@0,@0,@74,@75], @"items":@[
+            @{@"kind":@"text", @"pinned":@NO, @"title":@"City", @"preview":@"Hangzhou"},
+            @{@"kind":@"image", @"pinned":@NO, @"title":@"", @"preview":@""},
+            @{@"kind":@"masked", @"pinned":@NO, @"title":@"", @"preview":@""},
+            @{@"kind":@"text", @"pinned":@YES, @"title":@"Location", @"preview":@"West Lake"}]};
         NSData *queued = [NSJSONSerialization dataWithJSONObject:queue options:0 error:NULL];
-        CHECK(ec_quick_panel_show(57, queued.bytes, queued.length, true, true, fixtureEvent));
+        CHECK(!ec_quick_panel_show(57,queued.bytes,queued.length,true,false,fixtureEvent));
+        CHECK(ec_quick_panel_show(57,queued.bytes,queued.length,true,true,fixtureEvent));
         ECQuickSurface *step = surface();
-        CHECK([rowTitle(step.items[0],step.english) isEqual:@"Paste Queue   2/5"]);
-        ec_quick_panel_language(57, false);
-        CHECK([rowTitle(step.items[0],step.english) isEqual:@"连续粘贴   2/5"] &&
-              [rowPreview(step.items[0],step.english) containsString:@"取消队列"]);
+        CHECK(step.queueNext == 2 && step.items.count == 4 && step.selected == 0 && !activePanel.visible);
+        CHECK([step.primaryHint containsString:@"next"] && [[step footerKeys:NO] containsString:@"Cancel queue"]);
+        CHECK(paintFixture(step,NSAppearanceNameAqua));
+        CHECK(ec_quick_panel_select(57,1) && paintFixture(step,NSAppearanceNameAqua));
+        [step pressAt:fixturePoint(step.pinRect)];
+        CHECK(testCount == 11 && [step.primaryHint containsString:@"once"]);
+        ec_quick_panel_language(57,false);
+        CHECK([step.primaryHint containsString:@"仅粘贴"] && [[step footerKeys:NO] containsString:@"队列不前进"]);
         CHECK(!step.canArm && !step.canDelete && !step.canPin && testCount == 11);
-        CHECK(paintFixture(step, NSAppearanceNameDarkAqua));
+        CHECK(ec_quick_panel_select(57,2) && [rowTitle(step.items[2],step.english) isEqual:@"已隐藏内容"]);
+        CHECK(paintFixture(step,NSAppearanceNameDarkAqua));
         ec_quick_panel_close(57);
+        for (NSDictionary *patch in @[@{@"queueNext":@0},@{@"queueNext":@48},@{@"canArm":@YES},
+            @{@"canDelete":@YES},@{@"canPin":@YES},@{@"selected":@1},@{@"actionKeys":@[@68,@70,@74,@75]},
+            @{@"items":@[@{@"kind":@"link",@"title":@"URL",@"preview":@"https://example.org/",
+                            @"pinned":@NO,@"canOpen":@YES}]}]) {
+            NSMutableDictionary *invalid = [queue mutableCopy];
+            [invalid addEntriesFromDictionary:patch];
+            NSData *bad = [NSJSONSerialization dataWithJSONObject:invalid options:0 error:NULL];
+            CHECK(!readModel(bad.bytes,bad.length));
+        }
         // The panel only emits an action index. Never call NSWorkspace.
         NSString *web = @"https://example.org/";
         NSString *longLink = [web stringByAppendingString:[@"x" stringByPaddingToLength:1800
@@ -2393,6 +2448,20 @@ int main(void) {
         CHECK(paintFixture(stale,NSAppearanceNameAqua) && ec_quick_panel_select(60,1));
         [stale pressAt:fixturePoint(stale.pinRect)];
         CHECK(!activePanel && testCount == 14 && testAction == ECQuickPanelCancel);
+        CHECK(ec_quick_panel_show(908,queued.bytes,queued.length,true,true,fixtureEvent));
+        step = surface();
+        [step wheel:-1 precise:NO point:fixturePoint([step rowRect:0])];
+        CHECK(step.selected == 1 && testCount == 15 && testAction == ECQuickPanelChanged);
+        NSPoint lastRow = fixturePoint([step rowRect:3]);
+        [step pressAt:lastRow];
+        CHECK(step.selected == 3 && testCount == 16 && testIndex == 3 && testAction == ECQuickPanelChanged);
+        [step releaseAt:lastRow];
+        CHECK(testCount == 16);
+        [step pressAt:fixturePoint(step.closeRect)];
+        CHECK(!activePanel && testCount == 17 && testAction == ECQuickPanelCancel && NSApp.keyWindow == key);
+        [step releaseAt:fixturePoint(step.closeRect)];
+        CHECK(testCount == 17);
+        puts("Quick Paste queue rendered remaining rows, protected masked choices and cancelled on press.");
         CHECK(checkPreviewScrolling() == 0);
         CHECK(checkAnimatedPreview() == 0);
         CHECK(checkPinPaintGate() == 0);

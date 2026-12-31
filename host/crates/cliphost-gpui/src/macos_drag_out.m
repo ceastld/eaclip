@@ -10,11 +10,92 @@ typedef struct {
     const char *kind;
     const uint8_t *bytes;
     size_t length;
+    const char *promise;
 } ECDragPart;
 enum { ECCheckLive = 0, ECCheckWorker = 1, ECCheckMainProvider = 2 };
 typedef bool (*ECDragVerify)(void *,uint8_t);
 typedef bool (*ECDragBegin)(void *);
 typedef void (*ECDragRelease)(void *);
+typedef void *(*ECDragAccept)(void *);
+typedef bool (*ECDragWrite)(void *,size_t,const uint8_t *,size_t);
+
+// Promise requests can arrive on either side of endedAtPoint:. A serial
+// queue gates all writes on the final drop result without blocking AppKit.
+@interface ECDragPromises : NSObject
+@property (strong) NSOperationQueue *queue;
+@property ECDragWrite write;
+@property ECDragRelease retire;
+@property void *payload;
+@property BOOL resolved;
+- (void)resolve:(void *)payload;
+@end
+
+@implementation ECDragPromises
+- (instancetype)init {
+    if ((self = [super init])) {
+        _queue = [NSOperationQueue new];
+        _queue.maxConcurrentOperationCount = 1;
+        _queue.suspended = YES;
+    }
+    return self;
+}
+- (void)expire {
+    if (_payload) _retire(_payload);
+    _payload = NULL;
+}
+- (void)resolve:(void *)payload {
+    if (_resolved) return;
+    _resolved = YES;
+    _payload = payload;
+    _queue.suspended = NO;
+    if (payload) {
+        // Receivers can retain a provider indefinitely. Drop the snapshot on
+        // the same queue that uses it; Rust also checks a monotonic deadline.
+        __weak ECDragPromises *weak = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            ECDragPromises *batch = weak;
+            [batch.queue addOperationWithBlock:^{ [batch expire]; }];
+        });
+    }
+}
+- (void)dealloc { [self expire]; }
+@end
+
+@interface ECImagePromise : NSObject <NSFilePromiseProviderDelegate>
+@property (strong) ECDragPromises *batch;
+@property (copy) NSString *name;
+@property NSUInteger index;
+@property BOOL requested;
+@end
+
+@implementation ECImagePromise
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)provider fileNameForType:(NSString *)type {
+    return self.name;
+}
+- (void)filePromiseProvider:(NSFilePromiseProvider *)provider writePromiseToURL:(NSURL *)url
+    completionHandler:(void (^)(NSError *errorOrNil))completion {
+    NSError *failure = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
+    BOOL first;
+    @synchronized (self) {
+        first = !_requested;
+        _requested = YES;
+    }
+    if (!first || !url.isFileURL || url.isFileReferenceURL || url.baseURL ||
+        (url.host.length && ![url.host isEqualToString:@"localhost"]) || url.user || url.password ||
+        url.port || url.query || url.fragment || ![url.lastPathComponent isEqualToString:_name]) {
+        completion(failure);
+        return;
+    }
+    NSData *path = [url.path dataUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger index = _index;
+    ECDragPromises *batch = _batch;
+    [batch.queue addOperationWithBlock:^{
+        BOOL ok = batch.payload && batch.write(batch.payload,index,path.bytes,path.length);
+        completion(ok ? nil : failure);
+    }];
+}
+@end
 
 @class ECOutgoing;
 @interface ECDragProvider : NSObject <NSPasteboardItemDataProvider>
@@ -27,6 +108,10 @@ typedef void (*ECDragRelease)(void *);
 @property ECDragVerify verify;
 @property ECDragBegin begin;
 @property ECDragRelease releaseContext;
+@property ECDragAccept acceptPromises;
+@property ECDragWrite writePromise;
+@property ECDragRelease retirePromises;
+@property (strong) ECDragPromises *promises;
 @property BOOL checking, finished, started;
 @property (strong) NSEvent *dragEvent;
 @property (strong) NSArray<ECDragProvider *> *providers;
@@ -42,6 +127,8 @@ typedef void (*ECDragRelease)(void *);
 - (BOOL)ignoreModifierKeysForDraggingSession:(nullable NSDraggingSession *)session;
 - (NSDragOperation)draggingSession:(nullable NSDraggingSession *)session
     sourceOperationMaskForDraggingContext:(NSDraggingContext)context;
+- (void)draggingSession:(nullable NSDraggingSession *)session endedAtPoint:(NSPoint)point
+    operation:(NSDragOperation)operation;
 - (void)finish;
 - (NSArray<NSDraggingItem *> *)items:(const ECDragPart *)parts count:(size_t)n point:(NSPoint)p;
 @end
@@ -110,6 +197,7 @@ static BOOL ecOwnWindowAtPointer(void) {
     _timer = nil;
     @synchronized (self) {
         _finished = YES;
+        [_promises resolve:NULL];
         // An abandoned verification may still be using the Rust pointer.
         // It will return to main and finish the release without any join.
         if (!_checking && _context) {
@@ -129,8 +217,14 @@ static BOOL ecOwnWindowAtPointer(void) {
         ? NSDragOperationCopy : NSDragOperationNone;
 }
 - (BOOL)ignoreModifierKeysForDraggingSession:(nullable NSDraggingSession *)session { return YES; }
-- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point
+- (void)draggingSession:(nullable NSDraggingSession *)session endedAtPoint:(NSPoint)point
     operation:(NSDragOperation)operation {
+    @synchronized (self) {
+        if (_promises && !_promises.resolved && _started && operation == NSDragOperationCopy &&
+            [self current:YES]) {
+            [_promises resolve:_acceptPromises(_context)];
+        }
+    }
     [self finish];
 }
 - (NSArray<NSDraggingItem *> *)items:(const ECDragPart *)parts count:(size_t)n point:(NSPoint)p {
@@ -146,22 +240,52 @@ static BOOL ecOwnWindowAtPointer(void) {
         if (index >= 50 || parts[offset].index != index) return nil;
         NSMutableDictionary *formats = [NSMutableDictionary dictionary];
         NSMutableArray *types = [NSMutableArray array];
+        NSString *leaf = nil;
         while (offset < n && parts[offset].index == index) {
             const ECDragPart *part = parts + offset++;
             if (!part->kind || !part->bytes || !part->length || part->length > budget) return nil;
             NSString *type = [NSString stringWithUTF8String:part->kind];
             if (!type || ![allowed containsObject:type] || formats[type]) return nil;
+            if (part->promise) {
+                if (!_acceptPromises || !_writePromise || !_retirePromises ||
+                    [type isEqualToString:NSPasteboardTypeFileURL] ||
+                    [type isEqualToString:NSPasteboardTypeString] ||
+                    [type isEqualToString:NSPasteboardTypeRTF] ||
+                    [type isEqualToString:NSPasteboardTypeHTML]) return nil;
+                leaf = [NSString stringWithUTF8String:part->promise];
+                if (![leaf hasPrefix:@"EaClip-"] || ![leaf.lastPathComponent isEqualToString:leaf])
+                    return nil;
+            }
             budget -= part->length;
             formats[type] = [NSData dataWithBytesNoCopy:(void *)part->bytes
                                                  length:part->length freeWhenDone:NO];
             [types addObject:type];
         }
-        ECDragProvider *provider = [ECDragProvider new];
-        provider.source = self;
-        provider.values = formats;
-        [providers addObject:provider];
-        NSPasteboardItem *writer = [NSPasteboardItem new];
-        if (![writer setDataProvider:provider forTypes:types]) return nil;
+        id<NSPasteboardWriting> writer;
+        if (leaf) {
+            if (types.count != 1) return nil;
+            if (!_promises) {
+                _promises = [ECDragPromises new];
+                _promises.write = _writePromise;
+                _promises.retire = _retirePromises;
+            }
+            ECImagePromise *delegate = [ECImagePromise new];
+            delegate.batch = _promises;
+            delegate.index = index;
+            delegate.name = leaf;
+            NSFilePromiseProvider *promise = [[NSFilePromiseProvider alloc]
+                initWithFileType:types.firstObject delegate:delegate];
+            promise.userInfo = delegate; // The delegate property is weak.
+            writer = promise;
+        } else {
+            ECDragProvider *provider = [ECDragProvider new];
+            provider.source = self;
+            provider.values = formats;
+            [providers addObject:provider];
+            NSPasteboardItem *boardItem = [NSPasteboardItem new];
+            if (![boardItem setDataProvider:provider forTypes:types]) return nil;
+            writer = boardItem;
+        }
         NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:writer];
         NSString *name = formats[NSPasteboardTypeFileURL] ? @"doc" :
             (formats[NSPasteboardTypeString] ? @"doc.text" : @"photo");
@@ -216,7 +340,8 @@ bool ec_drag_out_crossed(void *rawView) {
 // Always consume the Rust box exactly once. AppKit may enter a nested event
 // loop, so defer the session start until GPUI has released all its borrows.
 void ec_drag_out_start(void *rawView, const ECDragPart *parts, size_t count,
-                       void *context, ECDragVerify verify, ECDragBegin begin, ECDragRelease release) {
+                       void *context, ECDragVerify verify, ECDragBegin begin, ECDragRelease release,
+                       ECDragAccept accept, ECDragWrite write, ECDragRelease retire) {
     if (!context || !release) return;
     if (!verify || !begin || !ec_drag_out_crossed(rawView)) { release(context); return; }
     ECOutgoing *source = [ECOutgoing new];
@@ -224,6 +349,9 @@ void ec_drag_out_start(void *rawView, const ECDragPart *parts, size_t count,
     source.verify = verify;
     source.begin = begin;
     source.releaseContext = release;
+    source.acceptPromises = accept;
+    source.writePromise = write;
+    source.retirePromises = retire;
     @try {
         NSView *view = (__bridge NSView *)rawView;
         source.view = view;
@@ -295,6 +423,70 @@ static bool ecTestDrag(void *ctx, uint8_t mode) { return *(bool *)ctx; }
 static bool ecTestBegin(void *ctx) { claimed++; return *(bool *)ctx; }
 static void ecTestRelease(void *ctx) { retired++; }
 
+// No file or board is created. A synthetic receiver asks real AppKit providers
+// for two different items, before and after mouse-up, with a fake byte sink.
+static int ecPromiseWrites, ecPromiseRetired;
+static void *ecTestAccept(void *ctx) { return ctx; }
+static bool ecTestWrite(void *ctx, size_t index, const uint8_t *path, size_t length) {
+    if (NSThread.isMainThread || !*(bool *)ctx || (index != 0 && index != 2)) return false;
+    NSString *value = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
+    if (![value isEqualToString:index ? @"/synthetic/EaClip-03.jpg" : @"/synthetic/EaClip-01.png"])
+        return false;
+    ecPromiseWrites++;
+    return true;
+}
+static void ecTestRetire(void *ctx) { ecPromiseRetired++; }
+
+static BOOL ecPromiseCase(NSDragOperation operation, BOOL live) {
+    bool active = true;
+    ECOutgoing *source = [ECOutgoing new];
+    source.context = &active;
+    source.verify = ecTestDrag;
+    source.begin = ecTestBegin;
+    source.releaseContext = ecTestRelease;
+    source.acceptPromises = ecTestAccept;
+    source.writePromise = ecTestWrite;
+    source.retirePromises = ecTestRetire;
+    const uint8_t marker[] = {1};
+    const uint8_t file[] = "file:///synthetic/demo.txt";
+    ECDragPart parts[] = {
+        {0,"public.png",marker,1,"EaClip-01.png"},
+        {1,"public.file-url",file,sizeof(file)-1,NULL},
+        {2,"public.jpeg",marker,1,"EaClip-03.jpg"},
+    };
+    NSArray<NSDraggingItem *> *items = [source items:parts count:3 point:NSZeroPoint];
+    if (items.count != 3 || source.providers.count != 1 ||
+        ![items[1].item isKindOfClass:NSPasteboardItem.class] || ![source claimSession]) return NO;
+    NSFilePromiseProvider *first = items[0].item, *last = items[2].item;
+    if (![first isKindOfClass:NSFilePromiseProvider.class] ||
+        ![last isKindOfClass:NSFilePromiseProvider.class] || !first.delegate || !last.delegate ||
+        ![[first.delegate filePromiseProvider:first fileNameForType:first.fileType]
+           isEqualToString:@"EaClip-01.png"]) return NO;
+    BOOL accepted = operation == NSDragOperationCopy && live;
+    int writes = ecPromiseWrites, released = ecPromiseRetired;
+    __block int done = 0, success = 0;
+    void (^reply)(NSError *) = ^(NSError *error) {
+        done++;
+        if (!error) success++;
+    };
+    NSURL *a = [NSURL URLWithString:@"file:///synthetic/EaClip-01.png"];
+    NSURL *b = [NSURL URLWithString:@"file:///synthetic/EaClip-03.jpg"];
+    [last.delegate filePromiseProvider:last writePromiseToURL:b completionHandler:reply];
+    ECDragPromises *batch = source.promises;
+    if (!batch.queue.suspended || done || ecPromiseWrites != writes) return NO;
+    active = live;
+    [source draggingSession:nil endedAtPoint:NSZeroPoint operation:operation];
+    if (batch.queue.suspended || !source.finished || source.context) return NO;
+    [first.delegate filePromiseProvider:first writePromiseToURL:a completionHandler:reply];
+    [batch.queue waitUntilAllOperationsAreFinished];
+    [first.delegate filePromiseProvider:first writePromiseToURL:a completionHandler:reply];
+    [batch.queue waitUntilAllOperationsAreFinished];
+    [batch expire];
+    [batch expire];
+    return done == 3 && success == (accepted ? 2 : 0) && ecPromiseWrites == writes + success &&
+        ecPromiseRetired == released + (accepted ? 1 : 0);
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -312,8 +504,8 @@ int main(void) {
         NSData *text = [@"青屿设计周 🦀" dataUsingEncoding:NSUTF8StringEncoding];
         NSData *file = [@"file:///private/tmp/example%20file" dataUsingEncoding:NSUTF8StringEncoding];
         ECDragPart parts[] = {
-            {0,"public.utf8-plain-text",text.bytes,text.length},
-            {1,"public.file-url",file.bytes,file.length},
+            {0,"public.utf8-plain-text",text.bytes,text.length,NULL},
+            {1,"public.file-url",file.bytes,file.length,NULL},
         };
         if ([source items:parts count:2 point:NSZeroPoint].count != 2 ||
             ![source ignoreModifierKeysForDraggingSession:nil] ||
@@ -346,7 +538,7 @@ int main(void) {
         live = true;
         [retained pasteboard:nil item:stale provideDataForType:NSPasteboardTypeString];
         if (stale.types.count || retired != 1) return 16;
-        ec_drag_out_start(NULL,NULL,0,&live,ecTestDrag,ecTestBegin,ecTestRelease);
+        ec_drag_out_start(NULL,NULL,0,&live,ecTestDrag,ecTestBegin,ecTestRelease,NULL,NULL,NULL);
         if (retired != 2 || claimed != 1) return 17;
         // Return to an internal target while a check is in flight. The
         // pending source cannot claim, publish or prematurely free its state.
@@ -365,6 +557,10 @@ int main(void) {
         [pending finish];
         if (retired != 3 || claimed != 1) return 22;
         puts("Outgoing drag verified copy-only items, deferred data and stale sessions offscreen.");
+        if (!ecPromiseCase(NSDragOperationNone,YES) || !ecPromiseCase(NSDragOperationMove,YES) ||
+            !ecPromiseCase(NSDragOperationCopy,NO) || !ecPromiseCase(NSDragOperationCopy,YES))
+            return 23;
+        puts("Mixed file drags delivered image promises only after copy and rejected cancelled requests.");
         return 0;
     }
 }

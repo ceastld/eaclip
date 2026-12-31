@@ -135,6 +135,14 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     copy.end = CGPointApplyAffineTransform(m.end,local);
     copy.offset = CGPointZero;
     if (m.rotationCount) copy.rotationPivot = CGPointApplyAffineTransform(m.rotationPivot,local);
+    // A uniform transform scales style lengths. Stretching one edge just
+    // changes the effective half-side cap in the shared drawing path.
+    if (m.tool == RSEBox && (uniform || fabs(sx-sy)<1e-7)) {
+        RSEBoxCorners c = m.corners;
+        for (int i=0;i<4;i++) c.values[i] *= sx;
+        if (!rseValidCorners(c)) return m;
+        copy.corners = c;
+    }
     if (m.path.count) {
         copy.traceTransform = CGAffineTransformConcat(rseTrace(m),local);
         if (m.tool == RSEPolyline) copy.end = rseLastVertex(copy);

@@ -339,6 +339,42 @@ int rustshot_editor_demo(void) {
                 ecDemoFrame(image,@"image",2,pointer,NO);
             }
         }
+        // Use the same local corner sheet and commit as the visible property
+        // strip. Keep this separate from the established movie timeline.
+        [window setContentSize:NSMakeSize(1200,750)];
+        RSECanvas *rect = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        rect.overlay = YES;
+        rect.source = v.source;
+        window.contentView = rect;
+        [rect configure];
+        rect.selection = NSMakeRect(76,42,1048,568);
+        rect.tool = RSEEdit;
+        RSEMark *outline = rseEffectFixture(RSEBox,NSMakePoint(608,321),NSMakePoint(101,147));
+        outline.colour = ecPosterInk(0xe6563c);
+        outline.weight = 5;
+        [rect commit:outline];
+        [rect layoutSubtreeIfNeeded];
+        RSECornerForm *radii = rect.cornerForm;
+        if (!radii || ![rect visibleCommand:RSEBoxRadius].enabled) return 32;
+        BOOL (^roundCorners)(RSECornerForm *) = rect.cornerCommit;
+        [radii toggle:nil];
+        rseCornerInput(radii,1,@"8");
+        rseCornerInput(radii,2,@"44");
+        rseCornerInput(radii,3,@"8");
+        rseCornerInput(radii,0,@"44");
+        [style removeFromSuperview];
+        host.frame = NSMakeRect(678,110,NSWidth(radii.frame)+4,NSHeight(radii.frame)+4);
+        [rect addSubview:host];
+        [host.contentView addSubview:radii];
+        [radii setFrameOrigin:NSMakePoint(1,1)];
+        if (radii.window != window || !radii.applyButton.enabled || window.visible) return 33;
+        ecDemoFrame(rect,@"corner",0,[radii.applyButton convertPoint:NSMakePoint(46,16) toView:rect],NO);
+        [host removeFromSuperview];
+        if (!roundCorners(radii) || !rseSameCorners(rect.picked.corners,(RSEBoxCorners){{44,8,44,8},1})) return 34;
+        [rect layoutSubtreeIfNeeded];
+        CGPoint handles[4];
+        if (![rect cornerHandles:handles marks:rect.picks]) return 35;
+        ecDemoFrame(rect,@"corner",1,handles[0],NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

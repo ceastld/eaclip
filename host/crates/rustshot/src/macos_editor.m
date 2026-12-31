@@ -221,7 +221,7 @@ static BOOL rseBlur(RSETool tool) { return tool == RSEBlur || tool == RSEBlurBru
 static BOOL rseFilter(RSETool tool) { return tool == RSEMosaic || tool == RSEMosaicBrush || rseBlur(tool); }
 static CGFloat rseDiameter(CGFloat weight) { return MAX(16,weight*8); }
 
-enum { RSEOutline = 1001, RSEFilled, RSEFinishLine, RSECancelLine, RSEMaxVertices = 512 };
+enum { RSEOutline = 1001, RSEFilled, RSEFinishLine, RSECancelLine, RSEBoxRadius, RSEMaxVertices = 512 };
 static BOOL rseFigure(RSETool tool) {
     return tool == RSEBox || tool == RSEOval || (tool >= RSETriangle && tool <= RSEPolyline);
 }
@@ -289,6 +289,7 @@ typedef struct {
     uint32_t outlineRGB, backgroundRGB;
 } RSETextDecoration;
 
+#import "macos_editor_corners.h"
 @class RSECut;
 @interface RSEMark : NSObject <NSCopying>
 @property RSETool tool;
@@ -303,6 +304,7 @@ typedef struct {
 @property RSEArrowKind arrowKind;
 @property BOOL dashed;
 @property BOOL filled;
+@property RSEBoxCorners corners;
 @property CGPoint bend; // midpoint displacement from the chord, in image pixels
 @property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
@@ -342,6 +344,7 @@ typedef struct {
     m.arrowKind = self.arrowKind;
     m.dashed = self.dashed;
     m.filled = self.filled;
+    m.corners = self.corners;
     m.bend = self.bend;
     m.level = self.level;
     m.colour = self.colour;
@@ -629,7 +632,8 @@ static BOOL rseFigureFilled(RSEMark *m) {
 static CGPathRef rseCreateFigure(RSEMark *m) {
     CGRect box = rseBounds(m);
     if (m.tool == RSEOval) return CGPathCreateWithEllipseInRect(box,NULL);
-    if (m.tool == RSEBox || m.tool == RSEHighlightBox) return CGPathCreateWithRect(box,NULL);
+    if (m.tool == RSEBox) return rseCreateBox(box,m.corners);
+    if (m.tool == RSEHighlightBox) return CGPathCreateWithRect(box,NULL);
     CGMutablePathRef path = CGPathCreateMutable();
     if (m.tool == RSEPolyline) {
         CGPathMoveToPoint(path,NULL,m.start.x,m.start.y);
@@ -1919,10 +1923,12 @@ typedef struct {
 @property(strong) RSEMarquee *marquee;
 @property BOOL bending, dashed;
 @property RSEGrip resizeGrip;
+@property NSUInteger cornerGrab; // Local corner index + 1, independent of resize handles.
 @property NSPoint resizePointer;
 @property BOOL toggleAfterGrip;
 @property RSEArrowKind arrowKind;
 @property BOOL figureFilled;
+@property RSEBoxCorners boxCorners;
 @property NSUInteger movingVertex; // selected polyline vertex index + 1
 @property(strong) NSMutableArray<NSValue *> *vertexRedo;
 @property(strong) NSTrackingArea *vertexTracking;
@@ -2010,6 +2016,9 @@ typedef struct {
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
 - (void)editColour;
+- (void)editCorners;
+- (BOOL)hasCornerTarget;
+- (BOOL)canEditCorners;
 - (NSUInteger)currentOpacity;
 - (BOOL)containsSelectedPoint:(NSPoint)point;
 - (void)finishPolyline:(BOOL)commit;
@@ -2373,6 +2382,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         self.dashed = [s[@"dashed"] boolValue];
     }
     if (rseFigure(tool)) self.figureFilled = [s[@"filled"] boolValue];
+    if (tool == RSEBox) self.boxCorners = rsepCorners(s);
     if (tool == RSELens) self.lensFactor = [s[@"level"] unsignedIntegerValue];
     if (tool == RSESpotlight) self.dimPercent = [s[@"level"] unsignedIntegerValue];
     if (tool == RSEEraser) self.objectSize = [s[@"diameter"] integerValue] ?: 48;
@@ -2508,7 +2518,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.lasso) { [self invoke:RSECancel]; return NO; }
     if (self.smartPass) { [self cancelSmart]; return NO; }
     if (self.eraseJob) { [self finishErase:NO]; return NO; }
-    if (self.resizeGrip) { [self finishDrag:NO]; return NO; }
+    if (self.resizeGrip || self.cornerGrab) { [self finishDrag:NO]; return NO; }
     if (self.draft.tool == RSEPolyline) { [self finishPolyline:NO]; return NO; }
     if (self.stitchJob || self.stitchBase || [(RSEWindow *)sender parked].hasResultEdits) {
         [self invoke:RSECancel];
@@ -2531,7 +2541,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.draft.tool == RSEFillBrush) [self invoke:RSECancel];
     if (self.eraseJob) [self finishErase:NO];
     if (self.erasePointerVisible) { self.erasePointerVisible = NO; self.needsDisplay = YES; }
-    if (self.resizeGrip || self.marquee) [self finishDrag:NO];
+    if (self.resizeGrip || self.cornerGrab || self.marquee) [self finishDrag:NO];
 }
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds cursor:self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
@@ -3447,6 +3457,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         else if (rseSizeLabel(self.picked))
             self.hint.stringValue = rseBarText(@"拖四角等比缩放    方向键微调    ⇧ 点选多个    ⌘D 复制一份    Esc 取消",
                 @"Drag a corner to scale    Arrows to move    ⇧-click to select more    ⌘D Duplicate    Esc Cancel");
+        else if (self.picked.tool == RSEBox)
+            self.hint.stringValue = rseBarText(@"拖动菱形调圆角    “圆角”可分离四角    方块缩放    Esc 取消",
+                @"Drag a diamond to round corners    Corners to separate    Squares resize    Esc Cancel");
         else if (!rseArrowTool(self.picked.tool) && self.picked.tool != RSEPolyline)
             self.hint.stringValue = rseBarText(@"拖边角调整大小    ⇧ 保持比例    ⇧ 点选多个    方向键微调    Esc 取消",
                 @"Drag handles to resize    ⇧ Keep proportions    ⇧-click to select more    Arrows to move    Esc Cancel");
@@ -3562,6 +3575,28 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     return found;
 }
+- (BOOL)cornerHandles:(CGPoint *)points marks:(NSArray<RSEMark *> *)items {
+    if (self.tool != RSEEdit || items.count != 1 || items.firstObject.tool != RSEBox ||
+        !rseResizeAllowed(items,self.marks,self.selection,self.shape)) return NO;
+    RSEMark *m = items.firstObject;
+    RSEBoxCorners style = m.corners;
+    CGRect box = rseBounds(m);
+    CGFloat unit = 1/self.scale;
+    float local[8];
+    if (!rustshot_corner_handles(&style,box.origin.x,box.origin.y,box.size.width,box.size.height,
+                                 6*unit,local)) return NO;
+    RSEGripLayout layout = rseGripLayout(items);
+    for (int i=0;i<4;i++) {
+        points[i] = CGPointApplyAffineTransform(CGPointMake(local[2*i],local[2*i+1]),rsePlacement(m));
+        if (![self showVertex:points[i] radius:6*unit]) return NO;
+        for (RSEGrip g=RSEGripNW;g<=RSEGripSE;g++) {
+            CGPoint p;
+            if ([self gripPoint:g layout:layout unit:unit point:&p] &&
+                rseaDist(points[i],p) < 14*unit) return NO;
+        }
+    }
+    return YES;
+}
 - (void)drawResizeGrips:(CGContextRef)c marks:(NSArray<RSEMark *> *)items {
     if (self.tool != RSEEdit || !items.count || !rseResizeAllowed(items,self.marks,self.selection,self.shape))
         return;
@@ -3579,6 +3614,22 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         CGRect rect = rseDab(p,(g == self.resizeGrip ? 9 : 7)*unit);
         CGContextFillRect(c,rect);
         CGContextStrokeRect(c,rect);
+    }
+    CGPoint corners[4];
+    if ([self cornerHandles:corners marks:items]) {
+        CGContextSetFillColorWithColor(c,NSColor.systemTealColor.CGColor);
+        CGContextSetStrokeColorWithColor(c,NSColor.whiteColor.CGColor);
+        for (int i=0;i<4;i++) {
+            CGFloat radius = (self.cornerGrab == i+1 ? 6 : 5)*unit;
+            CGPoint p = corners[i];
+            CGContextBeginPath(c);
+            CGContextMoveToPoint(c,p.x-radius,p.y);
+            CGContextAddLineToPoint(c,p.x,p.y-radius);
+            CGContextAddLineToPoint(c,p.x+radius,p.y);
+            CGContextAddLineToPoint(c,p.x,p.y+radius);
+            CGContextClosePath(c);
+            CGContextDrawPath(c,kCGPathFillStroke);
+        }
     }
     CGContextRestoreGState(c);
 }
@@ -3855,6 +3906,99 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         !self.shapeDraft && (!self.draft || self.draft.tool == RSEPolyline) &&
         !self.window.attachedSheet && !NSIsEmptyRect(self.selection);
 }
+- (BOOL)hasCornerTarget {
+    if (self.draft || self.shapeDraft) return NO;
+    if (!self.picks.count) return self.tool == RSEBox;
+    for (RSEMark *m in self.picks) if (m.tool == RSEBox) return YES;
+    return NO;
+}
+- (BOOL)canEditCorners {
+    if (!self.hasCornerTarget || !self.canChooseFigure || self.pinAccess.revoked || self.smartPass ||
+        self.eraseJob || self.stitchJob || self.marquee || self.rendering) return NO;
+    return !self.picks.count || rseResizeAllowed(self.picks,self.marks,self.selection,self.shape);
+}
+- (RSECornerForm *)cornerForm {
+    if (!self.canEditCorners) return nil;
+    RSEBoxCorners model = self.boxCorners;
+    uint32_t mixed = 0;
+    NSUInteger count = 0;
+    CGFloat limit = 50;
+    for (RSEMark *m in self.picks) {
+        if (m.tool != RSEBox) continue;
+        RSEBoxCorners c = m.corners;
+        if (!rseValidCorners(c)) return nil;
+        if (!count++) model = c;
+        if (c.independent) model.independent = 1;
+        for (int i=0;i<4;i++) {
+            limit = MAX(limit,c.values[i]);
+            if (model.values[i] != c.values[i]) mixed |= 1u<<i;
+        }
+    }
+    return [[RSECornerForm alloc] initWithCorners:model mixed:mixed limit:limit count:count];
+}
+- (BOOL (^)(RSECornerForm *))cornerCommit {
+    NSArray *marks = self.marks, *picks = self.picks;
+    RSETool tool = self.tool;
+    NSRect crop = self.selection;
+    RSShape *shape = self.shape;
+    NSUInteger revision = self.editRevision;
+    id source = self.source;
+    RSEBoxCorners original = self.boxCorners;
+    return ^BOOL(RSECornerForm *form) {
+        if (!self.canEditCorners || self.marks != marks || self.picks != picks || self.tool != tool ||
+            self.source != source || self.shape != shape || !NSEqualRects(self.selection,crop) ||
+            self.editRevision != revision || !rseSameCorners(self.boxCorners,original) || ![form updateDraft])
+            return NO;
+        RSEBoxCorners change = form.change;
+        if (!picks.count) {
+            RSEBoxCorners style = original;
+            if (!rustshot_corner_apply(&style,&change,form.mask,50)) return NO;
+            if (!rseSameCorners(style,original)) {
+                NSDictionary *profile = rsepCornerFields(style);
+                [self rememberParameters:profile];
+                self.boxCorners = rsepCorners(profile);
+                [self refresh];
+            }
+            return YES;
+        }
+        NSMutableArray<RSEMark *> *next = [picks mutableCopy];
+        for (NSUInteger i=0; i<next.count; i++) {
+            RSEMark *m = next[i];
+            if (m.tool != RSEBox) continue;
+            RSEBoxCorners c = m.corners;
+            if (!rustshot_corner_apply(&c,&change,form.mask,form.limit)) return NO;
+            if (rseSameCorners(c,m.corners)) continue;
+            RSEMark *copy = [m copy];
+            copy.corners = c;
+            next[i] = copy;
+        }
+        if ([next isEqualToArray:picks]) return YES;
+        if (!rseResizeAllowed(next,marks,crop,shape)) return NO;
+        [self replacePicks:next];
+        return self.marks != marks;
+    };
+}
+- (void)editCorners {
+    NSWindow *owner = self.window;
+    if (!owner || owner.contentView != self || owner.attachedSheet) return;
+    RSECornerForm *form = self.cornerForm;
+    if (!form) return;
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.title = form.title;
+    sheet.contentView = form;
+    BOOL (^commit)(RSECornerForm *) = self.cornerCommit;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse result) {
+        if (self.window != owner || owner.contentView != self || !owner.visible) return;
+        [owner makeFirstResponder:self];
+        if (result == NSModalResponseOK && !commit(form))
+            self.hint.stringValue = rseBarText(@"编辑状态已改变，圆角未应用",
+                                               @"Editing state changed. Corners were not applied.");
+    }];
+    [sheet makeFirstResponder:form.value];
+    [form.value selectText:nil];
+}
 - (void)chooseFigure:(NSMenuItem *)item {
     if (!item.enabled || !self.canChooseFigure) return;
     if (self.draft || self.picks.count) {
@@ -3869,6 +4013,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [self finishPolyline:action == RSEFinishLine];
         return;
     }
+    if (action == RSEBoxRadius) { [self editCorners]; return; }
     if (action != RSEOutline && action != RSEFilled) return;
     BOOL fill = action == RSEFilled;
     if (!self.picks.count) {
@@ -3922,6 +4067,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     NSMenuItem *outline = add(rseBarText(@"空心形状 / 开放折线",@"Outline Shapes / Open Polylines"),RSEOutline);
     NSMenuItem *fill = add(rseBarText(@"填充形状 / 闭合折线",@"Fill Shapes / Close Polylines"),RSEFilled);
+    if (self.hasCornerTarget)
+        add(rseBarText(@"矩形圆角…",@"Rectangle Corners…"),RSEBoxRadius).enabled = self.canEditCorners;
     if (!count) outline.enabled = fill.enabled = NO;
     else if (filled && filled != count) outline.state = fill.state = NSControlStateValueMixed;
     else if (filled) fill.state = NSControlStateValueOn;
@@ -4775,6 +4922,17 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return;
     }
     BOOL editLabel = twice && !toggle && hit.tool == RSEText;
+    CGPoint corners[4];
+    if (!twice && !toggle && [self containsSelectedPoint:p] &&
+        !rseTouchesMask(rseDab(p,1),self.marks,nil) && [self cornerHandles:corners marks:self.picks]) {
+        for (int i=0;i<4;i++) if (rseaDist(p,corners[i]) <= 6/self.scale) {
+            self.cornerGrab = i+1;
+            self.anchor = p;
+            self.editingDrag = YES;
+            [self refresh];
+            return;
+        }
+    }
     self.resizeGrip = editLabel ? RSEGripNone : [self resizeAt:p];
     self.toggleAfterGrip = self.resizeGrip && toggle;
     if (self.resizeGrip) {
@@ -4854,6 +5012,27 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         self.needsDisplay = YES;
         return;
     }
+    if (self.cornerGrab) {
+        self.preview = nil;
+        RSEMark *m = self.picked;
+        if (m.tool == RSEBox && self.picks.count == 1 && hypot(dx,dy)*self.scale >= 2) {
+            CGPoint a = rseLocalPoint(m,self.anchor), b = rseLocalPoint(m,p);
+            RSEBoxCorners style = m.corners;
+            CGRect bounds = rseBounds(m);
+            if (rustshot_corner_drag(&style,self.cornerGrab-1,bounds.size.width,bounds.size.height,
+                                     b.x-a.x,b.y-a.y)) {
+                RSEMark *test = [m copy];
+                test.corners = style;
+                if (rseResizeAllowed(@[test],self.marks,self.selection,self.shape))
+                    self.preview = @[test];
+            }
+        }
+        RSEBoxCorners current = self.preview.count ? self.preview.firstObject.corners : m.corners;
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"圆角 %.1f px    Esc 取消",
+            @"Corner radius %.1f px    Esc Cancel"),current.values[self.cornerGrab-1]];
+        self.needsDisplay = YES;
+        return;
+    }
     if (self.resizeGrip) {
         self.resizePointer = p;
         self.preview = nil;
@@ -4915,12 +5094,13 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return;
     }
     NSArray *next = self.preview;
-    if (self.resizeGrip && commit) {
+    if ((self.resizeGrip || self.cornerGrab) && commit) {
         if (self.toggleAfterGrip) [self togglePicked:rseGroupHit(self,self.anchor)];
         else if (next && (!rseResizeAllowed(self.picks,self.marks,self.selection,self.shape) ||
                           !rseResizeAllowed(next,self.marks,self.selection,self.shape))) next = nil;
     }
     self.resizeGrip = RSEGripNone;
+    self.cornerGrab = 0;
     self.toggleAfterGrip = NO;
     self.preview = nil;
     self.editingDrag = NO;
@@ -5139,6 +5319,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         self.needsDisplay = YES;
     }
     if (rseFigure(mark.tool)) mark.filled = self.figureFilled && mark.tool != RSEHighlightBox;
+    if (mark.tool == RSEBox) mark.corners = self.boxCorners;
     if (mark.tool == RSEPolyline) {
         mark.path = [NSMutableArray array];
         self.vertexRedo = [NSMutableArray array];
@@ -10879,6 +11060,8 @@ static int rseSmokeGroupResize(id source) {
     return 0;
 }
 
+#import "macos_editor_corners_smoke.h"
+
 static int rseSmokeFigures(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     v.source = source;
@@ -12192,6 +12375,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (arrows) return arrows;
             int figures = rseSmokeFigures(source);
             if (figures) return figures;
+            int corners = rseSmokeCorners(source);
+            if (corners) return corners;
             int resize = rseSmokeResize(source);
             if (resize) return resize;
             int groupResize = rseSmokeGroupResize(source);

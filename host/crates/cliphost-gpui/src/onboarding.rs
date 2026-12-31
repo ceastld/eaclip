@@ -7,8 +7,8 @@ use crate::{
 };
 use cliphost_core::{global_hotkey, i18n::tr, paths::AppPaths, DismissBehavior, HostState};
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Window,
-    WindowBounds, WindowOptions,
+    div, prelude::*, px, size, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Window,
+    WindowOptions,
 };
 use serde_json::{json, Value};
 use std::{fs, io::{self, Read}, path::Path, sync::{Arc, OnceLock}};
@@ -283,16 +283,14 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
     let tokens = DesignTokens::from_json(TOKENS_JSON)?;
     let custom_theme = (original.theme == "custom")
         .then(|| crate::custom_theme::resolved_tokens(&tokens, &host.config_get()).themes.light);
-    let bounds = Bounds::centered(None, size(px(656.), px(496.)), cx);
+    let options = crate::platform::tool_popup_options(
+        size(px(656.), px(496.)), size(px(520.), px(360.)), false, cx,
+    );
     let handle = cx
         .open_window(
             WindowOptions {
-                titlebar: None,
-                focus: false,
                 show: !(cfg!(debug_assertions) && cliphost_core::is_headless()),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(520.), px(360.))),
-                ..Default::default()
+                ..options
             },
             move |window, cx| {
                 window.set_window_title(tr("EaClip · 使用引导", "EaClip · Getting started"));

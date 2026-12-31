@@ -138,14 +138,8 @@ fn open(cx: &mut App) -> Option<WindowHandle<DragPreview>> {
     let handle = cx
         .open_window(
             WindowOptions {
-                titlebar: None,
-                focus: false,
-                show: false,
-                is_resizable: false,
-                is_minimizable: false,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_background: gpui::WindowBackgroundAppearance::Transparent,
-                ..Default::default()
+                ..crate::platform::popup::passive_options()
             },
             |window, cx| {
                 window.set_window_title(tr("EaClip · 拖动预览", "EaClip · Drag preview"));

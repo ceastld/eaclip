@@ -1850,7 +1850,7 @@ pub(crate) fn tool_popup_options(
     hidden_tool_options(bounds, display_id, minimum, focus)
 }
 
-fn hidden_tool_options(
+pub(crate) fn hidden_tool_options(
     bounds: gpui::Bounds<gpui::Pixels>,
     display_id: Option<gpui::DisplayId>,
     minimum: gpui::Size<gpui::Pixels>,

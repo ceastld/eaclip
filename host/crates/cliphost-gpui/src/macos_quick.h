@@ -9,7 +9,7 @@ enum { ECQuickStart=1, ECQuickCancel, ECQuickRemember, ECQuickPreview,
        ECQuickCopy, ECQuickPaste, ECQuickArm, ECQuickDelete, ECQuickPin, ECQuickOpenLink,
        ECQuickPreviewFile, ECQuickHideFile };
 typedef bool (*ECQuickSend)(uint64_t session, uint32_t action, uint32_t index,
-                            int64_t clipboardVersion, void *target);
+                            int64_t clipboardVersion, uint64_t queueToken, void *target);
 // Low to high bytes are delete, queue, previous, next (single-key VK).
 // High word is the cancellation generation. UINT64_MAX indicates busy.
 typedef uint64_t (*ECQuickKeys)(void);

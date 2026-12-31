@@ -92,6 +92,7 @@ mod native {
         kind: *const c_char,
         bytes: *const u8,
         len: usize,
+        promise: *const c_char,
     }
 
     unsafe extern "C" {
@@ -104,6 +105,9 @@ mod native {
             verify: extern "C" fn(*mut c_void, u8) -> bool,
             begin: extern "C" fn(*mut c_void) -> bool,
             release: extern "C" fn(*mut c_void),
+            accept: extern "C" fn(*mut c_void) -> *mut c_void,
+            write: extern "C" fn(*mut c_void, usize, *const u8, usize) -> bool,
+            retire: extern "C" fn(*mut c_void),
         );
     }
 
@@ -149,6 +153,9 @@ mod native {
                         kind: kind.as_ptr(),
                         bytes: bytes.as_ptr(),
                         len: bytes.len(),
+                        promise: snapshot
+                            .promise_name(index)
+                            .map_or(std::ptr::null(), |name| name.as_ptr()),
                     });
                 }
             }
@@ -221,6 +228,44 @@ mod native {
     extern "C" fn release(context: *mut c_void) {
         // The native entry always consumes exactly one Box, also on failure.
         drop(unsafe { Box::from_raw(context.cast::<Transfer>()) });
+    }
+
+    // AppKit releases the source at mouse-up. A promise owns only the frozen
+    // export, never the gesture, GPUI window, lease or verification worker.
+    type Promises = Arc<Mutex<MacDragExport>>;
+
+    extern "C" fn accept_promises(context: *mut c_void) -> *mut c_void {
+        let transfer = unsafe { &*context.cast::<Transfer>() };
+        if !transfer.handoff.committed.load(Ordering::Acquire)
+            || !transfer.valid.load(Ordering::Acquire)
+            || !transfer.payload.try_lock().is_ok_and(|mut p| p.accept_promises())
+        {
+            return std::ptr::null_mut();
+        }
+        Box::into_raw(Box::new(transfer.payload.clone())).cast()
+    }
+
+    extern "C" fn write_promise(
+        context: *mut c_void,
+        index: usize,
+        bytes: *const u8,
+        len: usize,
+    ) -> bool {
+        if context.is_null() || bytes.is_null() || !(1..=4096).contains(&len) {
+            return false;
+        }
+        // The serial promise queue keeps both pointers alive until return.
+        let payload = unsafe { &*context.cast::<Promises>() };
+        let Ok(path) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }) else {
+            return false;
+        };
+        payload.lock().is_ok_and(|mut export| {
+            export.write_promise(index, std::path::Path::new(path)).is_ok()
+        })
+    }
+
+    extern "C" fn retire_promises(context: *mut c_void) {
+        drop(unsafe { Box::from_raw(context.cast::<Promises>()) });
     }
 
     fn changed() -> String {
@@ -361,6 +406,9 @@ mod native {
                     verify,
                     begin,
                     release,
+                    accept_promises,
+                    write_promise,
+                    retire_promises,
                 );
             }
             Ok(true)
