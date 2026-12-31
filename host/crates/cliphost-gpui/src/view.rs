@@ -7194,6 +7194,7 @@ impl ClipboardPreview {
                 "historyList": self.focus.is_focused(window),
                 "historySearch": self.search.read(cx).focus_handle().is_focused(window),
                 "favorites": self.favorites.as_ref().map(|view| view.read(cx).search_focus_report(window, cx)),
+                "phraseDraft": self.phrase_editor_focus_report(window, cx),
             });
             report["listSettings"] = self.list_settings_diagnostics(window, cx);
             report["filterPopover"] = self.filter_popover_diagnostics(window, cx);
@@ -8057,8 +8058,13 @@ impl Render for ClipboardPreview {
                 }
                 this.cancel_native_hover();
                 if this.phrases.draft.is_some() {
-                    if event.keystroke.key == "escape" { this.close_phrase_draft(window, cx); }
-                    cx.stop_propagation(); return;
+                    if event.keystroke.key == "escape" {
+                        this.close_phrase_draft(window, cx);
+                        cx.stop_propagation();
+                    }
+                    // Keep history shortcuts disabled while the editor is open, but let
+                    // unhandled keydowns reach the native text/IME translation path.
+                    return;
                 }
                 if this.process_editor.is_some() || this.process_open_pending {
                     if event.keystroke.key == "escape"
