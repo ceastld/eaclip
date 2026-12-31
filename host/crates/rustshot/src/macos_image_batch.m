@@ -1006,9 +1006,12 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         return [button sendAction:button.action to:button.target];
     };
     if (!choose(_nameMode,BatchTemplate) || !_rule.enabled || _rule.delegate != self) return 3;
+    NSNotification *changed = [NSNotification notificationWithName:NSControlTextDidChangeNotification
+                                                             object:_rule];
+    NSURL *folder = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
     NSString *text = @"青屿_{date}_{width}x{height}";
     _rule.stringValue = text;
-    [self controlTextDidChange:nil];
+    [_rule.delegate controlTextDidChange:changed];
     if (![_names.titleOfSelectedItem isEqual:@"青屿_20260203_1600x900_0001.png"] ||
         !choose(_names,1) || !choose(_rotation,1) || !choose(_size,1) || !choose(_format,1)) return 4;
     NSArray *edited = @[@"青屿_20260203_360x640_0001.jpg",@"青屿_20260203_31x15_0002.jpg"];
@@ -1017,16 +1020,16 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     if (gallery) {
         if (!choose(_nameMode,BatchSource) || ![_rule.stringValue isEqual:@"_processed"]) return 6;
         _rule.stringValue = @"_完成";
-        [self controlTextDidChange:nil];
+        [_rule.delegate controlTextDidChange:changed];
         if (![_names.itemTitles isEqualToArray:@[@"封面 A_完成_0001.jpg",@"封面 A_完成_0002.jpg"]] ||
             !choose(_nameMode,BatchTemplate) || ![_rule.stringValue isEqual:text]) return 7;
     }
     _rule.stringValue = @"../invalid";
-    [self controlTextDidChange:nil];
+    [_rule.delegate controlTextDidChange:changed];
     NSError *error = nil;
-    if (_naming || _names.enabled || [self panel:nil validateURL:nil error:&error] ||
+    if (_naming || _names.enabled || [self panel:accessory validateURL:folder error:&error] ||
         !error.localizedDescription.length) return 8;
-    if (!choose(_nameMode,BatchNumbers) || ![self panel:nil validateURL:nil error:NULL] ||
+    if (!choose(_nameMode,BatchNumbers) || ![self panel:accessory validateURL:folder error:NULL] ||
         !_names.enabled || _names.indexOfSelectedItem != 1 ||
         ![_names.itemTitles isEqualToArray:@[@"001.jpg",@"002.jpg"]]) return 9;
     return 0;

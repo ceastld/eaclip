@@ -5264,7 +5264,11 @@ static int pinDirectSelectionSmoke(void) {
                     characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
                 if (flags) [view performKeyEquivalent:event]; else [view keyDown:event];
             };
-        [view mouseEntered:nil];
+        NSEvent *entered = [NSEvent enterExitEventWithType:NSEventTypeMouseEntered location:a
+            modifierFlags:0 timestamp:stamp windowNumber:0 context:nil eventNumber:1
+            trackingNumber:0 userData:NULL];
+        if (!entered) return 48;
+        [view mouseEntered:entered];
         click(a,1);
         if (view.tool || view.reading || !view.readyText || pin.moves) return 48;
         mouse(NSEventTypeLeftMouseDown,a,1,0);
