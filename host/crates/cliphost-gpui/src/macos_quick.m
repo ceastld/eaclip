@@ -209,6 +209,18 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
     if (!g || g.session != session || g.submitting || !g.ready) return;
     if (action == ECQuickPanelCancel) { cancelByUser(g); return; }
     if (index >= g.count || !valid(g, NO)) { stop(g, NO); return; }
+    if (action == ECQuickPanelPreviewFile || action == ECQuickPanelHideFile) {
+        // An inline preview does not confirm a row or give up its original
+        // target. Ignore a late click once Option has already been released.
+        if (g.queue || g.selected != index || !valid(g, YES)) { stop(g, NO); return; }
+        if (g.paste && (g.optionUpAt || flags() != NSEventModifierFlagOption)) {
+            quickTick(g);
+            return;
+        }
+        uint32_t command = action == ECQuickPanelPreviewFile ? ECQuickPreviewFile : ECQuickHideFile;
+        if (!sendQuick(g.session, command, index, g.version, NULL)) stop(g, NO);
+        return;
+    }
     if (action == ECQuickPanelPin || action == ECQuickPanelOpenLink) {
         // These clicks consume the gesture even when Option was released between
         // drawing the button and the click. Never fall through to a paste.
@@ -487,7 +499,7 @@ void ec_quick_install(ECQuickSend send, bool en) {
 #include <stdio.h>
 // No global hotkey, general pasteboard, AX request, or visible window.
 static unsigned starts, previews, copies, pastes, arms, deletes, remembers, cancels, steps, aborts;
-static unsigned pins, links;
+static unsigned pins, links, fileRequests, fileHides;
 static unsigned allocations, releases, opens, closes;
 static uint64_t shown;
 static bool shownEnglish;
@@ -538,6 +550,8 @@ static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t versio
         case ECQuickDelete: ++deletes; row = index; break;
         case ECQuickPin: ++pins; row = index; break;
         case ECQuickOpenLink: ++links; row = index; break;
+        case ECQuickPreviewFile: ++fileRequests; row = index; break;
+        case ECQuickHideFile: ++fileHides; row = index; break;
         default: abort();
     }
     return true;
@@ -769,9 +783,28 @@ int main(void) {
             releaseOption();
             if (active || links != 2 || shown || pastes != 2 || copies != 1) return 39;
         }
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        uint64_t fileSession = active.session;
+        list(fileSession);
+        panelEvent(fileSession, ECQuickPanelPreviewFile, 1);
+        if (!shown || active.submitting || !active.target || row != 1 || fileRequests != 1) return 41;
+        releaseOption();
+        if (shown || !active.submitting || active.target || row != 1 || pastes != 3) return 42;
+        ec_quick_finish(fileSession,NULL,0);
+        ec_quick_copy();
+        list(active.session);
+        panelEvent(fileSession, ECQuickPanelPreviewFile, 1);
+        panelEvent(active.session, ECQuickPanelPreviewFile, 1);
+        panelEvent(active.session, ECQuickPanelHideFile, 1);
+        if (!shown || active.submitting || copies != 1 || fileRequests != 2 || fileHides != 1) return 43;
+        panelEvent(active.session, ECQuickPanelConfirm, 1);
+        if (shown || !active.submitting || row != 1 || copies != 2) return 44;
+        ec_quick_finish(active.session,NULL,0);
         if (!checkMaskInterrupt()) return 40;
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
         puts("Mask changes retired pending and visible Quick Copy and Paste sessions.");
+        puts("Quick file preview kept the original copy and Option-release paste targets.");
         puts("Quick paste passed isolated focus, key-up, selection, cancellation, copy and FIFO checks");
         puts("Quick Paste language changes preserved gestures, selections and queue targets.");
         puts("Quick link clicks consumed the gesture and rejected stale sessions and pasteboards.");

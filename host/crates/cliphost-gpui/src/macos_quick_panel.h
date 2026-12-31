@@ -17,6 +17,8 @@ enum {
     ECQuickPanelCancel = 3,
     ECQuickPanelPin = 4,
     ECQuickPanelOpenLink = 5,
+    ECQuickPanelPreviewFile = 6,
+    ECQuickPanelHideFile = 7,
 };
 
 bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
@@ -25,6 +27,10 @@ bool ec_quick_panel_select(uint64_t session, uint32_t index);
 void ec_quick_panel_language(uint64_t session, bool english);
 bool ec_quick_panel_contains_pointer(uint64_t session);
 void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len);
+// Only for a user-expanded file row. Borrowed unpremultiplied RGBA or NULL
+// to revoke this preview without changing the file selection.
+void ec_quick_panel_file(uint64_t session, uint32_t index, uint32_t width, uint32_t height,
+                         const uint8_t *rgba, size_t len);
 // Session zero retires the tool in whichever gesture is currently visible.
 void ec_quick_panel_disable_pin(uint64_t session);
 void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, size_t len);

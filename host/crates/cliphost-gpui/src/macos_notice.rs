@@ -119,6 +119,7 @@ enum Action {
     PinImage,
     Annotate,
     History,
+    Edit,
 }
 
 impl Action {
@@ -133,6 +134,7 @@ impl Action {
             Self::PinImage | Self::PinText => tr("已发送到贴图", "Sent to Pins"),
             Self::Annotate => tr("已打开标注", "Opened editor"),
             Self::History => tr("已打开历史", "Opened history"),
+            Self::Edit => tr("已打开记录编辑器", "Opened item editor"),
         }
     }
 }
@@ -146,6 +148,7 @@ enum State {
 
 struct Controls {
     state: State,
+    edit: bool,
     image: bool,
     annotate: bool,
     pin: bool,
@@ -155,6 +158,7 @@ impl Controls {
     fn for_display(display: &Display) -> Option<Self> {
         display.copy.then_some(Self {
             state: State::Ready,
+            edit: !display.masked,
             image: display.image,
             annotate: display.annotate,
             pin: display.pinnable,
@@ -172,6 +176,7 @@ impl Controls {
             3 if self.pin => Action::PinText,
             4 if self.annotate => Action::Annotate,
             5 => Action::History,
+            6 if self.edit => Action::Edit,
             _ => return None,
         };
         self.state = State::Busy(action);
@@ -198,7 +203,7 @@ pub(crate) use native::{hide_status, set_exit_pending, show_status};
 mod native {
     use super::*;
     use cliphost_core::{host::MacCopyNotice, HostState};
-    use gpui::{App, AsyncApp, Timer};
+    use gpui::{App, AppContext, AsyncApp, Timer, WindowHandle};
     use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
     use tokio::sync::mpsc;
 
@@ -446,6 +451,7 @@ mod native {
 
     enum Output {
         Done,
+        Edit(NoticeEdit),
         #[cfg(feature = "fusion")]
         Text(String),
         #[cfg(feature = "fusion")]
@@ -470,6 +476,7 @@ mod native {
                 host.macos_notice_copy(notice, version)?;
             }
             Action::Favorite => host.macos_notice_favorite(notice)?,
+            Action::Edit => return NoticeEdit::prepare(host, notice).map(Output::Edit),
             #[cfg(feature = "fusion")]
             Action::PinText => return host.macos_notice_text(notice).map(Output::Text),
             #[cfg(feature = "fusion")]
@@ -485,9 +492,28 @@ mod native {
         Ok(Output::Done)
     }
 
-    fn display_result(action: Action, output: Output) -> Result<(), String> {
+    fn display_result(
+        owner: WindowHandle<ClipboardPreview>,
+        notice: &MacCopyNotice,
+        action: Action,
+        output: Output,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
         match output {
             Output::Done => Ok(()),
+            Output::Edit(edit) => {
+                let unavailable =
+                    || tr("剪贴板窗口已关闭。", "Clipboard window closed.").to_owned();
+                // Finish outside the original window borrow. The live GPUI
+                // owner shares a single editor with list and favorite actions.
+                cx.update(|app| {
+                    let root = owner.entity(app).map_err(|_| unavailable())?;
+                    root.update(app, |view, cx| view.open_notice_editor(notice, edit, cx))?;
+                    app.activate(true);
+                    Ok::<_, String>(())
+                })
+                .map_err(|_| unavailable())?
+            }
             #[cfg(feature = "fusion")]
             Output::Text(text) => rustshot::macos_pin::pin_text(&text).map_err(|e| e.to_string()),
             #[cfg(feature = "fusion")]
@@ -501,7 +527,12 @@ mod native {
         }
     }
 
-    async fn run(host: &Arc<HostState>, request: Request, cx: &mut AsyncApp) {
+    async fn run(
+        host: &Arc<HostState>,
+        owner: WindowHandle<ClipboardPreview>,
+        request: Request,
+        cx: &mut AsyncApp,
+    ) {
         let Request {
             token,
             action,
@@ -527,14 +558,14 @@ mod native {
                 execute(&worker, &notice, action, version)
             })
             .await;
-        if current(host, token).is_none() {
+        let Some(notice) = current(host, token) else {
             return;
-        }
+        };
         if action.needs_capture() && !capture_current(capture_epoch) {
             close(token);
             return;
         }
-        let result = result.and_then(|out| display_result(action, out));
+        let result = result.and_then(|out| display_result(owner, &notice, action, out, cx));
         let success = result.is_ok();
         if with_stack(|s| {
             s.cards
@@ -551,7 +582,7 @@ mod native {
         unsafe { ec_notice_result(token, success, message.as_ptr(), message.len()) };
     }
 
-    pub fn install(host: Arc<HostState>, cx: &mut App) {
+    pub fn install(host: Arc<HostState>, owner: WindowHandle<ClipboardPreview>, cx: &mut App) {
         if cliphost_core::is_headless()
             || cliphost_core::NATIVE_ACCEPTANCE_BUILD
             || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
@@ -587,7 +618,7 @@ mod native {
         let worker = host.clone();
         cx.spawn(async move |cx| {
             while let Some(request) = jobs.recv().await {
-                run(&worker, request, cx).await;
+                run(&worker, owner, request, cx).await;
             }
         })
         .detach();
@@ -634,6 +665,7 @@ mod tests {
             (1, Action::Copy),
             (2, Action::Favorite),
             (5, Action::History),
+            (6, Action::Edit),
         ] {
             assert!(!action.needs_capture());
             assert_eq!(controls.begin(command), Some(action));
@@ -658,6 +690,7 @@ mod tests {
         let mut buttons = Controls::for_display(&notification).unwrap();
         assert_eq!(buttons.begin(3), None);
         assert_eq!(buttons.begin(4), None);
+        assert_eq!(buttons.begin(6), None);
         assert_eq!(buttons.begin(2), Some(Action::Favorite));
         assert!(Display::status(&json!({"clipItem":{"id":"x"},"message":sensitive})).is_none());
         assert!(Display::status(&json!({"message":"\0\n  "})).is_none());
@@ -684,6 +717,7 @@ mod tests {
             (3, Action::PinImage),
             (4, Action::Annotate),
             (5, Action::History),
+            (6, Action::Edit),
         ] {
             let card = Display::saved(
                 "图片",

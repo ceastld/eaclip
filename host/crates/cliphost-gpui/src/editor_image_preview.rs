@@ -23,7 +23,42 @@ impl Preview {
             .ok()?
             .with_guessed_format()
             .ok()?;
-        let mut buffer = reader.decode().ok()?.into_rgba8();
+        Self::from_pixels(reader.decode().ok()?.into_rgba8())
+    }
+
+    /// Decode only the already verified bytes. A notice must never cause
+    /// another file read through the image fallback after the row changed.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn from_notice(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let format = image::guess_format(bytes).ok()?;
+        if !matches!(
+            format,
+            image::ImageFormat::Png
+                | image::ImageFormat::Gif
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::Bmp
+                | image::ImageFormat::WebP
+        ) {
+            return None;
+        }
+        let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let (w, h) = reader().into_dimensions().ok()?;
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32_000_000 {
+            return None;
+        }
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        limits.max_image_width = Some(w);
+        limits.max_image_height = Some(h);
+        let mut source = reader();
+        source.limits(limits);
+        Self::from_pixels(source.decode().ok()?.into_rgba8())
+    }
+
+    fn from_pixels(mut buffer: image::RgbaImage) -> Option<Self> {
         let (w, h) = buffer.dimensions();
         if w == 0 || h == 0 {
             return None;

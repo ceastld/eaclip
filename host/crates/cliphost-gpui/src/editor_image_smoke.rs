@@ -61,6 +61,7 @@ fn image_editor_window_smoke() -> anyhow::Result<()> {
                                     tokens.clone(),
                                     dark,
                                     EditorTarget::History(record.id.clone()),
+                                    None,
                                     window,
                                     cx,
                                 )

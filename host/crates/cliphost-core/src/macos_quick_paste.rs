@@ -141,8 +141,9 @@ fn summary(item: &ClipRecord) -> Option<MacQuickRow> {
     })
 }
 
-struct Candidate {
+struct Candidate<A> {
     row: MacQuickRow,
+    access: A,
     order: FifoCandidate,
     entry: macos_fifo::Entry,
     #[cfg(target_os = "macos")]
@@ -159,13 +160,13 @@ fn storage_revision(item: &ClipRecord) -> Option<blake3::Hash> {
 // Read through the millisecond tie at each limit. Timestamps in the row
 // documents are more precise than the SQLite index. Filter before clipping
 // so hidden rows and commands cannot crowd out older usable records.
-fn candidates(
+fn candidates<A>(
     store: &Mutex<AppStore>,
     hidden: &HashSet<String>,
     limit: i32,
     current: impl Fn() -> bool,
-    eligible: impl Fn(&ClipRecord) -> bool,
-) -> Result<Vec<Candidate>, String> {
+    eligible: impl Fn(&ClipRecord) -> Option<A>,
+) -> Result<Vec<Candidate<A>>, String> {
     let keys = store.lock().list_clip_keys().map_err(|_| CHANGED.get())?;
     let mut result = Vec::new();
     for pinned in [false, true] {
@@ -177,7 +178,7 @@ fn candidates(
         if capacity == 0 {
             break;
         }
-        let mut rows = Vec::<Candidate>::new();
+        let mut rows = Vec::<Candidate<A>>::new();
         let mut iter = keys
             .iter()
             .filter(|k| {
@@ -203,12 +204,16 @@ fn candidates(
                 .map_err(|_| CHANGED.get())?;
             for id in ids {
                 let Some(item) = items.get(id) else { continue };
-                if item.is_top != pinned || !eligible(item) {
+                if item.is_top != pinned {
                     continue;
                 }
+                let Some(access) = eligible(item) else {
+                    continue;
+                };
                 let Some(row) = summary(item) else { continue };
                 rows.push(Candidate {
                     row,
+                    access,
                     order: fifo_candidate(item),
                     entry: macos_fifo::Entry::new(item)?,
                     #[cfg(target_os = "macos")]
@@ -241,6 +246,7 @@ pub(super) use native::Ticket;
 mod native {
     use super::*;
     use crate::clipboard_payload::{pasteboard_version, PreparedClipboard};
+    use crate::macos_file_preview::{classify, decode, Kind};
     use macos_fifo::visible;
 
     fn bounded_html(kind: ClipKind, html: Option<String>) -> Option<String> {
@@ -277,6 +283,13 @@ mod native {
         order: Vec<FifoCandidate>,
         entries: Vec<macos_fifo::Entry>,
         storage_revisions: Vec<Option<blake3::Hash>>,
+        access: Vec<Access>,
+    }
+
+    #[derive(Default)]
+    struct Access {
+        file: Option<macos_local_paths::Stamp>,
+        requested: AtomicBool,
     }
 
     fn idle(inner: &HostInner) -> bool {
@@ -299,15 +312,14 @@ mod native {
         }
     }
 
-    fn eligible(paths: &AppPaths, item: &ClipRecord) -> bool {
+    fn eligible(paths: &AppPaths, item: &ClipRecord) -> Option<Access> {
         if item.id.trim().is_empty() || crate::clipboard_payload::require_output_projection(item).is_err() {
-            return false;
+            return None;
         }
-        match item.kind {
+        let mut access = Access::default();
+        let allowed = match item.kind {
             ClipKind::ImageClipItem => {
-                let Some(name) = &item.image_path else {
-                    return false;
-                };
+                let name = item.image_path.as_ref()?;
                 let path = Path::new(name);
                 path.starts_with(&paths.image_library)
                     && paths.is_allowed_image_content_file(path)
@@ -319,9 +331,26 @@ mod native {
                             (1..=crate::clipboard_sync::MAX_IMAGE_BYTES as u64).contains(&m.len())
                         })
             }
-            ClipKind::FileClipItem => macos_local_paths::pin_paths(&item.file_paths, None).is_ok(),
+            ClipKind::FileClipItem => {
+                // Reuse the existing metadata-only handles. Never read image
+                // data or retain a file descriptor while populating the list.
+                let pins = macos_local_paths::pin_paths(&item.file_paths, None).ok()?;
+                if let ([path], [pin]) = (item.file_paths.as_slice(), pins.as_slice()) {
+                    if classify(path) == Some(Kind::Image)
+                        && pin.metadata().is_ok_and(|m| {
+                            m.is_file()
+                                && (1..=crate::clipboard_sync::MAX_IMAGE_BYTES as u64)
+                                    .contains(&m.len())
+                        })
+                    {
+                        access.file = macos_local_paths::Stamp::read(pin).ok();
+                    }
+                }
+                true
+            }
             kind => kind.is_text_like(),
-        }
+        };
+        allowed.then_some(access)
     }
 
     impl HostState {
@@ -428,12 +457,14 @@ mod native {
                 order: Vec::with_capacity(list.len()),
                 entries: Vec::with_capacity(list.len()),
                 storage_revisions: Vec::with_capacity(list.len()),
+                access: Vec::with_capacity(list.len()),
             };
             for item in list {
                 session.rows.push(item.row);
                 session.order.push(item.order);
                 session.entries.push(item.entry);
                 session.storage_revisions.push(item.storage_revision);
+                session.access.push(item.access);
             }
             Ok(session)
         }
@@ -448,10 +479,40 @@ mod native {
             }
         }
 
-        /// A selected managed image is the only resource read for preview.
+        /// Automatic thumbnails are limited to managed image records.
         pub fn macos_quick_image(&self, session: &MacQuickSession, index: usize) -> Option<Vec<u8>> {
             self.require_external_effects("preview Mac quick paste").ok()?;
             session.image(self, index, pasteboard_version)
+        }
+
+        /// This explicit click never consumes the copy/paste operation. The
+        /// original file identity remains binding even after collapsing it.
+        pub fn macos_quick_request_file(&self, session: &MacQuickSession, index: usize) -> bool {
+            session.request_file(self, index, pasteboard_version)
+        }
+
+        /// Main thread. No file I/O, database access or blocking lock.
+        pub fn macos_quick_file_current(&self, session: &MacQuickSession, index: usize) -> bool {
+            session.file_current(self, index, pasteboard_version)
+        }
+
+        /// Worker only. A file name, encoded file or path never crosses into
+        /// AppKit. The single latest request owns at most one 640px thumbnail.
+        pub fn macos_quick_file_pixels(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            current: impl Fn() -> bool,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            self.allow_local_preview().ok()?;
+            session.file_pixels(self, index, pasteboard_version, current)
+        }
+
+        /// Worker only. Recheck an already visible snapshot without reading
+        /// file contents or granting access to a replacement path.
+        pub fn macos_quick_file_unchanged(&self, session: &MacQuickSession, index: usize) -> bool {
+            self.allow_local_preview().is_ok()
+                && session.file_unchanged(self, index, pasteboard_version)
         }
 
         /// Fetch only the selected record on the preview worker. Keep markup
@@ -747,6 +808,130 @@ mod native {
             Ok(body.to_owned())
         }
 
+        pub fn can_preview_file(&self, index: usize) -> bool {
+            !self.ticket.mask_sensitive
+                && !self.mask_sensitive
+                && self.access.get(index).is_some_and(|a| a.file.is_some())
+                && self.rows.get(index).is_some_and(|row| {
+                    row.kind == "FileClipItem" && !row.truncated && !row.preview_truncated
+                })
+        }
+
+        fn file_current(
+            &self,
+            host: &HostState,
+            index: usize,
+            board: impl Fn() -> Option<i64>,
+        ) -> bool {
+            self.can_preview_file(index)
+                && !self.ticket.claimed.load(Ordering::Acquire)
+                && board() == Some(self.ticket.version)
+                && host
+                    .inner
+                    .try_lock()
+                    .is_some_and(|inner| self.valid(&inner, index))
+        }
+
+        fn request_file(
+            &self,
+            host: &HostState,
+            index: usize,
+            board: impl Fn() -> Option<i64>,
+        ) -> bool {
+            if !self.file_current(host, index, board) {
+                return false;
+            }
+            self.access[index].requested.store(true, Ordering::Release);
+            true
+        }
+
+        fn file_source(&self, host: &HostState, index: usize) -> Option<String> {
+            if !self.access.get(index)?.requested.load(Ordering::Acquire) {
+                return None;
+            }
+            let item = self.load_source(host, index).ok()?;
+            crate::clipboard_payload::require_output_projection(&item).ok()?;
+            let [path] = item.file_paths.as_slice() else {
+                return None;
+            };
+            if item.kind != ClipKind::FileClipItem
+                || self.storage_revisions.get(index)? != &storage_revision(&item)
+                || classify(path) != Some(Kind::Image)
+                || Path::new(path).file_name()?.to_str()? != self.rows.get(index)?.preview.as_str()
+            {
+                return None;
+            }
+            Some(path.clone())
+        }
+
+        // A transient UI lock should not make a visible thumbnail disappear.
+        // Only the worker waits for it, never while holding the store.
+        fn file_worker_current(
+            &self,
+            host: &HostState,
+            index: usize,
+            board: impl Fn() -> Option<i64>,
+        ) -> bool {
+            self.can_preview_file(index)
+                && !self.ticket.claimed.load(Ordering::Acquire)
+                && board() == Some(self.ticket.version)
+                && self.check(host, index).is_ok()
+        }
+
+        fn file_unchanged(
+            &self,
+            host: &HostState,
+            index: usize,
+            board: impl Fn() -> Option<i64>,
+        ) -> bool {
+            if !self.file_worker_current(host, index, &board) {
+                return false;
+            }
+            let Some(path) = self.file_source(host, index) else {
+                return false;
+            };
+            self.access[index]
+                .file
+                .as_ref()
+                .is_some_and(|stamp| stamp.verify(Path::new(&path)).is_ok())
+                && self.file_worker_current(host, index, board)
+        }
+
+        fn file_pixels(
+            &self,
+            host: &HostState,
+            index: usize,
+            board: impl Fn() -> Option<i64>,
+            current: impl Fn() -> bool,
+        ) -> Option<(u32, u32, Vec<u8>)> {
+            let active = || current() && self.file_worker_current(host, index, &board);
+            if !active() {
+                return None;
+            }
+            let raw = self.file_source(host, index)?;
+            let path = Path::new(&raw);
+            let stamp = self.access[index].file.as_ref()?;
+            let pin = macos_local_paths::pin_paths(std::slice::from_ref(&raw), Some(false))
+                .ok()?
+                .pop()?;
+            if &macos_local_paths::Stamp::read(&pin).ok()? != stamp || !active() {
+                return None;
+            }
+            let bytes = macos_local_paths::read_pinned_preview(
+                path,
+                &pin,
+                crate::clipboard_sync::MAX_IMAGE_BYTES,
+            )?;
+            if !active() || &macos_local_paths::Stamp::read(&pin).ok()? != stamp {
+                return None;
+            }
+            let pixels = decode::still_pixels(bytes, path, 640)?;
+            if !current() || !self.file_unchanged(host, index, &board) || !current() {
+                return None;
+            }
+            Some((pixels.width(), pixels.height(), pixels.into_raw()))
+        }
+
         fn text_current(
             &self,
             host: &HostState,
@@ -835,6 +1020,13 @@ mod native {
                     }
                     for (handle, path) in handles.iter().zip(&item.file_paths) {
                         macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED.get())?;
+                        let access = &self.access[index];
+                        if access.requested.load(Ordering::Acquire)
+                            && Some(&macos_local_paths::Stamp::read(handle)?)
+                                != access.file.as_ref()
+                        {
+                            return Err(CHANGED.get().into());
+                        }
                     }
                 }
                 self.check(host, index)
@@ -932,10 +1124,16 @@ mod native {
                     .position(|row| &row.id == id)
                     .ok_or(CHANGED.get())?;
                 let item = self.load(host, position)?;
-                if !eligible(&paths, &item) {
-                    return Err(CHANGED.get().into());
+                let access = eligible(&paths, &item).ok_or(CHANGED.get())?;
+                let mut entry = self.entries[position].clone();
+                let original = &self.access[position];
+                if original.requested.load(Ordering::Acquire) {
+                    if access.file.is_none() || access.file != original.file {
+                        return Err(CHANGED.get().into());
+                    }
+                    entry.previewed_file = access.file;
                 }
-                entries.push(self.entries[position].clone());
+                entries.push(entry);
             }
             let queue = macos_fifo::Queue::from_verified(entries, Some(self.ticket.version))?;
             let _operation = host.clipboard_operation.try_lock().ok_or(BUSY.get())?;
@@ -1124,6 +1322,203 @@ mod native {
                 session.publish(&host, 0, Instant::now(), prepared, &handles, None),
                 Err(CHANGED.get().into())
             );
+        }
+
+        fn file_fixture() -> (tempfile::TempDir, tempfile::TempDir, HostState, ClipRecord) {
+            // Keep the isolated host under the required repository .tmp.
+            // Only the synthetic Finder image needs a non-hidden directory.
+            let (data, host) = fixture();
+            let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap()
+                .join("target");
+            std::fs::create_dir_all(&base).unwrap();
+            let root = tempfile::Builder::new()
+                .prefix("macos-quick-file-")
+                .tempdir_in(base)
+                .unwrap();
+            host.inner.lock().config.mask_sensitive_text = false;
+            let path = root.path().join("青屿 海报.png");
+            image::RgbaImage::from_pixel(1280, 24, image::Rgba([60, 90, 255, 255]))
+                .save(&path)
+                .unwrap();
+            let mut item = ClipRecord::new_text("", "fixture");
+            item.kind = ClipKind::FileClipItem;
+            item.file_paths = vec![path.to_string_lossy().into_owned()];
+            host.store().lock().insert_clip(&item, true).unwrap();
+            (root, data, host, item)
+        }
+
+        #[test]
+        fn macos_quick_file_explicit_thumbnail_preserves_the_private_board_file_action() {
+            let (_root, _data, host, item) = file_fixture();
+            let (prepared, version) = private_search_record(&item).unwrap();
+            let session = open(&host, version);
+            let board = || Some(version);
+            assert!(session.can_preview_file(0));
+            assert!(!session.can_preview_file(1));
+            assert_eq!(session.rows[0].preview, "青屿 海报.png");
+            assert_eq!(session.rows[0].kind, "FileClipItem");
+            assert!(session.file_pixels(&host, 0, board, || true).is_none());
+            assert!(!session.request_file(&host, 0, || Some(version + 1)));
+            assert!(session.request_file(&host, 0, board));
+            // The public reader is still unavailable in tests and isolation.
+            assert!(host.macos_quick_file_pixels(&session, 0, || true).is_none());
+            let (w, h, pixels) = session.file_pixels(&host, 0, board, || true).unwrap();
+            assert_eq!((w, h, pixels.len()), (640, 12, 640 * 12 * 4));
+            assert!(session.file_unchanged(&host, 0, board));
+            assert!(!session.file_unchanged(&host, 0, || Some(version + 1)));
+            let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
+            session.claim(&host, 0, true).unwrap();
+            assert!(!session.file_unchanged(&host, 0, board));
+            session
+                .publish(&host, 0, Instant::now(), prepared, &handles, None)
+                .unwrap();
+            let stored = host.store().lock().get_clip(&item.id).unwrap();
+            assert_eq!(stored.kind, ClipKind::FileClipItem);
+            assert_eq!(stored.file_paths, item.file_paths);
+        }
+
+        #[test]
+        fn macos_quick_file_rejects_replacement_and_edited_pixels_before_paste() {
+            let (root, _data, host, item) = file_fixture();
+            let path = Path::new(&item.file_paths[0]);
+            let bytes = std::fs::read(path).unwrap();
+            for replace in [true, false] {
+                let (prepared, version) = private_search_record(&item).unwrap();
+                let session = open(&host, version);
+                let board = || Some(version);
+                assert!(session.request_file(&host, 0, board));
+                assert!(session.file_pixels(&host, 0, board, || true).is_some());
+                if replace {
+                    std::fs::rename(path, root.path().join("prior.png")).unwrap();
+                    std::fs::write(path, &bytes).unwrap();
+                } else {
+                    image::RgbaImage::new(2, 4).save(path).unwrap();
+                }
+                assert!(!session.file_unchanged(&host, 0, board));
+                assert!(session.file_pixels(&host, 0, board, || true).is_none());
+                // Even fresh write handles must not publish a replacement
+                // for the file that the user inspected.
+                let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
+                session.claim(&host, 0, true).unwrap();
+                assert!(session
+                    .publish(&host, 0, Instant::now(), prepared, &handles, None)
+                    .is_err());
+            }
+        }
+
+        #[test]
+        fn macos_quick_file_queue_rechecks_preview_before_and_after_arming() {
+            for (preview, arm_first) in [(true, false), (true, true), (false, true)] {
+                let (root, _data, host, item) = file_fixture();
+                let path = Path::new(&item.file_paths[0]);
+                let board = || Some(VERSION);
+                let session = open(&host, VERSION);
+                if preview {
+                    assert!(session.request_file(&host, 0, board));
+                    assert!(session.file_pixels(&host, 0, board, || true).is_some());
+                }
+                session.claim(&host, 0, false).unwrap();
+                if arm_first {
+                    session.arm(&host, 0, board).unwrap();
+                }
+                let old = root.path().join("original.png");
+                std::fs::rename(path, &old).unwrap();
+                std::fs::copy(&old, path).unwrap();
+                if arm_first {
+                    let head = {
+                        let inner = host.inner.lock();
+                        inner
+                            .macos_fifo
+                            .test_head(inner.fifo.as_deref().unwrap())
+                            .unwrap()
+                    };
+                    let stored = host.store().lock().get_clip(&item.id).unwrap();
+                    assert_eq!(head.check(&stored).is_err(), preview);
+                } else {
+                    assert!(session.arm(&host, 0, board).is_err());
+                    assert!(!host.inner.lock().macos_fifo.armed());
+                }
+            }
+        }
+
+        #[test]
+        fn macos_quick_file_rechecks_selection_mask_record_and_cancellation() {
+            let (_root, _data, host, item) = file_fixture();
+            let board = || Some(VERSION);
+            let session = open(&host, VERSION);
+            assert!(session.request_file(&host, 0, board));
+            let polls = std::cell::Cell::new(0);
+            let stale = session.file_pixels(&host, 0, board, || {
+                polls.set(polls.get() + 1);
+                polls.get() < 4
+            });
+            assert!(stale.is_none() && polls.get() >= 4);
+            assert!(session.file_pixels(&host, 0, board, || false).is_none());
+            for on in [true, false] {
+                let mut inner = host.inner.lock();
+                let mut config = inner.config.clone();
+                config.mask_sensitive_text = on;
+                inner.macos_config_changing(&config);
+                inner.config = config;
+            }
+            assert!(!session.file_unchanged(&host, 0, board));
+            host.inner.lock().config.mask_sensitive_text = true;
+            let masked = open(&host, VERSION);
+            assert!(!masked.can_preview_file(0) && !masked.request_file(&host, 0, board));
+            host.inner.lock().config.mask_sensitive_text = false;
+            let old = open(&host, VERSION);
+            assert!(old.request_file(&host, 0, board));
+            let next = open(&host, VERSION);
+            assert!(!old.file_unchanged(&host, 0, board));
+            assert!(next.request_file(&host, 0, board));
+            next.ticket.cancelled.store(true, Ordering::Release);
+            assert!(!next.file_unchanged(&host, 0, board));
+            let latest = open(&host, VERSION);
+            assert!(latest.request_file(&host, 0, board));
+            let mut edited = host.store().lock().get_clip(&item.id).unwrap();
+            edited.title = Some("new".into());
+            host.store().lock().save_clip(&edited).unwrap();
+            assert!(!latest.file_unchanged(&host, 0, board));
+        }
+
+        #[test]
+        fn macos_quick_file_skips_groups_unsafe_paths_and_bad_or_oversized_images() {
+            use std::fs;
+            let (root, _data, host, mut item) = file_fixture();
+            let path = root.path().join("bad.png");
+            fs::write(&path, b"not a PNG").unwrap();
+            let paths = host.inner.lock().paths.clone();
+            item.file_paths.push(path.to_string_lossy().into_owned());
+            assert!(eligible(&paths, &item).unwrap().file.is_none());
+            for name in [".hidden.png", "notes.txt", "credentials/key.png"] {
+                let file = root.path().join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::copy(&path, &file).unwrap();
+                item.file_paths = vec![file.to_string_lossy().into_owned()];
+                assert!(eligible(&paths, &item).is_none_or(|access| access.file.is_none()));
+            }
+            let link = root.path().join("link.png");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            for file in [link, root.path().join("CloudStorage/never.png")] {
+                item.file_paths = vec![file.to_string_lossy().into_owned()];
+                assert!(eligible(&paths, &item).is_none());
+            }
+            let original = root.path().join("青屿 海报.png");
+            fs::copy(&path, &original).unwrap();
+            let session = open(&host, VERSION);
+            assert!(session.request_file(&host, 0, || Some(VERSION)));
+            assert!(session
+                .file_pixels(&host, 0, || Some(VERSION), || true)
+                .is_none());
+            fs::File::create(&original)
+                .unwrap()
+                .set_len(crate::clipboard_sync::MAX_IMAGE_BYTES as u64 + 1)
+                .unwrap();
+            let session = open(&host, VERSION);
+            assert!(!session.can_preview_file(0));
         }
 
         #[test]
@@ -1490,7 +1885,7 @@ mod tests {
         }
         db.lock().insert_clips(&items).unwrap();
         let hidden = HashSet::from([items[3].id.clone()]);
-        let rows = candidates(&db, &hidden, 3, || true, |_| true).unwrap();
+        let rows = candidates(&db, &hidden, 3, || true, |_| Some(())).unwrap();
         let mut expected = quick_paste::select_session_items(&items[4..], 3);
         expected.truncate(MAX_ROWS);
         assert_eq!(rows.len(), MAX_ROWS);
@@ -1499,6 +1894,6 @@ mod tests {
             assert_eq!(actual.row.number, quick_paste::get_display_number(&expected, i));
             actual.entry.check(&expected[i]).unwrap();
         }
-        assert!(candidates(&db, &hidden, 3, || false, |_| true).is_err());
+        assert!(candidates(&db, &hidden, 3, || false, |_| Some(())).is_err());
     }
 }

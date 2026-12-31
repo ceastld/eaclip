@@ -35,6 +35,9 @@ lyon_tessellation = "=1.0.22"
 serde_json = "=1.0.151"
 # OCR word geometry and table alignment use the same grapheme boundaries.
 unicode-segmentation = "=1.13.3"
+# Both engines stream GIFs using the same bounded histogram and palette.
+gif = "=0.14.2"
+rustshot-gif-codec = { path = "crates/gif-codec", version = "=0.1.0" }
 
 # Keep the Windows engine's hooks, codecs and updater off the Mac build graph.
 [target.'cfg(windows)'.dependencies]
@@ -72,12 +75,8 @@ libloading = "=0.8.9"
 sha2 = "=0.10.9"
 ureq = { version = "=2.12.1", default-features = false, features = ["tls", "native-certs"] }
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
-# 录屏 GIF 导出复用 GPUI image 依赖树已锁定的版本，不新增运行时。
-gif = "=0.14.2"
 # 静态 WebP 有损编码使用可取消、限额输出的原生后端。
 libwebp-sys = { version = "=0.14.4", default-features = false }
-# GIF 的纯像素/调色板热点单独编译，调试界面时也保持优化。
-rustshot-gif-codec = { path = "crates/gif-codec", version = "=0.1.0" }
 # 键盘／鼠标任意组合触发：确定性状态机与低级 Hook 适配，源码随仓库固定，见 THIRD_PARTY_NOTICES.md。
 omnitrigger-core = { path = "vendor/omnitrigger/core", version = "=0.1.0" }
 omnitrigger-windows = { path = "vendor/omnitrigger/windows", version = "=0.1.0" }

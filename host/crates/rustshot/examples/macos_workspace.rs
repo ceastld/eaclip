@@ -45,6 +45,7 @@ fn main() {
         fn rustshot_movie_countdown_smoke() -> i32;
         fn rustshot_inspect_controls_smoke() -> i32;
         fn rustshot_read_only_video_smoke() -> i32;
+        fn rustshot_movie_playback_smoke() -> i32;
         fn rustshot_editor_demo() -> i32;
         fn rustshot_compare_demo() -> i32;
         fn rustshot_pins_demo() -> i32;
@@ -74,6 +75,7 @@ fn main() {
         ("pins", rustshot::macos_pin::check_offscreen_pin_shortcuts()),
         ("comparison", unsafe { rustshot_inspect_controls_smoke() }),
         ("read-only video", unsafe { rustshot_read_only_video_smoke() }),
+        ("movie playback", unsafe { rustshot_movie_playback_smoke() }),
         ("countdown", unsafe { rustshot_movie_countdown_smoke() }),
     ];
     for (name, code) in checks {

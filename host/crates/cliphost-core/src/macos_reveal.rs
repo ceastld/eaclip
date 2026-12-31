@@ -313,7 +313,7 @@ impl HostState {
         }) && self.is_native_clipboard_action_current(ticket)
     }
 
-    fn allow_local_preview(&self) -> Result<(), String> {
+    pub(in crate::host) fn allow_local_preview(&self) -> Result<(), String> {
         if cfg!(test)
             || crate::clipboard::is_headless()
             || crate::NATIVE_ACCEPTANCE_BUILD

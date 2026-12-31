@@ -1,5 +1,6 @@
 //! Geometry is calculated once in physical pixels. ImageIO handles the
-//! orientation-aware decode and the PNG/JPEG/GIF encoders on a background queue.
+//! orientation-aware decode and PNG/JPEG encoding. GIFs use the shared
+//! bounded palette encoder on the same background queue.
 use crate::{geometry::Rect, image_tool_geometry::ContentRect};
 use std::fmt;
 

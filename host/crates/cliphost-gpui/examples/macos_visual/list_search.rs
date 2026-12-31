@@ -15,10 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
+pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: Vec<String>) {
     assert!(cliphost_core::is_headless());
     let model = PreviewModel::from_json(FIXTURE_JSON).expect("Built-in history");
     Application::new().with_assets(DesignAssets).run(move |cx| {
+        let editor_tokens = tokens.clone();
         let bounds = Bounds::centered(None, size(px(440.), px(680.)), cx);
         let handle = cx
             .open_window(
@@ -156,6 +157,15 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>) {
             assert_eq!(result["query"], "快速复制");
             println!("GPUI list search filtered history and favorites and ignored menu input.");
             exercise_placement(cx, target, &host).await;
+            cx.update(|app| {
+                cliphost_gpui::editor::exercise_notice_editor(
+                    host,
+                    editor_tokens,
+                    &notice_ids,
+                    app,
+                );
+            })
+            .unwrap();
             cx.update(|app| app.quit()).unwrap();
         })
         .detach();

@@ -6,7 +6,7 @@
 #include <string.h>
 
 static const CGFloat rowHeight = 40, rowsTop = 50;
-static const NSInteger linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
+static const NSInteger fileHit = -5, linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
 typedef NS_ENUM(NSInteger, ECWheelTarget) {
     ECWheelIdle, ECWheelList, ECWheelPreview, ECWheelCancelled,
 };
@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
 @property(nonatomic) BOOL pinHovered, allowPin;
 @property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
+@property(nonatomic) BOOL filePainted, fileExpanded;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
@@ -116,7 +117,14 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
             ![item[@"kind"] isKindOfClass:NSString.class] || ![types containsObject:item[@"kind"]])
             return nil;
         if ((item[@"canOpen"] && !isFlag(item[@"canOpen"])) ||
+            (item[@"canPreviewFile"] && !isFlag(item[@"canPreviewFile"])) ||
             (item[@"previewTruncated"] && !isFlag(item[@"previewTruncated"]))) return nil;
+        if ([item[@"canPreviewFile"] boolValue] &&
+            (![item[@"kind"] isEqual:@"file"] || [item[@"canOpen"] boolValue] ||
+             [item[@"previewTruncated"] boolValue] || ![item[@"preview"] length] ||
+             [item[@"preview"] containsString:@"/"] || [item[@"preview"] containsString:@"\n"] ||
+             [item[@"preview"] containsString:@"\r"]))
+            return nil;
         NSArray *swatch = item[@"swatch"];
         if (swatch) {
             if (![swatch isKindOfClass:NSArray.class] || swatch.count != 4 ||
@@ -427,6 +435,12 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (NSRect)closeRect { return NSMakeRect(NSMaxX(self.bounds) - 38, 9, 26, 26); }
 - (NSRect)pinRect { return NSMakeRect(NSMinX(self.closeRect) - 68, 9, 60, 26); }
+- (NSRect)fileRect { return NSMakeRect(NSMinX(self.closeRect) - 98, 9, 90, 26); }
+- (BOOL)fileRow {
+    return _selected >= 0 && _selected < (NSInteger)_items.count &&
+        [_items[_selected][@"kind"] isEqual:@"file"] &&
+        [_items[_selected][@"canPreviewFile"] boolValue];
+}
 - (BOOL)imageRow {
     return _selected >= 0 && _selected < (NSInteger)_items.count &&
         [_items[_selected][@"kind"] isEqual:@"image"];
@@ -477,6 +491,7 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (NSInteger)hit:(NSPoint)point {
     if (NSPointInRect(point, self.closeRect)) return closeHit;
+    if (_filePainted && self.fileRow && NSPointInRect(point, self.fileRect)) return fileHit;
     if (_linkPainted && NSPointInRect(point, self.pinRect)) return linkHit;
     if (_imagePainted && self.canPin && NSPointInRect(point, self.pinRect)) return pinHit;
     NSInteger slot = (NSInteger)floor((point.y - rowsTop) / rowHeight);
@@ -499,7 +514,8 @@ static NSString *kindSymbol(NSString *type) {
     if (index == _selected) return;
     [self clearImage];
     _selected = index;
-    if (_linkPainted) _staleAction = YES;
+    if (_linkPainted || _filePainted) _staleAction = YES;
+    _filePainted = _fileExpanded = NO;
     _linkPainted = NO;
     _pinHovered = NO;
     _first = MAX(0, MAX(index - _visibleRows + 1, MIN(_first, index)));
@@ -558,7 +574,7 @@ static NSString *kindSymbol(NSString *type) {
     if (_wheelTarget == ECWheelPreview || _wheelTarget == ECWheelCancelled) return;
     _previewMomentum = NO;
     NSInteger hit = [self hit:point];
-    BOOL actionHovered = hit == pinHit || hit == linkHit;
+    BOOL actionHovered = hit == pinHit || hit == linkHit || hit == fileHit;
     if (_closeHovered != (hit == closeHit) || _pinHovered != actionHovered) {
         _pinHovered = actionHovered;
         _closeHovered = hit == closeHit;
@@ -691,9 +707,9 @@ static NSString *kindSymbol(NSString *type) {
             return;
         }
     }
-    if (NSPointInRect(point, self.pinRect) &&
-        (_staleAction || (self.imageRow && (!_imagePainted || !_allowPin)))) {
-        // Pin and Open share this slot. A click on an old button, or before
+    if ((NSPointInRect(point, self.fileRect) && (_staleAction || (self.fileRow && !_filePainted))) ||
+        (NSPointInRect(point, self.pinRect) && self.imageRow && (!_imagePainted || !_allowPin))) {
+        // Pin, Open and Preview share this slot. A click on an old button, or before
         // the matching image and button are painted, must consume the gesture
         // now so that a later Option-up cannot turn it into a paste. Reserve
         // the slot even after the tool was removed by a preference change.
@@ -702,6 +718,16 @@ static NSString *kindSymbol(NSString *type) {
         return;
     }
     _pressed = [self hit:point];
+    if (_pressed == fileHit) {
+        _pressed = noHit;
+        _fileExpanded = !_fileExpanded;
+        [self clearImage];
+        [self clearPage];
+        _unavailable = NO;
+        self.needsDisplay = YES;
+        [self emit:_fileExpanded ? ECQuickPanelPreviewFile : ECQuickPanelHideFile];
+        return;
+    }
     // Resolve on mouse down so a subsequent Option-up cannot paste instead.
     if (_pressed == pinHit || _pressed == linkHit) {
         uint32_t action = _pressed == linkHit ? ECQuickPanelOpenLink : ECQuickPanelPin;
@@ -891,7 +917,12 @@ static NSString *kindSymbol(NSString *type) {
         [self drawPager];
         inside.size.height -= 26;
     }
-    if ([item[@"kind"] isEqualToString:@"image"]) {
+    if (_fileExpanded && self.fileRow && NSHeight(inside) > 72) {
+        drawLine(item[@"preview"], NSMakeRect(NSMinX(inside),NSMaxY(inside)-18,NSWidth(inside),18),
+                 [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor, NSTextAlignmentCenter);
+        inside.size.height -= 24;
+    }
+    if (self.imageRow || (_fileExpanded && self.fileRow)) {
         if (!_preview) {
             NSString *status = _unavailable ?
                 (_english ? @"Preview unavailable" : @"无法预览图片") :
@@ -972,7 +1003,17 @@ static NSString *kindSymbol(NSString *type) {
     NSString *kind = link ? @"link" : _items[_selected][@"kind"];
     drawSymbol(self.tableFits ? @"tablecells" : kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
     CGFloat titleWidth = width - split - 84;
-    if (self.canPin || link) {
+    if (self.fileRow) {
+        NSRect button = self.fileRect;
+        titleWidth -= 98;
+        NSColor *tint = NSColor.controlAccentColor;
+        fillRound(button, 13, [tint colorWithAlphaComponent:_pinHovered ? .24 : .12]);
+        drawSymbol(_fileExpanded ? @"chevron.up" : @"photo", NSMakeRect(NSMinX(button)+8,15,14,14), tint);
+        NSString *action = _fileExpanded ? (_english ? @"Hide" : @"收起") :
+                                            (_english ? @"Preview" : @"预览图片");
+        drawLine(action, NSMakeRect(NSMinX(button)+24,9,60,26),
+                 [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
+    } else if (self.canPin || link) {
         NSRect pin = self.pinRect;
         titleWidth -= 68;
         NSColor *tint = NSColor.controlAccentColor;
@@ -990,8 +1031,9 @@ static NSString *kindSymbol(NSString *type) {
     if (_pageText)
         heading = _pages > 1 ? (_english ? @"Paged text" : @"分页预览") : (_english ? @"Full text" : @"全文");
     if (_items[_selected][@"swatch"]) heading = _english ? @"Color" : @"颜色";
-    drawLine(heading, NSMakeRect(split + 40, 0, titleWidth, 44),
-             [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
+    if (titleWidth >= 28)
+        drawLine(heading, NSMakeRect(split + 40, 0, titleWidth, 44),
+                 [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     NSRect close = self.closeRect;
     fillRound(close, 13, [NSColor.labelColor colorWithAlphaComponent:_closeHovered ? .15 : .07]);
     drawSymbol(@"xmark", NSInsetRect(close, 7, 7), NSColor.labelColor);
@@ -1011,6 +1053,7 @@ static NSString *kindSymbol(NSString *type) {
     if (NSContainsRect(dirty, area)) _pagerPainted = _pages > 1;
     if (NSContainsRect(dirty, area) && NSContainsRect(dirty, self.pinRect)) {
         _linkPainted = link != nil;
+        _filePainted = self.fileRow;
         // A full redraw of the loading placeholder doesn't authorize the
         // subsequent asynchronous image. Only that result's own paint does.
         _imagePainted = self.imageRow && (_preview || _unavailable);
@@ -1204,6 +1247,28 @@ void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, 
     view.needsDisplay = YES;
 }
 
+void ec_quick_panel_file(uint64_t session, uint32_t index, uint32_t width, uint32_t height,
+                         const uint8_t *rgba, size_t len) {
+    if (!NSThread.isMainThread) return;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index != view.selected ||
+        !view.fileRow || !view.fileExpanded) return;
+    [view clearImage];
+    view.unavailable = YES;
+    view.needsDisplay = YES;
+    if (!rgba || !width || !height || width > 640 || height > 640 || len != width * height * 4) return;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+        bytesPerRow:width * 4 bitsPerPixel:32];
+    if (!bitmap.bitmapData || bitmap.bytesPerRow != width * 4) return;
+    memcpy(bitmap.bitmapData, rgba, len);
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(width,height)];
+    [image addRepresentation:bitmap];
+    view.preview = image;
+    view.unavailable = !image;
+}
+
 // The descriptors are borrowed only for this call. Each provider retains
 // the immutable Rust allocation until its last Core Graphics user is gone.
 typedef struct {
@@ -1369,7 +1434,8 @@ static void fixtureEvent(uint64_t session, uint32_t action, uint32_t index) {
     testSession = session;
     testAction = action;
     testIndex = index;
-    if (action != ECQuickPanelChanged && !(session == 55 && action == ECQuickPanelConfirm)) {
+    if (action != ECQuickPanelChanged && action != ECQuickPanelPreviewFile &&
+        action != ECQuickPanelHideFile && !(session == 55 && action == ECQuickPanelConfirm)) {
         ec_quick_panel_close(session);
         if (session == 51 && action == ECQuickPanelConfirm) {
             ec_quick_panel_show(52, testModel.bytes, testModel.length, false, false, fixtureEvent);
@@ -1423,6 +1489,72 @@ static BOOL paintFixture(ECQuickSurface *view, NSAppearanceName appearance) {
 }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Quick panel failure on line %d\n",__LINE__); return 1; } } while (0)
+
+static int checkFilePreviews(void) {
+    NSDictionary *file = @{@"kind":@"file", @"title":@"青屿.png", @"preview":@"青屿.png",
+                            @"pinned":@NO, @"canPreviewFile":@YES};
+    NSDictionary *masked = @{@"kind":@"masked", @"title":@"", @"preview":@"", @"pinned":@NO};
+    NSDictionary *list = @{@"kind":@"file", @"title":@"a.png", @"preview":@"a.png\nb.png", @"pinned":@NO};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"canPin":@YES,
+        @"items":@[file, masked, list]} options:0 error:NULL];
+    for (NSDictionary *invalid in @[masked, list]) {
+        NSMutableDictionary *row = [invalid mutableCopy];
+        row[@"canPreviewFile"] = @YES;
+        NSData *bad = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":@[row]}
+            options:0 error:NULL];
+        CHECK(!readModel(bad.bytes,bad.length));
+    }
+    const uint8_t rgba[] = {0,80,255,255, 200,180,50,255};
+    NSWindow *key = NSApp.keyWindow;
+    for (int mode = 0; mode < 2; ++mode) @autoreleasepool {
+        uint64_t session = 101 + mode;
+        uint32_t calls = testCount;
+        CHECK(ec_quick_panel_show(session,data.bytes,data.length,mode == 0,mode != 0,fixtureEvent));
+        ECQuickSurface *view = surface();
+        NSPoint button = fixturePoint(view.fileRect);
+        CHECK(view.fileRow && !view.fileExpanded && !view.filePainted);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        CHECK(!view.preview && paintFixture(view,NSAppearanceNameAqua));
+        CHECK(testCount == calls && [view hit:button] == fileHit);
+        [view pressAt:button];
+        [view releaseAt:button];
+        CHECK(view.fileExpanded && !view.preview && testCount == ++calls &&
+              testAction == ECQuickPanelPreviewFile && testSession == session && testIndex == 0);
+        ec_quick_panel_file(session+1,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,1,2,1,rgba,sizeof(rgba));
+        CHECK(!view.preview && !view.unavailable);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba)-1);
+        CHECK(!view.preview && view.unavailable);
+        ec_quick_panel_file(session,0,641,1,rgba,sizeof(rgba));
+        CHECK(!view.preview && view.unavailable);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        CHECK(view.preview && view.preview.size.width == 2 && !view.canPin && !view.unavailable);
+        ec_quick_panel_language(session,mode != 0);
+        CHECK(paintFixture(view,NSAppearanceNameDarkAqua) && view.fileExpanded && view.preview);
+        [view pressAt:button];
+        [view releaseAt:button];
+        CHECK(testCount == ++calls && testAction == ECQuickPanelHideFile && !view.preview && !view.fileExpanded);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        CHECK(!view.preview);
+        [view pressAt:button];
+        CHECK(testCount == ++calls && testAction == ECQuickPanelPreviewFile);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        CHECK(view.preview);
+        ec_quick_panel_file(session,0,0,0,NULL,0);
+        CHECK(!view.preview && view.unavailable);
+        CHECK(ec_quick_panel_select(session,1) && !view.fileExpanded && !view.unavailable);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        CHECK(!view.preview && paintFixture(view,NSAppearanceNameAqua) && [view hit:button] == noHit);
+        CHECK(ec_quick_panel_select(session,2) && !view.fileRow);
+        CHECK(ec_quick_panel_select(session,0) && !view.fileExpanded);
+        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        CHECK(!view.preview && paintFixture(view,NSAppearanceNameAqua));
+        CHECK(ec_quick_panel_select(session,1));
+        [view pressAt:button];
+        CHECK(testCount == ++calls && testAction == ECQuickPanelCancel && !activePanel && NSApp.keyWindow == key);
+    }
+    return 0;
+}
 
 static unsigned gifRetains, gifReleases;
 static void retainFixtureGif(void *owner) {
@@ -2093,6 +2225,8 @@ int main(void) {
         puts("Quick Copy and Paste passed long text and color swatch checks.");
         CHECK(checkTablePreviews() == 0);
         puts("Quick Copy and Paste table previews preserved cells, scrolling and masked fallbacks.");
+        CHECK(checkFilePreviews() == 0);
+        puts("Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");
         puts("Quick Paste web links required a complete painted address and one explicit click.");
         puts("Quick Paste panel interactions passed");

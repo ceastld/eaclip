@@ -27,8 +27,8 @@ fn failed() -> String {
 
 fn private() -> String {
     tr(
-        "隐私遮盖已开启，预览和贴图不可用。",
-        "Privacy masking is on. Preview and pinning are unavailable.",
+        "隐私遮盖已开启，预览、编辑和贴图不可用。",
+        "Privacy masking is on. Preview, editing and pinning are unavailable.",
     )
     .into()
 }
@@ -235,7 +235,7 @@ impl MacCopyNotice {
         Ok(item)
     }
 
-    fn pin_input(&self, host: &HostState) -> Result<ClipRecord, String> {
+    fn visible_item(&self, host: &HostState) -> Result<ClipRecord, String> {
         self.check(host)?;
         if self.policy.masked {
             return Err(private());
@@ -360,8 +360,18 @@ impl HostState {
         }
     }
 
+    /// Load the exact saved version, including rich fields and the editor's
+    /// optimistic write revision. Keep this snapshot in Rust only. Looking it
+    /// up again by an ID from the UI could open a replacement record.
+    pub fn macos_notice_edit_detail(&self, notice: &MacCopyNotice) -> Result<Value, String> {
+        let item = notice.visible_item(self)?;
+        let detail = serde_json::to_value(clip_to_detail(&item)).map_err(|_| failed())?;
+        notice.check(self)?;
+        Ok(detail)
+    }
+
     pub fn macos_notice_text(&self, notice: &MacCopyNotice) -> Result<String, String> {
-        let item = notice.pin_input(self)?;
+        let item = notice.visible_item(self)?;
         if !item.kind.is_text_like() {
             return Err(failed());
         }
@@ -388,7 +398,7 @@ impl HostState {
 #[cfg(target_os = "macos")]
 impl HostState {
     pub fn macos_notice_preview(&self, notice: &MacCopyNotice) -> Result<Vec<u8>, String> {
-        let item = notice.pin_input(self)?;
+        let item = notice.visible_item(self)?;
         let bytes = self
             .read_macos_managed_image(&item, Some(&item.content_hash))
             .map_err(|_| failed())?;

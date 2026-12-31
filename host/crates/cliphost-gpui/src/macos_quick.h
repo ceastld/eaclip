@@ -6,7 +6,8 @@
 // The AppKit main thread owns the entire gesture. The callback takes
 // ownership of any +1 paste target, including on rejection.
 enum { ECQuickStart=1, ECQuickCancel, ECQuickRemember, ECQuickPreview,
-       ECQuickCopy, ECQuickPaste, ECQuickArm, ECQuickDelete, ECQuickPin, ECQuickOpenLink };
+       ECQuickCopy, ECQuickPaste, ECQuickArm, ECQuickDelete, ECQuickPin, ECQuickOpenLink,
+       ECQuickPreviewFile, ECQuickHideFile };
 typedef bool (*ECQuickSend)(uint64_t session, uint32_t action, uint32_t index,
                             int64_t clipboardVersion, void *target);
 void ec_quick_install(ECQuickSend send, bool english);

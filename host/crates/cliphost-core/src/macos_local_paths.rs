@@ -33,7 +33,7 @@ pub(super) fn staged_child(parent: &File, name: &std::ffi::CStr) -> Option<File>
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Stamp {
     identity: (u64, u64),
     size: u64,

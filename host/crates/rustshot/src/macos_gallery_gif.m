@@ -15,7 +15,7 @@
 enum { GIFClock = 60000, GIFMaxBytes = 64*1024*1024 };
 typedef struct { uint32_t frames, step, side; } RSGifPlan;
 extern RSGifPlan rustshot_gallery_gif_plan(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
-typedef struct { int64_t start, end; uint32_t fps, side; } RSGifRange;
+typedef struct { int64_t start, end; uint32_t fps, side, colors; } RSGifRange;
 typedef void (^RSGifProgress)(uint32_t, uint32_t);
 typedef NS_ENUM(int, RSGifCode) {
     GifOK, GifSource, GifLimit, GifDecode, GifWrite, GifExists, GifCancel, GifChanged, GifTimeout,
@@ -149,7 +149,8 @@ static RSGifCode gifLoad(RSGifMovie *movie, NSDictionary *entry, RSGifJob *job) 
 }
 
 static RSGifPlan gifPlan(RSGifMovie *movie, RSGifRange range) {
-    if (range.start < movie.first) return (RSGifPlan){0};
+    if (range.start < movie.first ||
+        (range.colors != 64 && range.colors != 128 && range.colors != 256)) return (RSGifPlan){0};
     return rustshot_gallery_gif_plan(movie.duration,range.start,range.end,range.fps,range.side,
                                      movie.width,movie.height);
 }
@@ -335,72 +336,76 @@ static size_t gifWriteBytes(void *context, const void *bytes, size_t length) {
     return done;
 }
 
-// AVFoundation may hand back a decoder-native color space and row layout.
-// Give the GIF palette encoder an owned, opaque, fixed-size sRGB image.
-static CGImageRef gifRaster(CGImageRef frame, size_t w, size_t h) {
+extern bool rustshot_gif_write(RSGifSpec, int, void *, bool (*)(void *, uint32_t, uint8_t *),
+                               void *, bool (*)(void *, uint32_t));
+
+// No Objective-C exceptions may unwind through Rust. Each decoded frame
+// and any temporary AVFoundation references expire before the next one.
+static bool gifReadCallback(void *reader, uint32_t index, uint8_t *pixels) {
+    @autoreleasepool {
+        @try { return ((__bridge RSGifReader)reader)(index,pixels); }
+        @catch (NSException *exception) { return false; }
+    }
+}
+
+static bool gifCheckCallback(void *observer, uint32_t completed) {
+    @try { return ((__bridge RSGifCheck)observer)(completed); }
+    @catch (NSException *exception) { return false; }
+}
+
+bool rsgWriteGIF(int fd, RSGifSpec spec, RSGifReader readFrame, RSGifCheck check) {
+    return rustshot_gif_write(spec,fd,(__bridge void *)readFrame,gifReadCallback,
+                              (__bridge void *)check,gifCheckCallback);
+}
+
+// Use explicit sRGB and byte order. Composite transparent image inputs on
+// white, just as the existing still-image sequence export does.
+bool rsgDrawGIF(RSGifSpec spec, uint8_t *rgba, CGImageRef frame, CGRect rect) {
+    if (!frame || !rgba) return false;
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!space) return NULL;
-    CGContextRef ctx = CGBitmapContextCreate(NULL,w,h,8,w*4,space,
+    if (!space) return false;
+    CGContextRef ctx = CGBitmapContextCreate(rgba,spec.width,spec.height,8,spec.width*4,space,
         kCGImageAlphaNoneSkipLast|kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(space);
-    if (!ctx) return NULL;
+    if (!ctx) return false;
+    CGContextSetRGBFillColor(ctx,1,1,1,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,spec.width,spec.height));
     CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
-    CGContextDrawImage(ctx,CGRectMake(0,0,w,h),frame);
-    CGImageRef raster = CGBitmapContextCreateImage(ctx);
+    CGContextDrawImage(ctx,rect,frame);
     CGContextRelease(ctx);
-    return raster;
+    return true;
 }
 
 static RSGifCode gifEncode(RSGifMovie *movie, RSGifRange range, RSGifPlan plan, int fd,
                            RSGifJob *job, RSGifProgress progress) {
-    RSGifSink sink = {fd,0,(__bridge void *)job,GifOK,NULL};
-    CGDataConsumerCallbacks callbacks = {gifWriteBytes,NULL};
-    CGDataConsumerRef consumer = CGDataConsumerCreate(&sink,&callbacks);
-    if (!consumer) return GifWrite;
-    CGImageDestinationRef dest = CGImageDestinationCreateWithDataConsumer(consumer,
-        CFSTR("com.compuserve.gif"),plan.frames,NULL);
-    CGDataConsumerRelease(consumer);
-    if (!dest) return GifWrite;
-    @try {
-        NSDictionary *loop = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
-            @{(__bridge NSString *)kCGImagePropertyGIFLoopCount:@0}};
-        CGImageDestinationSetProperties(dest,(__bridge CFDictionaryRef)loop);
-        RSGifFrames *gen = gifGenerator(movie,plan.side);
-        double scale = MIN(1.,(double)plan.side/MAX(movie.width,movie.height));
-        size_t width = MAX(1,llround(movie.width*scale)), height = MAX(1,llround(movie.height*scale));
-        if (width*height*plan.frames > 64000000) return GifLimit;
-        for (uint32_t i=0; i<plan.frames; ++i) {
-            @autoreleasepool {
-                RSGifCode status = gifProceed(job);
-                if (status) return status;
-                int64_t a = (int64_t)i*plan.step;
-                int64_t b = MIN(a+plan.step,range.end-range.start);
-                id pixels = nil;
-                int64_t shown = 0;
-                status = gifFrame(gen,range.start+a,job,&pixels,&shown);
-                if (status) return status;
-                if (!gifIncludes(range,shown)) return GifDecode;
-                CGImageRef frame = (__bridge CGImageRef)pixels;
-                size_t w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
-                if (!w || !h || w > plan.side || h > plan.side || w*h*plan.frames > 64000000) return GifLimit;
-                // Round cumulative times, not each 1/15 s delay independently.
-                long long cs = MAX(2,(b+300)/600-(a+300)/600);
-                NSDictionary *delay = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
-                    @{(__bridge NSString *)kCGImagePropertyGIFDelayTime:@(cs/100.0)}};
-                CGImageRef raster = gifRaster(frame,width,height);
-                if (!raster) return GifWrite;
-                @try { CGImageDestinationAddImage(dest,raster,(__bridge CFDictionaryRef)delay); }
-                @finally { CGImageRelease(raster); }
-                if (sink.error) return sink.error;
-                if (progress) progress(i+1,plan.frames);
-            }
+    RSGifFrames *gen = gifGenerator(movie,plan.side);
+    double scale = MIN(1.,(double)plan.side/MAX(movie.width,movie.height));
+    uint32_t width = MAX(1,llround(movie.width*scale)), height = MAX(1,llround(movie.height*scale));
+    if ((uint64_t)width*height*plan.frames > 64000000) return GifLimit;
+    RSGifSpec spec = {width,height,plan.frames,range.colors,plan.step,(uint32_t)(range.end-range.start)};
+    __block RSGifCode error = GifOK;
+    bool ok = rsgWriteGIF(fd,spec,^bool(uint32_t index, uint8_t *pixels) {
+        // Both passes request exactly the same [start,end) sample positions.
+        if (!index && !rsgVideoCurrent(movie.entry)) { error = GifChanged; return false; }
+        id image = nil;
+        int64_t shown = 0;
+        error = gifFrame(gen,range.start+(int64_t)index*plan.step,job,&image,&shown);
+        if (error) return false;
+        if (!gifIncludes(range,shown)) { error = GifDecode; return false; }
+        CGImageRef frame = (__bridge CGImageRef)image;
+        size_t w = CGImageGetWidth(frame), h = CGImageGetHeight(frame);
+        if (!w || !h || w > plan.side || h > plan.side || w*h*plan.frames > 64000000) {
+            error = GifLimit;
+            return false;
         }
-        RSGifCode code = gifProceed(job);
-        if (code) return code;
-        BOOL ok = CGImageDestinationFinalize(dest);
-        if (sink.error) return sink.error;
-        return ok && sink.bytes ? GifOK : GifWrite;
-    } @finally { CFRelease(dest); }
+        return rsgDrawGIF(spec,pixels,frame,CGRectMake(0,0,width,height));
+    },^bool(uint32_t completed) {
+        if (completed && progress) progress(completed,plan.frames*2);
+        error = gifProceed(job);
+        return error == GifOK;
+    });
+    if (error) return error;
+    return ok ? gifProceed(job) : GifWrite;
 }
 
 static BOOL gifVerifiedData(NSData *data, uint32_t frames, RSGifMovie *still) {
@@ -521,9 +526,9 @@ static RSGifCode gifExport(RSGifMovie *movie, RSGifRange range, NSURL *url, RSGi
 
 // Scale long recordings to fit the existing per-frame and aggregate limits.
 // Also leave room for the worst-case 12-bit GIF codes and block headers.
-static RSGifRange recordingRange(RSGifMovie *movie, int64_t first) {
+static RSGifRange recordingRange(RSGifMovie *movie, int64_t first, uint32_t colors) {
     RSGifRange range = {first, MIN(movie.duration, first + (int64_t)RSGRecordSeconds * GIFClock),
-                       RSGRecordFPS, RSGRecordSide};
+                       RSGRecordFPS, RSGRecordSide, colors};
     for (; range.side >= 128; range.side -= 32) {
         RSGifPlan plan = gifPlan(movie, range);
         if (!plan.frames) continue;
@@ -538,7 +543,7 @@ static RSGifRange recordingRange(RSGifMovie *movie, int64_t first) {
 // Worker only. Reuse the descriptor-backed movie reader and the gallery's
 // cancellable 0600 writer, verification and exclusive same-directory rename.
 NSString *rsgExportRecordingGIF(RSGifJob *job, NSURL *source, struct stat expected,
-                                NSURL *target, struct stat folder, struct stat *published,
+                                NSURL *target, struct stat folder, uint32_t colors, struct stat *published,
                                 RSGifProgress progress) {
     if (!job || !published || NSThread.isMainThread || !S_ISDIR(folder.st_mode) || !folder.st_ino)
         return gifMessage(GifWrite);
@@ -561,7 +566,7 @@ NSString *rsgExportRecordingGIF(RSGifJob *job, NSURL *source, struct stat expect
         if (tick >= movie.first) { first = tick; break; }
     }
     if (first < 0) return gifMessage(GifDecode);
-    RSGifRange range = recordingRange(movie,first);
+    RSGifRange range = recordingRange(movie,first,colors);
     if (!range.side) return gifMessage(GifLimit);
     code = gifExport(movie,range,target,job,progress);
     if (code) return gifMessage(code);
@@ -652,6 +657,14 @@ static RSGifCode frameDeliver(RSGifMovie *movie, int64_t stamp, int64_t shown, R
 
 // Main-thread preview. At most one seek is outstanding. A drag overwrites
 // the pending time, never the timestamp of the frame currently on screen.
+NSPopUpButton *rsgGIFColorPicker(NSRect frame, NSString *label) {
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO];
+    [picker addItemsWithTitles:@[@"64", @"128", @"256"]];
+    [picker selectItemAtIndex:2];
+    picker.accessibilityLabel = label;
+    return picker;
+}
+
 @interface RSGifSession : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate>
 @property(nonatomic,readonly) BOOL readOnly;
 - (instancetype)initReadOnly:(BOOL)readOnly;
@@ -666,10 +679,10 @@ static RSGifCode frameDeliver(RSGifMovie *movie, int64_t stamp, int64_t shown, R
 @property(nonatomic,strong) NSTextField *position, *timeLabel, *rangeLabel, *status;
 @property(nonatomic,strong) NSButton *play, *save, *cancel, *back, *forward;
 @property(nonatomic,strong) NSButton *go, *startButton, *endButton, *fullButton;
-@property(nonatomic,strong) NSTextField *fpsLabel, *sideLabel, *endHint;
+@property(nonatomic,strong) NSTextField *fpsLabel, *sideLabel, *colorLabel, *endHint;
 @property(nonatomic,copy) NSString *rangeSummary;
 @property(nonatomic,copy) NSArray<NSButton *> *frameButtons;
-@property(nonatomic,strong) NSPopUpButton *fps, *side;
+@property(nonatomic,strong) NSPopUpButton *fps, *side, *colors;
 @property(nonatomic,strong) NSProgressIndicator *progress;
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic,strong) NSSavePanel *panel;
@@ -714,7 +727,8 @@ static NSString *gifTime(int64_t tick) {
     return box;
 }
 - (RSGifRange)range {
-    return (RSGifRange){_start,_end,_fps.titleOfSelectedItem.intValue,_side.titleOfSelectedItem.intValue};
+    return (RSGifRange){_start,_end,_fps.titleOfSelectedItem.intValue,
+        _side.titleOfSelectedItem.intValue,_colors.titleOfSelectedItem.intValue};
 }
 - (void)controls {
     BOOL enabled = _movie && !_panel && !_writing;
@@ -934,8 +948,12 @@ static NSString *gifTime(int64_t tick) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (self.writing != job || job.cancelled) return;
                         self.progress.doubleValue = .95*done/total;
+                        uint32_t count = total/2;
+                        NSString *phase = done <= count ? gifText(@"分析颜色",@"Analyzing colors") :
+                            gifText(@"编码 GIF",@"Encoding GIF");
                         self.status.stringValue = [NSString stringWithFormat:
-                            gifText(@"正在转换 · %u / %u 帧",@"Converting · %u / %u frames"),done,total];
+                            gifText(@"%@ · %u / %u 帧",@"%@ · %u / %u frames"),phase,
+                            done <= count ? done : done-count,count];
                     });
                 });
             } @catch (NSException *error) {}
@@ -1019,7 +1037,8 @@ static NSString *gifTime(int64_t tick) {
     _fullButton.title = gifText(@"整段",@"Full Movie");
     _fpsLabel.stringValue = gifText(@"帧率",@"FPS");
     _sideLabel.stringValue = gifText(@"最长边",@"Max side");
-    _endHint.stringValue = gifText(@"像素    ·    终点帧不包含在 GIF 内",@"px    ·    The end frame is excluded");
+    _colorLabel.stringValue = _colors.accessibilityLabel = gifText(@"颜色上限",@"Color limit");
+    _endHint.stringValue = gifText(@"不包含终点帧",@"End frame excluded");
     _frameButtons[0].title = gifText(@"另存帧 PNG…",@"Save PNG…");
     _frameButtons[1].title = gifText(@"复制帧",@"Copy Frame");
     _frameButtons[2].title = gifText(@"贴图",@"Pin");
@@ -1081,7 +1100,12 @@ static NSString *gifTime(int64_t tick) {
     _fps = [self picker:@[@"5",@"10",@"15"] frame:NSMakeRect(64,118,85,28)];
     _sideLabel = [self label:@"" frame:NSMakeRect(166,122,68,22)];
     _side = [self picker:@[@"320",@"640",@"960",@"1280"] frame:NSMakeRect(230,118,95,28)];
-    _endHint = [self label:@"" frame:NSMakeRect(332,122,367,22)];
+    _colorLabel = [self label:@"" frame:NSMakeRect(344,122,77,22)];
+    _colors = rsgGIFColorPicker(NSMakeRect(418,118,94,28),@"");
+    _colors.target = self;
+    _colors.action = @selector(settings:);
+    [_window.contentView addSubview:_colors];
+    _endHint = [self label:@"" frame:NSMakeRect(527,122,173,22)];
     _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20,90,680,12)];
     _progress.indeterminate = NO;
     _progress.maxValue = 1;
@@ -1149,6 +1173,13 @@ int rustshot_read_only_video_smoke(void) {
             if (!canReuseFrames(viewer,entry,YES) || canReuseFrames(viewer,entry,NO) ||
                 canReuseFrames(full,entry,YES) || !canReuseFrames(full,entry,NO)) return 3;
             if (!full.save || full.frameButtons.count != 4 || !full.startButton || !full.fps) return 4;
+            if (viewer.colors || full.colors.numberOfItems != 3 || full.range.colors != 256 ||
+                !full.colors.accessibilityLabel.length) return 10;
+            for (NSInteger i=0; i<3; ++i) {
+                [full.colors selectItemAtIndex:i];
+                [full languageChanged:[NSNotification notificationWithName:RSUILanguageDidChange object:nil]];
+                if (full.range.colors != (64u << i)) return 11;
+            }
             viewer.movie = [RSGifMovie new];
             viewer.movie.duration = viewer.end = GIFClock;
             viewer.shown = GIFClock/2;
@@ -1273,6 +1304,10 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic,strong) NSFileHandle *file;
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) NSButton *play, *mute, *finish;
+@property(nonatomic,strong) NSPopUpButton *speed;
+@property(nonatomic,strong) NSButton *loopButton;
+@property(nonatomic,strong) NSSlider *volume;
+@property(nonatomic,strong) NSTextField *volumeLabel, *volumeValue, *speedLabel;
 @property(nonatomic,strong) NSButton *fileCopyButton, *saveButton, *revealButton, *framesButton, *externalButton;
 @property(nonatomic,copy) NSString *playbackHint;
 @property(nonatomic,strong) NSTextField *timeLabel, *status;
@@ -1282,6 +1317,9 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic,strong) AVPlayer *player;
 @property(nonatomic,strong) id lease;
 @property(nonatomic,strong) id playbackFailure;
+@property(nonatomic,strong) id playbackEnd;
+@property(nonatomic) NSUInteger transportRevision;
+@property(nonatomic) BOOL wantsPlay, reachedEnd, loopSeeking, hasAudio;
 @property(nonatomic,strong) NSSavePanel *panel;
 @property(nonatomic,strong) NSURL *checkedTarget;
 @property(nonatomic,strong) RSGifJob *writing;
@@ -1290,6 +1328,9 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic) NSTimeInterval lastCheck, began;
 - (void)open;
 - (BOOL)canReuse:(NSDictionary *)candidate;
+- (void)pausePlayback;
+- (void)playbackEnded;
+- (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping;
 - (void)saveCopy:(id)sender;
 - (void)controls;
 - (void)dispose;
@@ -1303,11 +1344,21 @@ bool rustshot_gallery_media_idle(void) {
     return NSThread.isMainThread && !movieSession && (!gifSession || gifSession.readOnly);
 }
 void rsgPauseMovie(void) {
-    [movieSession.player pause];
+    [movieSession pausePlayback];
     [gifSession pause];
 }
 
 @implementation RSGMovieSession
+- (BOOL)hasPlaybackFocus {
+    return _window.isKeyWindow && !_window.miniaturized;
+}
+- (BOOL)canPlay {
+    return self == movieSession && _ready && !_failed && !_stale && !_panel && !_writing && !rustshot_movie_busy();
+}
+- (float)selectedSpeed {
+    NSNumber *rate = _speed.selectedItem.representedObject;
+    return rate ? rate.floatValue : 1;
+}
 - (BOOL)canReuse:(NSDictionary *)candidate {
     return !_failed && !_stale && sameMovie(_entry,candidate);
 }
@@ -1325,20 +1376,39 @@ void rsgPauseMovie(void) {
     BOOL enabled = !_stale && !_writing && !_panel;
     for (NSView *item in _window.contentView.subviews)
         if ([item isKindOfClass:NSButton.class]) ((NSButton *)item).enabled = enabled;
-    _play.enabled = _timeline.enabled = _mute.enabled = enabled && _ready && !_seeking && !rustshot_movie_busy();
-    _play.title = _player.timeControlStatus == AVPlayerTimeControlStatusPaused ?
-        gifText(@"播放",@"Play") : gifText(@"暂停",@"Pause");
-    _mute.title = _player.muted ? gifText(@"取消静音",@"Unmute") : gifText(@"静音",@"Mute");
+    BOOL playable = [self canPlay];
+    _timeline.enabled = _speed.enabled = playable && !_seeking;
+    _play.enabled = playable && (!_seeking || _wantsPlay);
+    _loopButton.enabled = playable;
+    _volume.enabled = _mute.enabled = playable && _hasAudio;
+    _play.title = _wantsPlay ? gifText(@"暂停",@"Pause") : gifText(@"播放",@"Play");
+    _mute.title = _ready && !_hasAudio ? gifText(@"无音轨",@"No Audio") :
+        (_player.muted ? gifText(@"取消静音",@"Unmute") : gifText(@"静音",@"Mute"));
+    NSInteger level = lroundf(_player.volume * 100);
+    if (![_volume.cell isHighlighted]) _volume.integerValue = _hasAudio ? level : 0;
+    _volumeValue.stringValue = _hasAudio ? [NSString stringWithFormat:@"%ld%%",(long)level] : @"—";
     _finish.title = _writing ? gifText(@"取消另存",@"Cancel Copy") : gifText(@"关闭",@"Close");
     _finish.enabled = !_panel && !_writing.cancelled;
     _finish.keyEquivalent = _writing ? @"" : @"\r";
+}
+- (void)pausePlayback {
+    // Revoke the intent first. An end notification or a completed rewind can
+    // already be queued when the user pauses, closes or starts a recording.
+    ++_transportRevision;
+    _wantsPlay = NO;
+    _loopSeeking = NO;
+    if (_playbackEnd) [NSNotificationCenter.defaultCenter removeObserver:_playbackEnd];
+    _playbackEnd = nil;
+    [_player pause];
+    if (_seeking) [_player.currentItem cancelPendingSeeks];
+    _seeking = NO;
 }
 - (void)dispose {
     [_clock invalidate];
     _clock = nil;
     if (_playbackFailure) [NSNotificationCenter.defaultCenter removeObserver:_playbackFailure];
     _playbackFailure = nil;
-    [_player pause];
+    [self pausePlayback];
     AVAsset *asset = _player.currentItem.asset;
     _layer.player = nil;
     [_player replaceCurrentItemWithPlayerItem:nil];
@@ -1366,7 +1436,7 @@ void rsgPauseMovie(void) {
     if (_failed || _stale) return;
     _failed = YES;
     _ready = NO;
-    [_player pause];
+    [self pausePlayback];
     if (!_writing) [self message:gifText(@"播放失败，可从图库重新打开或尝试系统播放器。仍可复制文件和另存副本。",
         @"Playback failed. Reopen from the gallery or try the system player. File actions are still available.")];
     [self controls];
@@ -1396,6 +1466,7 @@ void rsgPauseMovie(void) {
         [self playbackFailed];
     }
     if (!_failed && item.status == AVPlayerItemStatusReadyToPlay && end > 0) {
+        if (!_ready) _hasAudio = [item.asset tracksWithMediaType:AVMediaTypeAudio].count != 0;
         if (!_ready && !_writing) [self message:_playbackHint];
         _ready = YES;
         int64_t time = MAX(0,MIN(end,gifTicks(item.currentTime)));
@@ -1404,37 +1475,96 @@ void rsgPauseMovie(void) {
     }
     [self controls];
 }
+- (void)beginPlayback {
+    if (![self canPlay] || ![self hasPlaybackFocus] || ![self available]) {
+        [self pausePlayback];
+        return;
+    }
+    _reachedEnd = NO;
+    _wantsPlay = YES;
+    NSUInteger revision = ++_transportRevision;
+    __weak RSGMovieSession *weak = self;
+    _playbackEnd = [NSNotificationCenter.defaultCenter
+        addObserverForName:AVPlayerItemDidPlayToEndTimeNotification object:_player.currentItem
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            RSGMovieSession *session = weak;
+            if (!session || movieSession != session || revision != session.transportRevision ||
+                note.object != session.player.currentItem || !session.wantsPlay) return;
+            [session playbackEnded];
+        }];
+    _player.rate = self.selectedSpeed;
+}
+- (void)playbackEnded {
+    // Only the current play request can reach this method. Scrubbing near
+    // the last frame, a failed decode and a manual pause are not loop events.
+    [self pausePlayback];
+    _reachedEnd = YES;
+    if (_loopButton.state == NSControlStateValueOn && [self canPlay] && [self hasPlaybackFocus] &&
+        ![_timeline.cell isHighlighted] && [self available])
+        [self seekTick:0 resume:YES looping:YES];
+    [self controls];
+}
 - (void)togglePlay:(id)sender {
-    if (!_ready || _seeking || rustshot_movie_busy() || ![self available]) return;
-    if (_player.timeControlStatus != AVPlayerTimeControlStatusPaused) [_player pause];
-    else {
+    if (_wantsPlay) [self pausePlayback];
+    else if ([self canPlay] && !_seeking && [self hasPlaybackFocus] && [self available]) {
         AVPlayerItem *item = _player.currentItem;
-        if (gifTicks(item.currentTime) >= gifTicks(item.duration)-1) [_player seekToTime:kCMTimeZero];
-        [_player play];
+        if (_reachedEnd || gifTicks(item.currentTime) >= gifTicks(item.duration)-1)
+            [self seekTick:0 resume:YES looping:NO];
+        else [self beginPlayback];
     }
     [self controls];
 }
+- (void)changeSpeed:(NSPopUpButton *)sender {
+    // A non-zero AVPlayer rate starts playback. Changing the preset while
+    // paused must merely select the rate for the next explicit play request.
+    if (sender != _speed || ![self canPlay] || _seeking) return;
+    if (_wantsPlay && _player.rate > 0 && [self hasPlaybackFocus] && [self available])
+        _player.rate = self.selectedSpeed;
+}
+- (void)changeLoop:(NSButton *)sender {
+    if (sender != _loopButton) return;
+    if (_loopSeeking && sender.state != NSControlStateValueOn) [self pausePlayback];
+    [self controls];
+}
 - (void)toggleMute:(id)sender {
+    if (!_hasAudio || ![self canPlay] || ![self available]) return;
     _player.muted = !_player.muted;
     [self controls];
 }
+- (void)changeVolume:(NSSlider *)sender {
+    if (!_hasAudio || sender != _volume || ![self canPlay] || !isfinite(sender.floatValue)) return;
+    if (_player.muted && ![self available]) return;
+    _player.volume = MAX(0,MIN(100,sender.integerValue))/100.f;
+    _player.muted = NO;
+    [self controls];
+}
 - (void)scrub:(NSSlider *)sender {
-    if (!_ready || _seeking || ![self available]) return;
-    [_player pause];
+    if (![self canPlay] || _seeking || ![self available]) return;
     int64_t duration = gifTicks(_player.currentItem.duration);
     if (duration <= 0) return;
-    int64_t desired = MIN(duration-1,llround(sender.doubleValue*duration));
+    [self pausePlayback];
+    [self seekTick:MIN(duration-1,llround(sender.doubleValue*duration)) resume:NO looping:NO];
+}
+- (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping {
     _seeking = YES;
+    _wantsPlay = resume;
+    _loopSeeking = looping;
+    NSUInteger revision = ++_transportRevision;
     [self controls];
     __weak RSGMovieSession *weak = self;
-    [_player seekToTime:CMTimeMake(desired,GIFClock) toleranceBefore:kCMTimeZero
+    [_player seekToTime:CMTimeMake(tick,GIFClock) toleranceBefore:kCMTimeZero
         toleranceAfter:kCMTimeZero completionHandler:^(BOOL finished) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                RSGMovieSession *selfRef = weak;
-                if (!selfRef || movieSession != selfRef || selfRef.stale) return;
-                selfRef.seeking = NO;
-                if (!finished) [selfRef message:gifMessage(GifDecode)];
-                [selfRef pulse];
+                RSGMovieSession *session = weak;
+                if (!session || movieSession != session || session.stale ||
+                    session.transportRevision != revision) return;
+                session.seeking = session.loopSeeking = session.wantsPlay = NO;
+                if (finished) {
+                    session.reachedEnd = NO;
+                    if (resume && (!looping || session.loopButton.state == NSControlStateValueOn))
+                        [session beginPlayback];
+                } else [session message:gifMessage(GifDecode)];
+                [session pulse];
             });
         }];
 }
@@ -1448,7 +1578,7 @@ void rsgPauseMovie(void) {
         [self message:gifMessage(GifSource)];
         return;
     }
-    [_player pause];
+    [self pausePlayback];
     if (!openFramesAt(_entry,_ready ? MAX(0,gifTicks(_player.currentTime)) : 0,NO))
         [self message:gifText(@"请先关闭另一段视频的截帧窗口。",@"Close the other Frame / GIF window first.")];
 }
@@ -1467,7 +1597,7 @@ void rsgPauseMovie(void) {
 }
 - (void)external:(NSButton *)sender {
     if (![self available]) return;
-    [_player pause];
+    [self pausePlayback];
     NSURL *url = [NSURL fileURLWithPath:_entry[@"path"] isDirectory:NO];
     if (sender.tag == 1) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
     else if (![NSWorkspace.sharedWorkspace openURL:url]) [self message:gifMessage(GifActionFailed)];
@@ -1529,7 +1659,7 @@ void rsgPauseMovie(void) {
         [self message:gifText(@"请先完成截帧或 GIF 导出。",@"Finish the frame or GIF export first.")];
         return;
     }
-    [_player pause];
+    [self pausePlayback];
     NSString *name = [_entry[@"path"] lastPathComponent];
     UTType *type = [UTType typeWithFilenameExtension:name.pathExtension.lowercaseString];
     if (!type) { [self message:gifMessage(MovieCopyFailed)]; return; }
@@ -1570,7 +1700,8 @@ void rsgPauseMovie(void) {
     [self finish:nil];
     return NO;
 }
-- (void)windowDidResignKey:(NSNotification *)note { [_player pause]; }
+- (void)windowDidResignKey:(NSNotification *)note { [self pausePlayback]; [self controls]; }
+- (void)windowWillMiniaturize:(NSNotification *)note { [self pausePlayback]; [self controls]; }
 - (void)windowWillClose:(NSNotification *)note {
     [self dispose];
     [_writing cancel];
@@ -1585,6 +1716,18 @@ void rsgPauseMovie(void) {
     _revealButton.title = gifText(@"在访达中显示",@"Show in Finder");
     _framesButton.title = gifText(@"截帧 / GIF…",@"Frame / GIF…");
     _externalButton.title = gifText(@"系统播放器",@"Open Externally");
+    _speedLabel.stringValue = gifText(@"倍速",@"Speed");
+    _speed.accessibilityLabel = gifText(@"播放速度",@"Playback speed");
+    _speed.toolTip = gifText(@"仅调整预览速度，不改变原视频和 GIF 时间轴。",
+        @"Preview speed only. The original video and GIF timing stay unchanged.");
+    _loopButton.title = gifText(@"循环",@"Loop");
+    _loopButton.toolTip = gifText(@"播完后从头播放。暂停或切换窗口会停止播放。",
+        @"Replay at the end. Pausing or switching windows stops playback.");
+    _volumeLabel.stringValue = _volume.accessibilityLabel = gifText(@"音量",@"Volume");
+    _volume.toolTip = gifText(@"调节预览音量并解除静音，不会改变系统音量。",
+        @"Adjust and unmute this preview without changing system volume.");
+    _mute.toolTip = gifText(@"静音时保留预览音量。",@"Muting keeps the current volume level.");
+    _timeline.accessibilityLabel = gifText(@"播放位置",@"Playback position");
     BOOL showingHint = [_status.stringValue isEqual:_playbackHint];
     _playbackHint = gifText(@"空格播放或暂停 · ⌘C 复制视频文件 · ⌘S 另存副本",
         @"Space to play or pause · ⌘C copy video file · ⌘S save a copy");
@@ -1600,12 +1743,15 @@ void rsgPauseMovie(void) {
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
     _window.delegate = self;
-    NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,160,708,356)];
+    NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,192,708,324)];
     id lease = nil;
     AVURLAsset *asset = rsgPlaybackAsset(_entry,_file,&lease);
     _lease = lease;
     if (asset) {
-        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        // Load both keys with the player so the readiness callback never
+        // needs to wait on a synchronous track or duration load.
+        AVPlayerItem *item = [[AVPlayerItem alloc] initWithAsset:asset
+            automaticallyLoadedAssetKeys:@[@"tracks",@"duration"]];
         _player = [AVPlayer playerWithPlayerItem:item];
         _player.allowsExternalPlayback = NO;
         __weak RSGMovieSession *owner = self;
@@ -1624,13 +1770,39 @@ void rsgPauseMovie(void) {
     _play = [self button:@"" x:10 y:118 width:86 action:@selector(togglePlay:)];
     _play.keyEquivalent = @" ";
     _play.keyEquivalentModifierMask = 0;
-    _mute = [self button:@"" x:96 y:118 width:84 action:@selector(toggleMute:)];
+    _speedLabel = [NSTextField labelWithString:@""];
+    _speedLabel.frame = NSMakeRect(106,124,50,21);
+    [_window.contentView addSubview:_speedLabel];
+    _speed = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(154,120,102,28) pullsDown:NO];
+    for (NSNumber *rate in @[@0.5,@1,@1.25,@1.5,@2]) {
+        [_speed addItemWithTitle:[rate.stringValue stringByAppendingString:@"×"]];
+        _speed.lastItem.representedObject = rate;
+    }
+    [_speed selectItemAtIndex:1];
+    _speed.target = self;
+    _speed.action = @selector(changeSpeed:);
+    [_window.contentView addSubview:_speed];
+    _loopButton = [NSButton checkboxWithTitle:@"" target:self action:@selector(changeLoop:)];
+    _loopButton.frame = NSMakeRect(267,122,86,25);
+    [_window.contentView addSubview:_loopButton];
+    _volumeLabel = [NSTextField labelWithString:@""];
+    _volumeLabel.frame = NSMakeRect(363,124,60,21);
+    [_window.contentView addSubview:_volumeLabel];
+    _volume = [NSSlider sliderWithValue:100 minValue:0 maxValue:100 target:self action:@selector(changeVolume:)];
+    _volume.continuous = YES;
+    _volume.frame = NSMakeRect(423,123,156,23);
+    [_window.contentView addSubview:_volume];
+    _volumeValue = [NSTextField labelWithString:@""];
+    _volumeValue.frame = NSMakeRect(584,124,48,21);
+    _volumeValue.alignment = NSTextAlignmentRight;
+    [_window.contentView addSubview:_volumeValue];
+    _mute = [self button:@"" x:638 y:118 width:94 action:@selector(toggleMute:)];
     _timeline = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(scrub:)];
-    _timeline.frame = NSMakeRect(188,123,302,23);
+    _timeline.frame = NSMakeRect(16,157,463,23);
     _timeline.continuous = NO;
     [_window.contentView addSubview:_timeline];
     _timeLabel = [NSTextField labelWithString:@""];
-    _timeLabel.frame = NSMakeRect(493,122,229,22);
+    _timeLabel.frame = NSMakeRect(486,156,238,22);
     _timeLabel.alignment = NSTextAlignmentRight;
     [_window.contentView addSubview:_timeLabel];
     _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18,96,704,11)];
@@ -1770,6 +1942,167 @@ static BOOL gifFixture(NSURL *url, BOOL portrait) {
     }
     return writer.status == AVAssetWriterStatusCompleted;
 }
+
+#ifdef RUSTSHOT_SMOKE
+// The test window never becomes visible or key. Only replace the focus query:
+// use the real AVPlayer, descriptor lease, end notifications and seek callbacks.
+@interface RSGMovieProbe : RSGMovieSession
+@property(nonatomic) BOOL focused;
+@property(nonatomic) NSUInteger completions;
+@end
+@implementation RSGMovieProbe
+- (BOOL)hasPlaybackFocus { return _focused; }
+- (void)playbackEnded { ++_completions; [super playbackEnded]; }
+@end
+
+static BOOL movieProbeWait(RSGMovieProbe *s, BOOL (^ready)(void)) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 18;
+    while (!ready()) {
+        if (s.failed || s.stale || NSProcessInfo.processInfo.systemUptime >= deadline) {
+            fprintf(stderr,"Movie probe: ready=%d failed=%d stale=%d seeking=%d ends=%lu rate=%g t=%g error=%s\n",
+                    s.ready,s.failed,s.stale,s.seeking,(unsigned long)s.completions,s.player.rate,
+                    CMTimeGetSeconds(s.player.currentTime),
+                    s.player.currentItem.error.localizedDescription.UTF8String ?: "none");
+            return NO;
+        }
+        @autoreleasepool { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]]; }
+    }
+    return YES;
+}
+
+extern int rustshot_movie_silent_fixture(NSURL *url);
+
+static int movieProbeSound(NSURL *url) {
+    RSGMovieProbe *s = [RSGMovieProbe new];
+    @try {
+        if (rustshot_movie_silent_fixture(url)) return 24;
+        s.entry = rsgVideoEntry(url);
+        s.file = rsgHoldMovie(s.entry);
+        if (!s.file) return 25;
+        movieSession = s;
+        [s open];
+        s.focused = YES;
+        if (!movieProbeWait(s,^BOOL{ return s.ready; })) return 26;
+        if (!s.hasAudio || !s.mute.enabled || !s.volume.enabled || s.volume.integerValue != 100 ||
+            s.volume.action != @selector(changeVolume:) || s.mute.action != @selector(toggleMute:) ||
+            s.player.muted || s.window.isVisible) return 27;
+        s.volume.integerValue = 42;
+        [s changeVolume:s.volume];
+        [s toggleMute:s.mute];
+        if (!s.player.muted || fabs(s.player.volume-.42) > .001 || s.volume.integerValue != 42) return 8;
+        [s toggleMute:s.mute];
+        if (s.player.muted || fabs(s.player.volume-.42) > .001) return 9;
+        [s toggleMute:s.mute];
+        s.volume.integerValue = 65;
+        [s changeVolume:s.volume];
+        if (s.player.muted || ![s.volumeValue.stringValue isEqual:@"65%"] || s.player.rate) return 10;
+        return 0;
+    } @finally {
+        [s dispose];
+        [s.window close];
+        if (movieSession == s) movieSession = nil;
+    }
+}
+
+int rustshot_movie_playback_smoke(void) {
+    if (!NSThread.isMainThread || movieSession || gifSession || rustshot_movie_busy()) return 1;
+    @autoreleasepool {
+        char directory[] = "/private/tmp/eaclip-playback-XXXXXX";
+        if (!mkdtemp(directory)) return 2;
+        NSURL *root = [NSURL fileURLWithPath:[NSString stringWithUTF8String:directory] isDirectory:YES];
+        NSURL *input = [root URLByAppendingPathComponent:@"silent.mp4"];
+        int dir = gLocal(root.path,YES);
+        RSGMovieProbe *s = [RSGMovieProbe new];
+        @try {
+            // Check both a silent AAC track and a video with no audio track.
+            if (dir < 0 || !gifFixture(input,NO)) return 3;
+            int sound = movieProbeSound([root URLByAppendingPathComponent:@"with-audio.mp4"]);
+            if (sound) return sound;
+            s.entry = rsgVideoEntry(input);
+            s.file = rsgHoldMovie(s.entry);
+            if (!s.file) return 4;
+            movieSession = s;
+            [s open];
+            s.focused = YES;
+            if (!movieProbeWait(s,^BOOL{ return s.ready; })) return 5;
+            if (s.window.isVisible || !s.speed.enabled || !s.loopButton.enabled || s.volume.enabled ||
+                s.hasAudio || s.mute.enabled || ![s.mute.title isEqual:gifText(@"无音轨",@"No Audio")] ||
+                s.loopButton.state != NSControlStateValueOff || s.speed.numberOfItems != 5 ||
+                s.selectedSpeed != 1 || s.wantsPlay || s.player.rate) return 6;
+            for (NSView *v in s.window.contentView.subviews)
+                if (!NSContainsRect(s.window.contentView.bounds,v.frame)) return 7;
+            float initial = s.player.volume;
+            s.volume.integerValue = 25;
+            [s changeVolume:s.volume];
+            [s toggleMute:s.mute];
+            if (s.player.muted || s.player.volume != initial || s.player.rate) return 28;
+            NSArray<NSNumber *> *rates = @[@0.5,@1,@1.25,@1.5,@2];
+            for (NSUInteger i=0; i<rates.count; ++i) {
+                [s.speed selectItemAtIndex:i];
+                [s changeSpeed:s.speed];
+                if (s.player.rate || s.wantsPlay || s.selectedSpeed != rates[i].floatValue) return 11;
+            }
+            s.loopButton.state = NSControlStateValueOn;
+            [s changeLoop:s.loopButton];
+            [s togglePlay:s.play];
+            // A real end must rewind and make forward progress on the second pass.
+            if (!movieProbeWait(s,^BOOL{
+                return s.completions > 0 && !s.seeking && s.wantsPlay && s.player.rate == 2 &&
+                       CMTimeGetSeconds(s.player.currentTime) > .05;
+            })) return 12;
+            NSUInteger loops = s.completions;
+            s.loopButton.state = NSControlStateValueOff;
+            [s changeLoop:s.loopButton];
+            if (!movieProbeWait(s,^BOOL{ return s.completions > loops && s.reachedEnd && !s.wantsPlay; })) return 13;
+            // Revoke the pending play-from-start before the main queue can
+            // deliver the seek completion. Regaining focus must not play.
+            [s togglePlay:s.play];
+            if (!s.seeking || !s.wantsPlay) return 14;
+            s.focused = NO;
+            [s windowDidResignKey:nil];
+            s.focused = YES;
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.1]];
+            if (s.seeking || s.wantsPlay || s.player.rate) return 15;
+            s.timeline.doubleValue = .25;
+            [s scrub:s.timeline];
+            if (!movieProbeWait(s,^BOOL{ return !s.seeking; }) || s.wantsPlay || s.player.rate ||
+                s.reachedEnd || !(CMTimeGetSeconds(s.player.currentTime) > .1)) return 16;
+            [s.speed selectItemAtIndex:0];
+            [s changeSpeed:s.speed];
+            [s togglePlay:s.play];
+            if (!movieProbeWait(s,^BOOL{ return s.player.rate == .5; })) return 17;
+            [s.speed selectItemAtIndex:2];
+            [s changeSpeed:s.speed];
+            if (!movieProbeWait(s,^BOOL{ return s.player.rate == 1.25; })) return 18;
+            [s togglePlay:s.play];
+            if (s.wantsPlay || s.player.rate || s.playbackEnd) return 19;
+            [s togglePlay:s.play];
+            rsgPauseMovie();
+            if (s.wantsPlay || s.player.rate || s.playbackEnd) return 20;
+            if (renameat(dir,"silent.mp4",dir,"moved.mp4")) return 21;
+            [s togglePlay:s.play];
+            if (!s.stale || s.player || s.play.enabled || s.loopButton.enabled || s.volume.enabled ||
+                s.speed.enabled || s.window.isVisible) return 22;
+            puts("Movie playback speed, volume, mute and loop checks passed.");
+            return 0;
+        } @catch (NSException *error) {
+            fprintf(stderr,"Movie probe: %s\n",error.reason.UTF8String ?: "AppKit exception");
+            return 23;
+        } @finally {
+            [s dispose];
+            [s.window close];
+            if (movieSession == s) movieSession = nil;
+            if (dir >= 0) {
+                unlinkat(dir,"silent.mp4",0);
+                unlinkat(dir,"with-audio.mp4",0);
+                unlinkat(dir,"moved.mp4",0);
+                close(dir);
+            }
+            rmdir(directory);
+        }
+    }
+}
+#endif
 
 // Use the same descriptor-backed AVURLAsset as the player, but never start
 // playback, create a window or consult the user's pasteboard or catalog.
@@ -2070,12 +2403,13 @@ int rustshot_gallery_test_movie_gif(void) {
         RSGifMovie *longCapture = [RSGifMovie new];
         longCapture.duration = 31 * GIFClock;
         longCapture.width = longCapture.height = 1280;
-        RSGifRange direct = recordingRange(longCapture,0);
+        RSGifRange direct = recordingRange(longCapture,0,64);
         RSGifPlan budget = gifPlan(longCapture,direct);
         if (direct.end != 30 * GIFClock || budget.frames != 300 ||
             !budget.side || (uint64_t)budget.side*budget.side*budget.frames > 40000000) return 160;
         longCapture.duration = GIFClock;
-        if (recordingRange(longCapture,0).side != RSGRecordSide) return 161;
+        if (direct.colors != 64 || recordingRange(longCapture,0,256).side != RSGRecordSide ||
+            recordingRange(longCapture,0,32).side) return 161;
         char directory[] = "/private/tmp/eaclip-clip-XXXXXX";
         if (!mkdtemp(directory)) return 1;
         NSString *root = [NSString stringWithUTF8String:directory];
@@ -2110,7 +2444,7 @@ int rustshot_gallery_test_movie_gif(void) {
                 }
             }
             // Start on green, stop before magenta. The frame at end must not appear.
-            RSGifRange range = {gifTicks(preview.times[1].CMTimeValue),gifTicks(preview.times[4].CMTimeValue),5,128};
+            RSGifRange range = {gifTicks(preview.times[1].CMTimeValue),gifTicks(preview.times[4].CMTimeValue),5,128,128};
             if (range.start != 12002 || range.end != 48002 ||
                 gifIncludes(range,range.start-1) || !gifIncludes(range,range.start) ||
                 !gifIncludes(range,range.end-1) || gifIncludes(range,range.end)) return 37;
@@ -2126,18 +2460,19 @@ int rustshot_gallery_test_movie_gif(void) {
             RSGifJob *job = [RSGifJob new];
             job.diagnostic = YES;
             RSGifCode code = gifExport(movie,range,output,job,^(uint32_t done, uint32_t total) {
-                if (done == finished+1 && total == 3) finished = done;
+                if (done == finished+1 && total == 6) finished = done;
             });
             if (code) return 20+code;
-            if (finished != 3 || !gifPublishedCurrent(job,output)) return 30;
+            if (finished != 6 || !gifPublishedCurrent(job,output)) return 30;
             NSData *data = [NSData dataWithContentsOfURL:output];
+            if (data.length < 13 || (((const uint8_t *)data.bytes)[10] & 0x87) != 0x86) return 43;
             int check = gifSampleColors(data);
             if (check) return check;
             if (gifExport(movie,range,output,[RSGifJob new],nil) != GifExists ||
                 ![[NSData dataWithContentsOfURL:output] isEqualToData:data]) return 32;
             RSGifJob *stop = [RSGifJob new];
             if (gifExport(movie,range,cancelled,stop,^(uint32_t done, uint32_t total) {
-                if (done == 1) [stop cancel];
+                if (done == 4) [stop cancel];
             }) != GifCancel || stop.published) return 33;
             // Replace the destination directory during encoding. Neither
             // the original nor the replacement should contain an export.

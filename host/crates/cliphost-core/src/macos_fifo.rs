@@ -21,6 +21,10 @@ const BUSY: crate::i18n::Text = crate::i18n::Text(
 pub(super) struct Entry {
     id: String,
     revision: blake3::Hash,
+    // Only a Finder image explicitly inspected in Quick Paste binds a file
+    // version. Ordinary file queues keep their existing path semantics.
+    #[cfg(target_os = "macos")]
+    pub(super) previewed_file: Option<macos_local_paths::Stamp>,
 }
 
 impl Entry {
@@ -49,15 +53,26 @@ impl Entry {
         Ok(Self {
             id: record.id.clone(),
             revision: hasher.finalize(),
+            #[cfg(target_os = "macos")]
+            previewed_file: None,
         })
     }
 
     pub(super) fn check(&self, record: &ClipRecord) -> Result<(), String> {
-        if &Self::new(record)? == self {
-            Ok(())
-        } else {
-            Err(CHANGED.get().into())
+        let current = Self::new(record)?;
+        if current.id != self.id || current.revision != self.revision {
+            return Err(CHANGED.get().into());
         }
+        // Step::load calls this on the worker both before preparing the
+        // pasteboard and after the AX checks. Never reopen image contents.
+        #[cfg(target_os = "macos")]
+        if let Some(stamp) = &self.previewed_file {
+            let [path] = record.file_paths.as_slice() else {
+                return Err(CHANGED.get().into());
+            };
+            stamp.verify(Path::new(path)).map_err(|_| CHANGED.get())?;
+        }
+        Ok(())
     }
 }
 
@@ -198,6 +213,10 @@ mod native {
         }
         pub(in crate::host) fn armed(&self) -> bool {
             self.current.is_some()
+        }
+        #[cfg(test)]
+        pub(in crate::host) fn test_head(&self, ids: &[String]) -> Option<Entry> {
+            self.current.as_ref()?.head(ids).cloned()
         }
     }
 

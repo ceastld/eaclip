@@ -97,6 +97,9 @@ mod macos_multiscreen;
 #[cfg(target_os = "macos")]
 pub mod macos_gallery;
 
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_gif_codec;
+
 #[cfg(target_os = "macos")]
 pub mod macos_pin;
 
