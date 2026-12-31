@@ -18,8 +18,7 @@ macro_rules! define_icons {
         #[cfg(windows)]
         #[derive(Clone, Copy)]
         pub enum Icon { $($variant),+ }
-        // The Mac editor uses the same fixed asset directory as GPUI.
-        #[cfg(any(target_os = "macos", test))]
+        // Both native editors and the host menu use this exact allowlist.
         pub(crate) fn embedded_svg(name: &str) -> Option<&'static [u8]> {
             match name {
                 $($name => Some(include_bytes!(concat!("../assets/icons/", $name, ".svg"))),)+
@@ -32,22 +31,24 @@ macro_rules! define_icons {
                 match self { $(Self::$variant => concat!("icons/", $name, ".svg")),+ }
             }
         }
+        pub const ICON_ASSET_PATHS: &[&str] = &["app.svg", $(concat!("icons/", $name, ".svg")),+];
+
+        pub fn icon_asset(path: &str) -> Option<&'static [u8]> {
+            if path == "app.svg" {
+                return Some(include_bytes!("../assets/app.svg"));
+            }
+            embedded_svg(path.strip_prefix("icons/")?.strip_suffix(".svg")?)
+        }
+
         #[cfg(windows)]
         pub struct IconAssets;
         #[cfg(windows)]
         impl AssetSource for IconAssets {
             fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-                Ok(match path {
-                    "app.svg" => Some(Cow::Borrowed(include_bytes!("../assets/app.svg").as_slice())),
-                    $(concat!("icons/", $name, ".svg") => Some(Cow::Borrowed(
-                        include_bytes!(concat!("../assets/icons/", $name, ".svg")).as_slice()
-                    )),)+
-                    _ => None,
-                })
+                Ok(icon_asset(path).map(Cow::Borrowed))
             }
             fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-                Ok(["app.svg", $(concat!("icons/", $name, ".svg")),+]
-                    .into_iter().filter(|name| name.starts_with(path)).map(Into::into).collect())
+                Ok(ICON_ASSET_PATHS.iter().copied().filter(|name| name.starts_with(path)).map(Into::into).collect())
             }
         }
     };

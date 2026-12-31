@@ -25,6 +25,8 @@ mod image_commands;
 #[cfg(target_os = "macos")]
 mod toolbar_icons;
 #[cfg(any(windows, target_os = "macos"))]
+pub use toolbar_icons::{icon_asset, ICON_ASSET_PATHS};
+#[cfg(any(windows, target_os = "macos"))]
 mod toolbar_popup;
 #[cfg(any(windows, target_os = "macos"))]
 mod toolbar_primary;

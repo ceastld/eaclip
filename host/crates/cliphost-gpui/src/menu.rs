@@ -38,13 +38,13 @@ pub struct MenuAction {
 
 impl MenuAction {
     pub(crate) fn raishot_rows(pin_enabled: bool) -> impl Iterator<Item = MenuEntry> {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let (pin, edit) = (tr("贴到屏幕", "Pin to screen"), tr("标注图片", "Annotate image"));
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let (pin, edit) = (tr("RaiShot 贴图", "Pin with RaiShot"), tr("用 RaiShot 编辑", "Edit with RaiShot"));
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let ocr = tr("图片识别并收藏…", "Read image and save text…");
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let ocr = tr("识别文字并收藏…", "Recognize and save text…");
         pin_enabled.then(|| Self::row("raishot-pin", pin)).into_iter().chain([
             Self::row("raishot-edit", edit),
@@ -142,7 +142,7 @@ impl MenuAction {
             "scroll-top" => "level-up",
             // Favorites 「添加」 menu (DESIGN 2026-10-14) and panel add tiles.
             "add-clipboard" => "clipboard",
-            "raishot-ocr" if cfg!(all(windows, feature = "fusion")) => "ocr",
+            "raishot-ocr" if cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) => "ocr",
             "add-text" | "raishot-ocr" => "text",
             "add-batch-text" => "list",
             "add-files" => "file",
@@ -714,18 +714,22 @@ mod tests {
             let icon = MenuAction::new(key, "").icon().unwrap();
             let path = menu_icon_path(&tokens, icon).unwrap();
             assert!(crate::DesignAssets.load(path).unwrap().is_some(), "{key}");
+            if path.starts_with("icons/") {
+                let icons = crate::DesignAssets.list("icons/").unwrap();
+                assert!(icons.iter().any(|name| name.as_str() == path), "{path}");
+            }
         }
     }
 
     #[test]
     fn raishot_rows_keep_distinct_labels_icons_and_commands() {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let expected = [
             ("pin", "pin", tr("贴到屏幕", "Pin to screen")),
             ("edit", "edit", tr("标注图片", "Annotate image")),
             ("ocr", "ocr", tr("图片识别并收藏…", "Read image and save text…")),
         ];
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let expected = [
             ("pin", "pin", tr("RaiShot 贴图", "Pin with RaiShot")),
             ("edit", "edit", tr("用 RaiShot 编辑", "Edit with RaiShot")),

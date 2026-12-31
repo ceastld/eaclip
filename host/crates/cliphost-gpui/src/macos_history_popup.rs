@@ -100,6 +100,9 @@ fn command(
         Edit => ("edit", tr("编辑内容…", "Edit content…")),
         SplitLines => ("split-lines", tr("按行拆分", "Split by line")),
         SplitFiles => ("split-files", tr("按文件拆分", "Split by file")),
+        // The shared two-column grid already has a separate "First" badge.
+        Reveal if summary.count > 1 => ("reveal-file", tr("定位文件", "Reveal")),
+        RevealFolder if summary.count > 1 => ("reveal-folder", tr("打开目录", "Folder")),
         Reveal => ("reveal-file", tr("在 Finder 中显示", "Show in Finder")),
         RevealFolder => ("reveal-folder", tr("打开所在文件夹", "Open folder")),
         PreviewFiles => (
