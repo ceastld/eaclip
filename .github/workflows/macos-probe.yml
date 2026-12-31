@@ -816,6 +816,7 @@ jobs:
           grep -F 'macos_quick_keys_persist_only_compatible_visible_edits ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_keys_reject_reserved_and_duplicate_assignments_atomically ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_keys_host_validates_before_persisting_and_reloads_the_same_map ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_isolated_settings_keep_the_saved_wheel_trigger_inactive_on_reload ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_keys_change_retires_delete_and_queue_even_after_restore ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_foreground_filter_follows_external_apps_without_exposing_identity ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_foreground_filter_updates_browsing_and_cached_search_without_copying ... ok' "$RUNNER_TEMP/core-tests.txt"
