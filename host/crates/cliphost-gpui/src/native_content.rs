@@ -824,10 +824,20 @@ pub fn load_icon_spec(host: &HostState, spec: &str, foreground: &str) -> Option<
                 svg.into_bytes(),
             )))
         }
-        icons::StepIconSpec::Shell(spec) => host
-            .file_icon_png(None, None, Some(&spec))
-            .ok()
-            .and_then(prepare_icon_bytes),
+        icons::StepIconSpec::Shell(shell_spec) => {
+            // An explicitly selected bitmap (or a raw local image path) was
+            // already displayed as image bytes by the favorites panel.
+            // Preserve that behavior for all surfaces using this loader;
+            // explicit icon: specs still ask Shell for its file icon.
+            let raw = spec.trim();
+            let direct = (!raw.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("icon:")))
+                .then(|| raw.get(..6).filter(|prefix| prefix.eq_ignore_ascii_case("image:"))
+                    .map_or(raw, |_| raw[6..].trim()))
+                .and_then(|path| host.local_image_bytes(path))
+                .and_then(|(bytes, _)| prepare_icon_bytes(bytes));
+            direct.or_else(|| host.file_icon_png(None, None, Some(&shell_spec))
+                .ok().and_then(prepare_icon_bytes))
+        },
         icons::StepIconSpec::Remote(url) => icons::fetch_remote_icon(&url)
             .ok()
             .and_then(prepare_icon_bytes),

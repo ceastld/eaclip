@@ -950,6 +950,9 @@ pub struct FavorItemDto {
     pub text_length: Option<i32>,
     pub im_rich_origin: Option<String>,
     pub im_rich_segments: Vec<serde_json::Value>,
+    /// Resolved with the same per-action/user-icon precedence as panel and menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_icon: Option<String>,
 }
 
 /// C# `FavorItemDetailResponse.Kind` = `row.Item.GetType().Name`.
@@ -971,6 +974,10 @@ pub fn favor_to_dto(item: &FavorRecord) -> FavorItemDto {
 }
 
 pub fn favor_to_list_dto(item: &FavorRecord, children_count: i32) -> FavorItemDto {
+    favor_to_list_dto_with(item, children_count, &crate::extra_settings::UserIcon::default())
+}
+
+pub fn favor_to_list_dto_with(item: &FavorRecord, children_count: i32, user_icon: &crate::extra_settings::UserIcon) -> FavorItemDto {
     let file_paths = if item.kind == ClipKind::FileClipItem {
         keep_non_whitespace_paths(&item.file_paths)
     } else {
@@ -1007,6 +1014,9 @@ pub fn favor_to_list_dto(item: &FavorRecord, children_count: i32) -> FavorItemDt
         },
         im_rich_origin,
         im_rich_segments,
+        action_icon: (!item.is_folder && item.kind == ClipKind::ActionClipItem)
+            .then(|| item.host_icon_with(user_icon))
+            .filter(|icon| !icon.trim().is_empty()),
     }
 }
 
@@ -1120,6 +1130,43 @@ mod tests {
             icon: String::new(),
             execute_param: String::new(),
         }
+    }
+
+    #[test]
+    fn favorite_action_icons_match_menu_and_panel_without_rewriting_records() {
+        let mut v1 = favor(ClipKind::ActionClipItem, false, "First",
+            Some(r#"{"Id":"action-1","Icon":"fa:Light_Bolt"}"#), vec![]);
+        v1.id = "first".into();
+        let mut v2 = favor(ClipKind::ActionClipItem, false, "Second",
+            Some(r#"{"Id":"action-2","Presentation":{"Title":"Second action","Icon":"fa:Light_File"}}"#), vec![]);
+        v2.id = "second".into();
+        let records = vec![v1.clone(), v2.clone()];
+        let saved = serde_json::to_value(&records).unwrap();
+        let icons = crate::extra_settings::UserIcon::default();
+        let panel = crate::panel::page(&records, crate::panel::DETACHED_ORPHANS_FOLDER_ID,
+            Some(crate::panel::DETACHED_ORPHANS_FOLDER_ID), json!({}), &icons).unwrap();
+        let (menu, _) = crate::menu_api::favor_tree(&records);
+        for (record, spec) in [(&v1, "fa:Light_Bolt"), (&v2, "fa:Light_File")] {
+            let dto = favor_to_list_dto_with(record, 0, &icons);
+            assert_eq!(dto.action_icon.as_deref(), Some(spec));
+            assert_eq!(panel["items"].as_array().unwrap().iter()
+                .find(|row| row["id"] == record.id).unwrap()["icon"], spec);
+            assert!(menu.iter().any(|node| node.icon == spec));
+        }
+        assert_eq!(serde_json::to_value(&records).unwrap(), saved);
+        // Explicit legacy favorite icon takes precedence over the action's
+        // original metadata. Missing/old plain IDs still honor UserIcon.
+        v1.icon = " fa:Solid_Heart ".into();
+        assert_eq!(favor_to_dto(&v1).action_icon.as_deref(), Some("fa:Solid_Heart"));
+        v2.body_text = Some("only-old-id".into());
+        let mut user = crate::extra_settings::UserIcon::default();
+        user.quicker_action = "fa:Light_Link".into();
+        assert_eq!(favor_to_list_dto_with(&v2, 0, &user).action_icon.as_deref(), Some("fa:Light_Link"));
+        let unrelated = favor(ClipKind::TextClipItem, false, "Text", Some("body"), vec![]);
+        assert!(favor_to_dto(&unrelated).action_icon.is_none());
+        let mut legacy_json = serde_json::to_value(favor_to_dto(&v1)).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("actionIcon");
+        assert!(serde_json::from_value::<FavorItemDto>(legacy_json).unwrap().action_icon.is_none());
     }
 
     #[test]

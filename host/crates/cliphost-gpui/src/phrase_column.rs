@@ -540,17 +540,18 @@ impl ClipboardPreview {
         let host = host.or_else(|| self.phrases.fixture_host.clone());
         let Some(host) = host else { return; };
         #[cfg(target_os = "macos")]
-        let request = {
+        let request = if crate::favorites::favorite_action_icon_spec(item).is_some() {
+            None
+        } else {
             if cx.has_active_drag() || crate::favorites::macos_favorite_raster_id(item).is_none() { return; }
             let Ok(request) = host.capture_native_clipboard_action(None) else { return; };
-            request
+            Some(request)
         };
         let generation = self.phrases.content_generation;
         let Some(ticket) = self.phrases.content_cache.reserve(
             generation, &item.id, projection, ContentMode::Standard, foreground,
         ) else { return; };
         let item = item.clone();
-        #[cfg(not(target_os = "macos"))]
         let foreground = foreground.to_owned();
         let image_height = self.phrases.image_height;
         cx.spawn(async move |this, cx| {
@@ -559,7 +560,10 @@ impl ClipboardPreview {
             let worker_request = request.clone();
             let resources = cx.background_executor().spawn(async move {
                 #[cfg(target_os = "macos")]
-                return crate::favorites::load_macos_favorite_bitmap(&host, &item, &worker_request, image_height);
+                return match worker_request.as_ref() {
+                    Some(request) => crate::favorites::load_macos_favorite_bitmap(&host, &item, request, image_height),
+                    None => crate::favorites::load_favorite_action_icon(&host, &item, &foreground),
+                };
                 #[cfg(not(target_os = "macos"))]
                 crate::favorites::load_favorite_resources(&host, &item, &foreground, image_height)
             }).await;
@@ -567,7 +571,7 @@ impl ClipboardPreview {
                 let current = this.phrases.content_generation == generation;
                 #[cfg(target_os = "macos")]
                 let current = current && !cx.has_active_drag() && this.model.host()
-                    .is_some_and(|host| host.is_native_clipboard_action_current(&request));
+                    .is_some_and(|host| request.as_ref().is_none_or(|request| host.is_native_clipboard_action_current(request)));
                 if this.phrases.content_cache.finish(ticket, resources, current) {
                     if let Some(index) = this.phrases.rows.iter().position(|row| row == &id) {
                         let anchor = this.phrases.list.logical_scroll_top();

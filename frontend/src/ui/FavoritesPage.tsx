@@ -164,7 +164,8 @@ function favorItemDtoListFingerprint(x: FavorItemDto): string {
     filePaths: x.filePaths,
     textLength: x.textLength ?? null,
     imRichOrigin: x.imRichOrigin ?? null,
-    imRichSegments: x.imRichSegments
+    imRichSegments: x.imRichSegments,
+    actionIcon: x.actionIcon ?? null
   });
 }
 

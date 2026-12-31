@@ -599,6 +599,7 @@ pub struct PanelWindow {
     picker_guard: bool,
     icons: HashMap<String, Option<Arc<Image>>>,
     icon_generation: u64,
+    icon_foreground: String,
     menu: Option<WindowHandle<ContextMenuPopup>>,
     menu_lease: Option<(u64, Vec<String>)>,
     menu_request_generation: u64,
@@ -1389,6 +1390,7 @@ impl PanelWindow {
             picker_guard: false,
             icons: HashMap::new(),
             icon_generation: 0,
+            icon_foreground: String::new(),
             menu: None,
             menu_lease: None,
             menu_request_generation: 0,
@@ -3135,13 +3137,24 @@ impl PanelWindow {
 
     fn load_icon(&mut self, item: &Value, cx: &mut Context<Self>) {
         if self.loading { return; }
+        let foreground = self.tokens.theme(self.dark).text.clone();
+        if self.icon_foreground != foreground {
+            self.icon_generation = self.icon_generation.wrapping_add(1);
+            self.icons.clear();
+            self.icon_foreground = foreground.clone();
+        }
         let id = text(item, "id");
         if self.icons.contains_key(&id) {
             return;
         }
         let path = text(item, "icon");
         let image_item = item["kind"].as_str() == Some("ImageClipItem");
-        if !image_item && (path.is_empty() || path.starts_with("fa:") || path.starts_with("emoji:"))
+        let action_item = !item["isFolder"].as_bool().unwrap_or(false)
+            && crate::favorites::is_quicker_action_kind(item["kind"].as_str().unwrap_or_default());
+        if !image_item && (path.trim().is_empty()
+            || (!action_item && path.starts_with("fa:"))
+            || (action_item && path.trim().get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("text:")))
+            || path.starts_with("emoji:"))
         {
             return;
         }
@@ -3155,6 +3168,9 @@ impl PanelWindow {
             let image = cx
                 .background_executor()
                 .spawn(async move {
+                    if action_item {
+                        return crate::native_content::load_icon_spec(&host, &path, &foreground);
+                    }
                     let data = if image_item {
                         host.favor_image_bytes(&load_id).ok()
                     } else {
@@ -3167,7 +3183,8 @@ impl PanelWindow {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.accepts(&lifetime) || this.icon_generation != icon_generation {
+                if !this.accepts(&lifetime) || this.icon_generation != icon_generation
+                    || this.icon_foreground != this.tokens.theme(this.dark).text {
                     return;
                 }
                 if !this.items.iter().find(|item| item["id"].as_str() == Some(&id))

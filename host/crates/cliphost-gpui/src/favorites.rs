@@ -271,12 +271,63 @@ fn favorite_secondary_projection(item: &FavorItemDto) -> Option<TextProjection> 
         .then(|| TextProjection::new(&summary, &[]))
 }
 
+pub(crate) fn is_quicker_action_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("QuickerAction") || kind.eq_ignore_ascii_case("ActionClipItem")
+}
+
+pub(crate) fn favorite_action_icon_spec(item: &FavorItemDto) -> Option<&str> {
+    if item.is_folder || !is_quicker_action_kind(&item.kind) {
+        return None;
+    }
+    item.action_icon.as_deref().map(str::trim).filter(|spec| !spec.is_empty()
+        && !spec.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("text:")))
+}
+
+/// Reuse SuperMenu's existing FA / Shell / remote loader; no clipboard or
+/// action execution happens while resolving an icon.
+pub(crate) fn load_favorite_action_icon(host: &HostState, item: &FavorItemDto, foreground: &str) -> ContentResources {
+    let mut resources = ContentResources::default();
+    if let Some(spec) = favorite_action_icon_spec(item) {
+        resources.icons.insert(spec.to_owned(), native_content::load_icon_spec(host, spec, foreground));
+    }
+    resources.limit_retained_bytes(native_content::CONTENT_RESOURCE_BUDGET_BYTES);
+    resources
+}
+
+fn render_favorite_action_icon(
+    item: &FavorItemDto,
+    resources: Option<&ContentResources>,
+    tokens: &DesignTokens,
+    dark: bool,
+) -> Option<AnyElement> {
+    if item.is_folder || !is_quicker_action_kind(&item.kind) {
+        return None;
+    }
+    let path = tokens.icons.get("clipboard").cloned().unwrap_or_default();
+    let foreground = color(&tokens.theme(dark).text_muted);
+    if let Some(image) = favorite_action_icon_spec(item)
+        .and_then(|spec| resources?.icons.get(spec))
+        .and_then(Option::as_ref)
+    {
+        Some(native_content::render_resource_image(
+            image.clone(),
+            img(image.clone()).size(px(16.0)).flex_none()
+                .object_fit(gpui::ObjectFit::Contain)
+                .with_fallback(move || svg().path(path.clone()).size(px(16.0))
+                    .text_color(foreground).into_any_element())
+                .into_any_element(),
+        ))
+    } else {
+        Some(svg().path(path).size(px(16.0)).flex_none().text_color(foreground).into_any_element())
+    }
+}
+
 /// A private cache key includes the whole immutable DTO fingerprint as well as
 /// the shared mixed projection. The fingerprint is never rendered or emitted.
 pub(crate) fn favorite_resource_projection(item: &FavorItemDto) -> Option<ContentProjection> {
     if item.is_folder
         || (!matches!(category(item), Category::Image | Category::File)
-            && item.im_rich_segments.is_empty())
+            && item.im_rich_segments.is_empty() && favorite_action_icon_spec(item).is_none())
     {
         return None;
     }
@@ -296,6 +347,9 @@ pub(crate) fn load_favorite_resources(
         // Decode and resize on the worker straight into the display raster;
         // rows never decode the original or an intermediate PNG.
         return favorite_bitmap_resources(host, &item.id, image_height);
+    }
+    if favorite_action_icon_spec(item).is_some() {
+        return load_favorite_action_icon(host, item, foreground);
     }
     let mut resources = if category(item) == Category::File {
         native_content::load_file_list_resources(host, &favorite_file_projection(item))
@@ -1691,10 +1745,12 @@ impl NativeFavoritesView {
         self.content_cache.set_visible_items(rows.iter().map(|(item, _)| item.id.as_str()));
         for (item, projection) in rows {
             #[cfg(target_os = "macos")]
-            let request = {
+            let request = if favorite_action_icon_spec(&item).is_some() {
+                None
+            } else {
                 if macos_favorite_raster_id(&item).is_none() { continue; }
                 let Ok(request) = self.host.capture_native_clipboard_action(None) else { break; };
-                request
+                Some(request)
             };
             let Some(ticket) = self.content_cache.reserve(
                 generation,
@@ -1707,7 +1763,6 @@ impl NativeFavoritesView {
             };
             let host = self.host.clone();
             let worker_item = item.clone();
-            #[cfg(not(target_os = "macos"))]
             let worker_foreground = foreground.clone();
             #[cfg(target_os = "macos")]
             let worker_request = request.clone();
@@ -1717,7 +1772,10 @@ impl NativeFavoritesView {
                     .background_executor()
                     .spawn(async move {
                         #[cfg(target_os = "macos")]
-                        return load_macos_favorite_bitmap(&host, &worker_item, &worker_request, image_height);
+                        return match worker_request.as_ref() {
+                            Some(request) => load_macos_favorite_bitmap(&host, &worker_item, request, image_height),
+                            None => load_favorite_action_icon(&host, &worker_item, &worker_foreground),
+                        };
                         #[cfg(not(target_os = "macos"))]
                         load_favorite_resources(&host, &worker_item, &worker_foreground, image_height)
                     })
@@ -1737,7 +1795,7 @@ impl NativeFavoritesView {
                     #[cfg(target_os = "macos")]
                     let current = current && this.native_owner_enabled && !cx.has_active_drag()
                         && !this.drag_ui.active()
-                        && this.host.is_native_clipboard_action_current(&request);
+                        && request.as_ref().is_none_or(|request| this.host.is_native_clipboard_action_current(request));
                     let size = resources.images.values().flatten().next()
                         .map(|image| (image.width, image.height));
                     // A placeholder that already reserved this exact size keeps
@@ -3800,26 +3858,11 @@ impl NativeFavoritesView {
         }
     }
 
-    fn row_content(
-        &self,
-        item: &FavorItemDto,
-        width: f32,
-        window: &Window,
-        hover_binding: Option<hover_binding::HoverBinding>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn row_content_resources(&self, item: &FavorItemDto) -> Option<&ContentResources> {
         let theme = self.tokens.theme(self.dark);
-        let resource_projection = favorite_resource_projection(item);
-        let loaded = resource_projection.as_ref().and_then(|projection| {
-            self.content_cache.get(
-                self.generation,
-                &item.id,
-                projection,
-                ContentMode::Standard,
-                &theme.text,
-            )
-        });
-        self.render_favorite_content(item, width, window, hover_binding, loaded, cx)
+        favorite_resource_projection(item).as_ref().and_then(|projection| {
+            self.content_cache.get(self.generation, &item.id, projection, ContentMode::Standard, &theme.text)
+        })
     }
 
     pub(crate) fn sidebar_content(
@@ -3831,6 +3874,15 @@ impl NativeFavoritesView {
         binding: Option<hover_binding::HoverBinding>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(icon) = render_favorite_action_icon(item, loaded, &self.tokens, self.dark) {
+            let content = self.render_favorite_content(
+                item, (width - 24.0).max(1.0), window, binding, loaded, cx,
+            );
+            return div().flex().items_start().gap(px(8.0)).min_w_0()
+                .child(div().flex_none().min_h(px(20.0)).flex().items_center().child(icon))
+                .child(div().flex_1().min_w_0().child(content))
+                .into_any_element();
+        }
         self.render_favorite_content(item, width, window, binding, loaded, cx)
     }
 
@@ -4154,12 +4206,9 @@ impl NativeFavoritesView {
         let content_width = (self.row_width - indent
             - 2.0 * (metrics.padding_x + metrics.border_width) - 24.0
             - if trail_widths.is_empty() { 0.0 } else { trail_width + 8.0 }).max(1.0);
-        let content = self.row_content(
-            &item,
-            content_width,
-            window,
-            hover_binding.clone(),
-            cx,
+        let loaded = self.row_content_resources(&item);
+        let content = self.render_favorite_content(
+            &item, content_width, window, hover_binding.clone(), loaded, cx,
         );
         let theme = self.tokens.theme(self.dark);
         let icon = |key: &str, size: f32| {
@@ -4169,11 +4218,11 @@ impl NativeFavoritesView {
                 .flex_none()
                 .text_color(color(&theme.text_muted))
         };
-        let kind_icon = icon(
-            if is_folder { "folder-closed" } else { category(&item).icon() },
-            16.0,
-        )
-        .into_any_element();
+        let kind_icon = render_favorite_action_icon(&item, loaded, &self.tokens, self.dark)
+            .unwrap_or_else(|| icon(
+                if is_folder { "folder-closed" } else { category(&item).icon() },
+                16.0,
+            ).into_any_element());
         // Tree rows keep their expand control; folders show it as the folder icon.
         let lead = if tree_row.is_some() {
             self.tree_row_metadata(
@@ -5345,6 +5394,44 @@ mod tests {
             "isFolder":folder,"childrenCount":0,"createTime":"2026-10-12T00:00:00Z","updateTime":"2026-10-12T00:00:00Z",
             "sourceProcessName":"","fileCount":0,"filePaths":[],"textLength":null,"imRichOrigin":null,"imRichSegments":[]})).unwrap()
     }
+    #[test]
+    fn action_icons_have_distinct_resources_and_revision_keys_even_in_same_kind() {
+        cliphost_core::force_headless(true);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = cliphost_core::AppPaths::from_data_root(dir.path().join("favorite-icons"));
+        let host = HostState::open(paths.clone(), 28965).unwrap();
+        let mut first = item("first", "", false);
+        first.kind = "QuickerAction".into();
+        first.action_icon = Some("fa:Light_Bolt".into());
+        let mut second = first.clone();
+        second.id = "second".into();
+        second.action_icon = Some("fa:Light_File".into());
+        let first_resources = load_favorite_action_icon(&host, &first, "#29313d");
+        let second_resources = load_favorite_action_icon(&host, &second, "#29313d");
+        let bolt = first_resources.icons["fa:Light_Bolt"].as_ref().unwrap();
+        let file = second_resources.icons["fa:Light_File"].as_ref().unwrap();
+        assert_ne!(bolt.bytes, file.bytes);
+        let from_menu = native_content::load_icon_spec(&host, "fa:Light_Bolt", "#29313d").unwrap();
+        assert_eq!(bolt.bytes, from_menu.bytes);
+        assert!(!first_resources.icons.contains_key("fa:Light_File"));
+        // Keep a custom local bitmap, not the image application's Shell icon.
+        let bitmap = paths.data_root.join("custom-action.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([15, 130, 230, 255]))
+            .save(&bitmap).unwrap();
+        let raw_path = bitmap.to_string_lossy();
+        let bitmap_spec = format!("image:{raw_path}");
+        let direct = native_content::load_icon_spec(&host, raw_path.as_ref(), "#29313d").unwrap();
+        second.action_icon = Some(bitmap_spec.clone());
+        let bitmap_resources = load_favorite_action_icon(&host, &second, "#29313d");
+        assert_eq!(bitmap_resources.icons[&bitmap_spec].as_ref().unwrap().bytes, direct.bytes);
+        let original = favorite_resource_projection(&first).unwrap();
+        first.action_icon = second.action_icon.clone();
+        assert_ne!(original, favorite_resource_projection(&first).unwrap());
+        first.action_icon = None;
+        assert!(favorite_resource_projection(&first).is_none());
+        assert!(load_favorite_action_icon(&host, &first, "#29313d").icons.is_empty());
+    }
+
     #[test]
     fn raishot_favorites_use_list_image_kind_without_file_paths() {
         let mut row = item("img", "", false);

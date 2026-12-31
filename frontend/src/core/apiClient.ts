@@ -480,6 +480,7 @@ export interface FavorItemDto {
   textLength?: number | null;
   imRichOrigin?: string | null;
   imRichSegments?: ImRichSegmentDto[];
+  actionIcon?: string | null;
 }
 
 export interface QuickerStepLineDto {

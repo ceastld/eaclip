@@ -728,6 +728,7 @@ fn missing_reference(id: &str) -> FavorItemDto {
         text_length: None,
         im_rich_origin: None,
         im_rich_segments: Vec::new(),
+        action_icon: None,
     }
 }
 

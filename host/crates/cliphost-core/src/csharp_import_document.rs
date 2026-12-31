@@ -359,6 +359,7 @@ mod tests {
         assert_eq!(favor.execute_param, "a\nb");
         assert_eq!(serde_json::from_str::<Value>(favor.body_text.as_deref().unwrap()).unwrap(), action);
         assert_eq!(favor.item_get_icon(), "action:icon");
+        assert_eq!(crate::dto::favor_to_dto(&favor).action_icon.as_deref(), Some("action:icon"));
     }
 
     #[test]

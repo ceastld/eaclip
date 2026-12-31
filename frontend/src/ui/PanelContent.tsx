@@ -90,6 +90,7 @@ function toFavorItemDto(item: PanelItemDto): FavorItemDto {
     summary: item.summary,
     kind: item.kind,
     isFolder: item.isFolder,
+    actionIcon: !item.isFolder && /^(QuickerAction|ActionClipItem)$/i.test(item.kind) ? item.icon : undefined,
     childrenCount: 0,
     createTime: "",
     updateTime: ""

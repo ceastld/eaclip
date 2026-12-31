@@ -6,6 +6,7 @@ import type { ClipListItemHoverPrimaryAction } from "../core/clipListExecuteMode
 import { getClipKindDisplayLabel, isTextLikeClipKind } from "../core/clipKindUi";
 import { isLocalImageFilePath } from "../core/localImagePath";
 import { ClipListFileChipIcon } from "./ClipListFileChipIcon";
+import { IconControl } from "./IconControl";
 import { ClipListLocalImagePreview } from "./ClipListLocalImagePreview";
 import { ImRichMixedPreview } from "./ImRichMixedPreview";
 import {
@@ -82,6 +83,7 @@ export function FavoriteListItemRow(props: FavoriteListItemRowProps): JSX.Elemen
 
   const clipKind = favorKindToClipKind(item.kind);
   const isFolder = item.isFolder;
+  const isActionItem = !isFolder && /^(QuickerAction|ActionClipItem)$/i.test(clipKind);
   const isFileItem = !isFolder && (clipKind === "FileClipItem" || mapKindToCategory(item) === "file");
   const isImageItem = !isFolder && clipKind === "ImageClipItem";
   const imRichSegments = item.imRichSegments ?? [];
@@ -157,6 +159,8 @@ export function FavoriteListItemRow(props: FavoriteListItemRowProps): JSX.Elemen
             <span className="kind kind-folder-icon" aria-hidden>
               <ClipListItemFaIcon glyph={faLightFolder} className="category-tab-icon" />
             </span>
+          ) : isActionItem ? (
+            <IconControl file={item.actionIcon ?? undefined} kind="QuickerAction" size={16} />
           ) : null}
           {showProcess && !!sourceProcessName && <span className="kind kind-process">{sourceProcessName}</span>}
           {showTime && !!naturalCreateTime && (

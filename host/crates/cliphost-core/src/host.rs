@@ -18,7 +18,7 @@ use crate::clipboard::{
     ClipboardSnapshot, HANDLE_SUPPRESS_DURATION,
 };
 use crate::dto::{
-    clip_changed_delta, clip_to_detail, clip_to_dto, favor_to_detail, favor_to_dto, favor_to_list_dto,
+    clip_changed_delta, clip_to_detail, clip_to_dto, favor_to_detail, favor_to_list_dto_with,
     favorites_changed_delta, ClipConfigDto, ClipFilterItemDto, ClipListCustomAppearanceDto,
     ClipListRequest, ClipListTabMode, PagedClipItemsResponse,
 };
@@ -4690,6 +4690,7 @@ impl HostState {
         }
         let favor: crate::extra_settings::FavorSettings = crate::config_compat::load(&paths.configs.join("FavorConfig.json"))?;
         let root_order = favor.root_children;
+        let user_icon = favor.user_icon;
         let items = db.list_favors().map_err(|e| e.to_string())?;
         drop(db);
         let drag_revision = favorites_drag::snapshot_revision(&items, &root_order)?;
@@ -4735,7 +4736,7 @@ impl HostState {
                 let count = child_counts.get(item.id.as_str()).copied().unwrap_or(0);
                 (
                     item.id.clone(),
-                    serde_json::to_value(favor_to_list_dto(item, count)).unwrap(),
+                    serde_json::to_value(favor_to_list_dto_with(item, count, &user_icon)).unwrap(),
                 )
             })
             .collect();
@@ -4781,6 +4782,7 @@ impl HostState {
             .get("projection")
             .and_then(|v| v.as_str())
             .is_some_and(|p| p.eq_ignore_ascii_case("idsMatch"));
+        let user_icon = self.inner.lock().extras.favor.user_icon.clone();
         let items = self.store().lock().list_favors().map_err(|e| e.to_string())?;
         let mut filtered: Vec<FavorRecord> = items
             .into_iter()
@@ -4810,7 +4812,7 @@ impl HostState {
             }));
         }
         Ok(json!({
-            "items": page.iter().map(favor_to_dto).collect::<Vec<_>>(),
+            "items": page.iter().map(|item| favor_to_list_dto_with(item, item.children.len() as i32, &user_icon)).collect::<Vec<_>>(),
             "hits": [],
             "total": total,
             "skip": skip as i32,
@@ -4834,6 +4836,7 @@ impl HostState {
             return Err("Request body is required.".into());
         }
         let ids = param_ids(params);
+        let user_icon = self.inner.lock().extras.favor.user_icon.clone();
         let store = self.store();
         let db = store.lock();
         let mut first_index = HashMap::new();
@@ -4850,7 +4853,7 @@ impl HostState {
             })
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let dtos: Vec<_> = items.into_iter().map(|(_, _, item)| favor_to_dto(&item)).collect();
+        let dtos: Vec<_> = items.into_iter().map(|(_, _, item)| favor_to_list_dto_with(&item, item.children.len() as i32, &user_icon)).collect();
         Ok(serde_json::to_value(dtos).unwrap_or(json!([])))
     }
 
