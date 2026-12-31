@@ -128,6 +128,45 @@ fn capture_cancellation_keeps_static_pointer_but_new_motion_restores_auto_hide()
 
 #[cfg(feature = "fusion")]
 #[test]
+fn direct_favorite_worker_failure_releases_input_on_exit_not_startup_timeout() {
+    use crate::fusion::CaptureSource;
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.request_show();
+    let started = host.prepare_capture_from(CaptureSource::SuperMenu).unwrap().unwrap();
+    host.reconcile_capture_visibility(started, started + Duration::from_secs(4), false, None);
+    assert!(host.inner.lock().capture_visibility.unwrap().holding_input());
+    host.finish_capture_visibility_preservation(Some(started));
+    let exit = host.inner.lock().capture_visibility.unwrap().idle_since.unwrap();
+    host.reconcile_capture_visibility(started, exit + Duration::from_millis(210), false, Some((10, 10)));
+    assert!(host.inner.lock().capture_visibility.unwrap().settled);
+    assert!(host.hide_snapshot().visible);
+}
+
+#[cfg(feature = "fusion")]
+#[test]
+fn accepted_capture_that_finishes_before_first_poll_uses_short_release_tail() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.request_show();
+    host.prepare_fusion_capture(false).unwrap();
+    let started = {
+        let mut inner = host.inner.lock();
+        let guard = inner.capture_visibility.as_mut().unwrap();
+        // The resident had a confirmed pending request when arming this guard.
+        guard.seen_busy = true;
+        guard.started
+    };
+    host.reconcile_capture_visibility(started, started + Duration::from_millis(10), false, None);
+    host.reconcile_capture_visibility(started, started + Duration::from_millis(220), false, Some((0, 0)));
+    assert!(host.inner.lock().capture_visibility.unwrap().settled);
+    assert!(host.hide_snapshot().visible);
+}
+
+#[cfg(feature = "fusion")]
+#[test]
 fn capture_visibility_never_blocks_explicit_hide_or_reopens_retired_clipboard() {
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();

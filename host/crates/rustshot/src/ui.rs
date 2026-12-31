@@ -813,6 +813,14 @@ impl NativeState {
         }
         Ok(running)
     }
+    fn publish_capture_pending(&self) {
+        #[cfg(feature = "embedded-host")]
+        crate::embedded_resident::publish_capture_pending(
+            self.worker.as_ref().filter(|_| self.worker_pending_capture),
+            self.standby_pending.is_some(),
+        );
+    }
+
     fn prepare_standby(&mut self) {
         if self.standby_enabled && self.standby.is_none() {
             match crate::capture_standby::Slot::spawn(self.hwnd) {
@@ -2188,6 +2196,7 @@ fn run_impl(idle_probe: bool, smoke: bool) -> Result<()> {
                             let mut request = PendingCapture::new(mode, qpc, Instant::now());
                             request.quick = quick;
                             if native.dispatch_standby(request)? {
+                                native.publish_capture_pending();
                                 // 只有本次请求已派发或被 standby_pending 接受，才保存其区间。
                                 // 被 active/pending guard 忽略的后续通知不能覆盖它。
                                 dispatch_trace = received_dispatch.map(
@@ -2327,6 +2336,11 @@ fn run_impl(idle_probe: bool, smoke: bool) -> Result<()> {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
+            }
+            if matches!(message.message, WM_HOTKEY | CAPTURE_MESSAGE | CAPTURE_STARTED_MESSAGE | crate::capture_standby::READY)
+                || (message.message == WM_TIMER && message.wParam.0 == STANDBY_TIMER)
+            {
+                native.publish_capture_pending();
             }
         }
         Ok(())

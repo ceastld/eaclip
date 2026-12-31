@@ -79,16 +79,16 @@ impl HostState {
     }
 
     pub fn prepare_fusion_capture(&self, from_workspace: bool) -> Result<(), String> {
-        self.prepare_capture_from(if from_workspace { CaptureSource::Workspace } else { CaptureSource::Global })
+        self.prepare_capture_from(if from_workspace { CaptureSource::Workspace } else { CaptureSource::Global }).map(|_| ())
     }
 
-    pub(crate) fn prepare_capture_from(&self, source: CaptureSource) -> Result<(), String> {
+    pub(crate) fn prepare_capture_from(&self, source: CaptureSource) -> Result<Option<std::time::Instant>, String> {
         self.require_capture()?;
         // A global shortcut can deliberately capture any visible EaClip surface.
         let guard = self.begin_capture_visibility_preservation(source);
         let handle = self.fusion_window_handle(source);
         match source {
-            CaptureSource::Global => return Ok(()),
+            CaptureSource::Global => return Ok(guard),
             CaptureSource::Clipboard => { self.window_hide(); }
             CaptureSource::Workspace => self.dismiss_native_window("main"),
             CaptureSource::SuperMenu => self.dismiss_native_window("super-menu"),
@@ -97,7 +97,7 @@ impl HostState {
             self.cancel_capture_visibility_preservation(guard);
             return Err(error);
         }
-        Ok(())
+        Ok(guard)
     }
 
     pub fn launch_fusion(&self, action: &str) -> Result<(), String> {

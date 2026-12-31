@@ -384,6 +384,7 @@ type FusionShortcutValidator = fn(&str, &Value) -> Result<(), String>;
 struct CaptureVisibility {
     started: Instant,
     seen_busy: bool,
+    direct_pending: bool,
     idle_since: Option<Instant>,
     settled: bool,
     settled_cursor: Option<(i32, i32)>,
@@ -4279,6 +4280,10 @@ impl HostState {
 
     #[cfg(feature = "fusion")]
     pub(crate) fn begin_capture_visibility_preservation(&self, source: crate::fusion::CaptureSource) -> Option<Instant> {
+        // The resident marks its real accepted request before invoking us, so
+        // an instant fullscreen result won't be confused with a failed start.
+        let seen_busy = !crate::clipboard::is_headless() && crate::fusion::capture_in_progress();
+        let direct_pending = matches!(source, crate::fusion::CaptureSource::Clipboard | crate::fusion::CaptureSource::SuperMenu);
         let mut inner = self.inner.lock();
         if (!inner.window_visible || source == crate::fusion::CaptureSource::Clipboard)
             && !inner.ui.panel_visible
@@ -4287,7 +4292,7 @@ impl HostState {
         }
         let started = Instant::now();
         inner.capture_visibility = Some(CaptureVisibility {
-            started, seen_busy: false, idle_since: None, settled: false, settled_cursor: None,
+            started, seen_busy, direct_pending, idle_since: None, settled: false, settled_cursor: None,
         });
         // Retire previously queued input, not the displayed window or pin.
         drop_queued_clipboard_list_input(&mut inner);
@@ -4301,6 +4306,16 @@ impl HostState {
         let mut inner = self.inner.lock();
         if started.is_some_and(|started| inner.capture_visibility.is_some_and(|guard| guard.started == started)) {
             inner.capture_visibility = None;
+        }
+    }
+
+    #[cfg(feature = "fusion")]
+    pub(crate) fn finish_capture_visibility_preservation(&self, started: Option<Instant>) {
+        let mut inner = self.inner.lock();
+        if let Some(guard) = inner.capture_visibility.as_mut().filter(|guard| Some(guard.started) == started) {
+            guard.direct_pending = false;
+            guard.seen_busy = true;
+            guard.idle_since = Some(Instant::now());
         }
     }
 
@@ -4320,6 +4335,10 @@ impl HostState {
         let Some(guard) = inner.capture_visibility.as_mut().filter(|guard| guard.started == stamp && guard.holding_input()) else { return; };
         if busy {
             guard.seen_busy = true;
+            guard.idle_since = None;
+        } else if guard.direct_pending && now.saturating_duration_since(guard.started) < Duration::from_secs(33) {
+            // The direct favorite worker has its own 30s request deadline;
+            // its caller explicitly reports exit/failure.
             guard.idle_since = None;
         } else if guard.seen_busy {
             let since = *guard.idle_since.get_or_insert(now);
