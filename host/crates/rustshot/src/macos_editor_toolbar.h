@@ -15,13 +15,16 @@ static NSString *rseBarText(NSString *zh, NSString *en) {
     return rsUIIsChinese() ? zh : en;
 }
 
-static NSArray<NSNumber *> *rseDefaultTools(void) {
-    // Keep the existing individual buttons for a new Mac installation.
+#ifdef RUSTSHOT_SMOKE
+static NSArray<NSNumber *> *rseLegacyTools(void) {
+    // Explicit ungrouped profiles saved before the shared defaults.
     return @[@(RSEPen),@(RSEHighlight),@(RSEPixelEraser),@(RSEEraser),@(RSELine),
              @(RSEArrow),@(RSEBox),@(RSEOval),@(RSESpotlight),@(RSELens),@(RSEText),
              @(RSENumber),@(RSEMosaic),@(RSEMosaicBrush),@(RSEBlur),@(RSEBlurBrush),
              @(RSECover),@(RSELocalFill),@(RSEFillBrush),@(RSEPicker)];
 }
+
+#endif
 
 static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
     static NSDictionary *tools;
@@ -56,6 +59,67 @@ static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
         };
     });
     return tools;
+}
+
+extern const char *rustshot_toolbar_default(size_t index);
+extern bool rustshot_toolbar_grouped(void);
+extern bool rustshot_toolbar_rgba(const uint8_t *name, size_t count, uint8_t *out, size_t size);
+
+// The factory order comes from the same Rust declaration as ToolbarConfig.
+// Persisted Mac IDs and user-selected groups continue to take precedence.
+static NSArray<NSNumber *> *rseDefaultTools(void) {
+    static NSArray<NSNumber *> *order;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *tools = rseDrawingTools();
+        NSMutableArray *items = [NSMutableArray array];
+        const char *key;
+        for (NSUInteger i=0; (key = rustshot_toolbar_default(i)); ++i) {
+            NSString *name = [NSString stringWithUTF8String:key];
+            for (NSNumber *tag in tools) {
+                if ([tools[tag][0] isEqual:name]) { [items addObject:tag]; break; }
+            }
+        }
+        order = items.copy;
+    });
+    return order;
+}
+
+// Match GPUI's 20 point icon size at Retina scale. Cache only fixed bundled
+// images and let AppKit tint their alpha masks for the current state.
+static NSImage *rseSharedIcon(NSNumber *tag) {
+    static NSDictionary<NSNumber *, NSString *> *aliases;
+    static NSMutableDictionary<NSString *, NSImage *> *templates;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        aliases = @{
+            @(RSESelect):@"crop", @(RSEEdit):@"edit", @(RSELasso):@"lasso",
+            @(RSEPixelEraser):@"eraser", @(RSEEraser):@"object-eraser",
+            @(RSEHighlightBox):@"highlighter-rect", @(RSENumber):@"serial",
+            @(RSEPicker):@"eyedropper", @(RSEUndo):@"undo", @(RSERedo):@"redo",
+            @(RSEScroll):@"long-capture", @(RSEMovie):@"record",
+            @(RSERecognize):@"ocr", @(RSECode):@"qr", @(RSETable):@"table",
+            @(RSESmart):@"smart-mosaic", @(RSEPin):@"pin", @(RSESave):@"save",
+            @(RSEWatermark):@"watermark", @(RSECopy):@"copy", @(RSECancel):@"close",
+            @(RSEToolbarMore):@"more", @(RSEComplete):@"confirm",
+            @(RSEObjects):@"layers"
+        };
+        templates = [NSMutableDictionary dictionary];
+    });
+    NSString *name = aliases[tag] ?: rseDrawingTools()[tag][0];
+    if (!name) return nil;
+    if (templates[name]) return templates[name];
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:40 pixelsHigh:40 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:160 bitsPerPixel:32];
+    if (!rep || !rustshot_toolbar_rgba((const uint8_t *)name.UTF8String,
+        [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding], rep.bitmapData, rep.bytesPerPlane)) return nil;
+    rep.size = NSMakeSize(20,20);
+    NSImage *image = [[NSImage alloc] initWithSize:rep.size];
+    [image addRepresentation:rep];
+    image.template = YES;
+    templates[name] = image;
+    return image;
 }
 
 static NSString *rseToolLabel(NSNumber *tool) {
@@ -127,6 +191,7 @@ static NSString *rseFamilyLabel(NSNumber *first) {
     RSEToolLayout *layout = [self new];
     layout.recent = [NSMutableDictionary dictionary];
     layout.order = rseDefaultTools();
+    layout.grouped = rustshot_toolbar_grouped();
     if (![value isKindOfClass:NSDictionary.class] || ![value[@"tools"] isKindOfClass:NSArray.class] ||
         [value[@"tools"] count] > 128 || ![value[@"grouped"] isKindOfClass:NSNumber.class]) return layout;
     NSMutableDictionary *lookup = [NSMutableDictionary dictionary];

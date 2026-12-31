@@ -30,6 +30,8 @@ pulldown-cmark = { version = "=0.13.0", default-features = false }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # The shared sharpening kernel uses only imageops, with no codec features.
 image = { version = "0.25", default-features = false }
+# The native editor rasterizes the same embedded SVGs as the GPUI toolbar.
+resvg = { version = "=0.45.1", default-features = false }
 lyon_path = "=1.0.19"
 lyon_tessellation = "=1.0.22"
 serde_json = "=1.0.151"
@@ -52,8 +54,6 @@ windows-core = "=0.61.2"
 png = "=0.18.1"
 # 有界 OpenEXR 适配器复用现有锁定版本和依赖树已启用的特性。
 exr = { version = "=1.74.2", default-features = false }
-# SVG 在有界预检后栅格化，复用依赖树已有的锁定版本。
-resvg = { version = "=0.45.1", default-features = false }
 # 公式本机排版；内嵌数学字体，不依赖 TeX 或浏览器运行时。
 ratex-parser = "=0.1.15"
 ratex-layout = "=0.1.15"

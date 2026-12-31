@@ -14,7 +14,7 @@ pub(super) const CLIPBOARD_PAGES: [ClipboardPage; 5] = [
 ];
 
 pub(super) fn available_page(id: &str) -> bool {
-    (cfg!(feature = "fusion") && id == HOME_PAGE) || matches!(
+    (cfg!(feature = "fusion") && (id == HOME_PAGE || capture_page(id))) || matches!(
         id,
         "clip" | "global" | "quickPaste" | TEXT_ACTIONS_PAGE | DEVICES_PAGE | DATA_PAGE | HELP_PAGE
     )
@@ -58,6 +58,7 @@ pub(super) fn split_hint() -> &'static str {
 #[cfg(feature = "fusion")]
 pub(super) fn capture_field(page: &str, key: &str) -> bool {
     match page {
+        id if capture_page(id) => true,
         HOME_PAGE => matches!(key, "capture" | "tools"),
         "clip" => key.starts_with("ImageMenu")
             && !matches!(key, "ImageMenuView" | "ImageMenuOcr" | "ImageMenuCopyGif"),

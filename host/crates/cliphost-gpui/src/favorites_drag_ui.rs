@@ -77,6 +77,11 @@ struct ScrollEdge {
 }
 
 impl FavoriteDragUi {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(super) fn has_multiple_selection(&self) -> bool {
+        self.selected.len() > 1
+    }
+
     pub(super) fn active(&self) -> bool {
         self.source.as_ref().is_some_and(ContentDrag::active)
             || self

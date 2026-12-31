@@ -39,6 +39,10 @@ fn main() -> anyhow::Result<()> {
                     | "--gallery-fixture"
                     | "--resize-fixture"
                     | "--flow-fixture"
+                    | "--shot-gallery-fixture"
+                    | "--shot-pins-fixture"
+                    | "--shot-save-fixture"
+                    | "--shot-capture-fixture"
             )
             && matches!(args[1].as_str(), "light" | "dark")
             && uuid::Uuid::parse_str(&args[2])?.to_string() == args[2],
@@ -184,7 +188,29 @@ fn main() -> anyhow::Result<()> {
                     Timer::after(Duration::from_millis(450)).await;
                 }
             }
+            let pages: &[&str] = match args[0].as_str() {
+                "--shot-gallery-fixture" => &["shot-gallery"],
+                "--shot-pins-fixture" => &["shot-pins"],
+                "--shot-save-fixture" => &["shot-save"],
+                "--shot-capture-fixture" => &["shot-capture"],
+                "--resize-fixture" => &["shot-gallery", "shot-pins", "shot-gallery",
+                    "shot-capture", "shot-save", "home"],
+                _ => &[],
+            };
+            for &page in pages {
+                let mut ready = false;
+                for _ in 0..100 {
+                    ready = handle.update(cx, |view, window, cx| {
+                        view.check_media_page(page, window, cx)
+                    }).expect("Open the embedded Mac workspace page");
+                    if ready { break; }
+                    Timer::after(Duration::from_millis(80)).await;
+                }
+                assert!(ready, "Mac workspace page did not settle on {page}");
+                Timer::after(Duration::from_millis(280)).await;
+            }
             if args[0] == "--resize-fixture" {
+                println!("GPUI workspace retained the library, pins, capture and output pages and returned home.");
                 for stage in 0..3 {
                     handle.update(cx, |view, window, cx| {
                         view.verify_capture_flow(stage, window, cx);

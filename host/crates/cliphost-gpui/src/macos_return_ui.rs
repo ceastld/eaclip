@@ -81,6 +81,38 @@ struct HistoryHit {
     id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HoverRow {
+    pub(crate) id: String,
+    pub(crate) index: usize,
+    pub(crate) generation: u64,
+    pub(crate) session: u64,
+    pub(crate) favorite: Option<FavoriteStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FavoriteStamp {
+    pub(crate) revision: String,
+    pub(crate) preview: String,
+    pub(crate) occurrence: String,
+    pub(crate) dialog: u64,
+}
+
+fn hover_press(down: &gpui::MouseDownEvent) -> bool {
+    down.button == gpui::MouseButton::Left && down.click_count == 1 && !down.first_mouse
+        && !down.modifiers.modified() && !down.modifiers.function
+}
+
+fn hover_release(
+    pressed: &HoverRow,
+    current: &HoverRow,
+    ticket: bool,
+    delta: gpui::Point<gpui::Pixels>,
+) -> bool {
+    ticket && !pressed.id.is_empty() && pressed == current
+        && f32::from(delta.x).hypot(f32::from(delta.y)) <= 4.
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ClickStep<T> {
     Ordinary,
@@ -153,7 +185,7 @@ fn favorite_id<'a>(list: ListEditTarget, sidebar: &'a str, selected: &'a str) ->
 }
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub(crate) use native::Selection;
+pub(crate) use native::{HoverOffer, HoverPress, Selection};
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(super) use native::{FirstClick, HistoryOffer};
 
@@ -162,7 +194,8 @@ mod native {
     use super::super::{color, tr, ClipboardPreview, HostState};
     use super::*;
     use crate::macos_return::{self, Destination, HistoryGesture};
-    use cliphost_core::host::MacHistoryShortcut;
+    use crate::appearance::{HoverGesture, HoverPaste};
+    use cliphost_core::host::{MacHistoryShortcut, NativeClipboardActionRequest};
     use gpui::{
         div, prelude::*, px, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton, Window,
     };
@@ -200,6 +233,7 @@ mod native {
     pub(in crate::view) struct FirstClick {
         first: Option<Press>,
         pressed: Option<Press>,
+        toolbar: Option<HoverPress>,
     }
 
     impl FirstClick {
@@ -207,6 +241,7 @@ mod native {
             // A child control or a drag can swallow the eventual click. Clear
             // the old pair at the start of every new pointer sequence.
             self.pressed = None;
+            self.toolbar = None;
             if !continues_double_click(down) {
                 self.first = None;
             }
@@ -218,6 +253,86 @@ mod native {
         pub(crate) ids: Vec<String>,
         pub(crate) favorite: bool,
         pub(crate) mode: Mode,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct HoverOffer {
+        pub(crate) row: HoverRow,
+        pub(crate) mode: Mode,
+        pub(crate) target: Destination,
+        pub(crate) stamp: Option<MacHistoryShortcut>,
+    }
+
+    pub(crate) struct HoverPress {
+        offer: HoverOffer,
+        ticket: NativeClipboardActionRequest,
+        origin: gpui::Point<gpui::Pixels>,
+    }
+
+    impl HoverOffer {
+        pub(crate) fn button(self, invoke: impl Fn(&Self, HoverGesture<'_>, &Window, &mut App) + 'static) -> HoverPaste {
+            HoverPaste {
+                title: format!("{} {}", tr("粘贴到", "Paste to"), self.target.name),
+                gesture: Rc::new(move |event, window, cx| invoke(&self, event, window, cx)),
+            }
+        }
+
+        // Never replace an expired click with a copy, the current selection,
+        // or a fresh destination. The row may have been recycled between frames.
+        pub(crate) fn gesture(
+            &self,
+            armed: &mut Option<HoverPress>,
+            current: Option<&HoverRow>,
+            event: HoverGesture<'_>,
+            host: Arc<HostState>,
+            window: &Window,
+            cx: &mut App,
+        ) -> Result<(), String> {
+            let original = armed.take();
+            if current != Some(&self.row) || !window.is_window_active() || cx.has_active_drag()
+                || crate::macos_menu_url::masked(cx) || crate::editor::has_active_input_windows()
+                || !host.macos_list_action_ready(None)
+                || !can_return(&self.target, macos_return::destination(&host), self.mode, false)
+                || self.stamp.as_ref().is_some_and(|s| !s.current(&host))
+            {
+                return Ok(());
+            }
+            match event {
+                HoverGesture::Press(down) if hover_press(down) => {
+                    *armed = Some(HoverPress {
+                        offer: self.clone(),
+                        ticket: host.capture_native_clipboard_action(None)?,
+                        origin: down.position,
+                    });
+                }
+                HoverGesture::Release(ClickEvent::Mouse(mouse)) => {
+                    let Some(before) = original else { return Ok(()); };
+                    if !hover_press(&mouse.down) || mouse.up.button != MouseButton::Left
+                        || mouse.up.modifiers.modified() || mouse.up.modifiers.function
+                        || before.origin != mouse.down.position || before.offer.target != self.target
+                        || before.offer.mode != self.mode
+                        || !hover_release(&before.offer.row, &self.row,
+                            host.is_native_clipboard_action_current(&before.ticket),
+                            gpui::point(mouse.up.position.x - mouse.down.position.x,
+                                mouse.up.position.y - mouse.down.position.y))
+                    {
+                        return Ok(());
+                    }
+                    let gesture = match (&self.row.favorite, before.offer.stamp) {
+                        (Some(favorite), None) => HistoryGesture::HoverFavorite(favorite.revision.clone()),
+                        (None, Some(stamp)) => HistoryGesture::HoverHistory(stamp),
+                        _ => return Ok(()),
+                    };
+                    Selection {
+                        ids: vec![self.row.id.clone()],
+                        favorite: self.row.favorite.is_some(),
+                        mode: self.mode,
+                    }.paste_checked(host, self.target.clone(), false, None, Some(gesture), cx)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
     }
 
     impl Selection {
@@ -295,7 +410,6 @@ mod native {
             let keys = target.shortcuts;
             if !self.history_active()
                 || self.lan_companion_is_open(cx)
-                || (!keys.numbers && !keys.pointer() && !keys.enter)
             {
                 return None;
             }
@@ -326,6 +440,54 @@ mod native {
                     None
                 },
                 stamp: self.history_shortcut_stamp.clone(),
+            }))
+        }
+
+        fn toolbar_history_row(&self, index: usize, cx: &App) -> Option<HoverRow> {
+            if !self.history_active() || self.exit_pending || self.loading
+                || self.page_generation != self.generation || self.selected_ids.len() > 1
+                || self.phrases.picking_source || self.native_drag_over.is_some()
+                || self.history_content_drag.as_ref().is_some_and(|drag| drag.active())
+                || self.image_ocr_pending.is_some() || self.main_transition_pending
+                || self.lan_companion_is_open(cx) || self.editor_is_open(cx)
+                || !self.macos_history_drag_ready(cx) || crate::macos_menu_url::masked(cx)
+                || cx.has_active_drag() || crate::editor::has_active_input_windows()
+            {
+                return None;
+            }
+            let row = &self.page.rows.get(index)?.item;
+            (!row.id.is_empty()).then(|| HoverRow {
+                id: row.id.clone(), index, generation: self.page_generation,
+                session: self.native_session, favorite: None,
+            })
+        }
+
+        pub(in crate::view) fn history_toolbar_paste(
+            &self, shown: &HistoryOffer, index: usize, id: &str, cx: &Context<Self>,
+        ) -> Option<HoverPaste> {
+            let row = self.toolbar_history_row(index, cx)?;
+            if row.id != id || row.session != shown.session || row.generation != shown.generation {
+                return None;
+            }
+            let item = &self.page.rows[index].item;
+            let mode = Mode::for_items(false,
+                [(item.kind.as_str(), false, item.file_count, item.file_paths.len())])?;
+            let offer = HoverOffer {
+                row, mode, target: shown.target.clone(), stamp: Some(shown.stamp.clone()?),
+            };
+            let weak = cx.weak_entity();
+            Some(offer.button(move |offer, event, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let Some(host) = this.model.host() else { return; };
+                    let current = this.toolbar_history_row(index, cx)
+                        .filter(|_| !this.native_suppress_click.is_some_and(|until| std::time::Instant::now() < until));
+                    if let Err(message) = offer.gesture(&mut this.first_history_click.toolbar,
+                        current.as_ref(), event, host, window, cx)
+                    {
+                        this.error = Some(message);
+                        cx.notify();
+                    }
+                });
             }))
         }
 
@@ -699,6 +861,67 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_hover_paste_requires_a_single_unmodified_press_and_a_stationary_release() {
+        let mut down = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        };
+        assert!(hover_press(&down));
+        down.first_mouse = true;
+        assert!(!hover_press(&down));
+        down.first_mouse = false;
+        down.modifiers.platform = true;
+        assert!(!hover_press(&down));
+        down.modifiers = Default::default();
+        down.modifiers.function = true;
+        assert!(!hover_press(&down));
+        down.modifiers = Default::default();
+        down.click_count = 2;
+        assert!(!hover_press(&down));
+        down.click_count = 1;
+        down.button = gpui::MouseButton::Right;
+        assert!(!hover_press(&down));
+        let row = HoverRow {
+            id: "visible".into(), session: 15, generation: 4, index: 3, favorite: None,
+        };
+        let motion = |x, y| gpui::point(gpui::px(x), gpui::px(y));
+        assert!(hover_release(&row, &row, true, motion(-1., 2.)));
+        assert!(!hover_release(&row, &row, true, motion(3., 3.)));
+        assert!(!hover_release(&row, &row, false, motion(0., 0.)));
+        for stale in [
+            HoverRow { session: 16, ..row.clone() },
+            HoverRow { generation: 5, ..row.clone() },
+            HoverRow { index: 2, ..row.clone() },
+            HoverRow { id: "replaced".into(), ..row.clone() },
+        ] {
+            assert!(!hover_release(&row, &stale, true, motion(0., 0.)));
+        }
+    }
+
+    #[test]
+    fn macos_hover_paste_does_not_follow_changed_favorites_or_another_occurrence() {
+        let stamp = FavoriteStamp {
+            revision: "a".into(), preview: "v1".into(), occurrence: "left".into(), dialog: 4,
+        };
+        let row = HoverRow {
+            id: "shared".into(), session: 1, generation: 2, index: 3, favorite: Some(stamp.clone()),
+        };
+        let same = gpui::point(gpui::px(0.), gpui::px(0.));
+        assert!(hover_release(&row, &row, true, same));
+        for favorite in [
+            None,
+            Some(FavoriteStamp { revision: "b".into(), ..stamp.clone() }),
+            Some(FavoriteStamp { preview: "v2".into(), ..stamp.clone() }),
+            Some(FavoriteStamp { occurrence: "right".into(), ..stamp.clone() }),
+            Some(FavoriteStamp { dialog: 5, ..stamp.clone() }),
+        ] {
+            let stale = HoverRow { favorite, ..row.clone() };
+            assert!(!hover_release(&row, &stale, true, same));
+        }
+    }
 
     #[test]
     fn macos_return_unrelated_mouse_down_retires_the_first_click_before_bubbling() {

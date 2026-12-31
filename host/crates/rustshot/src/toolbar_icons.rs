@@ -1,24 +1,40 @@
 //! 统一的 SVG 图标入口：资源随 EXE 内嵌，GPUI 按显示尺寸缓存渲染结果。
+#[cfg(windows)]
 use crate::{annotation::Tool, ocr_markup::TextMark};
+#[cfg(windows)]
 use gpui::{
     prelude::*, px, rgb, rgba, svg, AssetSource, HighlightStyle, SharedString, StrikethroughStyle,
     StyledText, Svg, UnderlineStyle,
 };
+#[cfg(windows)]
 use std::borrow::Cow;
 
 /// OCR标记浮条和菜单共用的黄色、红色、蓝色、绿色；改变主题不改变输出RGB。
+#[cfg(windows)]
 pub(crate) const TEXT_MARK_COLORS: [u32; 4] = [0xffd54f, 0xff4b5c, 0x378de5, 0x30b884];
 
 macro_rules! define_icons {
     ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[cfg(windows)]
         #[derive(Clone, Copy)]
         pub enum Icon { $($variant),+ }
+        // The Mac editor uses the same fixed asset directory as GPUI.
+        #[cfg(any(target_os = "macos", test))]
+        pub(crate) fn embedded_svg(name: &str) -> Option<&'static [u8]> {
+            match name {
+                $($name => Some(include_bytes!(concat!("../assets/icons/", $name, ".svg"))),)+
+                _ => None,
+            }
+        }
+        #[cfg(windows)]
         impl Icon {
             fn path(self) -> &'static str {
                 match self { $(Self::$variant => concat!("icons/", $name, ".svg")),+ }
             }
         }
+        #[cfg(windows)]
         pub struct IconAssets;
+        #[cfg(windows)]
         impl AssetSource for IconAssets {
             fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
                 Ok(match path {
@@ -187,6 +203,7 @@ define_icons! {
     Eyedropper => "eyedropper",
 }
 
+#[cfg(windows)]
 pub fn action(icon: Icon, color: u32) -> Svg {
     svg()
         .path(icon.path())
@@ -195,6 +212,7 @@ pub fn action(icon: Icon, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
+#[cfg(windows)]
 pub fn icon(tool: Tool, color: u32) -> Svg {
     action(
         match tool {
@@ -229,6 +247,7 @@ pub fn icon(tool: Tool, color: u32) -> Svg {
 }
 
 /// 原位OCR共用的视觉符号；文字内容与标记输出不在这里处理。
+#[cfg(windows)]
 pub(crate) fn text_mark(mark: TextMark, color: u32) -> StyledText {
     let (symbol, style) = match mark {
         TextMark::Highlight => (

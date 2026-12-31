@@ -130,21 +130,32 @@ impl Panel {
                 return;
             };
             let lease = menu.lease;
-            // The non-replacing clipboard lease also retires queued list input.
-            if !interactive() || !host.try_acquire_history_star(lease) {
+            if !interactive() {
                 return;
             }
-            let Ok(ticket) = host.capture_native_clipboard_action(None) else {
-                host.release_native_context_menu(lease);
-                return;
+            // The clipboard lease also retires queued list input. A settings
+            // menu belongs to its own window and must not touch that lease.
+            let ticket = if self.page == Some(Page::Clipboard) {
+                if !host.try_acquire_history_star(lease) {
+                    return;
+                }
+                let Ok(ticket) = host.capture_native_clipboard_action(None) else {
+                    host.release_native_context_menu(lease);
+                    return;
+                };
+                Some(ticket)
+            } else {
+                None
             };
             let labels = menu.labels(&self.entries);
             self.begin_menu(menu, cx);
             let result = popup(&labels);
             cx.spawn_in(window, async move |this, cx| {
                 let picked = result.await;
-                let valid = host.release_native_context_menu(lease)
-                    && host.is_native_clipboard_action_current(&ticket);
+                let valid = ticket.is_none_or(|ticket| {
+                    host.release_native_context_menu(lease)
+                        && host.is_native_clipboard_action_current(&ticket)
+                });
                 let _ = this.update_in(cx, |panel, window, cx| {
                     panel.finish_menu(lease, picked.filter(|_| valid), window, cx);
                 });

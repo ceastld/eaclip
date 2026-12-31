@@ -39,6 +39,9 @@ actions!(
         SearchHistoryOnly,
         SearchFavoritesOnly,
         OpenWorkspace,
+        OpenLibraryPage,
+        OpenPinsPage,
+        OpenOutputPage,
         OpenPreferences,
         QuickSaveFolder,
         AnnotateSelected,
@@ -415,11 +418,11 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         2 => return begin_capture(handle, &busy, CaptureMode::Annotate, cx),
                         3 => pin::pin_clipboard().map_err(|e| e.to_string()),
                         4 => editor::edit_clipboard().map_err(|e| e.to_string()),
-                        5 => pin::show_manager().map_err(|e| e.to_string()),
+                        5 => return capture_page(&host, "/main/settings/shot-pins", cx),
                         6 => return start_recording(handle, cx),
                         7 => record::stop_interactive().map_err(|e| e.to_string()),
                         9 => return begin_multiscreen(handle, &busy, cx),
-                        10 => gallery::show(),
+                        10 => return capture_page(&host, "/main/settings/shot-gallery", cx),
                         11 => return begin_capture(handle, &busy, CaptureMode::QuickSave, cx),
                         20..=22 | 24 => {
                             let action = match command {
@@ -430,7 +433,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                             };
                             return begin_capture(handle, &busy, CaptureMode::Direct(action), cx);
                         }
-                        18 => editor::open_save_settings(),
+                        18 => return capture_page(&host, "/main/settings/shot-save", cx),
                         17 => {
                             cliphost_gpui::macos_return::show_search(handle, &host, token, cx);
                             return;
@@ -479,6 +482,13 @@ fn show_search(handle: MainWindow, host: &Arc<HostState>, source: CeaBoxSource, 
             SearchRequest::Show(source).present(&host);
         }
     });
+}
+
+fn capture_page(host: &HostState, route: &'static str, cx: &mut App) {
+    if feature::enabled() && host.capture_enabled() {
+        host.show_web_route(route);
+        cx.activate(true);
+    }
 }
 
 fn show_workspace(host: &HostState, cx: &mut App) {
@@ -653,6 +663,14 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
         }
         let _ = handle.update(cx, |view, _, cx| view.macos_compose_selected(cx));
     });
+    // The menu and launcher open the retained, searchable GPUI pages.
+    // The gallery still exposes file import and pin group management explicitly.
+    let library = host.clone();
+    cx.on_action(move |_: &OpenLibraryPage, cx| capture_page(&library, "/main/settings/shot-gallery", cx));
+    let pins = host.clone();
+    cx.on_action(move |_: &OpenPinsPage, cx| capture_page(&pins, "/main/settings/shot-pins", cx));
+    let output = host.clone();
+    cx.on_action(move |_: &OpenOutputPage, cx| capture_page(&output, "/main/settings/shot-save", cx));
     bind!(ShowGallery, gallery::show);
     bind!(QuickSaveFolder, editor::choose_quick_save_folder);
     bind!(SavePreferences, editor::open_save_settings);
@@ -762,7 +780,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                     tr("框选复制并快存", "Copy and Quick Save Region"),
                     CopyAndSaveRegion,
                 ),
-                MenuItem::action(tr("保存与输出…", "Save & Output…"), SavePreferences),
+                MenuItem::action(tr("保存与输出…", "Save & Output…"), OpenOutputPage),
                 MenuItem::action(
                     tr("设置快速保存目录…", "Choose Quick Save Folder…"),
                     QuickSaveFolder,
@@ -792,7 +810,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                     ),
                     ReadSelectedTable,
                 ),
-                MenuItem::action(tr("本地图库", "Local Gallery"), ShowGallery),
+                MenuItem::action(tr("本地图库", "Local Gallery"), OpenLibraryPage),
                 MenuItem::action(
                     tr(
                         "用选中图片拼图或制作 GIF…",
@@ -826,7 +844,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
             items: vec![
                 MenuItem::action(tr("贴出剪贴板内容", "Pin Clipboard"), PinClipboard),
                 MenuItem::action(tr("贴出选中内容", "Pin Selected Item"), PinSelected),
-                MenuItem::action(tr("管理贴图", "Manage Pins"), ManagePins),
+                MenuItem::action(tr("管理贴图", "Manage Pins"), OpenPinsPage),
                 MenuItem::action(
                     tr("恢复最近关闭的贴图", "Reopen Last Closed Pin"),
                     ReopenLastPin,

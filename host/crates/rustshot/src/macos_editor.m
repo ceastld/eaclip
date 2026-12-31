@@ -2636,8 +2636,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self.bar addSubview:more positioned:NSWindowBelow relativeTo:[self.bar viewWithTag:RSEColour]];
 }
 - (NSArray<NSButton *> *)orderedButtons {
-    // Preserve all existing tags and the relative order of fixed controls,
-    // including contextual menus, commands, output and the stitched view.
+    // Reserve one contiguous run for the user's drawing slots, then arrange
+    // the fixed actions as in the desktop bar. Do not change tags or targets.
     NSArray *slots = self.toolLayout.slots;
     NSMutableArray *draw = [NSMutableArray array];
     __weak RSECanvas *weak = self;
@@ -2666,17 +2666,33 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [draw addObject:button];
     }
     NSMutableArray *ordered = [NSMutableArray array];
-    NSUInteger n = 0;
+    NSMutableDictionary<NSNumber *, NSButton *> *controls = [NSMutableDictionary dictionary];
     for (NSButton *item in self.bar.subviews) {
         if (item == self.stitchButton) continue;
         if ([item isKindOfClass:RSEToolButton.class]) {
             BOOL hidden = ![draw containsObject:item];
             if (item.hidden != hidden) item.hidden = hidden;
-            if (n < draw.count) [ordered addObject:draw[n++]];
         } else {
-            [ordered addObject:item];
+            controls[@(item.tag)] = item;
         }
     }
+    for (NSNumber *tag in @[@(RSESelect),@(RSEPolygon),@(RSERegions),@(RSELasso),@(RSEEdit)]) {
+        if (controls[tag]) [ordered addObject:controls[tag]];
+        [controls removeObjectForKey:tag];
+    }
+    [ordered addObjectsFromArray:draw];
+    for (NSNumber *tag in @[@(RSEToolbarMore),@(RSEColour),@(RSEWeight),@(RSEArrowStyle),
+            @(RSEFigures),@(RSEEffect),@(RSEObjects),@(RSEWatermark),@(RSEFinish),
+            @(RSEUndo),@(RSERedo),@(RSEScroll),@(RSEMovie),
+            @(RSERecognize),@(RSETable),@(RSECode),@(RSESmart),
+            @(RSEPin),@(RSESave),@(RSEQuickSave),@(RSECopyAndSave),@(RSECopy),
+            @(RSEApplyPin),@(RSECancel),@(RSEComplete)]) {
+        if (controls[tag]) [ordered addObject:controls[tag]];
+        [controls removeObjectForKey:tag];
+    }
+    // A future fixed command must never disappear from the bar.
+    for (NSButton *item in self.bar.subviews)
+        if (controls[@(item.tag)]) [ordered addObject:item];
     return ordered;
 }
 - (NSArray<NSArray<NSString *> *> *)toolbarActions {
@@ -2814,7 +2830,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         }
         button.accessibilityLabel = title;
         button.title = button.tag == RSEToolbarMore ? @"…" : (entry[1] ?: title);
-        button.image = symbol.length ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title] : nil;
+        button.image = rseSharedIcon(tag) ?:
+            (symbol.length ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title] : nil);
         button.imagePosition = button.image ? NSImageOnly : NSNoImage;
     }
 }
@@ -7324,8 +7341,11 @@ static int rseSmokeFillBrush(void) {
     if (!v.source) return 580;
     [v configure];
     NSButton *button = (NSButton *)[v.bar viewWithTag:RSEFillBrush];
-    if (!button.enabled || button.hidden) return 581;
-    [v press:button];
+    NSMenuItem *fill = [[v drawingMenuForSlot:@(RSEMosaic)] itemWithTag:RSEFillBrush];
+    if (!fill.enabled) return 581;
+    [v chooseDrawingTool:fill];
+    [v layoutSubtreeIfNeeded];
+    if (!button.enabled || button.hidden || !NSContainsRect(v.bar.bounds,button.frame)) return 581;
     if (v.tool != RSEFillBrush || !v.eraseTracking || v.fillSize != 16) return 582;
     [v invoke:RSEWeight];
     if (v.fillSize != 24 || v.pixelSize != 16 || v.weight != 4) return 583;
@@ -8466,7 +8486,13 @@ static int rseSmokeToolbar(id source) {
         RSEToolLayout *defaults = [RSEToolLayout fromProfile:nil];
         int language = rseSmokeEditorLanguage(source);
         if (language) return language;
-        if (defaults.grouped || defaults.available.count != rseDrawingTools().count ||
+        NSArray *standard = @[@(RSEBox),@(RSEArrow),@(RSEPen),@(RSEText),@(RSEMosaic),@(RSEPixelEraser)];
+        RSEToolLayout *legacy = [RSEToolLayout fromProfile:nil];
+        legacy.grouped = NO;
+        legacy.order = rseLegacyTools();
+        if (!defaults.grouped || ![defaults.slots isEqual:standard] ||
+            defaults.order.count != 7 || defaults.available.count != rseDrawingGroups().count ||
+            legacy.available.count != rseDrawingTools().count ||
             ![[RSEToolLayout fromProfile:@{@"tools":@[@"future"],@"grouped":@YES}].profile
                 isEqual:defaults.profile]) return 440;
         NSDictionary *profile = @{@"tools":@[@"pen",@"line",@"text"],@"grouped":@YES};
@@ -8477,13 +8503,39 @@ static int rseSmokeToolbar(id source) {
         for (int lang=0; lang<2; ++lang) {
             rseTestToolbarChinese = @(lang != 0);
             rseTestToolbarSettings = nil;
-            RSELayoutForm *form = [[RSELayoutForm alloc] initWithProfile:defaults.profile height:lang ? 244 : 494];
+            RSECanvas *fresh = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
+            fresh.source = source;
+            fresh.captureDocument = YES;
+            [fresh configure];
+            if (!rseSmokeToolbarFit(fresh) || ![fresh.toolLayout.slots isEqual:standard]) return 1640;
+            NSArray<NSButton *> *controls = fresh.orderedButtons;
+            if (controls.lastObject.tag != RSEComplete || controls[controls.count-2].tag != RSECancel ||
+                ![[fresh drawingMenuForSlot:nil] itemWithTag:RSEPicker] ||
+                ![[fresh drawingMenuForSlot:@(RSEBox)] itemWithTag:RSEStar]) return 1641;
+            for (NSUInteger i=0; i<standard.count; i++) {
+                RSEToolButton *tool = (RSEToolButton *)[fresh.bar viewWithTag:[standard[i] integerValue]];
+                NSBitmapImageRep *rendered = (NSBitmapImageRep *)tool.image.representations.firstObject;
+                NSBitmapImageRep *original = (NSBitmapImageRep *)rseSharedIcon(standard[i]).representations.firstObject;
+                if (!tool || tool.hidden || tool.digit != i+1 || !tool.choices ||
+                    !tool.image.isTemplate || !NSEqualSizes(tool.image.size,NSMakeSize(20,20)) ||
+                    ![rendered isKindOfClass:NSBitmapImageRep.class] ||
+                    rendered.pixelsWide != 40 || rendered.pixelsHigh != 40 ||
+                    rendered.bytesPerPlane != 6400 || original.bytesPerPlane != rendered.bytesPerPlane ||
+                    !rendered.bitmapData || !original.bitmapData ||
+                    memcmp(rendered.bitmapData,original.bitmapData,6400) != 0) return 1642;
+            }
+            [fresh keyDown:rseSmokeDigit(@"1",0,NO)];
+            if (fresh.tool != RSEBox) return 1643;
+            [fresh keyDown:rseSmokeDigit(@"1",0,NO)];
+            if (fresh.tool != RSEOval || !rseSmokeToolbarFit(fresh)) return 1644;
+
+            RSELayoutForm *form = [[RSELayoutForm alloc] initWithProfile:legacy.profile height:lang ? 244 : 494];
             for (NSView *part in form.subviews) {
                 if (!NSContainsRect(form.bounds,part.frame)) return 468;
                 for (NSView *other in form.subviews)
                     if (other != part && NSIntersectsRect(other.frame,part.frame)) return 469;
             }
-            if (form.shown != defaults.slots.count || form.rows.count != defaults.available.count ||
+            if (form.shown != legacy.slots.count || form.rows.count != legacy.available.count ||
                 ![form.toggle.title isEqual:lang ? @"移到更多" : @"Move to More"]) return 442;
             [form moveRow:form.later];
             if (![form.rows[1] isEqual:@(RSEPen)]) return 443;
@@ -8498,10 +8550,11 @@ static int rseSmokeToolbar(id source) {
                 ![form.draft move:@(RSEBox) to:0] || ![form.draft.order.firstObject isEqual:@(RSEBox)]) return 446;
             form.groupSwitch.state = NSControlStateValueOff;
             [form changeGroups:nil];
-            if (form.shown != defaults.slots.count || ![form.rows[1] isEqual:@(RSEOval)] ||
+            if (form.shown != legacy.slots.count || ![form.rows[1] isEqual:@(RSEOval)] ||
                 ![form.draft move:@(RSEStar) to:0] || ![form.draft.order.firstObject isEqual:@(RSEStar)]) return 447;
             [form reset:nil];
             if (![form.draft.profile isEqual:defaults.profile] || rseTestToolbarSettings) return 448;
+            rseTestToolbarSettings = legacy.profile;
 
             RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
             view.source = source;
@@ -8562,6 +8615,7 @@ static int rseSmokeToolbar(id source) {
             if (!rseSmokeToolbarFit(view) || pen.hidden || pen.choices ||
                 view.toolLayout.slots.count != rseDrawingTools().count) return 466;
         }
+        puts("Shared toolbar loaded six drawing groups and GPUI icons at Retina scale and retained custom layouts.");
         return 0;
     } @finally {
         rseTestToolbarSettings = nil;
@@ -9757,8 +9811,8 @@ static int rseSmokeErasers(id source) {
     [v layoutSubtreeIfNeeded];
     NSButton *pixel = (NSButton *)[v.bar viewWithTag:RSEPixelEraser];
     NSButton *whole = (NSButton *)[v.bar viewWithTag:RSEEraser];
-    if (!pixel.enabled || !whole.enabled || !NSContainsRect(v.bar.bounds,pixel.frame) ||
-        !NSContainsRect(v.bar.bounds,whole.frame)) return 360;
+    if (!pixel.enabled || pixel.hidden || !whole.enabled || !whole.hidden ||
+        !NSContainsRect(v.bar.bounds,pixel.frame)) return 360;
     [v press:pixel];
     if (!v.eraseTracking || v.eraseSize != 16) return 361;
     [v invoke:RSEWeight];
@@ -9828,8 +9882,10 @@ static int rseSmokeErasers(id source) {
     if (!vertical || rseHit(vertical,CGPointMake(50,88),0) || !rseHit(vertical,CGPointMake(50,74),0)) return 378;
 
     [v invoke:RSEUndo];
-    [v press:whole];
-    if (v.eraseSize != 48 || v.marks.count != 1) return 379;
+    [v chooseDrawingTool:[[v drawingMenuForSlot:@(RSEPixelEraser)] itemWithTag:RSEEraser]];
+    [v layoutSubtreeIfNeeded];
+    if (whole.hidden || !pixel.hidden || !NSContainsRect(v.bar.bounds,whole.frame) ||
+        v.eraseSize != 48 || v.marks.count != 1) return 379;
     [v adjustEraser:-100];
     if (v.eraseSize != 12) return 380;
     [v beginErase:mid]; // the 12-pixel dab lies entirely in a 16-pixel cut

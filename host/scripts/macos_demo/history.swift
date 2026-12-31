@@ -46,9 +46,10 @@ enum ListFrame: String {
 }
 
 func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
-                    clipboardOnly: Bool = false, list: ListFrame? = nil, flow: Bool = false) throws -> Double {
+                    clipboardOnly: Bool = false, list: ListFrame? = nil, flow: Bool = false,
+                    section: String? = nil) throws -> Double {
     let session = UUID().uuidString.lowercased()
-    let prefix = (list?.rawValue ?? (workspace ? "workspace" : "history")) + "-"
+    let prefix = (section ?? list?.rawValue ?? (workspace ? "workspace" : "history")) + "-"
     let name = flow ? "flows-" + theme : (clipboardOnly ? "workspace-clipboard" : prefix + theme)
     let query = theme == "light" ? "" : "快速复制"
     let output = root.appendingPathComponent("\(session).png")
@@ -58,7 +59,7 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
         report = host.deletingLastPathComponent().appendingPathComponent(".tmp")
             .appendingPathComponent("macos-workspace-\(session)").appendingPathComponent("ready.json")
         app.executableURL = host.appendingPathComponent("target/debug/examples/macos_workspace_visual")
-        let mode = list.map { "--\($0.rawValue)-fixture" }
+        let mode = (section ?? list?.rawValue).map { "--\($0)-fixture" }
             ?? (clipboardOnly ? "--clipboard-only-fixture" : "--workspace-fixture")
         app.arguments = [flow ? "--flow-fixture" : mode, theme, session]
         var environment = ProcessInfo.processInfo.environment
@@ -78,7 +79,7 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
     }
     var window: UInt32?
     var width = 440.0, height = 680.0
-    let attempts = list == nil ? 46 : 130
+    let attempts = list == nil && section == nil ? 46 : 130
     for _ in 0..<attempts {
         Thread.sleep(forTimeInterval: 0.15)
         guard app.isRunning else { break }
@@ -98,8 +99,10 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
             guard info["fixture"] as? String == "macos-workspace", info["flow"] as? Bool == flow,
                   info["pid"] as? Int32 == app.processIdentifier, info["session"] as? String == session,
                   info["isolated"] as? Bool == true,
-                  info["active"] as? String == "home", info["home"] as? Bool == true,
+                  info["active"] as? String == (section ?? "home"), info["home"] as? Bool == true,
                   let pages = info["pages"] as? [String], pages.contains("home"), pages.contains("clip"),
+                  pages.contains("shot-gallery") == capture, pages.contains("shot-pins") == capture,
+                  pages.contains("shot-capture") == capture, !pages.contains("shot-save"),
                   let w = info["width"] as? Double, let h = info["height"] as? Double,
                   (600.0...2400.0).contains(w), (400.0...1800.0).contains(h) else {
                 throw ProbeFailure("\(name) did not reach the isolated GPUI workspace.")
@@ -167,6 +170,10 @@ func checkGPUI(in root: URL) throws {
     _ = try captureFixture(root: root, host: host, workspace: true, theme: "light", clipboardOnly: true)
     for theme in ["light", "dark"] {
         _ = try captureFixture(root: root, host: host, workspace: true, theme: theme, flow: true)
+    }
+    for section in ["shot-gallery", "shot-pins", "shot-capture", "shot-save"] {
+        let appearance = section == "shot-pins" || section == "shot-capture" ? "dark" : "light"
+        _ = try captureFixture(root: root, host: host, workspace: true, theme: appearance, section: section)
     }
     for frame in [ListFrame.source, .gallery] {
         _ = try captureFixture(root: root, host: host, workspace: false, theme: "light", list: frame)

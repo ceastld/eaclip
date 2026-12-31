@@ -318,6 +318,7 @@ impl ClipboardPreview {
         let workspace = self.gallery.workspace.as_ref().unwrap();
         workspace.0.update(cx, |p, cx| {
             p.fixture = true;
+            p.page = Some(Page::Clipboard);
             p.reload(cx);
             assert_eq!(p.visible.len(), 93);
             assert!(p.host.is_none());

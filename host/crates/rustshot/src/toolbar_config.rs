@@ -7,15 +7,7 @@ use std::path::{Path, PathBuf};
 const MAX_FILE_BYTES: u64 = 8 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 
-pub(crate) const DEFAULT_TOOLS: [Tool; 7] = [
-    Tool::Rectangle,
-    Tool::Arrow,
-    Tool::Pen,
-    Tool::Text,
-    Tool::Ellipse,
-    Tool::Mosaic,
-    Tool::PixelEraser,
-];
+pub(crate) use crate::toolbar_defaults::DEFAULT_TOOLS;
 
 /// Crop/Edit 属于固定操控入口；其余工具均可调整一级可见性和顺序。
 pub(crate) const AVAILABLE_TOOLS: [Tool; 22] = [
@@ -88,7 +80,7 @@ impl Default for ToolbarConfig {
     fn default() -> Self {
         Self {
             tools: DEFAULT_TOOLS.to_vec(),
-            grouped: true,
+            grouped: crate::toolbar_defaults::GROUPED,
         }
     }
 }
@@ -288,7 +280,7 @@ fn parse_legacy_ini(text: &str) -> ToolbarConfig {
     if let Some(tools) = tools {
         config.tools = tools;
     }
-    config.grouped = grouped.unwrap_or(true);
+    config.grouped = grouped.unwrap_or(crate::toolbar_defaults::GROUPED);
     config
 }
 

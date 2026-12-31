@@ -27,6 +27,11 @@ extern bool rustshot_quick_save_name(const uint8_t *, size_t, uint32_t, uint32_t
 @property BOOL jpeg, history;
 @property NSInteger quality, revision;
 @property NSUInteger historyEpoch;
+// A workspace draft must not replace a file that disappeared or was
+// substituted while the user edited the in-memory profile.
+@property dev_t profileDevice;
+@property ino_t profileInode;
+@property BOOL legacyDirectoryOnly;
 @end
 @implementation RSQOptions
 @end
@@ -171,6 +176,9 @@ static NSString *rsqStage(int dir, NSData *data, struct stat *published) {
 }
 
 static BOOL rsqConfigFile(const struct stat *info) {
+#ifdef UF_HIDDEN
+    if (info->st_flags & UF_HIDDEN) return NO;
+#endif
     return S_ISREG(info->st_mode) && info->st_uid == geteuid() && info->st_nlink == 1 && gResident(info);
 }
 
@@ -192,7 +200,13 @@ static RSQOptions *rsqRead(int root, NSString *fallback) {
         NSNumber *version = json[@"version"];
         if (![version isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)version) == CFBooleanGetTypeID()) return nil;
-        if ([version isEqual:@1]) return rsqDefaults(folder);
+        if ([version isEqual:@1]) {
+            RSQOptions *o = rsqDefaults(folder);
+            o.legacyDirectoryOnly = YES;
+            o.profileDevice = info.st_dev;
+            o.profileInode = info.st_ino;
+            return o;
+        }
         NSNumber *quality = json[@"jpegQuality"], *history = json[@"keepHistory"];
         NSString *format = json[@"format"];
         if (![version isEqual:@2] || ![format isKindOfClass:NSString.class] ||
@@ -211,6 +225,8 @@ static RSQOptions *rsqRead(int root, NSString *fallback) {
         // Older v2 profiles have no recentDirectory. Never let an invalid
         // optional hint redirect output or invalidate the explicit rules.
         if (o.history && gPathOK(json[@"recentDirectory"])) o.recent = json[@"recentDirectory"];
+        o.profileDevice = info.st_dev;
+        o.profileInode = info.st_ino;
         return o;
     } @finally { close(fd); }
 }
@@ -229,7 +245,10 @@ static int rsqOpenFolder(NSString *directory, BOOL createDefault) {
 }
 
 static BOOL rsqSame(int fd, struct stat expected);
-typedef NS_ENUM(NSInteger, RSQChange) { RSQRules, RSQFolder, RSQLastFolder, RSQImage };
+typedef NS_ENUM(NSInteger, RSQChange) {
+    RSQRules, RSQFolder, RSQLastFolder, RSQImage,
+    RSQWorkspaceRules, RSQWorkspaceFolder, RSQWorkspaceLastFolder
+};
 
 static BOOL rsqWritable(NSString *path, BOOL create) {
     int fd = rsqOpenFolder(path,create);
@@ -262,6 +281,18 @@ static RSQOptions *rsqUpdate(NSString *root, NSString *defaultFolder, RSQChange 
         BOOL exists = !fstatat(dir,leaf,&previous,AT_SYMLINK_NOFOLLOW);
         if (exists ? !rsqConfigFile(&previous) : errno != ENOENT) return nil;
         RSQOptions *latest = exists ? rsqRead(dir,defaultFolder) : base;
+        if (change == RSQWorkspaceRules || change == RSQWorkspaceFolder || change == RSQWorkspaceLastFolder) {
+            // A legacy file contains only a directory. Its invented default
+            // pattern may have been localized in a different language at launch.
+            if (exists && latest.legacyDirectoryOnly && base.legacyDirectoryOnly)
+                latest.pattern = base.pattern;
+            if (!base || !latest || exists != (base.profileInode != 0) ||
+                (exists && (previous.st_dev != base.profileDevice || previous.st_ino != base.profileInode)) ||
+                !rsqSameRules(latest,base) ||
+                !(latest.recent == base.recent || [latest.recent isEqual:base.recent])) return nil;
+            change = change == RSQWorkspaceRules ? RSQRules :
+                (change == RSQWorkspaceFolder ? RSQFolder : RSQLastFolder);
+        }
         // Only the settings form explicitly repairing an unreadable profile
         // can replace it. An image or a folder choice must never do so.
         if ((!latest || !base) && !(change == RSQRules && !base)) return nil;
@@ -313,6 +344,8 @@ static RSQOptions *rsqUpdate(NSString *root, NSString *defaultFolder, RSQChange 
         if (exists ? renameat(dir,temp.fileSystemRepresentation,dir,leaf) :
             renameatx_np(dir,temp.fileSystemRepresentation,dir,leaf,RENAME_EXCL)) return nil;
         temp = nil;
+        o.profileDevice = staged.st_dev;
+        o.profileInode = staged.st_ino;
         return o;
     } @finally {
         if (temp) unlinkat(dir,temp.fileSystemRepresentation,0);
@@ -605,6 +638,32 @@ static dispatch_queue_t rsqOutputQueue(void) {
     return queue;
 }
 
+// Called only on the output queue after a rejected workspace transaction.
+// Rebind a stable, equivalent replacement without accepting new output rules
+// or writing the rejected draft. A missing profile must not invent defaults.
+static RSQOptions *rsqEquivalentReplacement(NSString *root, RSQOptions *base) {
+    if (!base) return nil;
+    int dir = gLocal(root,YES);
+    if (dir < 0) return nil;
+    @try {
+        struct stat parent, file;
+        const char *leaf = rsqConfig.fileSystemRepresentation;
+        if (fstat(dir,&parent) || fstatat(dir,leaf,&file,AT_SYMLINK_NOFOLLOW) ||
+            !rsqConfigFile(&file) || !file.st_ino ||
+            (file.st_dev == base.profileDevice && file.st_ino == base.profileInode)) return nil;
+        RSQOptions *latest = rsqRead(dir,nil);
+        if (!latest || latest.profileDevice != file.st_dev || latest.profileInode != file.st_ino ||
+            latest.legacyDirectoryOnly != base.legacyDirectoryOnly) return nil;
+        // A legacy profile stores only the folder. Its generated template
+        // should not change merely because the UI language changed.
+        if (latest.legacyDirectoryOnly) latest.pattern = base.pattern;
+        if (!rsqSameRules(latest,base) ||
+            !(latest.recent == base.recent || [latest.recent isEqual:base.recent]) ||
+            !rsqUnchanged(dir,leaf,&file) || !rsqSame(gLocal(root,YES),parent)) return nil;
+        return latest;
+    } @finally { close(dir); }
+}
+
 static void rsqRefreshPanel(RSQOptions *latest);
 static void rsqCommit(RSQChange change, RSQOptions *base, RSQOptions *draft,
                       NSURL *saved, struct stat output, void (^finish)(BOOL)) {
@@ -615,18 +674,26 @@ static void rsqCommit(RSQChange change, RSQOptions *base, RSQOptions *draft,
     NSString *root = rsqRoot, *fallback = rsqDefault;
     dispatch_async(rsqOutputQueue(), ^{
         @autoreleasepool {
-            RSQOptions *next = nil;
-            @try { next = rsqUpdate(root,fallback,change,base,draft,saved,output); }
+            RSQOptions *next = nil, *replacement = nil;
+            @try {
+                next = rsqUpdate(root,fallback,change,base,draft,saved,output);
+                if (!next && (change == RSQWorkspaceRules || change == RSQWorkspaceFolder ||
+                              change == RSQWorkspaceLastFolder))
+                    replacement = rsqEquivalentReplacement(root,base);
+            }
             @catch (NSException *error) {}
             dispatch_async(dispatch_get_main_queue(), ^{
                 --rsqPending;
                 if (writesRules) rsqUpdating = NO;
-                if (next) {
-                    if (!rsqSameRules(rsqSettings,next)) ++rsqRevision;
-                    rsqInheritHistory(next,rsqSettings);
-                    next.revision = rsqRevision;
-                    rsqSettings = next;
-                    rsqRefreshPanel(next);
+                // A refreshed identity retires old workspace forms, even if
+                // every visible value is unchanged. It is never a successful save.
+                RSQOptions *accepted = next ?: (rsqSettings == base && rsqRoot == root ? replacement : nil);
+                if (accepted) {
+                    if (!next || !rsqSameRules(rsqSettings,accepted)) ++rsqRevision;
+                    rsqInheritHistory(accepted,rsqSettings);
+                    accepted.revision = rsqRevision;
+                    rsqSettings = accepted;
+                    rsqRefreshPanel(accepted);
                 }
                 finish(next != nil);
             });
@@ -708,11 +775,16 @@ int rustshot_quick_save_install(const uint8_t *root, size_t len) {
     }
 }
 
-static void rsqRemember(NSString *path) {
-    if (!rsqRoot || rsqPreferencesBusy() || !path.length) return;
+static void rsqRemember(NSString *path, void (^reply)(int)) {
+    if (!rsqRoot || rsqPreferencesBusy() || !path.length || (reply && rsqBusy())) {
+        if (reply) reply(3);
+        return;
+    }
     // Folder-only changes must preserve the user's format and privacy choices.
-    RSQOptions *draft = rsqWithFolder(rsqSettings,path);
-    rsqCommit(RSQFolder,rsqSettings,draft,nil,(struct stat){0},^(BOOL ok) {
+    RSQOptions *base = rsqSettings;
+    RSQOptions *draft = rsqWithFolder(base,path);
+    rsqCommit(reply ? RSQWorkspaceFolder : RSQFolder,base,draft,nil,(struct stat){0},^(BOOL ok) {
+        if (reply) { reply(ok ? 0 : (base != rsqSettings ? 5 : 6)); return; }
         if (ok) return;
         NSAlert *alert = [NSAlert new];
         alert.messageText = rsqText(@"快速保存目录未更改", @"Quick save folder unchanged");
@@ -733,21 +805,119 @@ static NSOpenPanel *rsqPicker(void) {
     return panel;
 }
 
-int rustshot_quick_save_choose(void) {
+static int rsqChooseFolder(void (^reply)(int)) {
     if (!NSThread.isMainThread) return 1;
-    if (!rsqRoot) return 2;
+    if (!rsqRoot || (reply && (!rsqSettings || !NSApp))) return 2;
     if (rsqBusy()) return 3;
     @autoreleasepool {
         @try {
             NSOpenPanel *panel = rsqPicker();
+            if (!panel) return 2;
+            RSQOptions *base = rsqSettings;
             rsqChoosing = YES;
             [NSApp activateIgnoringOtherApps:YES];
             [panel beginWithCompletionHandler:^(NSModalResponse result) {
                 rsqChoosing = NO;
-                if (result == NSModalResponseOK && panel.URL.isFileURL) rsqRemember(panel.URL.path);
+                if (result != NSModalResponseOK) {
+                    if (reply) reply(0);
+                } else if (reply && base != rsqSettings) {
+                    reply(5);
+                } else if (!panel.URL.isFileURL || panel.URL.host.length) {
+                    if (reply) reply(6);
+                } else {
+                    rsqRemember(panel.URL.path,reply);
+                }
             }];
             return 0;
         } @catch (NSException *error) { rsqChoosing = NO; return 2; }
+    }
+}
+
+int rustshot_quick_save_choose(void) { return rsqChooseFolder(nil); }
+
+// SaveProfile in macos_editor.rs. Strings are borrowed only during a
+// synchronous sink call. Only the pattern can flow back from the workspace.
+typedef struct {
+    uint64_t revision;
+    uint8_t quality, finish;
+    bool jpeg, history;
+} RSQValues;
+typedef void (*RSQSink)(void *, const uint8_t *, size_t);
+typedef void (*RSQReply)(uint64_t, int);
+
+static BOOL rsqSend(NSString *value, void *target, RSQSink sink) {
+    NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!bytes.length || !target || !sink) return NO;
+    sink(target,bytes.bytes,bytes.length);
+    return YES;
+}
+
+int rustshot_save_profile_get(RSQValues *fields, void *folder, void *recent, void *pattern, RSQSink sink) {
+    if (!NSThread.isMainThread) return 1;
+    RSQOptions *o = rsqSettings;
+    if (!fields || !rsqRoot || !o) return 2;
+    @autoreleasepool {
+        @try {
+            NSString *last = rsqAlternate(o);
+            if (!rsqSend(o.directory,folder,sink) || !rsqSend(o.pattern,pattern,sink) ||
+                (last && !rsqSend(last,recent,sink))) return 2;
+            *fields = (RSQValues){(uint64_t)o.revision,(uint8_t)o.quality,(uint8_t)o.onFinish,o.jpeg,o.history};
+            return 0;
+        } @catch (NSException *error) { return 2; }
+    }
+}
+
+static NSString *rsqPattern(const uint8_t *bytes, size_t len) {
+    if (!bytes || !len || len > 1024 || memchr(bytes,0,len)) return nil;
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+}
+
+// Match the AppKit form's size example and its maximum-dimension check.
+int rustshot_save_profile_name(const uint8_t *bytes, size_t len, bool jpeg, void *ctx, RSQSink sink) {
+    @autoreleasepool {
+        @try {
+            if (!bytes) return rsqSend(rsqDefaultPattern(),ctx,sink) ? 0 : 2;
+            NSString *pattern = rsqPattern(bytes,len), *problem = nil;
+            RSQMoment now = rsqMoment(NSDate.date);
+            NSString *example = rsqName(pattern,1920,1080,now,jpeg,&problem);
+            if (!example || !rsqName(pattern,32768,32768,now,jpeg,&problem)) {
+                rsqSend(problem,ctx,sink);
+                return 4;
+            }
+            return rsqSend(example,ctx,sink) ? 0 : 2;
+        } @catch (NSException *error) { return 4; }
+    }
+}
+
+int rustshot_save_profile_choose(uint64_t token, RSQReply reply) {
+    if (!token || !reply) return 2;
+    return rsqChooseFolder(^(int code) { reply(token,code); });
+}
+
+int rustshot_save_profile_apply(RSQValues fields, const uint8_t *bytes, size_t len, bool recent,
+                                uint64_t token, RSQReply reply) {
+    if (!NSThread.isMainThread) return 1;
+    RSQOptions *base = rsqSettings;
+    if (!rsqRoot || !base || !token || !reply) return 2;
+    if (rsqBusy()) return 3;
+    if (fields.revision != (uint64_t)base.revision) return 5;
+    @autoreleasepool {
+        @try {
+            RSQOptions *draft = nil;
+            if (recent) {
+                NSString *path = rsqAlternate(base);
+                if (!path) return 5;
+                draft = rsqWithFolder(base,path);
+            } else {
+                if (fields.finish >= rsqFinishKeys().count) return 4;
+                draft = rsqMake(base.directory,rsqPattern(bytes,len),fields.jpeg,fields.quality,fields.history);
+                draft.onFinish = (RSQFinish)fields.finish;
+            }
+            if (!draft) return 4;
+            rsqCommit(recent ? RSQWorkspaceLastFolder : RSQWorkspaceRules,base,draft,nil,(struct stat){0},
+                       ^(BOOL ok) { reply(token,ok ? 0 : (base != rsqSettings ? 5 : 6)); });
+            return 0;
+        } @catch (NSException *error) { return 2; }
     }
 }
 
@@ -1533,6 +1703,95 @@ BOOL rsqSettingsSmoke(void) {
         puts("Quick Save folder changes preserved unsaved drafts and recent-folder privacy");
         return YES;
     } @finally { [panel close]; }
+}
+
+// Run the Rust workspace API against a disposable profile only. Keep the
+// normal serial queue and main-thread completions in the test path.
+bool rustshot_save_profile_wait(void) {
+    if (!NSThread.isMainThread) return false;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    while (rsqBusy() && deadline.timeIntervalSinceNow > 0)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,true);
+    return !rsqBusy();
+}
+
+int rustshot_save_profile_smoke(int (*exercise)(int)) {
+    if (!NSThread.isMainThread || !exercise || rsqRoot || rsqDefault || rsqSettings || rsqBusy()) return 1610;
+    @autoreleasepool {
+        char path[] = "/private/tmp/eaclip-workspace-save-XXXXXX";
+        if (!mkdtemp(path)) return 1611;
+        NSString *root = [NSString stringWithUTF8String:path];
+        NSString *last = [root stringByAppendingPathComponent:@"last"];
+        NSInteger revision = rsqRevision;
+        int dir = gLocal(root,YES);
+        @try {
+            if (dir < 0 || mkdirat(dir,"last",0700)) return 1612;
+            RSQOptions *start = rsqDefaults(root);
+            start.recent = last;
+            if (!rsqStore(root,start,NO)) return 1613;
+            rsqSettings = rsqRead(dir,root);
+            rsqSettings.revision = revision;
+            rsqRoot = rsqDefault = root;
+            int code = exercise(0);
+            if (code) return code;
+            RSQOptions *stored = rsqRead(dir,root);
+            if (rsqBusy() || !stored || !rsqSameRules(stored,rsqSettings) ||
+                ![stored.directory isEqual:last] || stored.recent || stored.history ||
+                !stored.jpeg || stored.quality != 73 || stored.onFinish != RSQFinishCopyPin ||
+                ![stored.pattern isEqual:@"工作台_{width}x{height}"] ||
+                rsqSettings.historyEpoch != 1 || rsqRevision != revision + 3) return 1614;
+            // A same-content replacement between opening and applying the
+            // workspace invalidates its baseline, even with an unchanged path.
+            if (!rsqStore(root,stored,NO) ||
+                rsqUpdate(root,root,RSQWorkspaceRules,rsqSettings,start,nil,(struct stat){0}) ||
+                !rsqSameRules(rsqRead(dir,root),stored)) return 1615;
+            if ((code = exercise(1))) return code;
+            stored = rsqRead(dir,root);
+            if (!stored || stored.quality != 72 || stored.profileInode != rsqSettings.profileInode ||
+                !rsqSameRules(stored,rsqSettings) || rsqSettings.historyEpoch != 1) return 1617;
+            // A replacement that changed output policy must not become live.
+            RSQOptions *before = rsqSettings;
+            if (!rsqStore(root,start,NO)) return 1618;
+            if ((code = exercise(2))) return code;
+            if (rsqSettings != before || !rsqSameRules(rsqRead(dir,root),start)) return 1619;
+            // A matching profile with a second hard link is not a valid baseline.
+            if (!rsqStore(root,stored,NO) ||
+                linkat(dir,rsqConfig.fileSystemRepresentation,dir,"other",0)) return 1638;
+            if ((code = exercise(2))) return code;
+            if (rsqSettings != before || unlinkat(dir,"other",0) ||
+                !rsqSameRules(rsqRead(dir,root),stored)) return 1639;
+#ifdef UF_HIDDEN
+            struct stat hidden;
+            if (fstatat(dir,rsqConfig.fileSystemRepresentation,&hidden,AT_SYMLINK_NOFOLLOW)) return 1640;
+            hidden.st_flags |= UF_HIDDEN;
+            if (rsqConfigFile(&hidden)) return 1641;
+#endif
+            NSString *broken = rsqStage(dir,[@"{}" dataUsingEncoding:NSUTF8StringEncoding],NULL);
+            if (!broken) return 1642;
+            if (renameat(dir,broken.fileSystemRepresentation,dir,rsqConfig.fileSystemRepresentation)) {
+                unlinkat(dir,broken.fileSystemRepresentation,0);
+                return 1643;
+            }
+            if ((code = exercise(2))) return code;
+            if (rsqSettings != before || rsqRead(dir,nil)) return 1644;
+            puts("Workspace profile reload rejected changed or linked files and recovered equivalent replacements.");
+            puts("Workspace Save & Output checked atomic edits, recent folders, privacy and stale drafts");
+            return 0;
+        } @catch (NSException *error) { return 1616; }
+        @finally {
+            if (rsqBusy()) rustshot_save_profile_wait();
+            rsqSettings = nil;
+            rsqRoot = rsqDefault = nil;
+            rsqRevision = revision;
+            if (dir >= 0) {
+                unlinkat(dir,"other",0);
+                unlinkat(dir,rsqConfig.fileSystemRepresentation,0);
+                unlinkat(dir,"last",AT_REMOVEDIR);
+                close(dir);
+            }
+            rmdir(path);
+        }
+    }
 }
 #endif
 

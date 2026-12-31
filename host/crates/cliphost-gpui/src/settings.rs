@@ -134,13 +134,16 @@ const DEVICES_PAGE: &str = "devices";
 const UPDATE_PAGE: &str = "about";
 /// Unified main window pages hosted beside the settings categories.
 const HOME_PAGE: &str = "home";
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "fusion_pages.rs"]
 mod fusion_pages;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_capture_settings.rs"]
+mod capture_settings;
 fn capture_page(id: &str) -> bool {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     return fusion_pages::find(id).is_some();
-    #[cfg(not(all(windows, feature = "fusion")))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
     { let _ = id; false }
 }
 // Keep the original field values and save queues intact when changing modules.
@@ -186,9 +189,9 @@ fn full_bleed_settings_page(id: &str) -> bool {
 fn settings_nav_group(id: &str) -> usize {
     match settings_navigation_id(id) {
         HOME_PAGE => 0,
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         "shot-gallery" | "shot-pins" => 0,
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         "shot-capture" => 1,
         "global" | "trigger" | "clip" => 1,
         DATA_PAGE | HELP_PAGE | UPDATE_PAGE => 3,
@@ -227,7 +230,7 @@ fn home_page_label() -> &'static str {
 
 /// Search metadata for main window pages, so one search finds tools and settings.
 fn main_page_search_schema(id: &str) -> Option<Value> {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if let Some(schema) = fusion_pages::schema(id) { return Some(schema); }
     let (label, fields) = match id {
         HOME_PAGE => (home_page_label(), json!([
@@ -321,7 +324,7 @@ fn settings_page_id(config_id: &str) -> &str {
 }
 
 fn settings_navigation_id(config_id: &str) -> &str {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if let Some(page) = fusion_pages::find(config_id) { return page.parent; }
     match settings_page_id(config_id) {
         "user" => "menu_global",
@@ -459,7 +462,7 @@ fn settings_window_tokens(
 }
 
 fn settings_nav_icon(id: &str) -> &'static str {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if let Some(page) = fusion_pages::find(id) { return page.icon; }
     match id {
         "trigger" => "keyboard",
@@ -547,7 +550,7 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
         (HOME_PAGE.into(), home_page_label().into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if host.capture_enabled() {
         pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
     }
@@ -5332,8 +5335,8 @@ pub struct SettingsWindow {
     device_sync_observer: Option<Subscription>,
     update_page: Option<Entity<UpdateSettingsPage>>,
     update_observer: Option<Subscription>,
-    #[cfg(all(windows, feature = "fusion"))]
-    shot: Option<rustshot::embedded_view::Workspace>,
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+    shot: Option<fusion_pages::Workspace>,
     #[cfg(all(windows, feature = "fusion"))]
     action_filter: Option<bool>,
     #[cfg(all(windows, feature = "fusion"))]
@@ -5634,6 +5637,13 @@ impl SettingsWindow {
             return;
         }
         if capture_page(&self.active) && !self.search_query.is_active() {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if !self.search_input.read(cx).focus_handle().is_focused(window)
+                && self.shot.as_ref().is_some_and(|s| s.key(event, window, cx))
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             #[cfg(all(windows, feature = "fusion"))]
             if settings_navigation_id(&self.active) == "trigger"
                 && !self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx))
@@ -6221,7 +6231,7 @@ impl SettingsWindow {
                         this.pages = settings_pages(&this.host);
                         if changed {
                             previous_capture = capture;
-                            #[cfg(all(windows, feature = "fusion"))]
+                            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
                             this.refresh_capture_pages(window, cx);
                         }
                         window.set_window_title("EaClip");
@@ -6277,7 +6287,7 @@ impl SettingsWindow {
             lan_page: None,
             lan_subscriptions: Vec::new(),
             device_sync_page: None,
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             shot: None,
             #[cfg(all(windows, feature = "fusion"))]
             action_filter: requested_flows,
@@ -6466,7 +6476,7 @@ impl SettingsWindow {
     /// Creates or refreshes the dedicated native view while retaining its drafts.
     /// Pairing uses a settings-only entity; conversations stay beside history.
     fn ensure_native_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if capture_page(page) { self.ensure_workspace(window,cx); return; }
         match page {
             "user" => self.ensure_reopen_page(window, cx),
@@ -6880,7 +6890,7 @@ impl SettingsWindow {
             return;
         }
         self.deferred_search.take_when_ready(true);
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if (capture_page(&self.active) || self.active == "trigger") && !query.trim().is_empty() && !self.search_query.is_active() {
             if !self.check_workspace_leave(window,cx) {
                 self.search_input.update(cx, |input,cx| input.set_text(String::new(), window,cx));
@@ -7179,7 +7189,7 @@ impl SettingsWindow {
     }
 
     fn request_leave(&mut self, leave: SettingsLeave, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if !self.closed && !self.check_workspace_leave(window,cx) { return; }
         if matches!(leave, SettingsLeave::Close { .. }) {
             self.retire_system_request();
@@ -7330,7 +7340,7 @@ impl SettingsWindow {
         self.search_input
             .update(cx, |input, cx| input.set_read_only(false, cx));
         self.window_message = None;
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if capture_page(&self.active) || self.active == "trigger" {
             if let Some(shot) = &mut self.shot { shot.suspend(window,cx); }
         }
@@ -8298,6 +8308,10 @@ impl Render for SettingsWindow {
             let width = (f32::from(window.viewport_size().width) - sidebar_width).max(1.);
             Some(self.action_body(width, window, cx))
         } else if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
+            Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
+        } else { full_bleed_body };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let full_bleed_body = if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
             Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
         } else { full_bleed_body };
         #[cfg(all(windows, feature = "fusion"))]

@@ -455,6 +455,23 @@ pub mod model {
         }
     }
 
+    // A right-aligned strip grows on the left. Keep the existing primary
+    // target in place and never revive a primary action the user has hidden.
+    pub(super) fn hover_buttons(
+        actions: &[HoverAction], mode: i32, return_to_app: bool,
+    ) -> Vec<(HoverAction, HoverCommand)> {
+        let mut buttons = Vec::with_capacity(actions.len() + 1);
+        for &action in actions {
+            if action == HoverAction::Primary && return_to_app {
+                buttons.push((action, HoverCommand::Paste));
+                buttons.push((action, HoverCommand::Copy));
+            } else {
+                buttons.push((action, hover_command(action, mode).for_platform()));
+            }
+        }
+        buttons
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum RowStatistic {
         Characters(i64),
@@ -799,6 +816,20 @@ pub mod model {
             assert_eq!(hover_command(HoverAction::Primary, 1), HoverCommand::Copy);
             assert_eq!(hover_command(HoverAction::Primary, 2), HoverCommand::Paste);
             assert_eq!(hover_command(HoverAction::Primary, 3), HoverCommand::Paste);
+        }
+
+        #[test]
+        fn macos_hover_paste_preserves_the_primary_slot_and_hidden_actions() {
+            use HoverAction::{Delete, Primary};
+            for mode in [1, 2, 3] {
+                assert_eq!(hover_buttons(&[Primary, Delete], mode, true), [
+                    (Primary, HoverCommand::Paste), (Primary, HoverCommand::Copy),
+                    (Delete, HoverCommand::Delete),
+                ]);
+                assert_eq!(hover_buttons(&[Delete], mode, true), [(Delete, HoverCommand::Delete)]);
+                assert_eq!(hover_buttons(&[Primary], mode, false),
+                    [(Primary, hover_command(Primary, mode).for_platform())]);
+            }
         }
 
         fn information_input<'a>(kind: &'a str, paths: &'a [String]) -> RowInformationInput<'a> {
@@ -1570,6 +1601,18 @@ pub struct HoverInvocation {
 }
 pub type HoverHandler = Rc<dyn Fn(HoverInvocation, &mut Window, &mut App)>;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub enum HoverGesture<'a> {
+    Press(&'a gpui::MouseDownEvent),
+    Release(&'a gpui::ClickEvent),
+}
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub struct HoverPaste {
+    pub title: String,
+    pub gesture: Rc<dyn Fn(HoverGesture<'_>, &mut Window, &mut App)>,
+}
+
 fn action_label(command: HoverCommand, pinned: bool) -> &'static str {
     match command {
         HoverCommand::Copy => tr("复制", "Copy"),
@@ -1623,6 +1666,7 @@ pub fn render_hover_actions(
     row_width: f32,
     always_visible: bool,
     suppressed: bool,
+    #[cfg(all(target_os = "macos", feature = "fusion"))] paste: Option<HoverPaste>,
     handler: HoverHandler,
 ) -> AnyElement {
     let appearance = settings.resolved();
@@ -1666,8 +1710,20 @@ pub fn render_hover_actions(
         // toolbar's exact height/width (including wrapping and empty actions).
         .when(suppressed, |strip| strip.invisible())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    for action in actions.iter().copied() {
-        let command = hover_command(action, execute_mode).for_platform();
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    let direct = !suppressed && paste.is_some();
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    let direct = false;
+    for (action, command) in model::hover_buttons(&actions, execute_mode, direct) {
+        let returning = direct && command == HoverCommand::Paste;
+        let key = if returning { "return" } else { action.as_str() };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let control = paste.as_ref().filter(|_| returning);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let release = control.map(|button| button.gesture.clone());
+        let title = action_title(command, pinned, execute_mode).to_owned();
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let title = control.map_or(title, |button| button.title.clone());
         let icon = match command {
             HoverCommand::Copy => "copy",
             HoverCommand::Paste => "paste",
@@ -1692,7 +1748,7 @@ pub fn render_hover_actions(
         let hover_handler = handler.clone();
         let danger = command == HoverCommand::Delete;
         let accent = if danger { color(&t.error) } else { color(&t.text) };
-        let button_group = SharedString::from(format!("hover-btn-{}-{item_id}", action.as_str()));
+        let button_group = SharedString::from(format!("hover-btn-{key}-{item_id}"));
         let labelled = !segmented && !narrow && command != HoverCommand::Favorite;
         // Ghost buttons: the icon carries the action, the fill appears only on
         // hover. 14px keeps the 24-unit strokes at about one device pixel;
@@ -1700,7 +1756,7 @@ pub fn render_hover_actions(
         let mut button = div()
             .id(SharedString::from(format!(
                 "hover-{}-{item_id}",
-                action.as_str()
+                key
             )))
             .group(button_group.clone())
             .relative()
@@ -1728,8 +1784,13 @@ pub fn render_hover_actions(
                     style.bg(color(&t.text).opacity(0.1)).text_color(color(&t.text))
                 }
             })
-            .on_click(move |_, window, cx| {
+            .on_click(move |_event, window, cx| {
                 cx.stop_propagation();
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                if let Some(gesture) = &release {
+                    gesture(HoverGesture::Release(_event), window, cx);
+                    return;
+                }
                 let mut invocation = invocation.clone();
                 invocation.anchor = button_bounds.borrow().and_then(|bounds| crate::platform::client_rect_on_screen(window, bounds));
                 handler(invocation, window, cx);
@@ -1757,10 +1818,14 @@ pub fn render_hover_actions(
                     *painted_bounds.borrow_mut() = Some(bounds.intersect(&window.content_mask().bounds));
                 }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             })
-            .tooltip(tooltip_builder(
-                action_title(command, pinned, execute_mode).into(),
-                t.clone(),
-            ));
+            .tooltip(tooltip_builder(title, t.clone()));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Some(control) = control {
+            let gesture = control.gesture.clone();
+            button = button.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                gesture(HoverGesture::Press(event), window, cx);
+            });
+        }
         if let Some(path) = tokens.icons.get(icon) {
             button = button.child(
                 svg()

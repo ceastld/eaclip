@@ -64,7 +64,7 @@ const SETTINGS: [Command; 2] = [
 #[cfg(target_os = "macos")]
 const SETTINGS: [Command; 2] = [
     ("clip", "clipboard", "剪贴板设置", "Clipboard settings"),
-    ("shot-capture", "sliders", "保存与输出", "Save & output"),
+    ("shot-save", "sliders", "保存与输出", "Save & output"),
 ];
 
 // Only the duplicate clipboard menu follows its category. Window, file and
@@ -178,6 +178,7 @@ impl HomeSettingsPage {
         }
         self.message = None;
         match id {
+            id if capture_page(id) && self.host.capture_enabled() => cx.emit(HomeEvent::Open(id)),
             "clip" | "quickPaste" | TEXT_ACTIONS_PAGE | DEVICES_PAGE => cx.emit(HomeEvent::Open(id)),
             "clipboard" | "favor" => {
                 self.host.show_web_route(if id == "favor" { "/favorites" } else { "/clipboard" });
