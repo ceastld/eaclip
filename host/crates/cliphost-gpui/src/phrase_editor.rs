@@ -154,7 +154,7 @@ impl ClipboardPreview {
             host.apply_window_action("setSpaModalOpen", crate::editor::has_active_input_windows());
         }
         self.sync_overlay_guard();
-        if self.favorites_active {
+        if self.favorites_active() {
             if let Some(favorites) = &self.favorites {
                 favorites.read(cx).focus_list(window);
             }
@@ -230,7 +230,7 @@ impl ClipboardPreview {
                         this.invalidate_phrases(cx);
                         if exit_after_save {
                             this.request_exit(window, cx);
-                        } else if !compact && this.favorites_active {
+                        } else if !compact && this.favorites_active() {
                             this.open_phrase_folder(
                                 &target,
                                 value["createdIds"][0].as_str(),

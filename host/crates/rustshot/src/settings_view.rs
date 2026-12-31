@@ -436,6 +436,7 @@ impl SettingsView {
                 v.refresh_content(cx);
                 v.refresh_save_settings(v.tab, cx);
                 let latest = Preferences::load();
+                v.preferences.history = latest.history;
                 v.preferences.pin_zoom_anchor = latest.pin_zoom_anchor;
                 v.preferences.theme = latest.theme;
                 v.preferences.language = latest.language;

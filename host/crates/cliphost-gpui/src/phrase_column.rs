@@ -351,7 +351,7 @@ impl ClipboardPreview {
 
     pub(super) fn history_width(&self, window: &Window) -> f32 {
         let width = f32::from(window.viewport_size().width);
-        if self.phrase_enabled() && !self.favorites_active {
+        if self.phrase_enabled() && self.history_active() {
             width / 2.
         } else {
             width
@@ -566,7 +566,7 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.favorites_active {
+        if !self.history_active() {
             return None;
         }
         let settings = AppearanceSettings::from_config(&self.configuration);
@@ -609,7 +609,7 @@ impl ClipboardPreview {
 
     pub(super) fn sidebar_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.phrase_enabled()
-            && !self.favorites_active
+            && self.history_active()
             && self
                 .favorites
                 .as_ref()

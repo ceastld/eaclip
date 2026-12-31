@@ -79,7 +79,7 @@ impl ClipboardPreview {
         cx: &App,
     ) -> Option<Binding> {
         if self.selected_ids.len() < 2
-            || self.favorites_active
+            || self.favorites_active()
             || self.exit_pending
             || self.loading
             || self.page_generation != self.generation

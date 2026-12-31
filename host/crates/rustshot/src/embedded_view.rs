@@ -3,7 +3,7 @@
 
 use crate::settings_view::{main_page::MainPage, SettingsTab, SettingsView};
 use gpui::{prelude::*, AnyElement, App, Entity, Window};
-use std::rc::Rc;
+use std::{rc::Rc, time::SystemTime};
 
 pub use crate::toolbar_icons::IconAssets;
 
@@ -85,6 +85,36 @@ impl Workspace {
             view: cx.new(|cx| SettingsView::new_panel(window, cx)),
             navigate: None,
         }
+    }
+
+    /// Configure the clipboard's independent gallery before its first scan.
+    /// The workbench retains its own category, search, selection and tools.
+    pub fn set_clipboard_gallery_range(
+        &self,
+        range: (Option<SystemTime>, Option<SystemTime>),
+        cx: &mut App,
+    ) {
+        self.view
+            .update(cx, |view, cx| view.configure_clipboard_gallery(range, cx));
+    }
+
+    pub fn gallery_search(&self, cx: &mut App) -> AnyElement {
+        self.view
+            .update(cx, |view, cx| view.clipboard_gallery_search(cx))
+    }
+
+    pub fn focus_gallery_search(&self, window: &mut Window, cx: &mut App) {
+        self.view
+            .update(cx, |view, cx| view.focus_gallery_search(window, cx));
+    }
+
+    pub fn focus_gallery(&self, window: &mut Window, cx: &App) {
+        window.focus(&self.view.read(cx).history_focus_handle());
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn gallery_diagnostics(&self, cx: &App) -> (usize, bool, usize) {
+        self.view.read(cx).gallery_diagnostics(cx)
     }
 
     /// 同一工作区内的跳转同步到宿主的导航。回调应通过事件派发，避免重借当前实体。

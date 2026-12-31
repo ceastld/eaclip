@@ -39,7 +39,7 @@ impl ClipboardPreview {
             && !cliphost_core::is_headless()
             && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
             && !self.loading
-            && !self.favorites_active
+            && self.history_active()
             && !self.exit_pending
             && self.page.rows.is_empty()
             && self.page.total == 0

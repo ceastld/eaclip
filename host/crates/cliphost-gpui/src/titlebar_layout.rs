@@ -20,17 +20,29 @@ pub struct TitlebarControls {
 /// The update button is a fourth caption control. At 300 DIP reclaim only
 /// gaps, keeping the 24 DIP targets, 90 DIP search and 48 DIP drag region.
 pub fn history_controls(width: f32, tokens: &DesignTokens, update: bool) -> TitlebarControls {
+    clipboard_controls(width, tokens, update, false)
+}
+
+/// The gallery can add a third navigation button at runtime. Reclaim gaps
+/// first, then let the search field shrink before losing the caption drag area.
+pub fn clipboard_controls(
+    width: f32,
+    tokens: &DesignTokens,
+    update: bool,
+    gallery: bool,
+) -> TitlebarControls {
     let layout = &tokens.layout;
     let b = tokens.titlebar_search.button_size;
-    let compact = update && width < 340.;
+    let compact = (update || gallery) && width < if update && gallery { 370. } else { 340. };
     let gap = if compact { 2. } else { layout.title_bar_gap };
     let nav_gap = if compact { 0. } else { layout.chip_gap };
     let chrome_gap = if compact { 0. } else { layout.chrome_button_gap };
-    let search_left = layout.title_bar_padding_x + 2. * b + nav_gap + gap;
+    let nav = if gallery { 3. } else { 2. };
+    let search_left = layout.title_bar_padding_x + nav * b + (nav - 1.) * nav_gap + gap;
     let buttons = if update { 4. } else { 3. };
     let controls_left = width - layout.title_bar_padding_x - buttons * b - (buttons - 1.) * chrome_gap;
     let available = controls_left - search_left - 2. * gap;
-    let sizing = size_search(available, tokens, 128., 90.);
+    let sizing = size_search(available, tokens, 128., if gallery && update { 66. } else { 90. });
     TitlebarControls { gap, nav_gap, chrome_gap, search_left, controls_left, sizing }
 }
 
@@ -93,6 +105,22 @@ fn size_search(
 mod tests {
     use super::*;
     use crate::preview::TOKENS_JSON;
+
+    #[test]
+    fn gallery_reserves_a_real_caption_target_even_with_an_update() {
+        let tokens = DesignTokens::from_json(TOKENS_JSON).unwrap();
+        for update in [false, true] {
+            for width in [300., 320., 339., 340., 369., 370., 420., 560.] {
+                let bar = clipboard_controls(width, &tokens, update, true);
+                let offset = bar.sizing.center_offset(width, bar.search_left, &tokens);
+                assert_eq!(bar.search_left, 6. + 3. * 24. + 2. * bar.nav_gap + bar.gap);
+                assert!(bar.sizing.search_width >= if update { 66. } else { 90. });
+                assert!(bar.sizing.drag_width - offset >= 48.);
+                assert_eq!(bar.search_left + bar.sizing.search_width + bar.sizing.drag_width
+                    + 2. * bar.gap, bar.controls_left);
+            }
+        }
+    }
 
     #[test]
     fn update_fits_without_clipping_window_buttons_or_losing_drag_space() {

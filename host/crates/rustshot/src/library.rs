@@ -215,12 +215,21 @@ pub(crate) struct Scan {
 
 /// 三处来源各自失败只记警告，其余照常显示。
 pub(crate) fn scan(cancelled: &dyn Fn() -> bool) -> Scan {
+    scan_sources(cancelled, false)
+}
+
+/// 剪贴板页只读取已有来源，不建索引、不导入旧数据，也不触发保留策略。
+pub(crate) fn scan_for_clipboard(cancelled: &dyn Fn() -> bool) -> Scan {
+    scan_sources(cancelled, true)
+}
+
+fn scan_sources(cancelled: &dyn Fn() -> bool, read_only: bool) -> Scan {
     if cancelled() {
         return Scan::default();
     }
     let mut warnings = Vec::new();
-    let mut catalog = match catalog::Catalog::open() {
-        Ok(catalog) => Some(catalog),
+    let mut catalog = match (!read_only).then(catalog::Catalog::open).transpose() {
+        Ok(catalog) => catalog,
         Err(error) => {
             warnings.push(crate::trf!(
                 "历史索引打开失败：{error}",
@@ -230,7 +239,7 @@ pub(crate) fn scan(cancelled: &dyn Fn() -> bool) -> Scan {
         }
     };
     let mut complete = [false; 3];
-    let shots = match history::scan(cancelled) {
+    let shots = match history::scan(cancelled, read_only) {
         Ok(shots) => {
             complete[0] = true;
             shots
@@ -243,15 +252,21 @@ pub(crate) fn scan(cancelled: &dyn Fn() -> bool) -> Scan {
             Vec::new()
         }
     };
-    if !cancelled() {
+    if cancelled() {
+        return Scan::default();
+    }
+    let summary = if read_only {
+        pin_workspace::load_summary_readonly()
+    } else {
         if let Err(error) = pin_workspace::prune_missing_records() {
             warnings.push(crate::trf!(
                 "失效贴图记录清理失败：{error}",
                 "Unavailable pin cleanup failed: {error}"
             ));
         }
-    }
-    let pins = match pin_workspace::load_summary() {
+        pin_workspace::load_summary()
+    };
+    let pins = match summary {
         Ok(workspace) => {
             complete[1] = true;
             pin_summary_items(&workspace, pin_workspace::lease_live)

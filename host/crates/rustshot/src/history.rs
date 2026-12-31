@@ -19,9 +19,17 @@ pub struct Entry {
     pub dimensions: Option<(u32, u32)>,
 }
 pub fn entries() -> Result<Vec<Entry>> {
-    let dir = preferences::data_dir().join("history");
-    prune(&dir)?;
-    entries_in(&dir)
+    gallery_entries(&preferences::data_dir().join("history"), false)
+}
+fn gallery_entries(dir: &Path, read_only: bool) -> Result<Vec<Entry>> {
+    // 剪贴板只浏览现有文件，不能因打开页面而清理或截断历史。
+    if read_only {
+        return entries_in(dir);
+    }
+    prune(dir)?;
+    let mut list = entries_in(dir)?;
+    list.truncate(gallery::MAX_ENTRIES);
+    Ok(list)
 }
 fn entries_in(dir: &std::path::Path) -> Result<Vec<Entry>> {
     if !ordinary_directory(dir)? {
@@ -51,12 +59,11 @@ fn entries_in(dir: &std::path::Path) -> Result<Vec<Entry>> {
 }
 
 /// 元数据扫描也在后台；不把 PNG 解码或缓存写入磁盘。
-pub(crate) fn scan(cancelled: &dyn Fn() -> bool) -> Result<Vec<Entry>> {
+pub(crate) fn scan(cancelled: &dyn Fn() -> bool, read_only: bool) -> Result<Vec<Entry>> {
     if cancelled() {
         return Err("截图历史扫描已取消".into());
     }
-    let mut list = entries()?;
-    list.truncate(gallery::MAX_ENTRIES);
+    let mut list = gallery_entries(&preferences::data_dir().join("history"), read_only)?;
     for entry in &mut list {
         if cancelled() {
             return Err("截图历史扫描已取消".into());
@@ -366,7 +373,7 @@ fn prune(dir: &std::path::Path) -> Result<()> {
     let now = SystemTime::now();
     for (index, entry) in entries_in(dir)?.into_iter().enumerate() {
         bytes += entry.bytes;
-        if index >= 50
+        if index >= gallery::MAX_ENTRIES
             || bytes > 256 * 1024 * 1024
             || now.duration_since(entry.modified).unwrap_or_default()
                 > Duration::from_secs(30 * 86400)
@@ -498,16 +505,17 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
     #[test]
-    fn history_prunes_only_owned_pngs_and_never_loads_all_images() {
+    fn history_clipboard_scan_keeps_all_files_until_normal_retention_runs() {
         let dir =
             std::env::temp_dir().join(format!("rustshot-history-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("leave-me.png"), b"unrelated").unwrap();
-        for n in 0..55 {
+        for n in 0..255 {
             std::fs::write(dir.join(format!("shot-test-{n}.png")), b"metadata fixture").unwrap();
         }
-        assert_eq!(entries_in(&dir).unwrap().len(), 55);
-        prune(&dir).unwrap();
+        assert_eq!(gallery_entries(&dir, true).unwrap().len(), 255);
+        assert_eq!(entries_in(&dir).unwrap().len(), 255);
+        assert_eq!(gallery_entries(&dir, false).unwrap().len(), 50);
         assert_eq!(entries_in(&dir).unwrap().len(), 50);
         assert_eq!(
             std::fs::read(dir.join("leave-me.png")).unwrap(),

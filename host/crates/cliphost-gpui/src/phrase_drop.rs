@@ -18,7 +18,7 @@ impl ClipboardPreview {
             return false;
         }
         self.phrase_enabled()
-            && !self.favorites_active
+            && self.history_active()
             && !self.exit_pending
             && !self.list_overlay_open()
             && self.menu_lease.is_none()

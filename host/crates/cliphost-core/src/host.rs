@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Local, Utc};
+#[cfg(test)]
+use chrono::TimeZone;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -16682,10 +16684,6 @@ fn matches_create_time(
     date: Option<&Value>,
 ) -> bool {
     match filter {
-        1 => item.create_time >= now - chrono::Duration::days(1),
-        2 => item.create_time >= now - chrono::Duration::days(2),
-        7 => item.create_time >= now - chrono::Duration::days(7),
-        30 => item.create_time >= now - chrono::Duration::days(30),
         -1 => {
             if let Some(start) = parse_filter_datetime(start) {
                 if item.create_time < start {
@@ -16705,7 +16703,8 @@ fn matches_create_time(
                 item.create_time.with_timezone(&chrono::Local).date_naive() == day
             })
             .unwrap_or(true),
-        _ => true,
+        preset => crate::clip_filter::recent_start(preset, now)
+            .is_none_or(|start| item.create_time >= start),
     }
 }
 
@@ -16731,12 +16730,7 @@ fn parse_filter_datetime_str(text: &str) -> Option<DateTime<Utc>> {
         return Some(utc.with_timezone(&Utc));
     }
     if let Ok(naive) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        let local = naive.and_hms_opt(0, 0, 0)?;
-        return Local
-            .from_local_datetime(&local)
-            .single()
-            .or_else(|| Local.from_local_datetime(&local).earliest())
-            .map(|dt| dt.with_timezone(&Utc));
+        return crate::clip_filter::local_day_start(naive);
     }
     chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S")
         .ok()
