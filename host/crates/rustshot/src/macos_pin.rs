@@ -4,6 +4,9 @@
 
 use std::{fmt, path::Path};
 
+#[path = "macos_pin_embedded.rs"]
+pub mod embedded;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinError {
     MainThread,

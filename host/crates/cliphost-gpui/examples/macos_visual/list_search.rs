@@ -116,6 +116,43 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             handle
                 .update(cx, |view, window, cx| {
                     assert!(view.set_context_menu_layout_visual(false, cx));
+                    view.show_gallery_visual(window, cx);
+                })
+                .unwrap();
+            for _ in 0..60 {
+                Timer::after(Duration::from_millis(100)).await;
+                if report(cx)["gallery"]["thumbnails"].as_u64().unwrap_or(0) >= 2 {
+                    break;
+                }
+            }
+            let gallery = report(cx);
+            assert_eq!(gallery["focus"]["primaryPage"], "gallery");
+            assert_eq!(gallery["gallery"]["visibleCount"], 93);
+            assert_eq!(gallery["gallery"]["list"], false);
+            assert!((2..=72).contains(&gallery["gallery"]["thumbnails"].as_u64().unwrap()));
+            // Click the actual list button at the right edge of the gallery toolbar.
+            target.update(cx, |_, window, app| {
+                use gpui::{point, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+                let position = point(window.viewport_size().width - px(20.), px(editor_tokens.layout.title_bar_height + 18.));
+                window.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), app);
+                window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                }), app);
+                window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    position, button: MouseButton::Left, click_count: 1, ..Default::default()
+                }), app);
+            }).unwrap();
+            assert_eq!(report(cx)["gallery"]["list"], true);
+            send(cx, "cmd-f", None);
+            Timer::after(Duration::from_millis(250)).await;
+            send(cx, "x", Some("蓝色"));
+            Timer::after(Duration::from_millis(120)).await;
+            assert_eq!(report(cx)["gallery"]["visibleCount"], 1);
+            assert_eq!(report(cx)["query"], "快速复制");
+            handle
+                .update(cx, |view, window, cx| {
+                    view.check_gallery_visual(window, cx);
+                    println!("Embedded GPUI gallery loaded visible thumbnails, switched to list, filtered dates and retired stale actions.");
                     view.show_isolated_favorites_visual(host.clone(), window, cx);
                 })
                 .unwrap();

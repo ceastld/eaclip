@@ -1,8 +1,12 @@
 //! The clipboard owns the caption and date popover. The embedded RustShot
 //! workspace owns the media, selection, previews and source-specific actions.
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+use super::macos_clipboard_gallery::Workspace;
 use super::{AdvancedFilter, ClipboardPreview, HostState};
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 use gpui::{prelude::*, Context, Window};
+#[cfg(all(windows, feature = "fusion"))]
+use rustshot::embedded_view::Workspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ClipboardTab {
@@ -40,20 +44,33 @@ pub(super) struct Gallery {
     pub filter: AdvancedFilter,
     pub draft: AdvancedFilter,
     pub error: Option<&'static str>,
-    #[cfg(all(windows, feature = "fusion"))]
-    pub workspace: Option<rustshot::embedded_view::Workspace>,
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+    pub workspace: Option<Workspace>,
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     suspended: bool,
 }
 
 impl Gallery {
     pub(super) fn available(host: &HostState) -> bool {
-        cfg!(all(windows, feature = "fusion"))
-            && host.capture_enabled()
-            && (!cliphost_core::is_headless() || std::env::var_os("RUSTSHOT_DATA_DIR").is_some())
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            !cfg!(test)
+                && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
+                && !cliphost_core::is_headless()
+                && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
+                && crate::macos_capture_feature::enabled()
+                && host.capture_enabled()
+        }
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        {
+            cfg!(all(windows, feature = "fusion"))
+                && host.capture_enabled()
+                && (!cliphost_core::is_headless()
+                    || std::env::var_os("RUSTSHOT_DATA_DIR").is_some())
+        }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn set_filter(
         &mut self,
         update: impl FnOnce(&mut AdvancedFilter),
@@ -72,19 +89,19 @@ impl Gallery {
         }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn resume(&mut self, window: &mut Window, cx: &mut gpui::App) {
         self.suspended = false;
         let workspace = self
             .workspace
-            .get_or_insert_with(|| rustshot::embedded_view::Workspace::new(window, cx));
+            .get_or_insert_with(|| Workspace::new(window, cx));
         // Re-evaluate relative presets when the window is reopened.
         if let Ok(range) = self.filter.gallery_time_range() {
             workspace.set_clipboard_gallery_range(range, cx);
         }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn suspend(&mut self, window: &mut Window, cx: &mut gpui::App) {
         if !self.suspended {
             self.suspended = true;
@@ -109,9 +126,13 @@ impl ClipboardPreview {
     }
 
     pub(super) fn gallery_overlay(&self, _cx: &gpui::App) -> bool {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if self.gallery_active() {
-            return self.gallery.workspace.as_ref().is_some_and(|w| w.is_overlay_open(_cx));
+            return self
+                .gallery
+                .workspace
+                .as_ref()
+                .is_some_and(|w| w.is_overlay_open(_cx));
         }
         false
     }
@@ -128,17 +149,23 @@ impl ClipboardPreview {
         }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn resume_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gallery.resume(window, cx);
+        #[cfg(target_os = "macos")]
+        if let (Some(workspace), Some(host)) = (&self.gallery.workspace, self.model.host()) {
+            workspace.activate(host, cx);
+            workspace.focus_gallery(window, cx);
+        }
         // Both tab switches and reopening the floating window can arrive
         // in a new no-activate session. Give the embedded UI native input.
+        #[cfg(windows)]
         if !cliphost_core::is_headless() {
             self.engage_keyboard(window, cx);
         }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn sync_gallery(
         &mut self,
         host: &HostState,
@@ -154,6 +181,8 @@ impl ClipboardPreview {
             }
             cx.notify();
         }
+        #[cfg(target_os = "macos")]
+        let shown = shown && !self.exit_pending;
         if self.gallery_active() && self.gallery.suspended == shown {
             if shown {
                 self.resume_gallery(window, cx);
@@ -164,7 +193,7 @@ impl ClipboardPreview {
         }
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     pub(super) fn gallery_body(
         &self,
         width: f32,
@@ -175,6 +204,9 @@ impl ClipboardPreview {
             return None;
         }
         let workspace = self.gallery.workspace.as_ref()?;
+        #[cfg(target_os = "macos")]
+        let panel = workspace.panel(self.clipboard_tokens(), self.dark, width, window, cx);
+        #[cfg(windows)]
         let panel = workspace.panel(
             "gallery",
             self.dark,

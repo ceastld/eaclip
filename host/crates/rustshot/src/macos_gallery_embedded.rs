@@ -1,0 +1,223 @@
+//! Profile-bound gallery access for the host's screenshot page. Paths stay
+//! with the native catalog. A key can only address a row from a live list.
+use std::ffi::c_void;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Kind {
+    Image,
+    Gif,
+    Movie,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub key: String,
+    pub name: String,
+    pub kind: Kind,
+    pub added: i64,
+    pub size: u64,
+    pub starred: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Action {
+    Preview = 0,
+    Copy = 2,
+    Pin = 4,
+    Edit = 3,
+    Star = 100,
+}
+
+type RowSink = unsafe extern "C" fn(
+    *mut c_void, *const u8, *const u8, usize, u32, i64, u64, bool,
+) -> bool;
+type PngSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+
+unsafe extern "C" {
+    fn rustshot_embedded_list(context: *mut c_void, sink: RowSink) -> i32;
+    fn rustshot_embedded_thumbnail(key: *const u8, context: *mut c_void, sink: PngSink);
+    fn rustshot_embedded_perform(key: *const u8, kind: u32, starred: bool, action: u32) -> i32;
+    fn rustshot_embedded_revision() -> u64;
+    fn rustshot_embedded_cancel();
+    fn rustshot_embedded_result() -> i32;
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn checked(status: i32) -> Result<(), String> {
+    let message = match status {
+        0 => return Ok(()),
+        1 => tr!("请从截图页重试。", "Try again from the screenshot page."),
+        2 => tr!("本机图库不可用。", "The local gallery is unavailable."),
+        3 => tr!("记录或原文件已变化，请刷新。", "The entry or file changed. Refresh and try again."),
+        4 => tr!("当前媒体不支持此操作。", "This action is unavailable for this media."),
+        5 => tr!("图库正在处理其他操作。", "Another gallery action is in progress."),
+        6 => tr!("剪贴板已变化，已取消复制。", "Clipboard changed. Copy cancelled."),
+        7 => tr!("无法更新星标，请刷新后重试。", "Could not update the star. Refresh and try again."),
+        _ => tr!("操作失败，请检查文件和大小限制。", "Action failed. Check the file and size limits."),
+    };
+    Err(message.into())
+}
+
+unsafe extern "C" fn receive(
+    context: *mut c_void,
+    key: *const u8,
+    name: *const u8,
+    len: usize,
+    kind: u32,
+    added: i64,
+    size: u64,
+    starred: bool,
+) -> bool {
+    if context.is_null() || key.is_null() || name.is_null() || !(1..=16384).contains(&len) {
+        return false;
+    }
+    // Native buffers are borrowed only for this synchronous callback.
+    let rows = unsafe { &mut *context.cast::<Vec<Entry>>() };
+    let key = unsafe { std::slice::from_raw_parts(key, 64) };
+    let name = unsafe { std::slice::from_raw_parts(name, len) };
+    let (Ok(key), Ok(name)) = (std::str::from_utf8(key), std::str::from_utf8(name)) else {
+        return false;
+    };
+    if !valid_key(key) || rows.len() >= 2000 || name.contains('/') || size == 0 {
+        return false;
+    }
+    let kind = match kind {
+        0 => Kind::Image,
+        1 => Kind::Gif,
+        2 => Kind::Movie,
+        _ => return false,
+    };
+    rows.push(Entry {
+        key: key.into(),
+        name: name.into(),
+        kind,
+        added,
+        size,
+        starred,
+    });
+    true
+}
+
+/// Worker only. Reads the index, without scanning or opening the media.
+pub fn list() -> Result<Vec<Entry>, String> {
+    let mut rows = Vec::<Entry>::new();
+    checked(unsafe { rustshot_embedded_list((&raw mut rows).cast(), receive) })?;
+    Ok(rows)
+}
+
+unsafe extern "C" fn receive_png(context: *mut c_void, data: *const u8, len: usize) {
+    if !context.is_null() && !data.is_null() && (8..=512 * 1024).contains(&len) {
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            unsafe { *context.cast::<Option<Vec<u8>>>() = Some(bytes.to_vec()) };
+        }
+    }
+}
+
+/// Worker only. Returns a small PNG or None for unavailable or stale media.
+pub fn thumbnail(entry: &Entry) -> Option<Vec<u8>> {
+    if !valid_key(&entry.key) {
+        return None;
+    }
+    let mut output: Option<Vec<u8>> = None;
+    unsafe { rustshot_embedded_thumbnail(entry.key.as_ptr(), (&raw mut output).cast(), receive_png) };
+    output
+}
+
+/// Main thread. Success means accepted. Poll take_result for completion.
+/// GIF previews use the first frame. Copy retains the original GIF.
+pub fn perform(entry: &Entry, action: Action) -> Result<(), String> {
+    if !valid_key(&entry.key) {
+        return checked(3);
+    }
+    if entry.kind != Kind::Image && matches!(action, Action::Pin | Action::Edit) {
+        return checked(4);
+    }
+    checked(unsafe {
+        rustshot_embedded_perform(entry.key.as_ptr(), entry.kind as u32, entry.starred, action as u32)
+    })
+}
+
+/// No I/O. Changes on installation, catalog updates and page cancellation.
+pub fn revision() -> u64 {
+    unsafe { rustshot_embedded_revision() }
+}
+
+/// Main thread. Invalidate outstanding lookups and actions when leaving the page.
+pub fn cancel_pending() {
+    unsafe { rustshot_embedded_cancel() }
+}
+
+/// Main thread. Consume a single completion, if available.
+pub fn take_result() -> Option<Result<(), String>> {
+    let code = unsafe { rustshot_embedded_result() };
+    (code >= 0).then(|| checked(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn rustshot_embedded_fixture(
+            context: *mut c_void,
+            sink: RowSink,
+            output: *mut c_void,
+            png_sink: PngSink,
+        ) -> i32;
+    }
+
+    #[test]
+    fn macos_embedded_gallery_binds_profile_and_rejects_stale_media_and_cancelled_actions() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Entry>();
+        let mut rows = Vec::<Entry>::new();
+        let mut png: Option<Vec<u8>> = None;
+        let code = unsafe {
+            rustshot_embedded_fixture(
+                (&raw mut rows).cast(),
+                receive,
+                (&raw mut png).cast(),
+                receive_png,
+            )
+        };
+        assert_eq!(code, 0, "embedded gallery fixture failed at step {code}");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.name, "Sample.png");
+        assert_eq!(row.kind, Kind::Image);
+        assert!(row.added > 0 && row.size > 0 && !row.starred);
+        assert!(valid_key(&row.key));
+        let png = png.expect("missing PNG thumbnail");
+        assert!(png.len() >= 24);
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert!((1..=240).contains(&width) && (1..=240).contains(&height));
+        assert!(width.abs_diff(height * 2) <= 2);
+    }
+
+    #[test]
+    fn macos_embedded_gallery_rejects_path_keys_and_non_image_edits() {
+        let mut entry = Entry {
+            key: "/private/tmp/Sample.png".into(),
+            name: "Sample.png".into(),
+            kind: Kind::Image,
+            added: 1,
+            size: 10,
+            starred: false,
+        };
+        assert!(thumbnail(&entry).is_none());
+        assert!(perform(&entry, Action::Copy).is_err());
+        entry.key = "a".repeat(64);
+        for kind in [Kind::Gif, Kind::Movie] {
+            entry.kind = kind;
+            assert!(perform(&entry, Action::Pin).is_err());
+            assert!(perform(&entry, Action::Edit).is_err());
+        }
+    }
+}

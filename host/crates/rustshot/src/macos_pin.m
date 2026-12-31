@@ -159,6 +159,8 @@ static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) {
 @interface RSPreparedPin : NSObject
 @property(nonatomic, strong) id pixels;
 @property(nonatomic, strong) NSData *png;
+// In-memory identity only. A reopened panel always receives its own key.
+@property(nonatomic, strong) NSUUID *embeddedKey;
 @end
 @implementation RSPreparedPin
 @end
@@ -585,6 +587,9 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic,readonly) RSPinPrivacy privacy;
 @property(nonatomic) BOOL finishingPin;
 @property(nonatomic) NSUInteger contentEpoch;
+@property(nonatomic) int64_t embeddedAdded;
+@property(nonatomic, strong) NSUUID *embeddedKey;
+@property(nonatomic) NSUInteger embeddedEpoch, embeddedState;
 @property(nonatomic,strong) RSPinInput *input;
 @property(nonatomic,strong) RSPinScan *scan;
 - (void)moveHistory:(RSPinOperation)op;
@@ -3476,6 +3481,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         backing:NSBackingStoreBuffered defer:NO];
     if (!panel) return PinUnavailable;
     panel.cost = cost;
+    panel.embeddedAdded = (int64_t)NSDate.date.timeIntervalSince1970;
     panel.releasedWhenClosed = NO;
     panel.restorable = NO;
     panel.opaque = NO;
@@ -3752,6 +3758,8 @@ static int pinDuplicate(RSPinPanel *pin) {
         }
     }
 }
+
+#import "macos_pin_embedded.h"
 
 // Unlike quitting, disabling would remove the controls for hidden and
 // click-through pins. Do not instantiate a shelf or load startup preferences.
@@ -4784,6 +4792,197 @@ static int pinDuplicateSmoke(void) {
     }
 }
 
+typedef struct {
+    uint8_t key[16];
+    NSUInteger count;
+    int64_t added;
+    bool closed, image;
+    uint32_t width, height;
+} RSPinIndexProbe;
+
+static void pinIndexProbe(void *context, const uint8_t *key, int64_t added, bool closed,
+                          bool image, uint32_t width, uint32_t height) {
+    RSPinIndexProbe *result = context;
+    if (result->count++) return;
+    memcpy(result->key,key,16);
+    result->added = added;
+    result->closed = closed;
+    result->image = image;
+    result->width = width;
+    result->height = height;
+}
+
+static RSPinIndexProbe pinIndexSnapshot(void) {
+    RSPinIndexProbe row = {0};
+    if (!rustshot_embedded_pins(&row,pinIndexProbe)) row.count = NSNotFound;
+    return row;
+}
+
+typedef struct { NSUInteger calls; BOOL current, rejected; } RSPinThumbProbe;
+static void pinThumbProbe(void *context, const uint8_t *bytes, size_t length) {
+    RSPinThumbProbe *probe = context;
+    ++probe->calls;
+    if (!NSThread.isMainThread) return;
+    if (!bytes || !length) { probe->rejected = !bytes && !length; return; }
+    NSData *png = nil;
+    CGImageRef image = decodeImage([NSData dataWithBytes:bytes length:length],NO,&png);
+    if (!image) return;
+    probe->current = CGImageGetWidth(image) == 240 && CGImageGetHeight(image) == 60 &&
+        [pinHex(image,120,30) isEqual:@"#FF0000"];
+    CGImageRelease(image);
+}
+
+// No visible panels, personal clipboard, disk snapshots or live screen pixels.
+// Hold each delivery until the test changes the pin and polls its revision.
+static int pinEmbeddedSmoke(void) {
+    if (pinThumbRequests.count || pinThumbTestPost) return 630;
+    RSPinShelf *previous = pinShelf;
+    RSPinDuplicateShelf *owner = [RSPinDuplicateShelf new];
+    pinShelf = owner;
+    NSPasteboard *board = nil;
+    @try {
+        board = [NSPasteboard pasteboardWithUniqueName];
+        if (!board || pinIndexSnapshot().count || owner.manager || owner.pins.count) return 631;
+        [board clearContents];
+        NSInteger startVersion = board.changeCount;
+        uint64_t start = rustshot_embedded_pins_revision();
+        NSString *body = [@"已提交" stringByPaddingToLength:2500 withString:@"字" startingAtIndex:0];
+        RSPinPanel *text = nil;
+        if ([owner buildPanel:&text text:body image:NULL png:nil backing:1]) return 632;
+        [owner.pins addObject:text];
+        text.zoom = 1;
+        if (pinIndexSnapshot().count || text.visible) return 633;
+        [text setFrame:NSMakeRect(80,70,220,160) display:NO];
+        [text orderFrontRegardless];
+        RSPinIndexProbe row = pinIndexSnapshot();
+        uint64_t seen = rustshot_embedded_pins_revision();
+        NSUUID *key = [[NSUUID alloc] initWithUUIDBytes:row.key];
+        if (row.count != 1 || row.closed || row.image || row.width || row.height || row.added <= 0 ||
+            start == seen || rustshot_embedded_pins_revision() != seen || owner.manager ||
+            pinEmbeddedResolve(key) != text || pinEmbeddedPixels(key) || board.changeCount != startVersion)
+            return 634;
+        if (rustshot_embedded_pin_perform(row.key,RSPinLocate) || !owner.locationMarker ||
+            owner.locationMarker.visible || owner.manager || pinEmbeddedPerform(key,RSPinCopy,board) ||
+            ![[board stringForType:NSPasteboardTypeString] isEqual:body]) return 635;
+        [text beginTextAt:nil];
+        if (!text.input || pinIndexSnapshot().count || pinEmbeddedResolve(key)) return 636;
+        [text cancelText:nil];
+        row = pinIndexSnapshot();
+        if (row.count != 1 || pinEmbeddedResolve(key) || rustshot_embedded_pin_perform(row.key,RSPinRestore) == PinOK ||
+            rustshot_embedded_pin_perform(row.key,RSPinDuplicate) || owner.pins.count != 2) return 637;
+        [owner.pins.lastObject finishCloseRemembering:NO];
+        [text finishCloseRemembering:NO];
+
+        CGContextRef bitmap = pinBitmap(480,120,NULL);
+        if (!bitmap) return 638;
+        CGContextSetRGBFillColor(bitmap,0,0,1,1);
+        CGContextFillRect(bitmap,CGRectMake(0,0,480,120));
+        id base = CFBridgingRelease(CGBitmapContextCreateImage(bitmap));
+        CGContextSetRGBFillColor(bitmap,1,0,0,1);
+        CGContextFillRect(bitmap,CGRectMake(0,0,480,120));
+        id pixels = CFBridgingRelease(CGBitmapContextCreateImage(bitmap));
+        CGContextRelease(bitmap);
+        if (!base || !pixels) return 639;
+        NSData *png = pngData((__bridge CGImageRef)pixels);
+        RSPinPanel *pin = nil;
+        if (!png || [owner buildPanel:&pin text:nil image:(__bridge CGImageRef)pixels png:png backing:1])
+            return 640;
+        [owner.pins addObject:pin];
+        pin.zoom = 1;
+        [pin orderFrontRegardless];
+        RSEPinDocument *doc = [RSEPinDocument new];
+        [doc setValue:base forKey:@"basePixels"];
+        [doc setValue:@(480*120*4+4096) forKey:@"cost"];
+        pinAttachDocument(pin,doc,MaxResident);
+        row = pinIndexSnapshot();
+        key = [[NSUUID alloc] initWithUUIDBytes:row.key];
+        if (row.count != 1 || !row.image || row.width != 480 || row.height != 120 || !pinCanCompare(pin) ||
+            pinEmbeddedPerform(key,RSPinCopy,board) || ![[board dataForType:NSPasteboardTypePNG] isEqual:png])
+            return 641;
+        NSInteger version = board.changeCount;
+        dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+        __block dispatch_block_t held = nil;
+        pinThumbTestPost = ^(dispatch_block_t block){
+            held = [block copy];
+            dispatch_semaphore_signal(gate);
+        };
+        BOOL (^tick)(void) = ^BOOL{
+            if (dispatch_semaphore_wait(gate,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) return NO;
+            dispatch_block_t block = held;
+            held = nil;
+            if (!block) return NO;
+            block();
+            return YES;
+        };
+        RSPinThumbProbe fresh = {0}, stale = {0};
+        if (!rustshot_embedded_pin_thumbnail(row.key,&fresh,pinThumbProbe) ||
+            !rustshot_embedded_pin_thumbnail(row.key,&stale,pinThumbProbe) ||
+            !tick() || !tick() || fresh.calls != 1 || !fresh.current || stale.calls || !tick()) return 642;
+        seen = rustshot_embedded_pins_revision();
+        [pin toggleComparison:nil];
+        if (!pin.comparison || !tick() || stale.calls != 1 || !stale.rejected ||
+            rustshot_embedded_pins_revision() == seen || pinIndexSnapshot().count ||
+            pinEmbeddedPerform(key,RSPinCopy,board) == PinOK || board.changeCount != version) return 643;
+        [pin endComparison];
+        row = pinIndexSnapshot();
+        if (row.count != 1 || pinEmbeddedResolve(key) ||
+            rustshot_embedded_pin_perform(row.key,RSPinDuplicate)) return 644;
+        RSPinPanel *copy = owner.pins.lastObject;
+        RSPinIndexProbe other = pinIndexSnapshot();
+        if (copy == pin || other.count != 2 || !memcmp(row.key,other.key,16)) return 645;
+        RSPinThumbProbe protectedPreview = {0};
+        if (!rustshot_embedded_pin_thumbnail(other.key,&protectedPreview,pinThumbProbe) || !tick()) return 646;
+        copy.history = pinProtectHistory(copy.history);
+        copy.cost = copy.history.cost;
+        if (!tick() || !protectedPreview.rejected || protectedPreview.calls != 1 || pinIndexSnapshot().count != 1 ||
+            rustshot_embedded_pin_perform(other.key,RSPinDuplicate) == PinOK) return 647;
+        [copy finishCloseRemembering:YES];
+        if (owner.recent.count) return 648;
+        [pin finishCloseRemembering:YES];
+        RSPinIndexProbe closed = pinIndexSnapshot();
+        if (closed.count != 1 || !closed.closed || !closed.image || !memcmp(row.key,closed.key,16) ||
+            closed.added <= 0 || owner.pins.count || owner.manager ||
+            rustshot_embedded_pin_perform(row.key,RSPinLocate) == PinOK ||
+            rustshot_embedded_pin_perform(closed.key,RSPinDuplicate) == PinOK ||
+            pinEmbeddedPerform([[NSUUID alloc] initWithUUIDBytes:closed.key],RSPinCopy,board) == PinOK)
+            return 649;
+        RSPinThumbProbe closedPreview = {0};
+        if (!rustshot_embedded_pin_thumbnail(closed.key,&closedPreview,pinThumbProbe) ||
+            !tick() || !tick() || !closedPreview.current || closedPreview.calls != 1 || owner.pins.count)
+            return 650;
+        owner.pending = 1;
+        if (rustshot_embedded_pin_perform(closed.key,RSPinRestore) != PinLimit || !owner.recent.count)
+            return 651;
+        owner.pending = 0;
+        int restored = rustshot_embedded_pin_perform(closed.key,RSPinRestore);
+        if (restored == PinOK) {
+            if (owner.pins.count != 1 || owner.recent.count || owner.pins.firstObject.history ||
+                rustshot_embedded_pin_perform(closed.key,RSPinRestore) == PinOK) return 652;
+            RSPinPanel *restoredPin = owner.pins.firstObject;
+            [restoredPin orderOut:nil];
+            [restoredPin finishCloseRemembering:YES];
+            RSPinIndexProbe hidden = pinIndexSnapshot();
+            if (hidden.count != 1 || !hidden.closed || !hidden.image || hidden.width || hidden.height ||
+                pinEmbeddedPixels([[NSUUID alloc] initWithUUIDBytes:hidden.key])) return 653;
+        } else if (restored != PinNoScreen || NSScreen.screens.count || !owner.recent.count) return 654;
+        if (board.changeCount != version || owner.manager || pinThumbRequests.count) return 655;
+        puts("Embedded pin entries, guarded thumbnails and independent actions passed.");
+        return 0;
+    } @finally {
+        pinThumbTestPost = nil;
+        [pinThumbRequests removeAllObjects];
+        [board releaseGlobally];
+        pinEndLocation(owner);
+        for (RSPinPanel *pin in owner.pins.copy) {
+            [pin detachInput];
+            [pin orderOut:nil];
+            [pin close];
+        }
+        [owner.pins removeAllObjects];
+        pinShelf = previous;
+    }
+}
+
 static int pinLayerSmoke(void) {
     RSPinShelf *previous = pinShelf;
     RSPinDeliveryProbe *owner = [RSPinDeliveryProbe new];
@@ -5685,6 +5884,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (comparison) return comparison;
             int duplicate = pinDuplicateSmoke();
             if (duplicate) return duplicate;
+            int embedded = pinEmbeddedSmoke();
+            if (embedded) return embedded;
             int direct = pinDirectSelectionSmoke();
             if (direct) return direct;
             int resume = pinResumeSmoke();

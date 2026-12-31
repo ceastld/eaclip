@@ -31,7 +31,7 @@ impl ClipboardPreview {
     fn finder_history_scope(&self, cx: &App) -> Option<(u64, u64)> {
         if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
             || !interactive(cx)
-            || self.favorites_active()
+            || !self.history_active()
             || self.loading
             || self.page_generation != self.generation
             || self.exit_pending

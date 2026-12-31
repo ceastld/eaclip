@@ -282,7 +282,7 @@ impl ClipboardPreview {
     pub(super) fn open_macos_history_commands(&mut self, cx: &mut Context<Self>) {
         if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
             || self.exit_pending
-            || self.favorites_active()
+            || !self.history_active()
             || self.list_dialog_open()
             || self.search.read(cx).is_composing()
             || self.favorite_lease.is_some()
@@ -330,7 +330,7 @@ impl ClipboardPreview {
             let _ = this.update(cx, |this, cx| {
                 if !key.is_empty()
                     && !this.exit_pending
-                    && !this.favorites_active()
+                    && this.history_active()
                     && !this.list_dialog_open()
                     && !this.search.read(cx).is_composing()
                     && (this.native_session, this.generation) == scope
@@ -351,7 +351,7 @@ impl ClipboardPreview {
             && !cliphost_core::is_headless()
             && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
             && !self.snapshot
-            && !self.favorites_active()
+            && self.history_active()
             && !self.loading
             && !self.exit_pending
             && !self.native_dragging
@@ -584,6 +584,10 @@ impl ClipboardPreview {
     }
 
     fn macos_selection_for(&self, cx: &gpui::App, lease: Option<u64>) -> Option<Selected> {
+        // Global menu actions must not target the history underneath the gallery.
+        if self.gallery_active() {
+            return None;
+        }
         if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
             || cliphost_core::is_headless()
             || cliphost_core::NATIVE_ACCEPTANCE_BUILD
@@ -702,7 +706,7 @@ impl ClipboardPreview {
     }
 
     pub(super) fn macos_return_history(&self, cx: &gpui::App) -> Option<Selection> {
-        if self.favorites_active() || self.selected_ids.len() > 50 {
+        if !self.history_active() || self.selected_ids.len() > 50 {
             return None;
         }
         let item = self.macos_selection(cx)?;

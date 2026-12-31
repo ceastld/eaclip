@@ -1,8 +1,11 @@
 //! The optional local gallery indexes only explicit imports and completed saves.
-//! All public operations run on the application main thread. Media decoding
-//! and index transactions are handled on separate native queues.
+//! Window commands run on the application main thread. Embedded list and
+//! thumbnail queries run on workers, sharing the native catalog queue.
 
 use std::{os::unix::ffi::OsStrExt, path::Path};
+
+#[path = "macos_gallery_embedded.rs"]
+pub mod embedded;
 
 #[path = "video_gif_options.rs"]
 mod gif_options;

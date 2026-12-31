@@ -1328,6 +1328,7 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic) NSTimeInterval lastCheck, began;
 - (void)open;
 - (BOOL)canReuse:(NSDictionary *)candidate;
+- (void)openAsset:(AVURLAsset *)prepared lease:(id)source;
 - (void)pausePlayback;
 - (void)playbackEnded;
 - (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping;
@@ -1737,6 +1738,9 @@ void rsgPauseMovie(void) {
     [self controls];
 }
 - (void)open {
+    [self openAsset:nil lease:nil];
+}
+- (void)openAsset:(AVURLAsset *)prepared lease:(id)source {
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,740,532)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -1744,8 +1748,8 @@ void rsgPauseMovie(void) {
     _window.restorable = NO;
     _window.delegate = self;
     NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,192,708,324)];
-    id lease = nil;
-    AVURLAsset *asset = rsgPlaybackAsset(_entry,_file,&lease);
+    id lease = source;
+    AVURLAsset *asset = prepared ?: rsgPlaybackAsset(_entry,_file,&lease);
     _lease = lease;
     if (asset) {
         // Load both keys with the player so the readiness callback never
@@ -1834,24 +1838,25 @@ void rsgPauseMovie(void) {
 }
 @end
 
-BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy) {
+static BOOL rsgShowMovie(NSDictionary *entry, BOOL saveCopy, NSFileHandle *held,
+                         AVURLAsset *prepared, id lease) {
     if (!NSThread.isMainThread || !entry || rustshot_movie_busy() || rsgGIFBusy()) return NO;
     @try {
         if (![movieSession canReuse:entry]) {
             if (rsgMovieBusy()) return NO;
-            NSFileHandle *file = rsgHoldMovie(entry);
+            NSFileHandle *file = held ?: rsgHoldMovie(entry);
             if (!file) return NO;
             RSGMovieSession *session = [RSGMovieSession new];
             session.entry = entry;
             session.file = file;
             @try {
-                [session open];
-                if (!session.window || !rsgHeldMovieCurrent(entry,file)) { [session dispose]; return NO; }
+                [session openAsset:prepared lease:lease];
+                if (!session.window || (!held && !rsgHeldMovieCurrent(entry,file))) { [session dispose]; return NO; }
             } @catch (NSException *error) { [session dispose]; return NO; }
             [movieSession.window close];
             movieSession = session;
         }
-        if (movieSession.stale || !rsgHeldMovieCurrent(entry,movieSession.file)) return NO;
+        if (movieSession.stale || (!held && !rsgHeldMovieCurrent(entry,movieSession.file))) return NO;
         [gifSession pause];
         [NSApp activateIgnoringOtherApps:YES];
         if (movieSession.window.miniaturized) [movieSession.window deminiaturize:nil];
@@ -1862,6 +1867,16 @@ BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy) {
         }
         return YES;
     } @catch (NSException *error) { return NO; }
+}
+
+BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy) {
+    return rsgShowMovie(entry,saveCopy,nil,nil,nil);
+}
+
+// The embedded gallery already checked the file and opened the descriptor-
+// backed asset on its worker. Never reopen a path to present this window.
+BOOL rsgOpenHeldMovie(NSDictionary *entry, NSFileHandle *file, AVURLAsset *asset, id lease) {
+    return file && asset && lease && rsgShowMovie(entry,NO,file,asset,lease);
 }
 
 void rsgPreviewRecording(NSURL *url, struct stat published) {

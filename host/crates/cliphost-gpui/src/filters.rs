@@ -230,7 +230,7 @@ impl AdvancedFilter {
 
     /// Resolve once per filter change. Gallery timestamps use [start, end),
     /// so the entire last calendar day is included at any file precision.
-    #[cfg(any(test, all(windows, feature = "fusion")))]
+    #[cfg(any(test, all(any(windows, target_os = "macos"), feature = "fusion")))]
     pub(crate) fn gallery_time_range(
         &self,
     ) -> Result<(Option<std::time::SystemTime>, Option<std::time::SystemTime>), &'static str> {

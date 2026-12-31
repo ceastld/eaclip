@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -122,7 +123,8 @@ static NSArray<GalleryEntry> *gLoad(int dir) {
     return rows;
 }
 
-static BOOL gStore(int dir, NSArray<GalleryEntry> *rows) {
+typedef BOOL (^GMayPublish)(void);
+static BOOL gStore(int dir, NSArray<GalleryEntry> *rows, GMayPublish current) {
     if (rows.count > MaxEntries) return NO;
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"version":@1, @"items":rows}
         options:0 error:NULL];
@@ -140,7 +142,7 @@ static BOOL gStore(int dir, NSArray<GalleryEntry> *rows) {
     }
     BOOL ok = written == data.length && fsync(fd) == 0;
     if (close(fd)) ok = NO;
-    if (ok && !renameat(dir, temporary, dir, IndexName)) return YES;
+    if (ok && (!current || current()) && !renameat(dir, temporary, dir, IndexName)) return YES;
     unlinkat(dir, temporary, 0);
     return NO;
 }
@@ -481,8 +483,8 @@ static BOOL gStarred(NSArray<GalleryEntry> *chosen) {
 
 // Serial read/modify/replace. A stale star/remove/clear never applies to newly
 // imported objects. None of these operations unlinks or rewrites the media.
-static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSArray<NSURL *> *urls,
-    NSArray<GalleryEntry> *chosen, NSArray *shown, NSUInteger *skipped, RSGFileID expected) {
+static NSArray<GalleryEntry> *gUpdateGuarded(int dir, GalleryChange change, NSArray<NSURL *> *urls,
+    NSArray<GalleryEntry> *chosen, NSArray *shown, NSUInteger *skipped, RSGFileID expected, GMayPublish mayPublish) {
     NSArray *before = gLoad(dir);
     if (!before || change == GReload) return before;
     NSMutableArray<GalleryEntry> *rows = [before mutableCopy];
@@ -490,13 +492,14 @@ static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSAr
         for (NSURL *url in urls.reverseObjectEnumerator) {
             // The queued catalog transaction may run well after publication.
             // Verify the item against the writer's descriptor at indexing time.
-            GalleryEntry row = gEntryChecked(url, expected);
+            NSMutableDictionary *row = [gEntryChecked(url, expected) mutableCopy];
             if (!row) { ++*skipped; continue; }
+            // Reimporting the same inode in the same second starts a new
+            // catalog record. Older catalogs without this field still load.
+            row[@"recordID"] = NSUUID.UUID.UUIDString;
             NSUInteger index = gFind(rows, row[@"path"]);
             if (index != NSNotFound) {
-                NSMutableDictionary *replacement = [row mutableCopy];
-                replacement[@"star"] = rows[index][@"star"];
-                row = replacement;
+                row[@"star"] = rows[index][@"star"];
                 [rows removeObjectAtIndex:index];
             }
             if (rows.count >= MaxEntries) { ++*skipped; continue; }
@@ -520,8 +523,13 @@ static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSAr
             }];
         } else return nil;
     }
-    if (![rows isEqualToArray:before] && !gStore(dir, rows)) return nil;
+    if (![rows isEqualToArray:before] && !gStore(dir, rows, mayPublish)) return nil;
     return [rows copy];
+}
+
+static NSArray<GalleryEntry> *gUpdateChecked(int dir, GalleryChange change, NSArray<NSURL *> *urls,
+    NSArray<GalleryEntry> *chosen, NSArray *shown, NSUInteger *skipped, RSGFileID expected) {
+    return gUpdateGuarded(dir,change,urls,chosen,shown,skipped,expected,nil);
 }
 
 static BOOL gAllowsImages(NSArray<GalleryEntry> *chosen, GalleryAction action) {
@@ -649,6 +657,9 @@ static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) {
 - (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls expected:(RSGFileID)expected;
 - (void)show;
 @end
+
+static RSGallery *gallery;
+#import "macos_gallery_embedded.h"
 
 static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prominent) {
     NSTextField *field = [NSTextField labelWithString:@""];
@@ -1030,19 +1041,25 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 - (void)update:(GalleryChange)change urls:(NSArray<NSURL *> *)urls expected:(RSGFileID)expected {
     NSArray<GalleryEntry> *chosen = self.chosen;
     NSArray *shown = self.all;
-    NSString *root = self.root;
+    RSGEmbedded *bound = geInstalled();
     if (change != GReload) ++self.pending;
     else ++self.reloads;
     [self buttons];
     dispatch_async(self.catalog, ^{
         @autoreleasepool {
-            int dir = gCatalog(root);
             NSUInteger skipped = 0;
             NSArray *rows = nil;
-            if (dir >= 0) {
-                @try { rows = gUpdateChecked(dir, change, urls, chosen, shown, &skipped, expected); }
+            if (bound && geBound(bound)) {
+                @try {
+                    rows = gUpdateGuarded(bound.folder.fileDescriptor,change,urls,chosen,shown,&skipped,expected,
+                                          ^BOOL{ return geBound(bound); });
+                    if (rows && change != GReload) {
+                        bound.listed = 0;
+                        bound.items = nil;
+                        atomic_fetch_add(&bound->revision,1);
+                    }
+                }
                 @catch (NSException *error) {}
-                @finally { close(dir); }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (change != GReload) --self.pending;
@@ -1310,8 +1327,6 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
 }
 @end
 
-static RSGallery *gallery;
-
 // A fixed local midnight across New Year, synthetic catalog only. The matching
 // row is outside the first screen and has no thumbnail or size in the index.
 static BOOL gSearchFixture(void) {
@@ -1415,10 +1430,15 @@ int rustshot_gallery_install(const uint8_t *path, size_t len) {
             if (gallery) return [gallery.root isEqual:root] ? 0 : 3;
             int dir = gCatalog(root);
             if (dir < 0) return 2;
-            close(dir);
-            gallery = [RSGallery new];
-            gallery.root = root;
-            return gallery ? 0 : 4;
+            @try {
+                RSGallery *owner = [RSGallery new];
+                owner.root = root;
+                RSGEmbedded *bound = owner ? geBind(root,dir,owner.catalog) : nil;
+                if (!bound) return 2;
+                gallery = owner;
+                @synchronized(RSGEmbedded.class) { geHost = bound; }
+                return 0;
+            } @finally { close(dir); }
         } @catch (NSException *error) { return 2; }
     }
 }
@@ -1433,7 +1453,8 @@ int rustshot_gallery_show(void) {
 }
 
 bool rustshot_gallery_busy(void) {
-    return NSThread.isMainThread && (gallery.pending != 0 || gallery.acting || rsgGIFBusy() || rsgMovieBusy());
+    return NSThread.isMainThread && (gallery.pending != 0 || gallery.acting || geInstalled().active ||
+                                    rsgGIFBusy() || rsgMovieBusy());
 }
 
 bool rustshot_gallery_idle(void) {
@@ -1462,13 +1483,13 @@ void rustshot_gallery_saved_if_current(NSURL *url, uint64_t device, uint64_t ino
 
 // Synthetic off-screen tests. No entry point touches the live catalog,
 // creates a window, accesses the general pasteboard or launches another app.
-static NSData *gFixtureColor(CGFloat red) {
+static NSData *gFixtureSized(CGFloat red, size_t w, size_t h) {
     CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-    CGContextRef canvas = CGBitmapContextCreate(NULL, 8, 4, 8, 32, rgb, kCGImageAlphaPremultipliedLast);
+    CGContextRef canvas = CGBitmapContextCreate(NULL, w, h, 8, w*4, rgb, kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(rgb);
     if (!canvas) return nil;
     CGContextSetRGBFillColor(canvas, red,.3,.6,1);
-    CGContextFillRect(canvas, CGRectMake(0,0,8,4));
+    CGContextFillRect(canvas, CGRectMake(0,0,w,h));
     CGImageRef image = CGBitmapContextCreateImage(canvas);
     CGContextRelease(canvas);
     if (!image) return nil;
@@ -1482,7 +1503,94 @@ static NSData *gFixtureColor(CGFloat red) {
     return valid ? bytes : nil;
 }
 
+static NSData *gFixtureColor(CGFloat red) { return gFixtureSized(red,8,4); }
 static NSData *gFixturePNG(void) { return gFixtureColor(.1); }
+
+static bool geIgnore(void *ctx,const uint8_t *key,const uint8_t *name,size_t n,uint32_t kind,
+                     int64_t added,uint64_t size,bool star) { return true; }
+
+// One private binding, never installed. All calls complete synchronously
+// on the test worker, with the catalog queue idle between operations.
+int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDataSink pngSink) {
+    @autoreleasepool {
+        char root[] = "/private/tmp/eaclip-embedded-XXXXXX";
+        if (!mkdtemp(root)) return 1;
+        NSString *base = [NSString stringWithUTF8String:root];
+        int parent = gLocal(base,YES), dir = gCatalog(base), other = -1;
+        @try {
+            if (parent < 0 || dir < 0) return 2;
+            dispatch_queue_t queue = dispatch_queue_create("cc.alinko.gallery.test",DISPATCH_QUEUE_SERIAL);
+            RSGEmbedded *s = geBind(base,dir,queue);
+            NSURL *url = [NSURL fileURLWithPath:[base stringByAppendingPathComponent:@"Sample.png"] isDirectory:NO];
+            NSData *source = gFixtureSized(.8,600,300);
+            if (!s || ![source writeToURL:url options:NSDataWritingWithoutOverwriting error:NULL]) return 3;
+            NSUInteger skipped = 0;
+            if (!gUpdateChecked(dir,GImport,@[url],nil,nil,&skipped,(RSGFileID){0}) ||
+                skipped || geList(s,1,context,sink) || s.items.count != 1) return 4;
+            NSString *key = s.items.allKeys.firstObject;
+            NSData *thumb = geThumbnail(s,key,1);
+            if (!thumb || geThumbnail(s,url.path,1) || geThumbnail(s,@"unknown",1)) return 5;
+            pngSink(output,thumb.bytes,thumb.length);
+            GERequest *request = [GERequest new];
+            request.key = key;
+            request.epoch = 1;
+            request.action = GCopy;
+            if (gePrepare(s,request) || ![source isEqual:request.bytes] ||
+                ![request.type isEqual:@"public.png"] || !geCurrentRequest(s,request)) return 6;
+            geCancel(s);
+            dispatch_sync(queue,^{});
+            if (geCurrentRequest(s,request) || geThumbnail(s,key,1) || atomic_load(&s->revision) != 2) return 7;
+            request.action = GEStar;
+            if (!gePrepare(s,request) || gStarred(gLoad(dir)) || geList(s,2,NULL,geIgnore)) return 8;
+            request.epoch = 2;
+            if (gePrepare(s,request) || !gStarred(gLoad(dir)) || atomic_load(&s->revision) != 3 ||
+                geList(s,2,NULL,geIgnore) || !s.items[key] || !gePrepare(s,request)) return 9;
+            request.starred = YES;
+            if (gUpdateGuarded(dir,GStar,nil,@[s.items[key]],nil,&skipped,(RSGFileID){0},
+                               ^BOOL{ return NO; }) || !gStarred(gLoad(dir))) return 10;
+            if (gePrepare(s,request) || gStarred(gLoad(dir)) || geList(s,2,NULL,geIgnore)) return 11;
+            // Same file, same instant, different record. Old controls cannot
+            // walk through the new registration or recover arbitrary paths.
+            if (!gUpdateChecked(dir,GImport,@[url],nil,nil,&skipped,(RSGFileID){0}) ||
+                geThumbnail(s,key,2) || geList(s,2,NULL,geIgnore) || s.items[key] || !gePrepare(s,request))
+                return 12;
+            request.key = key = s.items.allKeys.firstObject;
+            request.starred = NO;
+            if (renameat(parent,"Sample.png",parent,"Original.png") ||
+                ![source writeToURL:url options:NSDataWritingWithoutOverwriting error:NULL]) return 13;
+            if (geThumbnail(s,key,2) || !gePrepare(s,request) || gStarred(gLoad(dir))) return 14;
+            if (unlinkat(parent,"Sample.png",0) || symlinkat("Original.png",parent,"Sample.png") ||
+                geThumbnail(s,key,2) || !gePrepare(s,request)) return 15;
+            if (unlinkat(parent,"Sample.png",0) || renameat(parent,"Original.png",parent,"Sample.png") ||
+                !geThumbnail(s,key,2)) return 16;
+            // Even a byte-for-byte index at the same pathname cannot replace
+            // the installed directory. Never recreate it during a lookup.
+            if (renameat(parent,"RustShotGallery",parent,"old") || geBound(s)) return 17;
+            struct stat absent;
+            if (!fstatat(parent,"RustShotGallery",&absent,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 18;
+            other = gCatalog(base);
+            if (other < 0 || !gStore(other,gLoad(dir),nil) || geBound(s) ||
+                !geList(s,2,NULL,geIgnore) || geThumbnail(s,key,2) || !gePrepare(s,request) ||
+                gStarred(gLoad(dir)) || gStarred(gLoad(other))) return 19;
+            RSGEmbedded *replacement = geBind(base,other,queue);
+            if (!replacement || geList(replacement,1,NULL,geIgnore) || replacement.items.count != 1 ||
+                replacement.items[key] || geThumbnail(replacement,key,1)) return 21;
+            return 0;
+        } @catch (NSException *e) { return 20; }
+        @finally {
+            if (dir >= 0) { unlinkat(dir,IndexName,0); close(dir); }
+            if (other >= 0) { unlinkat(other,IndexName,0); close(other); }
+            if (parent >= 0) {
+                unlinkat(parent,"Sample.png",0);
+                unlinkat(parent,"Original.png",0);
+                unlinkat(parent,"RustShotGallery",AT_REMOVEDIR);
+                unlinkat(parent,"old",AT_REMOVEDIR);
+                close(parent);
+            }
+            rmdir(root);
+        }
+    }
+}
 
 bool rustshot_gallery_test_copy(void) {
     @autoreleasepool {

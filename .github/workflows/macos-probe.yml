@@ -153,6 +153,10 @@ jobs:
         run: |
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_favorite_region_delivers_only_the_current_result_once ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_embedded_gallery_binds_profile_and_rejects_stale_media_and_cancelled_actions ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_embedded_gallery_rejects_path_keys_and_non_image_edits ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_embedded_pin_entries_reject_retargeting_and_cross_state_commands ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_embedded_pin_thumbnail_rejects_invalid_dimensions ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_batch_naming_uses_shared_templates_and_verified_source_leaves ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_batch_naming_preview_matches_files_and_cleans_up ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_gif_palette_limits_decoded_colors_and_preserves_timing ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -284,6 +288,7 @@ jobs:
           grep -F 'Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation marquee selection, scoped Select All and protected groups passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Duplicate pins kept editable text and layers independent and blocked stale or private copies.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Embedded pin entries, guarded thumbnails and independent actions passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Favorite capture cropped only the selected screen and delivered PNG or cancellation once.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation rotation, reset, protected areas and layered pins passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Layered pin comparison, output isolation and OCR guards passed.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -446,6 +451,7 @@ jobs:
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI hovered links followed wrapped text and scrolling without opening a browser.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Embedded GPUI gallery loaded visible thumbnails, switched to list, filtered dates and retired stale actions.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI direct search switched sources, kept the query and toggled a single window.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI copy notice editing selected the requested item and protected an unsaved draft.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
@@ -537,6 +543,9 @@ jobs:
           grep -F 'partial_loss_and_unknown_interrupt_grace_and_pins_are_protected ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'metadata_probe_preserves_unknown_paths_and_detects_local_missing ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_capture_saves_png_to_folder_or_explicit_root_without_history ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_sidebar_respects_tab_configured_source_and_explicit_root ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_sidebar_rejects_other_routes_and_unrelated_folders ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_favorite_capture_sidebar_rechecks_projection_route_and_config_before_commit ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_capture_cancel_invalid_png_and_isolated_runtime_leave_no_assets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_capture_rechecks_epoch_page_and_lease_at_commit ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_favorite_capture_deleted_or_changed_folder_never_falls_back_to_root ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -838,7 +847,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_empty_history_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_empty_history_ macos_embedded_gallery_ macos_favorite_capture_ gallery_time_range_ gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -852,6 +861,10 @@ jobs:
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorite_capture_requires_the_rendered_page_folder_and_feature_epoch ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_capture_sidebar_rejects_reopened_tabs_and_stale_history ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_embedded_gallery_matches_local_dates_categories_and_each_query_term ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_embedded_gallery_guards_outputs_for_movies_pins_and_closed_items ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_embedded_gallery_bounds_visible_rows_and_thumbnail_decoding ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_pages_preserve_graphemes_line_breaks_and_exact_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_pages_mask_complete_boundary_lines_and_bound_multibyte_work ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_pages_offer_only_whole_plain_addresses_on_the_active_page ... ok' "$RUNNER_TEMP/mac-actions.txt"

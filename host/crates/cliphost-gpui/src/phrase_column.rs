@@ -12,7 +12,13 @@ mod editor;
 #[path = "phrase_drop.rs"]
 mod drop_zone;
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_phrase_capture.rs"]
+mod capture;
+
 pub(super) struct PhraseState {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    capture_session: Arc<()>,
     pub(super) tree: Arc<PhraseSnapshot>,
     content_cache: ContentResourceCache,
     pub(super) content_generation: u64,
@@ -42,6 +48,15 @@ pub(super) struct PhraseState {
 }
 
 impl PhraseState {
+    // Existing buttons and workers hold only a weak reference. Reopening
+    // the same tab must not make an earlier screenshot valid again.
+    fn retire_capture(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if Arc::weak_count(&self.capture_session) != 0 {
+            self.capture_session = Arc::new(());
+        }
+    }
+
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     pub(super) fn return_row_ready(&self, id: &str) -> bool {
         self.ready && !self.dirty && !self.loading && self.search_task.is_none()
@@ -56,6 +71,8 @@ impl PhraseState {
 impl Default for PhraseState {
     fn default() -> Self {
         Self {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            capture_session: Arc::new(()),
             tree: Arc::default(),
             content_cache: ContentResourceCache::default(),
             content_generation: 0,
@@ -103,6 +120,7 @@ pub(super) struct PhraseDraft {
 impl ClipboardPreview {
     pub(super) fn toggle_phrase_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enable = !self.phrase_enabled();
+        self.phrases.retire_capture();
         self.cancel_native_hover();
         if !enable && self.sidebar_has_focus(window, cx) {
             self.focus.focus(window);
@@ -267,6 +285,7 @@ impl ClipboardPreview {
                                             draft.picking = false;
                                         }
                                     } else {
+                                        this.phrases.retire_capture();
                                         this.phrases.picking_source = false;
                                         this.save_appearance(
                                             json!({"clipListPhraseFolderId":id}),
@@ -359,6 +378,7 @@ impl ClipboardPreview {
     }
 
     pub(super) fn invalidate_phrases(&mut self, cx: &mut Context<Self>) {
+        self.phrases.retire_capture();
         self.phrases.dirty = true;
         if self.phrase_enabled() || self.phrases.draft.is_some() {
             cx.notify();
@@ -471,6 +491,7 @@ impl ClipboardPreview {
     fn rebuild_phrases(&mut self) {
         self.cancel_native_hover();
         let pane = &mut self.phrases;
+        pane.retire_capture();
         pane.tabs = pane.tree.tabs(&pane.source);
         if !pane.tabs.iter().any(|(id, _)| id == &pane.group) {
             pane.group.clear();
@@ -567,6 +588,7 @@ impl ClipboardPreview {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.history_active() {
+            self.phrases.retire_capture();
             return None;
         }
         let settings = AppearanceSettings::from_config(&self.configuration);
@@ -599,6 +621,7 @@ impl ClipboardPreview {
                 view.sidebar_dialog(cx)
             });
         }
+        self.phrases.retire_capture();
         if let Some(view) = &self.favorites {
             view.update(cx, |view, cx| view.leave_sidebar(cx));
         }
@@ -854,7 +877,9 @@ impl ClipboardPreview {
                 .when(!can_add, |e| e.opacity(0.45))
                 .into_any_element()
         });
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let capture = self.macos_phrase_capture_button(t, cx);
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let capture: Option<AnyElement> = None;
         let cloud_editor = self
             .tool_button("phrase-cloud-editor", "cloud", ink, false, t)
