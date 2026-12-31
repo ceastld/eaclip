@@ -1,7 +1,11 @@
 //! Geometry is calculated once in physical pixels. ImageIO handles the
 //! orientation-aware decode and PNG/JPEG encoding. GIFs use the shared
 //! bounded palette encoder on the same background queue.
-use crate::{geometry::Rect, image_tool_geometry::ContentRect};
+use crate::{
+    image_collage::{CollageAlignment, CollageDirection, CollageOptions, CollagePlan, CollageSizing},
+    image_tool_geometry::ContentRect,
+    image_tools::ToolLimits,
+};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,23 +84,13 @@ const LONG: u32 = 3;
 const GIF: u32 = 4;
 const PDF: u32 = 5;
 
-fn origins(lengths: &mut [u32], gap: u32) -> Option<u32> {
-    let mut total = 0u32;
-    for (index, size) in lengths.iter_mut().enumerate() {
-        if index > 0 {
-            total = total.checked_add(gap)?;
-        }
-        let length = std::mem::replace(size, total);
-        total = total.checked_add(length)?;
-    }
-    Some(total)
-}
-
-fn plan(
+fn plan_sized(
     input: &[Size],
     mode: u32,
     columns: usize,
     gap: u32,
+    sizing: u32,
+    alignment: u32,
     output: &mut [Placement],
 ) -> Option<Size> {
     if input.len() < 2 || input.len() > LIMITS.items || output.len() != input.len() {
@@ -144,56 +138,46 @@ fn plan(
         return Some(canvas);
     }
 
-    // Linear layouts use a single row or column. Long-image mode scales
-    // down to the narrowest source, preserving aspect ratio without upscaling.
-    let columns = match mode {
-        VERTICAL | LONG => 1,
-        HORIZONTAL => input.len(),
-        GRID if columns > 0 => columns.min(input.len()),
+    let direction = match mode {
+        VERTICAL | LONG => CollageDirection::Vertical,
+        HORIZONTAL => CollageDirection::Horizontal,
+        GRID => CollageDirection::Grid { columns: columns.try_into().ok()? },
         _ => return None,
     };
-    let rows = input.len().div_ceil(columns);
-    let mut widths = vec![0; columns];
-    let mut heights = vec![0; rows];
-    for (index, (&size, dst)) in input.iter().zip(output.iter_mut()).enumerate() {
-        let (mut width, mut height) = (size.width, size.height);
-        if mode == LONG {
-            let scaled = u64::from(height) * u64::from(narrowest) + u64::from(width / 2);
-            height = (scaled / u64::from(width)).max(1) as u32;
-            width = narrowest;
-        }
-        dst.width = width;
-        dst.height = height;
-        widths[index % columns] = widths[index % columns].max(width);
-        heights[index / columns] = heights[index / columns].max(height);
-    }
-    for (i, dst) in output.iter_mut().enumerate() {
-        dst.x = (widths[i % columns] - dst.width) / 2;
-        dst.y = (heights[i / columns] - dst.height) / 2;
-    }
-    let canvas = Size {
-        width: origins(&mut widths, gap)?,
-        height: origins(&mut heights, gap)?,
+    let sizing = match (mode, sizing) {
+        (LONG, 0) => CollageSizing::EqualWidth(narrowest),
+        (LONG, _) => return None,
+        (_, 0) => CollageSizing::Original,
+        (_, 1) => CollageSizing::EqualWidth(720),
+        (_, 2) => CollageSizing::EqualHeight(480),
+        _ => return None,
     };
-    canvas.pixels()?;
-    for (i, dst) in output.iter_mut().enumerate() {
-        dst.x += widths[i % columns];
-        dst.y += heights[i / columns];
-        let rect = Rect {
-            x: dst.x,
-            y: dst.y,
-            width: dst.width,
-            height: dst.height,
+    let alignment = match alignment {
+        0 => CollageAlignment::Center,
+        1 => CollageAlignment::Start,
+        2 => CollageAlignment::End,
+        _ => return None,
+    };
+    let plan = CollagePlan::from_dimensions(
+        input.iter().map(|s| Ok((s.width, s.height))),
+        CollageOptions { direction, sizing, gap, alignment, ..Default::default() },
+        ToolLimits::default(),
+    )
+    .ok()?;
+    for (dst, cell) in output.iter_mut().zip(plan.placements()) {
+        *dst = Placement {
+            x: cell.x,
+            y: cell.y,
+            width: cell.width,
+            height: cell.height,
         };
-        if !rect.valid(canvas.width, canvas.height) {
-            return None;
-        }
     }
-    Some(canvas)
+    let (width, height) = plan.size();
+    Some(Size { width, height })
 }
 
 type Planner =
-    unsafe extern "C" fn(*const Size, usize, u32, u32, u32, *mut Placement, *mut Size) -> bool;
+    unsafe extern "C" fn(*const Size, usize, u32, u32, u32, u32, u32, *mut Placement, *mut Size) -> bool;
 
 unsafe extern "C" fn layout(
     input: *const Size,
@@ -201,6 +185,8 @@ unsafe extern "C" fn layout(
     mode: u32,
     columns: u32,
     gap: u32,
+    sizing: u32,
+    alignment: u32,
     output: *mut Placement,
     canvas: *mut Size,
 ) -> bool {
@@ -212,7 +198,7 @@ unsafe extern "C" fn layout(
     // entries. They are borrowed only during this synchronous callback.
     let input = unsafe { std::slice::from_raw_parts(input, count) };
     let output = unsafe { std::slice::from_raw_parts_mut(output, count) };
-    let Some(size) = plan(input, mode, columns as usize, gap, output) else {
+    let Some(size) = plan_sized(input, mode, columns as usize, gap, sizing, alignment, output) else {
         return false;
     };
     unsafe { canvas.write(size) };
@@ -361,6 +347,23 @@ mod tests {
 
     const fn size(width: u32, height: u32) -> Size {
         Size { width, height }
+    }
+
+    fn plan(input: &[Size], mode: u32, columns: usize, gap: u32, output: &mut [Placement]) -> Option<Size> {
+        plan_sized(input, mode, columns, gap, 0, 0, output)
+    }
+
+    #[test]
+    fn macos_collage_sizing_preserves_long_images_and_rejects_bad_controls() {
+        let sizes = [size(3, 2), size(1, 3)];
+        let mut out = [Placement::default(); 2];
+        assert_eq!(plan_sized(&sizes, VERTICAL, 1, 8, 1, 1, &mut out), Some(size(720, 2648)));
+        assert_eq!(plan_sized(&sizes, HORIZONTAL, 1, 8, 2, 2, &mut out), Some(size(888, 480)));
+        assert_eq!(out[1].x, 728);
+        assert_eq!(plan_sized(&sizes, LONG, 1, 0, 0, 0, &mut out), Some(size(1, 4)));
+        assert!(plan_sized(&sizes, LONG, 1, 0, 1, 0, &mut out).is_none());
+        assert!(plan_sized(&sizes, VERTICAL, 1, 0, 9, 0, &mut out).is_none());
+        assert!(plan_sized(&sizes, GRID, 2, 0, 0, 9, &mut out).is_none());
     }
 
     #[test]

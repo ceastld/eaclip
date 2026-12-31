@@ -116,6 +116,7 @@ jobs:
             crates/cliphost-gpui/src/macos_destination.m -framework AppKit -o "$RUNNER_TEMP/star-panel"
           "$RUNNER_TEMP/star-panel" | tee "$RUNNER_TEMP/star-panel.txt"
           grep -F 'Mac GPUI popup tracked only painted cards and ignored stale input on a secondary screen.' "$RUNNER_TEMP/star-panel.txt"
+          grep -F 'Mac context popup preserved owner focus, scoped navigation and retired stale bindings offscreen.' "$RUNNER_TEMP/star-panel.txt"
 
       - name: Check notification privacy, layout, actions and dismissal offscreen
         run: |
@@ -193,6 +194,13 @@ jobs:
           grep -F 'shared_image_toolbar_fit_area_matches_physical_rounding_and_small_windows ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_keeps_groups_labels_and_zoom_in_bounds ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'capture_loupe_tile_tracks_the_actual_pixel_at_all_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'cuts_crop_and_restore_match_composed_pixels_and_preview_on_both_axes ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'empty_or_invalid_edits_preserve_pixels_history_and_earlier_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'cut_and_history_caps_reject_excess_without_shadow_images ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'image_collage_shared_positions_incomplete_rows_and_scaled_axes ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'image_collage_shared_rejects_invalid_sources_and_scaled_overflow ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_collage_sizing_preserves_long_images_and_rejects_bad_controls ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'centered_wheel_uses_source_pixels_and_rejects_stale_or_fractional_crops ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'rectangle_corners_close_local_curves_and_clamp_each_side ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'rectangle_corner_mixed_edits_keep_untouched_values_and_handle_identity ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_rectangle_corner_bridge_rejects_invalid_changes_without_partial_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -385,6 +393,9 @@ jobs:
           grep -F 'Offscreen Copy and Quick Save preserved redaction, newer copies and existing files on retry' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Table preview edited cells and copied selected rows and the full table on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Gallery tools opened GIF controls directly and kept the original combine layout.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Scrolling capture trimmed both axes, restored cuts and checked output pixels without screen access.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Selection wheel resized confirmed rectangles in source pixels and ignored masks, drafts and momentum.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Collage controls checked sizing, alignment, backgrounds, reordering and stale previews.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Capture switch rejected hidden pins and pending work and allowed idle shutdown' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Read-only image and video previews kept navigation and blocked output tools' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Open pin controls, group filters, location and image shortcuts passed.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -553,6 +564,7 @@ jobs:
           grep -F 'GPUI copy notice editing selected the requested item and protected an unsaved draft.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'AppKit list hit testing folded on leave, respected manual folding and restored on hover.' "$RUNNER_TEMP/list-search.txt"
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
@@ -872,6 +884,8 @@ jobs:
           grep -F 'macos_file_preview_group_rechecks_favorite_order_links_and_page ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_files_reject_filters_stale_cards_menus_and_mask_transitions ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_files_bind_single_and_favorite_rows_before_explicit_read ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_files_reveal_one_original_member_in_history_and_favorites ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_files_reveal_rejects_retired_cards_changed_rows_and_replaced_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_expressions_match_windows_local_text_and_list_semantics ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_expressions_reject_external_references_and_ambiguous_data ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_expressions_bound_input_template_and_expansion_bytes ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -980,7 +994,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_history_popup_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -1056,6 +1070,8 @@ jobs:
           grep -F 'macos_quick_queue_preview_encodes_only_remaining_progress_and_navigation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_queue_preview_rejects_bad_progress_and_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_tool_popup_menus_and_previews_start_hidden_without_focus ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_popup_preserves_actions_visibility_and_device_confirmation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_popup_requires_bound_targets_and_never_substitutes_a_paste ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_keep_small_static_rasters_and_gif_first_frames ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_paste_preserves_the_primary_slot_and_hidden_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
@@ -1132,6 +1148,7 @@ jobs:
           grep -F 'macos_hover_rich_preview_rejects_mismatch_secrets_and_limits ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rich_projects_only_checked_png_jpeg_pixels_in_order ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_files_keep_original_ordinals_and_block_unsafe_display_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_files_reveal_respects_mask_and_path_policy_without_previewing_documents ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_files_mask_before_shortening_and_preserve_extensions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_tools_local_expression_labels_omit_the_template ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_actions_local_expression_filter_and_edit_preserve_tokens ... ok' "$RUNNER_TEMP/mac-actions.txt"

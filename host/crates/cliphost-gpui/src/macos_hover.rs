@@ -650,6 +650,7 @@ mod ui {
         ticket: Arc<NativeClipboardActionRequest>,
         _task: Task<()>,
         card: Option<Entity<Card>>,
+        file_group: Option<std::sync::Weak<cliphost_core::macos_file_preview::FileGroup>>,
         side: Option<side::Panel>,
         // The registered mouse handler owns this marker. If a virtual row is
         // no longer painted, even keyboard scrolling retires the external card.
@@ -657,6 +658,16 @@ mod ui {
         tooltip: Option<TooltipId>,
         anchor: Point<Pixels>,
         card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            // A rendered tooltip may outlive the row for another frame.
+            // Revoke its file requests as soon as the owner clears the row.
+            if let Some(group) = self.file_group.as_ref().and_then(std::sync::Weak::upgrade) {
+                group.retire_hover();
+            }
+        }
     }
 
     impl Pending {
@@ -1056,6 +1067,7 @@ mod ui {
                     }
                     if let Some(owner) = state.upgrade() {
                         if let Some(pending) = owner.borrow_mut().as_mut() {
+                            pending.file_group = files.as_ref().map(|f| Arc::downgrade(&f.group));
                             let source = Source {
                                 #[cfg(feature = "fusion")]
                                 capture_epoch,
@@ -1093,6 +1105,7 @@ mod ui {
                 ticket,
                 _task: task,
                 card: None,
+                file_group: None,
                 side: None,
                 live_row: Rc::downgrade(live),
                 tooltip: None,
@@ -1322,7 +1335,10 @@ mod ui {
             match preview {
                 Preview::Text(text, count) => Self {
                     theme,
-                    caption: if source.row.files.is_some() {
+                    caption: if source.files.as_ref().is_some_and(|list| list.entries.iter().any(|e| e.reveal)) {
+                        format!("{} · {count} · {}", tr("文件列表", "File list"),
+                            tr("右键在 Finder 中显示", "Right-click to show in Finder"))
+                    } else if source.row.files.is_some() {
                         format!("{} · {count}", tr("文件列表", "File list"))
                     } else if styled.is_some() {
                         format!("{} · {count}", tr("富文本预览", "Rich text"))
@@ -1612,6 +1628,38 @@ mod ui {
 
     #[cfg(feature = "fusion")]
     impl Card {
+        fn reveal_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+            if self.busy || self.source.masked || !self.source.bound(window, cx) {
+                return;
+            }
+            let Some(files) = self.source.files.as_ref() else { return };
+            if !files.entries.get(index).is_some_and(|entry| entry.reveal) {
+                return;
+            }
+            let group = files.group.clone();
+            let host = self.source.host.clone();
+            self.busy = true;
+            self.status = Some(tr("正在 Finder 中定位…", "Showing in Finder…"));
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let worker = group.clone();
+                let result = cx.background_executor().spawn(async move {
+                    host.macos_hover_reveal_member(&worker, index)
+                }).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !this.source.files.as_ref().is_some_and(|f| Arc::ptr_eq(&f.group, &group)) {
+                        return;
+                    }
+                    this.busy = false;
+                    this.status = None;
+                    if this.source.bound(window, cx) && result.is_err() {
+                        this.status = Some(tr("文件已变化或无法定位", "File changed or unavailable"));
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+
         fn file_current(&self, index: usize, window: &Window, cx: &App) -> bool {
             self.source.files.as_ref()
                 .and_then(|files| files.entries.get(index))
@@ -1715,7 +1763,27 @@ mod ui {
                             .child(label),
                     );
                 }
-                let mut row = div().w_full().flex().flex_col().flex_none().child(line);
+                if entry.reveal && width >= 210. {
+                    line = line.child(
+                        div().id(("hover-reveal", index)).cursor_pointer().rounded_md()
+                            .flex_none().text_size(px(12.)).text_color(accent)
+                            .px(px(6.)).py(px(2.)).hover(move |s| s.bg(hover))
+                            .when(self.busy, |b| b.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.reveal_file(index, window, cx);
+                            }))
+                            .child(tr("定位", "Reveal")),
+                    );
+                }
+                let mut row = div().w_full().flex().flex_col().flex_none()
+                    .when(entry.reveal, |row| row.on_mouse_down(MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.reveal_file(index, window, cx);
+                        })))
+                    .child(line);
                 if let Some((_, detail)) = detail {
                     let mut panel = div().w_full().px(px(6.)).py(px(4.)).rounded_md().bg(hover);
                     let mut size = String::new();

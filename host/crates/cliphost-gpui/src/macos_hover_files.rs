@@ -1,6 +1,6 @@
 //! The UI binds an original index, never a reconstructed path. The passive
 //! list is metadata only. The core rechecks the entire group on every click.
-use cliphost_core::macos_file_preview::{classify, Kind, MAX_GROUP_FILES};
+use cliphost_core::macos_file_preview::{can_reveal_member, classify, Kind, MAX_GROUP_FILES};
 
 pub(super) fn prefix(count: i32, paths: &[String]) -> &[String] {
     if !(1..=MAX_GROUP_FILES as i32).contains(&count)
@@ -16,6 +16,7 @@ pub(super) fn prefix(count: i32, paths: &[String]) -> &[String] {
 pub(super) struct Entry {
     pub(super) label: String,
     pub(super) kind: Option<Kind>,
+    pub(super) reveal: bool,
 }
 
 fn literal(c: char) -> bool {
@@ -71,6 +72,7 @@ fn entries(paths: &[String], masked: bool) -> Vec<Entry> {
                 return Entry {
                     label: cliphost_core::i18n::tr("已遮挡", "Masked").into(),
                     kind: None,
+                    reveal: false,
                 };
             }
             let mut label = if paths.len() == 1 && !masked {
@@ -101,13 +103,15 @@ fn entries(paths: &[String], masked: bool) -> Vec<Entry> {
                     label = parts.join("  ·  ");
                 }
             }
-            let kind = if path.chars().all(literal) {
+            let safe = path.chars().all(literal);
+            let kind = if safe {
                 classify(path)
             } else {
                 label = label.replace(|c| !literal(c), "�");
                 None
             };
-            Entry { label, kind }
+            let reveal = !masked && paths.len() > 1 && safe && can_reveal_member(path);
+            Entry { label, kind, reveal }
         })
         .collect()
 }
@@ -231,6 +235,29 @@ mod tests {
         assert!(prefix(9, &paths[..10]).is_empty());
         assert!(prefix(MAX_GROUP_FILES as i32 + 1, &paths).is_empty());
         assert!(prefix(1, &["x".repeat(16 * 1024 + 1)]).is_empty());
+    }
+
+    #[test]
+    fn macos_hover_files_reveal_respects_mask_and_path_policy_without_previewing_documents() {
+        let paths: Vec<String> = [
+            "/Users/test/project/notes.txt",
+            "/Users/test/project/设计.pdf",
+            "/Users/test/project/Exports",
+            "/Users/test/project/alias\u{202e}.pdf",
+            "/Users/test/CloudStorage/journal.pdf",
+            "/Users/test/hidden.app/document.pdf",
+            "/Users/test/credentials.json",
+            "/Users/test/project/../readme.txt",
+            "https://example.test/secret",
+        ].into_iter().map(String::from).collect();
+        let visible = entries(&paths, false);
+        assert!(visible[..3].iter().all(|item| item.reveal));
+        assert!(visible[3..].iter().all(|item| !item.reveal));
+        assert_eq!(visible[0].kind, Some(Kind::Text));
+        assert_eq!(visible[1].kind, None);
+        assert_eq!(visible[2].kind, None);
+        assert!(entries(&paths, true).iter().all(|item| !item.reveal));
+        assert!(!entries(&paths[..1], false)[0].reveal);
     }
 
     #[test]

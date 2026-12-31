@@ -8,7 +8,11 @@ use crate::{
 use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
 };
+
+#[path = "macos_scroll_trim.rs"]
+mod trim;
 
 struct Session {
     width: u32,
@@ -212,12 +216,20 @@ unsafe extern "C" fn rustshot_scroll_undo(raw: *mut Session, out: *mut Progress)
 
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, *mut c_void);
 
+// The trim view can share one immutable buffer with CoreGraphics. Edits only
+// retain geometry, never another copy of a full-resolution frame.
+unsafe fn send_image(image: Arc<Image>, context: *mut c_void, sink: Sink) {
+    let (width, height, pixels) = (image.width, image.height, image.bgra.as_ptr());
+    let owner = Arc::into_raw(image).cast_mut().cast();
+    unsafe { sink(context, pixels, width, height, owner) };
+}
+
 #[no_mangle]
 unsafe extern "C" fn rustshot_scroll_release_pixels(owner: *mut c_void) {
     if !owner.is_null() {
         // The CoreGraphics provider holds an independent image, never a
         // reference into the session. Its release callback can run anywhere.
-        drop(unsafe { Box::from_raw(owner.cast::<Vec<u8>>()) });
+        drop(unsafe { Arc::from_raw(owner.cast::<Image>()) });
     }
 }
 
@@ -237,9 +249,7 @@ unsafe extern "C" fn rustshot_scroll_render(
         };
         // Transfer the Vec without a second allocation of up to 128 MB.
         // All native failure paths release the owner exactly once too.
-        let pixels = image.bgra.as_ptr();
-        let owner = Box::into_raw(Box::new(image.bgra)).cast();
-        unsafe { sink(context, pixels, image.width, image.height, owner) };
+        unsafe { send_image(Arc::new(image), context, sink) };
         Some(())
     }))
     .is_ok_and(|result| result.is_some())

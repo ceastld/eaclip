@@ -103,6 +103,83 @@ fn macos_hover_files_reject_filters_stale_cards_menus_and_mask_transitions() {
 }
 
 #[test]
+fn macos_hover_files_reveal_one_original_member_in_history_and_favorites() {
+    let (root, host) = fixture();
+    let selected = root.path().join("课程 #1 (A).pdf");
+    let folder = root.path().join("Projects");
+    fs::write(&selected, b"sample").unwrap();
+    fs::create_dir(&folder).unwrap();
+    // No readable preview type. The first ten names are deliberately missing.
+    let mut paths = (0..10)
+        .map(|i| path_str(&root.path().join(format!("missing-{i}.pdf"))))
+        .collect::<Vec<_>>();
+    paths.extend([path_str(&selected), path_str(&folder)]);
+    let row = files(&host, paths.clone());
+    let favorite = FavorRecord::from_clip(&row, None);
+    host.store().lock().insert_favor(&favorite).unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    for (id, saved, shown) in [
+        (&row.id, false, &paths[..10]),
+        (&favorite.id, true, paths.as_slice()),
+    ] {
+        let group = host.macos_hover_files(id, saved, 12, shown, false, &ticket).unwrap();
+        assert!(host.macos_hover_reveal_member(&group, 10).is_err()); // isolation
+        assert!(host.preview_group_member(&group, 10).is_err());
+        assert!(host.reveal_hover_with(&group, 12, || {}, reject).is_err());
+        assert!(host.reveal_hover_with(&group, 0, || {}, reject).is_err());
+        for (index, expected) in [(10, &selected), (11, &folder)] {
+            let mut calls = 0;
+            host.reveal_hover_with(&group, index, || {}, |command| {
+                calls += 1;
+                assert_eq!(command.get_program(), OsStr::new("/usr/bin/open"));
+                assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("-R"), expected.as_os_str()]);
+                Ok(())
+            }).unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+        }
+    }
+}
+
+#[test]
+fn macos_hover_files_reveal_rejects_retired_cards_changed_rows_and_replaced_targets() {
+    let (root, host) = fixture();
+    let chosen = root.path().join("chosen.txt");
+    let other = root.path().join("other.md");
+    let linked = root.path().join("alias.txt");
+    fs::write(&chosen, "original").unwrap();
+    fs::write(&other, "sibling").unwrap();
+    symlink(&other, &linked).unwrap();
+    let paths = vec![path_str(&other), path_str(&chosen), path_str(&linked)];
+    let row = files(&host, paths.clone());
+    let mut favorite = FavorRecord::from_clip(&row, None);
+    host.store().lock().insert_favor(&favorite).unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let card = |masked| host.macos_hover_files(&row.id, false, 3, &paths, masked, &ticket).unwrap();
+    let group = card(false);
+    assert!(host.reveal_hover_with(&group, 2, || {}, reject).is_err());
+    assert!(host.reveal_hover_with(&group, 1, || {
+        fs::rename(&chosen, root.path().join("old")).unwrap();
+        fs::write(&chosen, "original").unwrap();
+    }, reject).is_err());
+    assert!(host.reveal_hover_with(&group, 1, || fs::write(&chosen, "changed size").unwrap(), reject).is_err());
+    assert!(host.reveal_hover_with(&group, 1, || group.retire_hover(), reject).is_err());
+    let group = host.macos_hover_files(&favorite.id, true, 3, &paths, false, &ticket).unwrap();
+    assert!(host.reveal_hover_with(&group, 1, || {
+        favorite.file_paths.swap(0, 2); // chosen path and index did not change
+        host.store().lock().save_favor(&favorite).unwrap();
+    }, reject).is_err());
+    let group = card(false);
+    assert!(host.reveal_hover_with(&group, 1, || host.inner.lock().macos_mask_epoch += 2, reject).is_err());
+    host.inner.lock().config.mask_sensitive_text = true;
+    assert!(host.reveal_hover_with(&card(true), 1, || {}, reject).is_err());
+    host.inner.lock().config.mask_sensitive_text = false;
+    let group = card(false);
+    assert!(host.reveal_hover_with(&group, 1, || { host.window_hide(); }, reject).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
 fn macos_hover_files_bind_single_and_favorite_rows_before_explicit_read() {
     let (root, host) = fixture();
     let ticket = host.capture_native_clipboard_action(None).unwrap();

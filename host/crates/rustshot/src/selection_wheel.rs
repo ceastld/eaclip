@@ -1,5 +1,8 @@
-use crate::{editor::Editor, geometry::Rect, interaction::Parameter};
+use crate::geometry::Rect;
+#[cfg(windows)]
+use crate::{editor::Editor, interaction::Parameter};
 
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmedWheelRoute {
     Parameter(Parameter),
@@ -7,6 +10,7 @@ pub(crate) enum ConfirmedWheelRoute {
 }
 
 /// 截图中心回退不借滚轮提交任何草稿；已有参数路线由适配层单独保留。
+#[cfg(windows)]
 pub(crate) fn center_ready(editor: &Editor, busy: bool, input_active: bool) -> bool {
     !busy
         && !input_active
@@ -18,6 +22,7 @@ pub(crate) fn center_ready(editor: &Editor, busy: bool, input_active: bool) -> b
 }
 
 /// 仅普通截图的确认范围调用；映射就表示参数消费，不能用 changed 决定回退。
+#[cfg(windows)]
 pub(crate) fn confirmed_route(
     editor: &Editor,
     point: (i32, i32),
@@ -44,7 +49,7 @@ pub(crate) fn confirmed_route(
     center_ready(editor, pointer_active, input_active).then_some(ConfirmedWheelRoute::Center)
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod route_tests {
     use super::*;
     use crate::{

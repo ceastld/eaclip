@@ -17,6 +17,7 @@ pub(crate) enum FileOrigin {
     Menu(u64),
     Hover {
         masked: bool,
+        mask_epoch: u64,
         retired: std::sync::atomic::AtomicBool,
     },
 }
@@ -56,6 +57,18 @@ pub enum FileContents {
 /// Never probe the file system while constructing a menu. Parse '/' even
 /// on Windows, where the menu and classification tests also run.
 pub fn classify(path: &str) -> Option<Kind> {
+    let name = checked_name(path)?;
+    classify_name(&name)
+}
+
+/// Finder can select a local document or directory without reading its
+/// contents. Apply the same private-name rules even for unsupported formats.
+pub fn can_reveal_member(path: &str) -> bool {
+    !path.chars().any(|c| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
+        '\u{2028}' | '\u{2029}' | '\u{feff}')) && checked_name(path).is_some()
+}
+
+fn checked_name(path: &str) -> Option<String> {
     if path.len() > 16 * 1024
         || !path.starts_with('/')
         || path.contains('\\')
@@ -130,13 +143,13 @@ pub fn classify(path: &str) -> Option<Kind> {
             return None;
         }
         if parts.peek().is_none() {
-            return classify_name(&name);
+            return allowed_name(&name).then_some(name);
         }
     }
     None
 }
 
-fn classify_name(name: &str) -> Option<Kind> {
+fn allowed_name(name: &str) -> bool {
     // Exclude compound/backup names such as client-secret.json and id_rsa.txt,
     // including cases where the last suffix alone would look innocuous.
     if name
@@ -196,8 +209,12 @@ fn classify_name(name: &str) -> Option<Kind> {
         .iter()
         .any(|&part| name.contains(part))
     {
-        return None;
+        return false;
     }
+    true
+}
+
+fn classify_name(name: &str) -> Option<Kind> {
     if matches!(name, "readme" | "license" | "makefile" | "dockerfile") {
         return Some(Kind::Text);
     }

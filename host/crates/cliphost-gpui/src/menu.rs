@@ -17,6 +17,8 @@ use crate::{platform, preview::DesignTokens};
 
 #[path = "menu_history.rs"]
 mod history;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) use history::mac::image_menu_key;
 #[cfg(all(windows, debug_assertions))]
 pub use history::fixture as history_fixture;
 pub use history::{HistoryMenuContext, HistoryMenuPeer, HistorySelectHandler, MenuSelection};
@@ -99,7 +101,16 @@ impl MenuAction {
             return Some("unpin-top");
         }
         Some(match self.key {
-            "paste" | "fifo-paste" => "paste",
+            "paste" | "fifo-paste" | "paste-to" => "paste",
+            "copy-plain" | "paste-plain-to" | "preview-text" => "text",
+            "copy-reverse" | "reverse-to" => "sort",
+            "favorite-to" => "folder-open",
+            "open-url" => "link",
+            "preview-video" => "play",
+            "preview-image" | "save-history-image" => "image",
+            "preview-files" | "export-favorites" => "file",
+            "text-tools" => "sliders",
+            "send-to-device" => "desktop",
             "paste-plain-text" => "text",
             "paste-standard-text" => "code",
             "reverse-paste" => "sort",
@@ -472,14 +483,20 @@ impl ContextMenuPopup {
 
     pub fn hide(handle: WindowHandle<Self>, cx: &mut App) {
         let _ = handle.update(cx, |popup, window, _| {
-            if popup.history.is_some() {
+            let history = popup.history.take().is_some();
+            if history {
                 if let Some(host) = popup.host.as_ref() {
                     host.clear_native_context_menu_keyboard(popup.lease);
                 }
             }
             popup.lease = 0;
-            popup.history = None;
-            platform::hide(window)
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if history {
+                platform::popup::dismiss(window);
+                window.remove_window();
+                return;
+            }
+            let _ = platform::hide(window);
         });
     }
 
