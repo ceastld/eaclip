@@ -2,9 +2,14 @@
 use super::*;
 
 impl Action {
-    fn button(self, starred: bool) -> (&'static str, &'static str) {
+    pub(super) fn button(self, starred: bool) -> (&'static str, &'static str) {
         match self {
             Self::Preview => ("open-panel", tr("预览", "Preview")),
+            Self::Convert => (
+                "record",
+                tr("截帧或制作 GIF…", "Extract Frame or Make GIF…"),
+            ),
+            Self::SaveMovie => ("file", tr("另存视频副本…", "Save Video Copy…")),
             Self::Copy => ("copy", tr("复制", "Copy")),
             Self::Pin => ("pin", tr("贴到屏幕", "Pin to screen")),
             Self::Edit => ("edit", tr("标注", "Annotate")),
@@ -13,34 +18,50 @@ impl Action {
             Self::Locate => ("desktop", tr("在屏幕上标出", "Locate on screen")),
             Self::Duplicate => ("plus", tr("再贴一张", "Pin another copy")),
             Self::Restore => ("history", tr("恢复贴图", "Restore pin")),
-            Self::Batch(command) => command.button(),
+            Self::Batch(command) => command.button(false),
         }
     }
 }
 
 impl Batch {
-    fn button(self) -> (&'static str, &'static str) {
+    pub(super) fn button(self, single: bool) -> (&'static str, &'static str) {
         match self {
             Self::Star => ("star", tr("全部加星标", "Star selection")),
             Self::Unstar => ("star", tr("全部取消星标", "Unstar selection")),
             Self::Reveal => ("folder", tr("在 Finder 中显示", "Show in Finder")),
+            Self::Adjust => ("sliders", tr("调整图片…", "Adjust Image…")),
+            Self::Inspect if single => ("panel-right", tr("查看与测量…", "Inspect and Measure…")),
             Self::Inspect => ("panel-right", tr("对比两张图片", "Compare two images")),
             Self::Stitch => ("grid", tr("按选择顺序拼接", "Stitch in selection order")),
+            Self::Gif => (
+                "record",
+                tr("按选择顺序制作 GIF…", "Make GIF in Selection Order…"),
+            ),
             Self::Pin => ("pin", tr("按选择顺序贴到屏幕", "Pin in selection order")),
+            Self::Pdf if single => ("file", tr("生成 PDF…", "Create PDF…")),
             Self::Pdf => (
                 "file",
                 tr("按选择顺序生成 PDF", "Create PDF in selection order"),
             ),
+            Self::Export if single => ("grid", tr("分割图片…", "Split Image…")),
             Self::Export => ("image", tr("导出所选图片", "Export selected images")),
         }
     }
 
-    fn tool_label(self) -> Option<&'static str> {
+    pub(super) fn is_tool(self) -> bool {
+        !matches!(self, Self::Star | Self::Unstar | Self::Reveal)
+    }
+
+    fn tool_label(self, single: bool) -> Option<&'static str> {
         Some(match self {
+            Self::Adjust => tr("调整", "Adjust"),
+            Self::Inspect if single => tr("测量", "Measure"),
             Self::Inspect => tr("对比", "Compare"),
             Self::Stitch => tr("拼接", "Stitch"),
+            Self::Gif => "GIF",
             Self::Pin => tr("贴图", "Pin"),
             Self::Pdf => "PDF",
+            Self::Export if single => tr("分割", "Split"),
             Self::Export => tr("导出", "Export"),
             _ => return None,
         })
@@ -88,6 +109,80 @@ fn button(
         .tooltip(preference_tooltip(label.1.into(), t.clone()))
 }
 
+impl Category {
+    pub(super) const TABS: [Self; 6] = [
+        Self::Library,
+        Self::Images,
+        Self::Pins,
+        Self::Videos,
+        Self::Closed,
+        Self::Starred,
+    ];
+
+    pub(super) fn tab_width(self, width: f32) -> f32 {
+        if width < 296. || (width < 496. && matches!(self, Self::Closed | Self::Starred)) {
+            return 26.;
+        }
+        let tight = width < 382.;
+        match self {
+            Self::Library => {
+                if tight {
+                    32.
+                } else {
+                    51.
+                }
+            }
+            Self::Images | Self::Videos => {
+                if tight {
+                    48.
+                } else {
+                    62.
+                }
+            }
+            Self::Pins => {
+                if tight {
+                    34.
+                } else {
+                    45.
+                }
+            }
+            Self::Closed => 76.,
+            Self::Starred => 63.,
+        }
+    }
+
+    fn tab(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Library => (
+                "all",
+                tr("图库", "All"),
+                tr("图库全部文件", "All gallery files"),
+            ),
+            Self::Images => (
+                "image",
+                tr("截图", "Images"),
+                tr("截图、图片和 GIF", "Screenshots, images and GIFs"),
+            ),
+            Self::Pins => ("pins", tr("贴图", "Pins"), tr("活动贴图", "Active pins")),
+            Self::Videos => (
+                "record",
+                tr("录屏", "Videos"),
+                tr("录屏和视频", "Recordings and videos"),
+            ),
+            Self::Closed => (
+                "history",
+                tr("最近关闭", "Closed"),
+                tr("最近关闭的贴图", "Recently closed pins"),
+            ),
+            Self::Starred => (
+                "star",
+                tr("星标", "Starred"),
+                tr("星标文件", "Starred files"),
+            ),
+        }
+    }
+}
+
 impl Panel {
     pub(super) fn columns(&self) -> usize {
         if self.list {
@@ -109,20 +204,8 @@ impl Panel {
     }
 
     fn header(&self, tokens: &DesignTokens, t: &ThemeTokens, cx: &mut Context<Self>) -> gpui::Div {
-        let narrow = self.width < 395.;
-        let tabs = [
-            (Category::Library, tr("图库", "Library")),
-            (Category::Pins, tr("贴图", "Pins")),
-            (
-                Category::Closed,
-                if narrow {
-                    tr("关闭", "Recent")
-                } else {
-                    tr("最近关闭", "Closed")
-                },
-            ),
-            (Category::Starred, tr("星标", "Starred")),
-        ];
+        let narrow = self.width < 382.;
+        let generation = self.view_generation;
         let mut bar = div()
             .w_full()
             .flex()
@@ -131,9 +214,12 @@ impl Panel {
             .px(px(7.))
             .h(px(36.))
             .gap(px(2.));
-        for (i, (category, label)) in tabs.into_iter().enumerate() {
+        for (i, category) in Category::TABS.into_iter().enumerate() {
+            let (symbol, label, help) = category.tab();
+            let width = category.tab_width(self.width);
             let active = self.category == category;
             let hover = color(&t.hover);
+            let ink = color(if active { &t.text } else { &t.text_secondary });
             bar = bar.child(
                 div()
                     .id(("gallery-source", i))
@@ -141,31 +227,42 @@ impl Panel {
                     .items_center()
                     .justify_center()
                     .h(px(24.))
-                    .px(px(if narrow { 4. } else { 8. }))
+                    .w(px(width))
+                    .flex_none()
                     .rounded(px(6.))
                     .cursor_pointer()
                     .text_size(px(if narrow { 11. } else { 12. }))
                     .whitespace_nowrap()
-                    .text_color(color(if active { &t.text } else { &t.text_secondary }))
+                    .text_color(ink)
                     .when(active, |e| e.bg(color(&t.neutral_active)))
                     .hover(move |style| style.bg(hover))
-                    .child(label)
+                    .when(width == 26., |e| e.child(icon(tokens, symbol, 15., ink)))
+                    .when(width > 26., |e| e.child(label))
+                    .tooltip(preference_tooltip(help.into(), t.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.search.read(cx).is_composing() || !this.current(cx) {
+                        if this.view_generation != generation
+                            || this.menu.is_some()
+                            || this.search.read(cx).is_composing()
+                            || !this.current(cx)
+                        {
                             return;
                         }
                         this.focus.focus(window);
                         if this.category != category {
-                            this.stamp = None;
+                            let same_source = this.category.pins() == category.pins();
                             this.category = category;
-                            this.reload(cx);
+                            if same_source && !this.entries.is_empty() {
+                                this.filter(None, cx);
+                            } else {
+                                this.stamp = None;
+                                this.reload(cx);
+                            }
                         }
                     })),
             );
         }
         bar = bar.child(div().flex_1().min_w_0());
         if !self.category.pins() && self.width >= 350. {
-            let generation = self.view_generation;
             bar = bar.child(
                 button(
                     tokens,
@@ -198,7 +295,11 @@ impl Panel {
             bar = bar.child(
                 button(tokens, t, name, (name, label), self.list == list).on_click(cx.listener(
                     move |this, _, window, cx| {
-                        if !this.current(cx) || this.search.read(cx).is_composing() {
+                        if this.view_generation != generation
+                            || this.menu.is_some()
+                            || !this.current(cx)
+                            || this.search.read(cx).is_composing()
+                        {
                             return;
                         }
                         this.focus.focus(window);
@@ -243,6 +344,26 @@ impl Panel {
                     .size_full()
                     .object_fit(gpui::ObjectFit::Contain),
             );
+            if matches!(row.kind, Kind::Movie | Kind::Gif) {
+                image = image.child(
+                    div()
+                        .absolute()
+                        .right(px(3.))
+                        .bottom(px(3.))
+                        .rounded(px(4.))
+                        .px(px(4.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .bg(color(&t.surface))
+                        .text_color(color(&t.text))
+                        .text_size(px(10.))
+                        .when(row.kind == Kind::Gif, |badge| badge.child("GIF"))
+                        .when(row.kind == Kind::Movie, |badge| {
+                            badge.child(icon(tokens, "play", 11., color(&t.text)))
+                        }),
+                );
+            }
         } else {
             let symbol = match row.kind {
                 Kind::Movie => "record",
@@ -347,9 +468,31 @@ impl Panel {
             .when(!selected, |e| e.hover(move |s| s.bg(hover)))
             .child(image)
             .child(text)
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.open_menu(index, generation, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if event.modifiers.control {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.open_menu(index, generation, window, cx);
+                    }
+                }),
+            )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if this.view_generation != generation
+                        || this.menu.is_some()
+                        || matches!(event, gpui::ClickEvent::Mouse(e)
+                            if e.down.button != gpui::MouseButton::Left || e.down.modifiers.control
+                                || e.up.button != gpui::MouseButton::Left || e.up.modifiers.control)
                         || !this.current(cx)
                         || this.search.read(cx).is_composing()
                     {
@@ -362,7 +505,7 @@ impl Panel {
                         && event.click_count() == 2;
                     this.choose(index, modifiers.platform, modifiers.shift, cx);
                     if twice {
-                        let action = this.entries[index].actions()[0];
+                        let action = this.entries[index].actions(this.masked())[0];
                         this.perform(action, generation, index, window, cx);
                     }
                 }),
@@ -441,7 +584,7 @@ impl Panel {
             .text_color(color(&t.text_secondary));
         let mut any = false;
         for &command in choices {
-            let Some(label) = command.tool_label() else {
+            let Some(label) = command.tool_label(n == 1) else {
                 continue;
             };
             any = true;
@@ -458,7 +601,10 @@ impl Panel {
                     .hover(move |e| e.bg(hover))
                     .when(self.pending.is_some(), |e| e.opacity(0.45))
                     .child(label)
-                    .tooltip(preference_tooltip(command.button().1.into(), t.clone()))
+                    .tooltip(preference_tooltip(
+                        command.button(n == 1).1.into(),
+                        t.clone(),
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.batch(command, generation, window, cx);
                     })),
@@ -551,7 +697,7 @@ impl Panel {
         let generation = self.view_generation;
         if let Some(index) = self.selection.sole() {
             let row = &self.entries[index];
-            for &action in row.actions() {
+            for &action in row.actions(self.masked()) {
                 let label = action.button(row.starred);
                 footer = footer.child(
                     button(
@@ -568,8 +714,8 @@ impl Panel {
                 );
             }
         }
-        for &command in choices.iter().filter(|op| op.tool_label().is_none()) {
-            let label = command.button();
+        for &command in choices.iter().filter(|op| !op.is_tool()) {
+            let label = command.button(n == 1);
             footer = footer.child(
                 button(tokens, t, label.0, label, command == Batch::Unstar)
                     .when(self.pending.is_some(), |e| e.opacity(0.45))
@@ -673,9 +819,11 @@ impl Render for Panel {
         let t = tokens.theme(self.dark);
         #[cfg(target_os = "macos")]
         let body = body.when_some(
-            self.selection
-                .sole()
-                .filter(|&i| self.entries[i].actions().contains(&Action::Copy)),
+            self.selection.sole().filter(|&i| {
+                self.entries[i]
+                    .actions(self.masked())
+                    .contains(&Action::Copy)
+            }),
             |body, index| {
                 let generation = self.view_generation;
                 body.on_action(
@@ -723,6 +871,8 @@ impl Render for Panel {
                         "用右下角的图库按钮导入图片或视频",
                         "Open the gallery below to import media",
                     ),
+                    Category::Images => tr("还没有截图或图片", "No saved images yet"),
+                    Category::Videos => tr("还没有录屏或视频", "No recordings or videos yet"),
                     Category::Starred => tr("还没有星标项目", "No starred items yet"),
                     Category::Pins => tr("当前没有可用的贴图", "No available pins"),
                     Category::Closed => tr("没有可恢复的贴图", "No pins to restore"),
@@ -744,6 +894,8 @@ impl Render for Panel {
                         tokens,
                         if self.category.pins() {
                             "pins"
+                        } else if self.category == Category::Videos {
+                            "record"
                         } else {
                             "image"
                         },

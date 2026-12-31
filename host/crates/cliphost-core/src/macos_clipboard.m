@@ -403,6 +403,22 @@ int64_t eaclip_favorite_fixture(uint64_t scope, const uint8_t *first, size_t fir
     }
 }
 
+// Reuse the writer fixture's private board across processes. A missing
+// scope must never select the system pasteboard.
+int32_t eaclip_clipboard_peer_fixture(uint64_t scope, int64_t expected, void *context, EaSink emit) {
+    if (!scope || !context || !emit) return -1;
+    @autoreleasepool {
+        @try {
+            NSString *name = [NSString stringWithFormat:@"cc.alinko.eaclip.write-test.%llu",
+                              (unsigned long long)scope];
+            NSPasteboard *board = [NSPasteboard pasteboardWithName:name];
+            if (!board) return -1;
+            int32_t result = readItems(board, expected, context, emit, false);
+            return board.changeCount == expected ? result : -2;
+        } @catch (NSException *exception) { return -1; }
+    }
+}
+
 // Test a private, short-lived pasteboard. No general-pasteboard fallback.
 int32_t eaclip_clipboard_fixture(const char *marker, bool stale, uint32_t mode,
                                  const uint8_t *bytes, size_t size, const uint8_t *secondBytes, size_t secondSize,

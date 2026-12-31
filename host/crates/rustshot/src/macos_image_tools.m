@@ -25,6 +25,18 @@ typedef struct { uint32_t mode, columns, gap; double seconds; uint32_t colors; }
 enum { RSVertical, RSHorizontal, RSGrid, RSLongImage, RSAnimation, RSPdf };
 
 NSString *rsImageToolError(int status) {
+    if (!rsUIIsChinese()) {
+        switch (status) {
+            case ToolCount: return @"Select 2 to 4096 local still images.";
+            case ToolPdfCount: return @"Select 1 to 128 local still images.";
+            case ToolPdfSize: return @"PDF pages are limited to 32 megapixels each and 256 megapixels in total.";
+            case ToolInput: return @"Could not open a local still image. Check the format and make sure it is available offline.";
+            case ToolSizeError: return @"Input and output are each limited to 32 megapixels and 65535 pixels per side. All GIF frames count toward the limit.";
+            case ToolExists: return @"The file already exists. Choose another name.";
+            case ToolOutputLimit: return @"The file exceeds 64 MiB. Reduce its dimensions or use JPEG.";
+            default: return @"Could not export the image. Check the destination and available space.";
+        }
+    }
     switch (status) {
         case ToolCount: return @"请选择 2 至 4096 张本地静态图片。";
         case ToolPdfCount: return @"请选择 1 至 128 张本地静态图片。";
@@ -381,6 +393,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 
 @interface EaClipImageTools : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSOpenSavePanelDelegate>
 @property(nonatomic) BOOL pdf;
+@property(nonatomic) BOOL startWithGIF;
 - (void)choose:(Planner)planner limits:(ToolLimits)limits;
 - (void)chooseHistory:(NSMutableArray<RSHistoryImage *> *)items planner:(Planner)planner limits:(ToolLimits)limits;
 - (void)chooseOutput;
@@ -515,6 +528,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         title:zh ? @"布局" : @"Layout" frame:NSMakeRect(52, 39, 162, 28) view:box];
     _mode.target = self;
     _mode.action = @selector(modeChanged:);
+    if (_startWithGIF) [_mode selectItemAtIndex:RSAnimation];
     _columns = [self picker:@[@"2", @"3", @"4", @"5", @"6", @"7", @"8"]
         title:zh ? @"列数" : @"Cols" frame:NSMakeRect(281, 39, 156, 28) view:box];
     NSRect lower = NSMakeRect(77,5,137,28);
@@ -541,7 +555,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
     } else if (status != ToolCancel) {
         NSAlert *alert = [NSAlert new];
-        alert.messageText = @"EaClip 图片工具";
+        alert.messageText = rsUIIsChinese() ? @"EaClip 图片工具" : @"EaClip Image Tools";
         alert.informativeText = rsImageToolError(status);
         [alert runModal];
     }
@@ -574,7 +588,8 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         options.seconds = _speed.titleOfSelectedItem.doubleValue;
         options.colors = _colors.titleOfSelectedItem.intValue;
     }
-    [self progress:_pdf ? @"正在导出 PDF…" : @"正在合成图片…"];
+    [self progress:_pdf ? (rsUIIsChinese() ? @"正在导出 PDF…" : @"Exporting PDF…")
+                        : (rsUIIsChinese() ? @"正在合成图片…" : @"Combining images…")];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int status;
@@ -626,7 +641,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     _limits = limits;
     _history = YES;
     atomic_init(&_cancel,false);
-    [self progress:@"正在准备选中的图片…"];
+    [self progress:rsUIIsChinese() ? @"正在准备选中的图片…" : @"Preparing selected images…"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             int status = ToolInput;
@@ -671,7 +686,33 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         }
     }];
 }
+
+#ifdef RUSTSHOT_SMOKE
+// Exercise the real accessory view without a save panel, path read or export.
+- (BOOL)checkGalleryMode {
+    _sources = [@[[NSURL fileURLWithPath:@"/synthetic/one.png" isDirectory:NO],
+                  [NSURL fileURLWithPath:@"/synthetic/two.png" isDirectory:NO]] mutableCopy];
+    NSView *controls = [self controls];
+    [self modeChanged:nil];
+    if (!controls || controls.window || _table.numberOfRows != 2 ||
+        _mode.indexOfSelectedItem != (_startWithGIF ? RSAnimation : RSVertical) ||
+        _gap.hidden != _startWithGIF || _colors.hidden == _startWithGIF ||
+        _speed.enabled != _startWithGIF || _columns.enabled ||
+        _colors.titleOfSelectedItem.intValue != 256 || _speed.titleOfSelectedItem.doubleValue != .5) return NO;
+    [_mode selectItemAtIndex:RSGrid];
+    [self modeChanged:nil];
+    return _columns.enabled && !_speed.enabled && _colors.hidden && !_gap.hidden;
+}
+#endif
 @end
+
+#ifdef RUSTSHOT_SMOKE
+BOOL rustshot_gallery_mode_controls(void) {
+    EaClipImageTools *combine = [EaClipImageTools new], *gif = [EaClipImageTools new];
+    gif.startWithGIF = YES;
+    return [combine checkGalleryMode] && [gif checkGalleryMode];
+}
+#endif
 
 int rustshot_image_tools_adjust(ToolLimits limits, const uint8_t *bytes, size_t len) {
     @autoreleasepool {
@@ -693,15 +734,19 @@ int rustshot_image_tools_adjust(ToolLimits limits, const uint8_t *bytes, size_t 
     }
 }
 
-int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHistoryBytes *parts, size_t count, bool pdf) {
+int rustshot_image_tools_history(Planner planner, ToolLimits limits, const RSHistoryBytes *parts,
+                                 size_t count, uint32_t initialMode) {
     @autoreleasepool {
         if (!NSThread.isMainThread) return 1;
+        if (initialMode != RSVertical && initialMode != RSAnimation && initialMode != RSPdf) return 3;
+        BOOL pdf = initialMode == RSPdf;
         if (atomic_exchange(&toolsBusy,true)) return 2;
         @try {
             NSMutableArray *items = copyHistory(parts,count,limits);
             if (!items || (!pdf && count < 2)) { atomic_store(&toolsBusy,false); return 3; }
             EaClipImageTools *tools = [EaClipImageTools new];
             tools.pdf = pdf;
+            tools.startWithGIF = initialMode == RSAnimation;
             [tools chooseHistory:items planner:planner limits:limits];
             return 0;
         } @catch (NSException *error) {

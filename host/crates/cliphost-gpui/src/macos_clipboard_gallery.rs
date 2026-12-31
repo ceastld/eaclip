@@ -25,6 +25,8 @@ use rustshot::{macos_gallery::embedded as files, macos_pin::embedded as pins};
 #[cfg(any(test, debug_assertions))]
 #[path = "macos_gallery_fixtures.rs"]
 mod fixtures;
+#[path = "macos_gallery_menu.rs"]
+mod menu;
 #[path = "macos_gallery_rows.rs"]
 mod rows;
 #[path = "macos_gallery_selection.rs"]
@@ -79,20 +81,35 @@ impl Row {
         }
     }
 
-    fn date(&self) -> String {
+    fn local_time(&self) -> Option<chrono::DateTime<chrono::Local>> {
         chrono::DateTime::from_timestamp(self.added, 0)
             .filter(|_| self.added > 0)
-            .map(|dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
+            .map(|dt| dt.with_timezone(&chrono::Local))
+    }
+
+    fn date(&self) -> String {
+        self.local_time()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn matches(&self, category: Category, range: Dates, terms: &[String]) -> bool {
+        self.matches_on(category, range, terms, chrono::Local::now().date_naive())
+    }
+
+    fn matches_on(
+        &self,
+        category: Category,
+        range: Dates,
+        terms: &[String],
+        today: chrono::NaiveDate,
+    ) -> bool {
+        use chrono::Datelike;
         let included = match category {
             Category::Library => !self.is_pin(),
+            Category::Images => matches!(self.kind, Kind::Image | Kind::Gif),
+            Category::Videos => self.kind == Kind::Movie,
             Category::Starred => self.starred && !self.is_pin(),
             Category::Pins => self.is_pin() && !self.closed,
             Category::Closed => self.is_pin() && self.closed,
@@ -115,18 +132,53 @@ impl Row {
         if terms.is_empty() {
             return true;
         }
-        let haystack =
-            format!("{} {} {}", self.label, self.description(), self.date()).to_lowercase();
+        let kind = match self.kind {
+            Kind::Movie => "录屏 视频 recording video",
+            Kind::Image => "截图 图片 capture image",
+            Kind::Gif => "图片 image",
+            _ => "",
+        };
+        // Compare local calendar days, even across short/long DST days.
+        let date = self
+            .local_time()
+            .map(|dt| {
+                let relative = match (today - dt.date_naive()).num_days() {
+                    0 => "今天 today",
+                    1 => "昨天 yesterday",
+                    2..=6 => [
+                        "周一 monday",
+                        "周二 tuesday",
+                        "周三 wednesday",
+                        "周四 thursday",
+                        "周五 friday",
+                        "周六 saturday",
+                        "周日 sunday",
+                    ][dt.weekday().num_days_from_monday() as usize],
+                    _ => "",
+                };
+                format!(
+                    "{} {relative}",
+                    dt.format("%Y-%m-%d %H:%M %Y年%-m月%-d日 %b %-d")
+                )
+            })
+            .unwrap_or_default();
+        let haystack = format!("{} {} {kind} {date}", self.label, self.description(),)
+            .replace('/', "-")
+            .to_lowercase();
         terms.iter().all(|term| haystack.contains(term))
     }
 
-    fn actions(&self) -> &'static [Action] {
+    fn actions(&self, masked: bool) -> &'static [Action] {
         use Action::*;
         if self.closed {
             return &[Restore];
         }
         match self.kind {
             Kind::Image => &[Preview, Copy, Pin, Edit, Star],
+            Kind::Movie if !masked && (1..=512 * 1024 * 1024).contains(&self.size) => {
+                &[Preview, Copy, Convert, SaveMovie, Star]
+            }
+            Kind::Movie if !masked && self.size > 0 => &[Preview, Copy, SaveMovie, Star],
             Kind::Gif | Kind::Movie => &[Preview, Copy, Star],
             Kind::ImagePin | Kind::TextPin => &[Locate, Copy, Duplicate],
         }
@@ -178,6 +230,8 @@ type Dates = (Option<SystemTime>, Option<SystemTime>);
 enum Category {
     #[default]
     Library,
+    Images,
+    Videos,
     Pins,
     Closed,
     Starred,
@@ -192,6 +246,8 @@ impl Category {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     Preview,
+    Convert,
+    SaveMovie,
     Copy,
     Pin,
     Edit,
@@ -272,6 +328,7 @@ pub(super) struct Panel {
     entries: Vec<Row>,
     visible: Vec<usize>,
     selection: Selection,
+    menu: Option<menu::Menu>,
     tools_open: bool,
     wanted: Vec<usize>,
     next_viewport: Option<(u64, Range<usize>)>,
@@ -294,6 +351,7 @@ impl Panel {
                     let panel = owner.read(cx);
                     (panel.current(cx)
                         && panel.pending.is_none()
+                        && panel.menu.is_none()
                         && panel
                             .host
                             .as_ref()
@@ -339,6 +397,7 @@ impl Panel {
             entries: Vec::new(),
             visible: Vec::new(),
             selection: Selection::default(),
+            menu: None,
             tools_open: false,
             wanted: Vec::new(),
             next_viewport: None,
@@ -409,6 +468,7 @@ impl Panel {
     }
 
     fn reset(&mut self, cx: &mut App) {
+        self.menu = None;
         // Retire queued decoder work as well as the accepted command.
         #[cfg(target_os = "macos")]
         if self.pending.is_none()
@@ -527,6 +587,7 @@ impl Panel {
 
     fn filter(&mut self, keep: Option<&[String]>, cx: &mut Context<Self>) {
         self.cancel();
+        self.menu = None;
         self.tools_open = false;
         if !self.entries.is_empty() {
             self.message = None;
@@ -535,13 +596,14 @@ impl Panel {
         let terms: Vec<_> = self
             .query
             .split_whitespace()
-            .map(str::to_lowercase)
+            .map(|word| word.replace('/', "-").to_lowercase())
             .collect();
+        let today = chrono::Local::now().date_naive();
         self.visible = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.matches(self.category, self.range, &terms))
+            .filter(|(_, entry)| entry.matches_on(self.category, self.range, &terms, today))
             .map(|(i, _)| i)
             .collect();
         self.selection = Selection::restore(keep, &self.entries, &self.visible);
@@ -658,6 +720,10 @@ impl Panel {
         }
     }
 
+    fn masked(&self) -> bool {
+        self.stamp.is_none_or(|stamp| stamp.masked)
+    }
+
     fn perform(
         &mut self,
         action: Action,
@@ -669,6 +735,7 @@ impl Panel {
         if !window.is_window_active()
             || self.view_generation != generation
             || self.selection.sole() != Some(index)
+            || self.menu.is_some()
             || !self.visible.contains(&index)
             || !self.current(cx)
             || self.pending.is_some()
@@ -679,7 +746,7 @@ impl Panel {
         let Some(row) = self.entries.get(index) else {
             return;
         };
-        if !row.actions().contains(&action) {
+        if !row.actions(self.masked()).contains(&action) {
             return;
         }
         self.message = None;
@@ -688,6 +755,8 @@ impl Panel {
             Origin::File(file) => {
                 let op = match action {
                     Action::Preview => files::Action::Preview,
+                    Action::Convert => files::Action::Convert,
+                    Action::SaveMovie => files::Action::SaveMovie,
                     Action::Copy => files::Action::Copy,
                     Action::Pin => files::Action::Pin,
                     Action::Edit => files::Action::Edit,
@@ -774,7 +843,7 @@ impl Panel {
             "home" => 0,
             "end" => count - 1,
             "enter" | "space" => {
-                let action = self.entries[index].actions()[0];
+                let action = self.entries[index].actions(self.masked())[0];
                 self.perform(action, self.view_generation, index, window, cx);
                 return true;
             }
@@ -829,12 +898,14 @@ impl Workspace {
     }
 
     pub(super) fn is_overlay_open(&self, cx: &App) -> bool {
-        !self.can_leave(cx)
+        self.0.read(cx).menu.is_some() || !self.can_leave(cx)
     }
 
     pub(super) fn blocks_fold(&self, window: &Window, cx: &App) -> bool {
         let panel = self.0.read(cx);
-        panel.pending.is_some() || panel.search.read(cx).blocks_auto_fold(window)
+        panel.pending.is_some()
+            || panel.menu.is_some()
+            || panel.search.read(cx).blocks_auto_fold(window)
     }
 
     pub(super) fn search_focused(&self, window: &Window, cx: &App) -> bool {
@@ -949,6 +1020,10 @@ impl ClipboardPreview {
         };
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        if workspace.0.read(cx).menu.is_some() {
+            // The native menu handles Esc and navigation in its own tracking loop.
+            return true;
+        }
         if !workspace.can_leave(cx) {
             return key == "tab";
         }

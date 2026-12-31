@@ -267,12 +267,80 @@ static CGPoint inkEnd(InkTool tool, CGPoint a, CGPoint point, CGSize bounds, BOO
 }
 @end
 
-@interface EaClipInkPanel : NSPanel
+// Function-layer keys arrive as the standard Mac virtual key codes with
+// Fn optionally set. Do not inspect characters, install event monitors or
+// claim modified shortcuts. A held F9 must never stop the session it started.
+static BOOL dispatchRecordKey(id<EaClipRecordKeyTarget> target, NSWindow *window, NSEvent *event,
+                              BOOL focused, NSResponder *responder) {
+    if (!target || !window || !focused || event.type != NSEventTypeKeyDown ||
+        event.windowNumber != window.windowNumber || window.attachedSheet ||
+        (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                                NSEventModifierFlagShift | NSEventModifierFlagControl))) return NO;
+    EaClipRecordKey key;
+    switch (event.keyCode) {
+        case 0x65: key = RSRecordF9; break;
+        case 0x6d: key = RSRecordF10; break;
+        default: return NO;
+    }
+    if ([responder isKindOfClass:NSText.class] || [responder isKindOfClass:NSTextField.class] ||
+        [responder conformsToProtocol:@protocol(NSTextInputClient)]) return NO;
+    // A system save panel can host remote file/name editors. Require our
+    // own options area to be first responder, even for a key equivalent.
+    if (![window isKindOfClass:EaClipRecordPanel.class] &&
+        ![responder isKindOfClass:EaClipRecordAccessory.class]) return NO;
+    return event.isARepeat || [target recordKey:key inWindow:window];
+}
+
+static BOOL recordShortcut(id<EaClipRecordKeyTarget> target, NSWindow *window, NSEvent *event) {
+    return dispatchRecordKey(target, window, event, window.isKeyWindow && window.visible &&
+        (!NSApp.modalWindow || NSApp.modalWindow == window), window.firstResponder);
+}
+
+#ifdef RUSTSHOT_SMOKE
+// Inject only synthetic function keys. A hidden panel cannot actually be key,
+// so supply its focus and responder without bringing a window on screen.
+BOOL rustshotTestRecordKey(NSWindow *window, unsigned short code, NSEventModifierFlags flags,
+                           BOOL repeat, BOOL focused, NSResponder *responder) {
+    if (!window || window.visible) return NO;
+    id<EaClipRecordKeyTarget> target = [window isKindOfClass:EaClipRecordPanel.class] ?
+        ((EaClipRecordPanel *)window).recordTarget : ((EaClipRecordAccessory *)window.contentView).recordTarget;
+    if (!target) return NO;
+    unichar key = code == 0x65 ? NSF9FunctionKey : NSF10FunctionKey;
+    NSString *text = [NSString stringWithCharacters:&key length:1];
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:flags timestamp:1 windowNumber:window.windowNumber context:nil
+        characters:text charactersIgnoringModifiers:text isARepeat:repeat keyCode:code];
+    if (!event || recordShortcut(target,window,event)) return NO;
+    return dispatchRecordKey(target,window,event,focused,responder);
+}
+#endif
+
+@implementation EaClipRecordAccessory
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)focusOptions:(id)sender {
+    if (self.window.isKeyWindow && !self.window.attachedSheet) [self.window makeFirstResponder:self];
+}
+- (void)mouseDown:(NSEvent *)event { [self focusOptions:nil]; }
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    return recordShortcut(self.recordTarget, self.window, event) || [super performKeyEquivalent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (!recordShortcut(self.recordTarget, self.window, event)) [super keyDown:event];
+}
 @end
 
-@implementation EaClipInkPanel
+@implementation EaClipRecordPanel
 - (BOOL)canBecomeKeyWindow { return !self.ignoresMouseEvents; }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    return recordShortcut(self.recordTarget, self, event) || [super performKeyEquivalent:event];
+}
+- (void)sendEvent:(NSEvent *)event {
+    // A focused button can consume a plain function key before keyDown:
+    // reaches the end of the responder chain. Route only this panel's keys.
+    if (event.type == NSEventTypeKeyDown && recordShortcut(self.recordTarget, self, event)) return;
+    [super sendEvent:event];
+}
 @end
 
 typedef NS_ENUM(NSInteger, InkKey) { InkNone, InkLeave, InkUndo, InkRedo };
@@ -375,7 +443,7 @@ static NSScreen *movieScreen(uint32_t display) {
 }
 
 static NSPanel *moviePanel(NSRect frame, NSInteger level, BOOL input) {
-    Class panelClass = input ? EaClipInkPanel.class : NSPanel.class;
+    Class panelClass = input ? EaClipRecordPanel.class : NSPanel.class;
     NSPanel *panel = [[panelClass alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
@@ -406,6 +474,87 @@ static CGRect keepInside(CGRect rect, CGRect visible) {
     return rect;
 }
 
+// This panel belongs to the excluded app, never to the recorded ink surface.
+// Keep it below the selected area where possible, away from the ink toolbar.
+@implementation EaClipRecordBar {
+    NSButton *_pause, *_stop, *_hide;
+}
+- (instancetype)initForRecording:(id<EaClipRecordKeyTarget>)target {
+    if ((self = [super initWithContentRect:NSMakeRect(0,0,292,44)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO])) {
+        self.recordTarget = target;
+        self.releasedWhenClosed = NO;
+        self.hidesOnDeactivate = NO;
+        self.movableByWindowBackground = YES;
+        self.level = NSFloatingWindowLevel + 5;
+        self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        self.opaque = NO;
+        self.backgroundColor = NSColor.clearColor;
+        self.hasShadow = YES;
+        NSView *box = self.contentView;
+        box.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        box.wantsLayer = YES;
+        box.layer.cornerRadius = 11;
+        box.layer.backgroundColor = [NSColor colorWithWhite:.13 alpha:.97].CGColor;
+        CALayer *dot = [CALayer layer];
+        dot.frame = CGRectMake(10,17,10,10);
+        dot.cornerRadius = 5;
+        dot.backgroundColor = NSColor.systemRedColor.CGColor;
+        [box.layer addSublayer:dot];
+        _pause = [NSButton buttonWithTitle:@"" target:self action:@selector(control:)];
+        _stop = [NSButton buttonWithTitle:@"" target:self action:@selector(control:)];
+        _hide = [NSButton buttonWithTitle:@"−" target:self action:@selector(orderOut:)];
+        _pause.frame = NSMakeRect(24,6,123,32);
+        _stop.frame = NSMakeRect(147,6,103,32);
+        _hide.frame = NSMakeRect(250,6,36,32);
+        for (NSButton *button in @[_pause, _stop, _hide]) [box addSubview:button];
+        [self updatePaused:NO pauseEnabled:NO stopEnabled:NO];
+    }
+    return self;
+}
+- (void)control:(NSButton *)button {
+    if (self.visible && button.enabled && (button == _pause || button == _stop))
+        [self.recordTarget recordKey:button == _pause ? RSRecordF10 : RSRecordF9 inWindow:self];
+}
+- (void)updatePaused:(BOOL)paused pauseEnabled:(BOOL)canPause stopEnabled:(BOOL)canStop {
+    self.title = inkText(@"录屏控制条", @"Recording Controls");
+    _pause.title = paused ? inkText(@"继续  F10", @"Resume  F10") : inkText(@"暂停  F10", @"Pause  F10");
+    _stop.title = inkText(@"停止  F9", @"Stop  F9");
+    _pause.enabled = canPause;
+    _stop.enabled = canStop;
+    _stop.toolTip = inkText(@"停止并保存录屏", @"Stop and save the recording");
+    _hide.accessibilityLabel = _hide.toolTip = inkText(@"隐藏控制条，点菜单栏录屏状态可再次显示",
+        @"Hide controls. Show them again from the recording menu in the menu bar.");
+}
+- (void)showOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)size {
+    NSScreen *screen = movieScreen(display);
+    if (!screen || self.visible) return;
+    NSRect frame = self.frame, area = overlayFrame(screen.frame, selection, size);
+    NSRect visible = screen.visibleFrame;
+    if (NSWidth(visible) < NSWidth(frame) || NSHeight(visible) < NSHeight(frame)) return;
+    frame.origin = NSMakePoint(round(NSMidX(area)-NSWidth(frame)/2), NSMinY(area)-NSHeight(frame)-8);
+    if (NSMinY(frame) < NSMinY(visible)) frame.origin.y = NSMinY(area)+10;
+    [self setFrame:keepInside(frame,visible) display:NO];
+    [self orderFrontRegardless];
+}
+#ifdef RUSTSHOT_SMOKE
+- (BOOL)checkOffscreenPaused:(BOOL)paused enabled:(BOOL)enabled {
+    NSString *label = paused ? inkText(@"继续",@"Resume") : inkText(@"暂停",@"Pause");
+    for (NSButton *button in @[_pause,_stop,_hide]) {
+        if (button.target != self || !button.action ||
+            !NSContainsRect(self.contentView.bounds,button.frame)) return NO;
+    }
+    return !self.visible && self.recordTarget && self.canBecomeKeyWindow &&
+        !NSIntersectsRect(_pause.frame,_stop.frame) && !NSIntersectsRect(_stop.frame,_hide.frame) &&
+        [_pause.title hasPrefix:label] && [_pause.title containsString:@"F10"] &&
+        [_stop.title containsString:@"F9"] && _hide.enabled &&
+        _pause.enabled == enabled && _stop.enabled == enabled;
+}
+#endif
+@end
+
 // Anchor on the chosen region, clamped to the visible desktop so that even
 // a tiny selection at the edge of a secondary display has a usable Cancel.
 static CGRect countdownFrame(CGRect visible, CGRect area) {
@@ -419,24 +568,29 @@ static CGRect countdownFrame(CGRect visible, CGRect area) {
     uint32_t _display;
     NSRect _screenFrame;
     CGFloat _scale;
-    NSPanel *_panel;
-    NSTextField *_digits, *_title;
+    EaClipRecordPanel *_panel;
+    NSTextField *_digits, *_title, *_hint;
     NSButton *_cancel;
 }
+
+- (NSWindow *)window { return _panel; }
 
 - (void)updateSeconds:(int)seconds {
     _digits.stringValue = [NSString stringWithFormat:@"%d",seconds];
     _title.stringValue = inkText(@"即将录屏",@"Recording soon");
     _cancel.title = inkText(@"取消",@"Cancel");
+    _hint.stringValue = inkText(@"F9 取消", @"F9 to cancel");
+    _cancel.toolTip = inkText(@"取消倒计时  F9", @"Cancel countdown  F9");
     _panel.title = _title.stringValue;
     _digits.accessibilityLabel = [NSString stringWithFormat:
         inkText(@"%d 秒后开始录屏",@"Recording starts in %d s"), seconds];
 }
 
 - (void)prepareAt:(NSRect)frame seconds:(int)seconds target:(id)target cancel:(SEL)action {
-    _panel = moviePanel(frame, NSFloatingWindowLevel + 5, NO);
+    _panel = (EaClipRecordPanel *)moviePanel(frame, NSFloatingWindowLevel + 5, YES);
+    _panel.recordTarget = target;
     _panel.hasShadow = YES;
-    _panel.becomesKeyOnlyIfNeeded = YES;
+    _panel.becomesKeyOnlyIfNeeded = NO;
     NSView *box = _panel.contentView;
     box.wantsLayer = YES;
     box.layer.cornerRadius = 17;
@@ -452,8 +606,13 @@ static CGRect countdownFrame(CGRect visible, CGRect area) {
     _title = [NSTextField labelWithString:@""];
     _title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
     _title.textColor = NSColor.whiteColor;
-    _title.frame = NSMakeRect(71, 28, 99, 20);
+    _title.frame = NSMakeRect(71, 37, 99, 20);
     [box addSubview:_title];
+    _hint = [NSTextField labelWithString:@""];
+    _hint.frame = NSMakeRect(71, 18, 99, 18);
+    _hint.font = [NSFont systemFontOfSize:12];
+    _hint.textColor = [NSColor colorWithWhite:.85 alpha:1];
+    [box addSubview:_hint];
     _cancel = [NSButton buttonWithTitle:@"" target:target action:action];
     _cancel.frame = NSMakeRect(171, 22, 70, 32);
     // A press just before zero must win even if mouse-up is delivered late.
@@ -475,6 +634,7 @@ static CGRect countdownFrame(CGRect visible, CGRect area) {
     if (NSIsEmptyRect(frame)) return NO;
     [self prepareAt:frame seconds:seconds target:target cancel:action];
     [_panel orderFrontRegardless];
+    if (NSApp.isActive && !NSApp.modalWindow) [_panel makeKeyWindow];
     [_panel displayIfNeeded];
     return _panel.visible;
 }
@@ -487,16 +647,18 @@ static CGRect countdownFrame(CGRect visible, CGRect area) {
 - (void)close {
     _cancel.target = nil;
     _cancel.action = NULL;
+    _panel.recordTarget = nil;
     [_panel orderOut:nil];
     [_panel close];
     _panel = nil;
     _cancel = nil;
-    _digits = _title = nil;
+    _digits = _title = _hint = nil;
 }
 #ifdef RUSTSHOT_SMOKE
 - (BOOL)checkOffscreenSeconds:(int)seconds {
     return !_panel.visible && _panel && _cancel.target && _cancel.action &&
         _title.stringValue.length && _cancel.title.length && _digits.stringValue.intValue == seconds &&
+        [_hint.stringValue containsString:@"F9"] && !NSIntersectsRect(_title.frame, _hint.frame) &&
         NSContainsRect(_panel.contentView.bounds, _cancel.frame) &&
         !NSIntersectsRect(_title.frame, _cancel.frame) && !NSIntersectsRect(_digits.frame, _title.frame);
 }
@@ -574,13 +736,15 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 }
 
 @interface EaClipRecordOverlay () <NSWindowDelegate>
+- (BOOL)readDisplay:(uint32_t)display frame:(NSRect *)frame scale:(CGFloat *)scale;
 @end
 
 @implementation EaClipRecordOverlay {
     uint32_t _display;
     NSRect _screenFrame;
     CGFloat _backingScale;
-    NSPanel *_surface, *_toolbar, *_inputPanel;
+    NSPanel *_surface;
+    EaClipRecordPanel *_toolbar, *_inputPanel;
     EaClipInkView *_canvas;
     EaClipInkInput *_input;
     NSArray<NSControl *> *_controls;
@@ -593,12 +757,44 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
     return number > 0 && number <= UINT32_MAX ? (CGWindowID)number : kCGNullWindowID;
 }
 
-- (BOOL)prepareOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)imageSize {
+- (BOOL)acceptsRecordKeyInWindow:(NSWindow *)window {
+    if (!window || _canvas.drawing.draft) return NO;
+    if (window == _toolbar) return _toolbar.recordTarget != nil;
+    return window == _inputPanel && _inputPanel.recordTarget && !_inputPanel.ignoresMouseEvents &&
+        _canvas.drawing.acceptsInk;
+}
+
+#ifdef RUSTSHOT_SMOKE
+- (NSWindow *)offscreenInputWithDraft:(BOOL)draft {
+    if (![self isKindOfClass:EaClipOffscreenRecordOverlay.class]) return nil;
+    if (!_surface) {
+        _display = 71;
+        if (![self readDisplay:_display frame:&_screenFrame scale:&_backingScale]) return nil;
+        _surface = moviePanel(_screenFrame, NSFloatingWindowLevel, NO);
+        _canvas = [[EaClipInkView alloc] initWithFrame:_surface.contentView.bounds];
+        _canvas.drawing = [EaClipInkDrawing new];
+        [self prepareControls:NSMakeRect(0,0,930,44)];
+        _inputPanel.recordTarget = self.recordTarget;
+        _inputPanel.ignoresMouseEvents = NO;
+        _canvas.drawing.tool = InkPen;
+    }
+    if (draft) [_canvas.drawing beginAt:NSMakePoint(8,8) bounds:_canvas.bounds.size];
+    else [_canvas.drawing finish];
+    return _inputPanel;
+}
+#endif
+
+- (BOOL)readDisplay:(uint32_t)display frame:(NSRect *)frame scale:(CGFloat *)scale {
     NSScreen *screen = movieScreen(display);
     if (!screen) return NO;
+    *frame = screen.frame;
+    *scale = screen.backingScaleFactor;
+    return YES;
+}
+
+- (BOOL)prepareOnDisplay:(uint32_t)display pixels:(CGRect)selection imageSize:(CGSize)imageSize {
+    if (![self readDisplay:display frame:&_screenFrame scale:&_backingScale]) return NO;
     _display = display;
-    _screenFrame = screen.frame;
-    _backingScale = screen.backingScaleFactor;
     NSRect area = overlayFrame(_screenFrame, selection, imageSize);
     if (NSIsEmptyRect(area) || !NSContainsRect(NSInsetRect(_screenFrame, -.5, -.5), area)) return NO;
     _surface = moviePanel(area, NSFloatingWindowLevel + 2, NO);
@@ -617,9 +813,10 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 }
 
 - (BOOL)matchesDisplay {
-    NSScreen *screen = movieScreen(_display);
-    return screen && NSEqualRects(screen.frame, _screenFrame) &&
-           screen.backingScaleFactor == _backingScale;
+    NSRect frame;
+    CGFloat scale;
+    return [self readDisplay:_display frame:&frame scale:&scale] &&
+           NSEqualRects(frame, _screenFrame) && scale == _backingScale;
 }
 
 - (void)syncStyle {
@@ -684,7 +881,7 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 }
 
 - (void)prepareControls:(NSRect)position {
-    _inputPanel = moviePanel(_surface.frame, NSFloatingWindowLevel + 3, YES);
+    _inputPanel = (EaClipRecordPanel *)moviePanel(_surface.frame, NSFloatingWindowLevel + 3, YES);
     _inputPanel.ignoresMouseEvents = YES;
     _inputPanel.hasShadow = NO;
     _inputPanel.title = inkText(@"录屏绘图", @"Draw on Recording");
@@ -696,7 +893,8 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
     [_inputPanel setFrame:_surface.frame display:NO];
     _inputPanel.delegate = self;
 
-    _toolbar = moviePanel(position, NSFloatingWindowLevel + 4, NO);
+    _toolbar = (EaClipRecordPanel *)moviePanel(position, NSFloatingWindowLevel + 4, YES);
+    _toolbar.becomesKeyOnlyIfNeeded = YES;
     _toolbar.movableByWindowBackground = YES;
     _toolbar.hasShadow = YES;
     _toolbar.delegate = self;
@@ -788,6 +986,7 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
     InkLayout layout = inkLayout(available, _surface.frame);
     _placing = YES;
     if (!_toolbar) [self prepareControls:layout.frame];
+    _toolbar.recordTarget = _inputPanel.recordTarget = self.recordTarget;
     [self syncStyle];
     [_toolbar setFrame:layout.frame display:NO];
     [_toolbar.contentView setBoundsSize:layout.size];
@@ -799,6 +998,7 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
 - (void)deactivate {
     // Preserve the included window and its ID through encoder shutdown. It
     // must never intercept clicks or leave the controls up while saving.
+    _toolbar.recordTarget = _inputPanel.recordTarget = nil;
     _canvas.drawing.tool = InkPass;
     _tools.selectedSegment = InkPass;
     _inputPanel.ignoresMouseEvents = YES;
@@ -813,13 +1013,28 @@ static NSSegmentedControl *inkIcons(NSArray<NSString *> *symbols, NSArray<NSStri
     [_inputPanel close];
     [_toolbar close];
     [_surface close];
-    _inputPanel = _toolbar = _surface = nil;
+    _inputPanel = _toolbar = nil;
+    _surface = nil;
     _controls = nil;
     _tools = _colours = _weights = _opacity = nil;
     _input = nil;
     _canvas = nil;
 }
 @end
+
+#ifdef RUSTSHOT_SMOKE
+// Substitute only the screen sample. Resume must run the real frame/scale
+// comparison after the drawing input has been deactivated for pause.
+@implementation EaClipOffscreenRecordOverlay
+- (BOOL)readDisplay:(uint32_t)display frame:(NSRect *)frame scale:(CGFloat *)scale {
+    ++_displayReads;
+    if (display != 71) return NO;
+    *frame = NSMakeRect(-160,0,160,100);
+    *scale = _changedScale ? 1 : 2;
+    return YES;
+}
+@end
+#endif
 
 // Minimal stand-ins for ScreenCaptureKit objects, which have no public init.
 @interface RSOwnerFixture : NSObject

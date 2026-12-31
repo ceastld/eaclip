@@ -133,30 +133,44 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             let selection = |cx: &mut gpui::AsyncApp| {
                 handle.update(cx, |view, _, cx| view.gallery_selection_visual(cx)).unwrap()
             };
-            let gallery_click = |cx: &mut gpui::AsyncApp, x: f32, y: f32, command, shift| {
+            let gallery_mouse = |cx: &mut gpui::AsyncApp, x: f32, y: f32, command, shift, control, right| {
                 use gpui::{point, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
                 target.update(cx, |_, window, app| {
                     let position = point(px(x), px(editor_tokens.layout.title_bar_height + 36. + y));
-                    let modifiers = Modifiers { platform: command, shift, ..Default::default() };
+                    let button = if right { MouseButton::Right } else { MouseButton::Left };
+                    let modifiers = Modifiers { platform: command, shift, control, ..Default::default() };
                     window.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                         position, modifiers, ..Default::default()
                     }), app);
                     window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-                        position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default()
+                        position, modifiers, button, click_count: 1, ..Default::default()
                     }), app);
                     window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-                        position, modifiers, button: MouseButton::Left, click_count: 1, ..Default::default()
+                        position, modifiers, button, click_count: 1, ..Default::default()
                     }), app);
+                }).unwrap();
+            };
+            let gallery_click = |cx: &mut gpui::AsyncApp, x, y, command, shift| {
+                gallery_mouse(cx, x, y, command, shift, false, false);
+            };
+            let gallery_menu = |cx: &mut gpui::AsyncApp, x, y, control: bool, order: &[usize], pick: Option<&str>| {
+                gallery_mouse(cx, x, y, false, false, control, !control);
+                handle.update(cx, |view, window, cx| {
+                    view.check_gallery_menu_visual(order, pick, window, cx);
                 }).unwrap();
             };
             // The 440-point fixture lays out three grid columns. Click their
             // interiors so this exercises the actual card hitboxes and modifiers.
             assert_eq!(selection(cx), [0]);
+            gallery_menu(cx, 70., 40., true, &[0], Some("Batch(Adjust)"));
+            Timer::after(Duration::from_millis(180)).await;
             gallery_click(cx, 220., 40., true, false);
             assert_eq!(selection(cx), [0, 1]);
             Timer::after(Duration::from_millis(180)).await;
             gallery_click(cx, 365., 40., false, true);
             assert_eq!(selection(cx), [1, 2]);
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_menu(cx, 220., 40., false, &[1, 2], Some("Batch(Reveal)"));
             Timer::after(Duration::from_millis(180)).await;
             // Click the actual list button at the right edge of the gallery toolbar.
             target.update(cx, |_, window, app| {
@@ -183,8 +197,31 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             send(cx, "escape", None);
             assert!(selection(cx).is_empty());
             println!("Embedded gallery grid and list multi-selection, Select All, copy guard and Escape passed.");
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_click(cx, 170., 4. * 64. + 24., false, false);
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_click(cx, 170., 3. * 64. + 24., true, false);
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_menu(cx, 170., 4. * 64. + 24., true, &[4, 3], Some("Batch(Gif)"));
+            Timer::after(Duration::from_millis(180)).await;
+            // An unselected movie owns the whole next menu, without the old pair.
+            gallery_menu(cx, 170., 2. * 64. + 24., false, &[2], Some("Convert"));
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_click(cx, 202., -18., false, false);
+            Timer::after(Duration::from_millis(180)).await;
+            assert_eq!(report(cx)["gallery"]["visibleCount"], 1);
+            gallery_menu(cx, 170., 24., false, &[2], Some("SaveMovie"));
+            Timer::after(Duration::from_millis(180)).await;
+            gallery_click(cx, 91., -18., false, false);
+            Timer::after(Duration::from_millis(180)).await;
+            assert_eq!(report(cx)["gallery"]["visibleCount"], 92);
+            gallery_click(cx, 30., -18., false, false);
+            Timer::after(Duration::from_millis(180)).await;
+            assert_eq!(report(cx)["gallery"]["visibleCount"], 93);
             send(cx, "cmd-f", None);
             Timer::after(Duration::from_millis(250)).await;
+            gallery_menu(cx, 170., 24., true, &[0], None);
+            println!("Embedded gallery video filters, right-click and Control-click menus, ordered GIF selection and search focus passed.");
             send(cx, "x", Some("蓝色"));
             Timer::after(Duration::from_millis(120)).await;
             assert_eq!(report(cx)["gallery"]["visibleCount"], 1);

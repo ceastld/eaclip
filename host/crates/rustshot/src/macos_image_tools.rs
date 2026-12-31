@@ -78,6 +78,7 @@ const HORIZONTAL: u32 = 1;
 const GRID: u32 = 2;
 const LONG: u32 = 3;
 const GIF: u32 = 4;
+const PDF: u32 = 5;
 
 fn origins(lengths: &mut [u32], gap: u32) -> Option<u32> {
     let mut total = 0u32;
@@ -232,7 +233,7 @@ unsafe extern "C" {
         limits: Limits,
         parts: *const ImagePart,
         count: usize,
-        pdf: bool,
+        initial_mode: u32,
     ) -> i32;
     fn rustshot_image_tools_busy() -> bool;
     #[cfg(all(test, target_os = "macos"))]
@@ -295,14 +296,20 @@ fn valid_inputs(lengths: impl ExactSizeIterator<Item = usize>, pdf: bool) -> boo
 /// The caller holds a validated list ticket. AppKit copies each snapshot
 /// synchronously and decodes thumbnails on a worker before displaying a panel.
 pub fn open_images(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
-    present_images(images, false)
+    present_images(images, VERTICAL)
+}
+
+/// Same ordered, in-memory selection as Combine, with GIF preselected.
+pub(crate) fn make_gif(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
+    present_images(images, GIF)
 }
 
 pub fn images_to_pdf(images: &[Vec<u8>]) -> Result<(), ImageToolsError> {
-    present_images(images, true)
+    present_images(images, PDF)
 }
 
-fn present_images(images: &[Vec<u8>], pdf: bool) -> Result<(), ImageToolsError> {
+fn present_images(images: &[Vec<u8>], initial_mode: u32) -> Result<(), ImageToolsError> {
+    let pdf = initial_mode == PDF;
     if !valid_inputs(images.iter().map(Vec::len), pdf) {
         return Err(ImageToolsError::Selection);
     }
@@ -315,7 +322,7 @@ fn present_images(images: &[Vec<u8>], pdf: bool) -> Result<(), ImageToolsError> 
         .collect::<Vec<_>>();
     let limits = if pdf { PDF_LIMITS } else { LIMITS };
     check(unsafe {
-        rustshot_image_tools_history(layout, limits, inputs.as_ptr(), inputs.len(), pdf)
+        rustshot_image_tools_history(layout, limits, inputs.as_ptr(), inputs.len(), initial_mode)
     })
 }
 

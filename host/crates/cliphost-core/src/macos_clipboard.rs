@@ -374,6 +374,37 @@ pub(super) mod native {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn read_peer_fixture(
+    scope: u64,
+    version: i64,
+    root: &std::path::Path,
+) -> (i32, Option<crate::model::ClipRecord>) {
+    unsafe extern "C" {
+        fn eaclip_clipboard_peer_fixture(
+            scope: u64,
+            expected: i64,
+            context: *mut std::ffi::c_void,
+            emit: native::Sink,
+        ) -> i32;
+    }
+    let mut out = payload::Payload::default();
+    let status = unsafe {
+        eaclip_clipboard_peer_fixture(
+            scope,
+            version,
+            std::ptr::from_mut(&mut out).cast(),
+            native::receive,
+        )
+    };
+    let record = if status == 1 {
+        out.into_record(root, false, false, "", &|_, _| None)
+    } else {
+        None
+    };
+    (status, record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::payload::Payload;

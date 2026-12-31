@@ -115,9 +115,10 @@ static RSGifCode gifWait(dispatch_semaphore_t signal, RSGifJob *job) {
 }
 
 static RSGifCode gifLoad(RSGifMovie *movie, NSDictionary *entry, RSGifJob *job) {
-    id lease = nil;
-    AVURLAsset *asset = rsgVideoAsset(entry,&lease);
-    if (!asset) return GifSource;
+    id lease = movie.lease;
+    AVURLAsset *asset = movie.asset;
+    if (!asset && !lease) asset = rsgVideoAsset(entry,&lease);
+    if (!asset || !lease) return GifSource;
     movie.lease = lease;
     movie.asset = asset;
     movie.entry = entry;
@@ -689,7 +690,7 @@ NSPopUpButton *rsgGIFColorPicker(NSRect frame, NSString *label) {
 @property(nonatomic) int64_t shown, wanted, start, end;
 @property(nonatomic) BOOL closeWhenDone, savingFrame;
 - (void)seek:(int64_t)tick;
-- (void)open:(NSDictionary *)entry;
+- (void)open:(NSDictionary *)entry asset:(AVURLAsset *)asset lease:(id)lease;
 @end
 
 static RSGifSession *gifSession;
@@ -1121,7 +1122,7 @@ static NSString *gifTime(int64_t tick) {
     _cancel = [self button:@"" frame:NSMakeRect(428,12,126,32) action:@selector(cancel:)];
     _save = [self button:@"" frame:NSMakeRect(554,12,150,32) action:@selector(saveClip:)];
 }
-- (void)open:(NSDictionary *)entry {
+- (void)open:(NSDictionary *)entry asset:(AVURLAsset *)asset lease:(id)lease {
     [self prepareWindow:entry];
     [_window center];
     [_window makeKeyAndOrderFront:nil];
@@ -1130,6 +1131,8 @@ static NSString *gifTime(int64_t tick) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         @autoreleasepool {
             RSGifMovie *movie = [RSGifMovie new];
+            movie.asset = asset;
+            movie.lease = lease;
             RSGifCode code = GifSource;
             @try { code = gifLoad(movie,entry,job); } @catch (NSException *error) {}
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1205,7 +1208,7 @@ int rustshot_read_only_video_smoke(void) {
 }
 #endif
 
-static BOOL openFramesAt(NSDictionary *entry, int64_t tick, BOOL readOnly) {
+static BOOL openFramesFromAsset(NSDictionary *entry, int64_t tick, BOOL readOnly, AVURLAsset *asset, id lease) {
     if (!NSThread.isMainThread || !entry || rsgMovieBusy()) return NO;
     if (gifSession) {
         // Gallery entries include catalog fields (e.g. star and import date)
@@ -1223,12 +1226,21 @@ static BOOL openFramesAt(NSDictionary *entry, int64_t tick, BOOL readOnly) {
     @try {
         gifSession = [[RSGifSession alloc] initReadOnly:readOnly];
         gifSession.initialTick = MAX(0,tick);
-        [gifSession open:entry];
+        [gifSession open:entry asset:asset lease:lease];
         return YES;
     } @catch (NSException *error) { gifSession = nil; return NO; }
 }
 
+static BOOL openFramesAt(NSDictionary *entry, int64_t tick, BOOL readOnly) {
+    return openFramesFromAsset(entry,tick,readOnly,nil,nil);
+}
+
 BOOL rsgOpenGIF(NSDictionary *entry) { return openFramesAt(entry,-1,NO); }
+
+BOOL rsgOpenHeldGIF(NSDictionary *entry, AVURLAsset *asset, id lease) {
+    return asset && lease && [entry[@"size"] unsignedLongLongValue] <= 512ULL*1024*1024 &&
+        openFramesFromAsset(entry,-1,NO,asset,lease);
+}
 
 bool rustshot_gallery_preview_only(const uint8_t *path, size_t len, int pinned) {
     if (!NSThread.isMainThread) return false;
@@ -1875,8 +1887,8 @@ BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy) {
 
 // The embedded gallery already checked the file and opened the descriptor-
 // backed asset on its worker. Never reopen a path to present this window.
-BOOL rsgOpenHeldMovie(NSDictionary *entry, NSFileHandle *file, AVURLAsset *asset, id lease) {
-    return file && asset && lease && rsgShowMovie(entry,NO,file,asset,lease);
+BOOL rsgOpenHeldMovie(NSDictionary *entry, NSFileHandle *file, AVURLAsset *asset, id lease, BOOL saveCopy) {
+    return file && asset && lease && rsgShowMovie(entry,saveCopy,file,asset,lease);
 }
 
 void rsgPreviewRecording(NSURL *url, struct stat published) {
@@ -2121,6 +2133,7 @@ int rustshot_movie_playback_smoke(void) {
 
 // Use the same descriptor-backed AVURLAsset as the player, but never start
 // playback, create a window or consult the user's pasteboard or catalog.
+extern BOOL rsgCheckEmbeddedMovie(NSURL *, BOOL (^)(NSDictionary *, AVURLAsset *, id));
 int rustshot_gallery_test_video_file_actions(void) {
     @autoreleasepool {
         char path[] = "/private/tmp/eaclip-video-actions-XXXXXX";
@@ -2136,6 +2149,13 @@ int rustshot_gallery_test_video_file_actions(void) {
             NSDictionary *entry = rsgVideoEntry(input);
             NSFileHandle *file = rsgHoldMovie(entry);
             if (!file || !rsgHeldMovieCurrent(entry,file) || !sameMovie(entry,rsgVideoEntry(input))) return 3;
+            if (!rsgCheckEmbeddedMovie(input,^BOOL(NSDictionary *source, AVURLAsset *prepared, id held) {
+                RSGifMovie *movie = [RSGifMovie new];
+                movie.asset = prepared;
+                movie.lease = held;
+                return gifLoad(movie,source,[RSGifJob new]) == GifOK && movie.asset == prepared &&
+                    movie.lease == held && movie.width == 160 && movie.height == 96;
+            })) return 28;
             RSGMovieSession *session = [RSGMovieSession new];
             session.entry = entry;
             if (![session canReuse:entry]) return 25;

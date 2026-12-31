@@ -7635,6 +7635,13 @@ impl Render for ClipboardPreview {
             // Windows starts moving. Keep propagation/default intact for drag.
             .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Left {
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        if this.gallery_active() && this.filter_panel.is_none() && event.modifiers.control
+                            && event.position.y >= px(this.tokens.layout.title_bar_height)
+                        {
+                            // A Control-click inside the gallery is a secondary click.
+                            return;
+                        }
                     this.blur_search_from_pointer(window, cx);
                 }
             }))

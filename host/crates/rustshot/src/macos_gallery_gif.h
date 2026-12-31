@@ -14,6 +14,9 @@ NSFileHandle *rsgHoldMovie(NSDictionary *entry);
 BOOL rsgHeldMovieCurrent(NSDictionary *entry, NSFileHandle *file);
 AVURLAsset *rsgPlaybackAsset(NSDictionary *entry, NSFileHandle *file, id *lease);
 BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy);
+// A gallery worker opened these assets from a verified local file handle.
+BOOL rsgOpenHeldMovie(NSDictionary *entry, NSFileHandle *file, AVURLAsset *asset, id lease, BOOL saveCopy);
+BOOL rsgOpenHeldGIF(NSDictionary *entry, AVURLAsset *asset, id lease);
 void rsgPreviewRecording(NSURL *url, struct stat published);
 void rsgPauseMovie(void);
 BOOL rsgMovieBusy(void);

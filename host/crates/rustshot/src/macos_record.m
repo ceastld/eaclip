@@ -853,17 +853,59 @@ static int joinMovie(NSArray<RSMoviePart *> *parts, NSURL *output, RSGifJob *job
     return MovieOK;
 }
 
-static int saveParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat *published) {
+// A successful video export does not establish that the requested audio
+// was actually recorded. Decode a sample on the worker before publication.
+// Silent PCM is valid. Never infer a muted microphone from signal levels.
+static BOOL movieReadableAudio(NSURL *url) {
+    @try {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        if (!tracks.count) return NO;
+        for (AVAssetTrack *track in tracks) {
+            AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:NULL];
+            AVAssetReaderTrackOutput *out = [AVAssetReaderTrackOutput
+                assetReaderTrackOutputWithTrack:track outputSettings:@{AVFormatIDKey:@(kAudioFormatLinearPCM)}];
+            if (![reader canAddOutput:out]) return NO;
+            [reader addOutput:out];
+            if (![reader startReading]) return NO;
+            BOOL found = NO;
+            for (int i=0; i<32 && !found; ++i) {
+                CMSampleBufferRef sample = [out copyNextSampleBuffer];
+                if (!sample) break;
+                found = CMSampleBufferGetNumSamples(sample) > 0 && CMSampleBufferGetTotalSampleSize(sample) > 0;
+                CFRelease(sample);
+            }
+            if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
+            if (!found) return NO;
+        }
+        return YES;
+    } @catch (NSException *e) { return NO; }
+}
+
+// Even if the device did not deliver an audio track, preserve the video
+// and report the missing audio separately from any publication failure.
+static int saveParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat *published,
+                     BOOL *missingAudio) {
+    if (missingAudio) *missingAudio = NO;
     if (!parts.count) return MovieInvalid;
-    if (parts.count == 1)
-        return parts.firstObject.unchanged ? publishMovie(parts.firstObject.url,target,published) : MovieJoin;
+    if (parts.count == 1) {
+        RSMoviePart *part = parts.firstObject;
+        if (!part.unchanged) return MovieJoin;
+        BOOL missing = missingAudio && !movieReadableAudio(part.url);
+        if (missingAudio && !part.unchanged) return MovieJoin;
+        int status = publishMovie(part.url,target,published);
+        if (!status && missingAudio) *missingAudio = missing;
+        return status;
+    }
     NSURL *joined = nil;
     int status = stageMovie(target, &joined);
     if (status) return status;
     @try {
         status = joinMovie(parts, joined, nil);
+        BOOL missing = !status && missingAudio && !movieReadableAudio(joined);
         if (!status) status = publishMovie(joined, target, published);
         if (!status) {
+            if (missingAudio) *missingAudio = missing;
             joined = nil;
             if (!discardParts(parts)) return MovieSavedCleanup;
         }
@@ -907,15 +949,18 @@ static int saveGifParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct sta
     return status;
 }
 
-// User-initiated UI. Only the system save panel and the status menu touch
-// AppKit. The controller remains busy until the encoder and file are closed.
+// User-initiated UI. AppKit controls and their callbacks stay on the main
+// thread. The controller remains busy until the encoder and file are closed.
 API_AVAILABLE(macos(15.0))
-@interface EaClipRecordMenu : NSObject <NSOpenSavePanelDelegate>
+@interface EaClipRecordMenu : NSObject <NSOpenSavePanelDelegate, EaClipRecordKeyTarget>
 - (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region;
 - (void)stop:(id)sender;
 - (void)togglePause:(id)sender;
 - (int)requestPauseChange;
 - (void)startPart;
+- (void)confirmRecording;
+- (void)sealPartDiscarding:(BOOL)discard;
+- (void)finalizeSession;
 - (void)complete:(int)status;
 @end
 
@@ -925,13 +970,25 @@ API_AVAILABLE(macos(15.0))
 API_AVAILABLE(macos(15.0))
 @interface RSCountdownProbe : EaClipRecordMenu
 @property(nonatomic) int starts;
+@property(nonatomic) int confirms;
+@property(nonatomic) int seals;
+@property(nonatomic) int finishes;
 @end
 @implementation RSCountdownProbe
 - (void)startPart { ++_starts; }
+- (void)confirmRecording { ++_confirms; }
+- (void)sealPartDiscarding:(BOOL)discard { _seals += discard ? -1 : 1; }
+- (void)finalizeSession { ++_finishes; }
 - (void)complete:(int)status {
     if (status) _starts = -1;
     [super complete:MovieOK]; // Never present an error alert in the offscreen test.
 }
+@end
+API_AVAILABLE(macos(15.0))
+@interface RSRunningMovieProbe : EaClipMovie
+@end
+@implementation RSRunningMovieProbe
+- (BOOL)running { return YES; }
 @end
 #endif
 
@@ -948,6 +1005,10 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 
 @implementation EaClipRecordMenu {
     NSSavePanel *_panel;
+    __weak EaClipRecordAccessory *_settings;
+    BOOL _confirming;
+    EaClipRecordBar *_bar;
+    NSMenuItem *_showBar;
     NSPopUpButton *_format, *_rate, *_resolution, *_gifColors;
     NSButton *_audio, *_mic;
     NSTextField *_quality, *_gifHint, *_gifColorLabel;
@@ -956,6 +1017,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSFileHandle *_gifDirectory;
     struct stat _gifFolder;
     NSString *_gifFailure;
+    BOOL _missingAudio;
     NSStatusItem *_indicator;
     NSMenuItem *_save;
     NSMenuItem *_cancel;
@@ -976,6 +1038,66 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     BOOL _starting, _pausing, _paused, _stopping, _finishRequested, _cancelled, _waitingForMic;
 }
 
+- (void)confirmRecording {
+    // Ask the system save panel to validate exactly as for its Start button.
+    [_panel ok:self];
+}
+
+- (void)syncRecordBar {
+    BOOL ready = !_starting && !_pausing && !_stopping && !_finishRequested && !_cancelled;
+    [_bar updatePaused:_paused pauseEnabled:ready && _pause.enabled stopEnabled:ready && _save.enabled];
+    _showBar.enabled = _bar && !_stopping && !_finishRequested;
+}
+
+- (void)showRecordBar:(id)sender {
+    if (activeMenu != self || !_bar || _stopping || _finishRequested || _cancelled) return;
+    [_bar showOnDisplay:_displayID pixels:_options.region.selection imageSize:_options.region.imageSize];
+    if (_bar.visible && !NSApp.modalWindow) [_bar makeKeyWindow];
+}
+
+- (void)closeRecordBar {
+    _showBar.enabled = NO;
+    _bar.recordTarget = nil;
+    [_bar orderOut:nil];
+    [_bar close];
+    _bar = nil;
+}
+
+- (BOOL)recordKey:(EaClipRecordKey)key inWindow:(NSWindow *)window {
+    if (!NSThread.isMainThread || activeMenu != self || !window || _confirming ||
+        _cancelled || _finishRequested || _waitingForMic || _stopping || _starting || _pausing) return NO;
+    if (_settings.window == window) {
+        if (key != RSRecordF9) return NO;
+        _confirming = YES;
+        @try { [self confirmRecording]; }
+        @finally { _confirming = NO; }
+        return YES;
+    }
+    if (_countdown) {
+        if (_countdown.window != window || key != RSRecordF9) return NO;
+        [self stop:nil];
+        return YES;
+    }
+    BOOL fromInk = [_overlay acceptsRecordKeyInWindow:window];
+    if ((_bar != window && !fromInk) || !_target || (!_paused && ![_movie running])) return NO;
+    if (key == RSRecordF9 && _save.enabled) {
+        [self stop:nil];
+        return YES;
+    }
+    if (key == RSRecordF10) {
+        int status = [self requestPauseChange];
+        // A changed display already stopped the session and closed the bar.
+        // Consume this event instead of sending it on to the retired window.
+        if (status == MovieDisplay) return YES;
+        if (status != MovieOK) return NO;
+        // Pausing retires the input window. Keep F10 usable in the controls
+        // when the user paused from that window, never on background changes.
+        if (fromInk && _pausing) [self showRecordBar:nil];
+        return YES;
+    }
+    return NO;
+}
+
 - (void)clearCountdown {
     if (!_countdown) return;
     [_timer invalidate];
@@ -991,6 +1113,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 
 - (void)complete:(int)status {
     if (activeMenu != self) return;
+    [self closeRecordBar];
     [self clearCountdown];
     _gifJob = nil;
     _gifDirectory = nil;
@@ -1013,10 +1136,17 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             [recovery addObject:_movie.temporary];
     }
     _movie = nil;
-    if (status) {
+    if (status || _missingAudio) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = movieText(@"EaClip 录屏", @"EaClip Recording");
-        alert.informativeText = _gifFailure ?: [NSString stringWithUTF8String:rustshot_movie_message(status)];
+        NSString *message = status ? (_gifFailure ?: [NSString stringWithUTF8String:rustshot_movie_message(status)]) : @"";
+        if (_missingAudio) {
+            NSString *warning = movieText(
+                @"视频已保存，但未能读取所选音频。请检查成片声音、录音设备和系统权限。",
+                @"Video saved, but the requested audio could not be verified. Check playback, audio devices and permissions.");
+            message = message.length ? [NSString stringWithFormat:@"%@\n%@",warning,message] : warning;
+        }
+        alert.informativeText = message;
         if (_options.gif && (status == MovieCleanup || status == MovieSavedCleanup))
             alert.informativeText = movieText(@"请检查临时录屏目录，未能确认所有片段都已清理。",
                                               @"Some private recording segments could not be removed.");
@@ -1096,6 +1226,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         movieText(@"取消并丢弃录屏",@"Cancel and Discard Recording");
     _showTools.title = movieText(@"显示标注工具",@"Show Annotation Tools");
     _hideTools.title = movieText(@"隐藏工具并穿透",@"Hide Tools and Pass Clicks Through");
+    _showBar.title = movieText(@"显示录屏控制条",@"Show Recording Controls");
+    [self syncRecordBar];
     // The timer and the encoder own their numeric progress. Do not restart either.
     if (_countdown) [self showCountdown];
     else if (_gifJob) {
@@ -1110,12 +1242,14 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 - (void)finalizeSession {
     if (_stopping) return;
     _stopping = YES;
+    [self closeRecordBar];
     _pause.enabled = _cancel.enabled = _save.enabled = NO;
     _indicator.button.title = self.finishingTitle;
     NSArray<RSMoviePart *> *parts = [_parts copy];
     NSURL *target = _target;
     BOOL cancel = _cancelled;
     BOOL gif = _options.gif;
+    BOOL checkAudio = !gif && (_options.systemAudio || _options.microphone);
     uint32_t colors = _options.gifColors;
     RSGifJob *job = _gifJob = gif && !cancel ? [RSGifJob new] : nil;
     struct stat folder = _gifFolder;
@@ -1130,6 +1264,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             int status = MovieOK;
             struct stat output = {0};
             NSString *failure = nil;
+            BOOL missingAudio = NO;
             if (cancel) {
                 if (!discardParts(parts) || unconfirmed) status = MovieCleanup;
             } else {
@@ -1143,7 +1278,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                             });
                         });
                 } else {
-                    status = saveParts(parts, target, &output);
+                    status = saveParts(parts, target, &output, checkAudio ? &missingAudio : NULL);
                 }
                 if (!status && unconfirmed) status = MovieSavedCleanup;
                 else if (gif && status && unconfirmed) status = MovieCleanup;
@@ -1151,6 +1286,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (activeMenu != self || self->_gifJob != job) return;
                 if (status == MovieGifFailed) self->_gifFailure = failure;
+                self->_missingAudio = missingAudio;
                 BOOL saved = !cancel && (!status || status == MovieSavedCleanup);
                 if (saved)
                     rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
@@ -1165,6 +1301,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _paused = YES;
     _save.enabled = _cancel.enabled = _pause.enabled = YES;
     _pause.title = movieText(@"继续录屏",@"Resume Recording");
+    [self syncRecordBar];
     unsigned seconds = (unsigned)_elapsed;
     _indicator.button.title = [NSString stringWithFormat:@"Ⅱ %02u:%02u", seconds/60, seconds%60];
 }
@@ -1174,6 +1311,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 - (void)sealPartDiscarding:(BOOL)discard {
     _pausing = YES;
     _pause.enabled = _showTools.enabled = _hideTools.enabled = NO;
+    [self syncRecordBar];
     [_overlay deactivate];
     [_timer invalidate];
     _timer = nil;
@@ -1264,6 +1402,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     }
     if (_stopping || _finishRequested || !_target) return;
     _finishRequested = YES;
+    [self closeRecordBar];
     _pause.enabled = _cancel.enabled = _save.enabled = NO;
     _indicator.button.title = self.finishingTitle;
     if (_pausing) return;
@@ -1345,6 +1484,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 - (void)launch:(uint32_t)displayID url:(NSURL *)target options:(MovieOptions)options {
     if (options.annotate) {
         _overlay = [EaClipRecordOverlay new];
+        _overlay.recordTarget = self;
         @try {
             if (![_overlay prepareOnDisplay:displayID pixels:options.region.selection
                                    imageSize:options.region.imageSize]) {
@@ -1369,6 +1509,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _cancel = [menu addItemWithTitle:@"" action:@selector(cancel:) keyEquivalent:@""];
     _cancel.target = _save.target = self;
     _save.enabled = NO;
+    _showBar = [menu addItemWithTitle:@"" action:@selector(showRecordBar:) keyEquivalent:@""];
+    _showBar.target = self;
+    _showBar.enabled = NO;
     if (_overlay) {
         [menu addItem:NSMenuItem.separatorItem];
         _showTools = [menu addItemWithTitle:@"" action:@selector(showTools:) keyEquivalent:@""];
@@ -1392,6 +1535,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _starting = YES;
     _paused = NO;
     _pause.enabled = NO;
+    [self syncRecordBar];
     _indicator.button.title = self.startingTitle;
     MovieOptions options = _options;
     uint32_t displayID = _displayID;
@@ -1426,6 +1570,14 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                     self->_pause.enabled = YES;
                     self->_pause.title = movieText(@"暂停录屏",@"Pause Recording");
                     self->_save.enabled = YES;
+                    if (!self->_bar) {
+                        self->_bar = [[EaClipRecordBar alloc] initForRecording:self];
+                        [self->_bar showOnDisplay:self->_displayID pixels:options.region.selection
+                            imageSize:options.region.imageSize];
+                        if (self->_bar.visible && NSApp.isActive && !NSApp.keyWindow && !NSApp.modalWindow)
+                            [self->_bar makeKeyWindow];
+                    }
+                    [self syncRecordBar];
                     self->_showTools.enabled = self->_hideTools.enabled = YES;
                     [self->_overlay showControls];
                     self->_startTime = NSProcessInfo.processInfo.systemUptime;
@@ -1494,6 +1646,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 
 - (void)formatChanged:(NSPopUpButton *)sender {
     if (activeMenu != self || !_panel || sender != _format) return;
+    [_settings focusOptions:sender];
     BOOL gif = sender.indexOfSelectedItem == 1;
     _gifDirectory = nil;
     _gifHint.hidden = _gifColorLabel.hidden = _gifColors.hidden = !gif;
@@ -1525,7 +1678,18 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     format.dateFormat = @"yyyyMMdd-HHmmss";
     _panel.nameFieldStringValue = [NSString stringWithFormat:@"EaClip-%@.mp4",
                                    [format stringFromDate:NSDate.date]];
-    NSView *options = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 460, 154)];
+    EaClipRecordAccessory *options = [[EaClipRecordAccessory alloc] initWithFrame:NSMakeRect(0, 0, 460, 174)];
+    _settings = options;
+    options.recordTarget = self;
+    NSButton *keys = [NSButton buttonWithTitle:movieText(
+        @"点此聚焦 · F9 开始、取消倒计时或停止 · F10 暂停或继续",
+        @"Click to focus · F9 Start, cancel countdown or stop · F10 Pause/resume")
+        target:options action:@selector(focusOptions:)];
+    keys.frame = NSMakeRect(0,150,460,20);
+    keys.font = [NSFont systemFontOfSize:12];
+    keys.bordered = NO;
+    keys.alignment = NSTextAlignmentLeft;
+    [options addSubview:keys];
     NSTextField *label = [NSTextField labelWithString:region.enabled ?
         movieText(@"选区",@"Region") : movieText(@"显示器",@"Display")];
     [label sizeToFit];
@@ -1616,11 +1780,17 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         [checks[i] setFrameOrigin:NSMakePoint(4 + 117 * i, 8)];
         [options addSubview:checks[i]];
     }
+    for (NSControl *control in @[screens, delay, resolution, rate, _gifColors, audio, mic, cursor, annotate]) {
+        control.target = options;
+        control.action = @selector(focusOptions:);
+    }
     _panel.accessoryView = options;
     [_panel beginWithCompletionHandler:^(NSModalResponse result) {
         if (activeMenu != self || !self->_panel) return;
         NSURL *target = self->_panel.URL;
         NSNumber *selectedDisplay = screens.selectedItem.representedObject;
+        self->_settings.recordTarget = nil;
+        self->_settings = nil;
         self->_panel = nil;
         if (result != NSModalResponseOK || !target) {
             self->_cancelled = YES;
@@ -1661,6 +1831,88 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     }];
 }
 #ifdef RUSTSHOT_SMOKE
++ (int)checkRecordingKeys {
+    RSCountdownProbe *probe = [RSCountdownProbe new];
+    EaClipRecordMenu *menu = probe;
+    activeMenu = menu;
+    atomic_store(&interactiveBusy, true);
+    NSPanel *settings = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,460,174)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    settings.releasedWhenClosed = NO;
+    @try {
+        const unsigned short f9 = 0x65, f10 = 0x6d;
+        EaClipRecordAccessory *accessory = [[EaClipRecordAccessory alloc] initWithFrame:settings.contentView.bounds];
+        settings.contentView = accessory;
+        accessory.recordTarget = menu;
+        menu->_settings = accessory;
+        NSTextView *editor = [[NSTextView alloc] initWithFrame:NSMakeRect(0,0,80,20)];
+        if (rustshotTestRecordKey(settings,f9,0,NO,NO,accessory) ||
+            rustshotTestRecordKey(settings,f9,0,NO,YES,settings) ||
+            rustshotTestRecordKey(settings,f9,0,NO,YES,editor) ||
+            rustshotTestRecordKey(settings,f9,NSEventModifierFlagCommand,NO,YES,accessory) ||
+            rustshotTestRecordKey(settings,0x64,0,NO,YES,accessory) ||
+            rustshotTestRecordKey(settings,f10,0,NO,YES,accessory) ||
+            !rustshotTestRecordKey(settings,f9,0,YES,YES,accessory) || probe.confirms) return 31;
+        if (!rustshotTestRecordKey(settings,f9,NSEventModifierFlagFunction,NO,YES,accessory) ||
+            probe.confirms != 1) return 32;
+        menu->_settings = nil;
+        if (rustshotTestRecordKey(settings,f9,0,NO,YES,accessory) || probe.confirms != 1) return 33;
+
+        menu->_target = [NSURL fileURLWithPath:@"/synthetic-recording.mp4"];
+        menu->_movie = [RSRunningMovieProbe new];
+        menu->_save = [NSMenuItem new];
+        menu->_pause = [NSMenuItem new];
+        menu->_pause.enabled = menu->_save.enabled = YES;
+        EaClipRecordBar *bar = [[EaClipRecordBar alloc] initForRecording:menu];
+        menu->_bar = bar;
+        [menu syncRecordBar];
+        if (![bar checkOffscreenPaused:NO enabled:YES]) return 34;
+        activeMenu = [RSCountdownProbe new];
+        BOOL stale = rustshotTestRecordKey(bar,f9,0,NO,YES,nil);
+        activeMenu = menu;
+        if (stale || probe.seals || menu->_finishRequested) return 41;
+        EaClipOffscreenRecordOverlay *overlay = [EaClipOffscreenRecordOverlay new];
+        menu->_overlay = overlay;
+        overlay.recordTarget = menu;
+        NSWindow *ink = [overlay offscreenInputWithDraft:YES];
+        if (!ink || overlay.displayReads != 1 || rustshotTestRecordKey(ink,f9,0,NO,YES,nil) ||
+            rustshotTestRecordKey(ink,f10,0,NO,YES,nil) || probe.seals) return 35;
+        [menu->_overlay offscreenInputWithDraft:NO];
+        if (!rustshotTestRecordKey(ink,f10,0,NO,YES,nil) || probe.seals != 1 ||
+            menu->_finishRequested || menu->_cancelled) return 36;
+        [menu->_overlay deactivate];
+        menu->_pausing = YES;
+        [menu syncRecordBar];
+        if (![bar checkOffscreenPaused:NO enabled:NO] ||
+            rustshotTestRecordKey(ink,f9,0,NO,YES,nil) ||
+            rustshotTestRecordKey(bar,f10,0,NO,YES,nil) ||
+            rustshotTestRecordKey(bar,f9,0,NO,YES,nil) || probe.seals != 1) return 37;
+        menu->_pausing = NO;
+        menu->_movie = nil;
+        [menu displayPaused];
+        [menu languageChanged:nil];
+        if (![bar checkOffscreenPaused:YES enabled:YES]) return 43;
+        if (rustshotTestRecordKey(ink,f10,0,NO,YES,nil)) return 44;
+        if (!rustshotTestRecordKey(bar,f10,0,YES,YES,nil) || probe.starts ||
+            overlay.displayReads != 1) return 45;
+        if (!rustshotTestRecordKey(bar,f10,0,NO,YES,nil) || probe.starts != 1 ||
+            overlay.displayReads != 2 || menu->_finishRequested || probe.finishes || menu->_bar != bar) return 38;
+        menu->_paused = NO;
+        menu->_movie = [RSRunningMovieProbe new];
+        menu->_starting = YES;
+        if (rustshotTestRecordKey(bar,f9,0,NO,YES,nil) || menu->_finishRequested) return 39;
+        menu->_starting = NO;
+        if (rustshotTestRecordKey(bar,f9,0,NO,NO,nil) ||
+            !rustshotTestRecordKey(bar,f9,0,NO,YES,nil) || !menu->_finishRequested ||
+            menu->_cancelled || probe.seals != 2 || menu->_bar || bar.recordTarget ||
+            rustshotTestRecordKey(bar,f9,0,NO,YES,nil)) return 40;
+        return 0;
+    } @finally {
+        [settings close];
+        [menu complete:MovieOK];
+    }
+}
+
 + (int)checkCountdown {
     if (!NSThread.isMainThread || activeMenu) return 1;
     NSPopUpButton *colors = rsgGIFColorPicker(NSMakeRect(72,45,84,28),@"Colors");
@@ -1676,7 +1928,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         [picker selectItemAtIndex:i];
         if (movieDelay(picker.indexOfSelectedItem) != picker.titleOfSelectedItem.intValue) return 3;
     }
-    for (int action = 0; action < 7; ++action) {
+    for (int action = 0; action < 10; ++action) {
         RSCountdownProbe *probe = [RSCountdownProbe new];
         EaClipRecordMenu *menu = probe;
         activeMenu = menu;
@@ -1709,6 +1961,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         } else if (action == 4) {
             panel.displayGone = YES;
             [menu displayChanged:nil];
+        } else if (action == 7) {
+            NSWindow *window = panel.window;
+            if (rustshotTestRecordKey(window,0x6d,0,NO,YES,nil) ||
+                !rustshotTestRecordKey(window,0x65,0,YES,YES,nil) || !tick.valid ||
+                !rustshotTestRecordKey(window,0x65,0,NO,YES,nil) || !menu->_cancelled ||
+                rustshotTestRecordKey(window,0x65,0,NO,YES,nil)) return 30;
         } else {
             [menu tickCountdown:tick now:since+3];
             if (probe.starts != 1 || menu->_countdown || menu->_options.startDelay ||
@@ -1717,16 +1975,41 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
             if (probe.starts != 1) return 10;
             menu->_pause = [NSMenuItem new];
             menu->_pause.enabled = YES;
-            menu->_paused = YES;
-            if ([menu requestPauseChange] || probe.starts != 2 || menu->_timer) return 11;
+            if (action == 8 || action == 9) {
+                menu->_target = [NSURL fileURLWithPath:@"/synthetic-paused.mp4"];
+                menu->_bar = [[EaClipRecordBar alloc] initForRecording:menu];
+                menu->_save = [NSMenuItem new];
+                EaClipOffscreenRecordOverlay *overlay = nil;
+                if (action == 9) {
+                    overlay = [EaClipOffscreenRecordOverlay new];
+                    menu->_overlay = overlay;
+                    overlay.recordTarget = menu;
+                    if (![overlay offscreenInputWithDraft:NO] || overlay.displayReads != 1) return 46;
+                    [overlay deactivate];
+                    overlay.changedScale = YES;
+                }
+                [menu displayPaused];
+                // F9 while paused saves the movie. F10 after a scale change
+                // must also preserve completed parts, never resume recording.
+                if (!rustshotTestRecordKey(menu->_bar,action == 8 ? 0x65 : 0x6d,0,NO,YES,nil) ||
+                    !menu->_finishRequested || menu->_cancelled || probe.finishes != 1 ||
+                    menu->_bar || probe.seals || probe.starts != 1) return action == 8 ? 42 : 47;
+                if (overlay && overlay.displayReads != 2) return 48;
+            } else {
+                menu->_paused = YES;
+                if ([menu requestPauseChange] || probe.starts != 2 || menu->_timer) return 11;
+            }
             [menu complete:MovieOK];
         }
         [menu tickCountdown:tick now:since+10];
+        int expectedStarts = action >= 8 ? 1 : (action == 5 || action == 6 ? 2 : 0);
         if (activeMenu || atomic_load(&interactiveBusy) || menu->_countdown || menu->_timer ||
-            tick.valid || [panel pressCancelForTest] || probe.starts != (action < 5 ? 0 : 2))
+            tick.valid || [panel pressCancelForTest] || probe.starts != expectedStarts)
             return 12;
     }
-    return 0;
+    int keys = [self checkRecordingKeys];
+    if (!keys) puts("Offscreen recording F9/F10 focus, countdown, pause and stale shortcuts passed");
+    return keys;
 }
 #endif
 @end
@@ -1929,8 +2212,9 @@ static NSURL *movieTestFolder(void) {
     return base;
 }
 
-// One video frame worth of silent 48 kHz PCM for the isolated pause test.
-static BOOL writeSilence(AVAssetWriterInput *audio, int index) {
+// One 30 fps frame of 48 kHz PCM. The sync fixture uses a short 1200 Hz
+// test pulse. All other fixtures keep a silent track or omit audio entirely.
+static BOOL writeFixturePCM(AVAssetWriterInput *audio, int index, BOOL pulse) {
     AudioStreamBasicDescription pcm = {
         .mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
@@ -1941,13 +2225,16 @@ static BOOL writeSilence(AVAssetWriterInput *audio, int index) {
     CMBlockBufferRef data = NULL;
     CMSampleBufferRef buffer = NULL;
     BOOL ok = NO;
+    int16_t samples[1600] = {0};
+    if (pulse) {
+        for (int i=0; i<1600; ++i) samples[i] = (int16_t)lrint(10000*sin(2*M_PI*i/40.));
+    }
     if (!CMAudioFormatDescriptionCreate(NULL,&pcm,0,NULL,0,NULL,NULL,&format) &&
-        !CMBlockBufferCreateWithMemoryBlock(NULL,NULL,3200,NULL,NULL,0,3200,0,&data) &&
-        !CMBlockBufferFillDataBytes(0,data,0,3200) &&
+        !CMBlockBufferCreateWithMemoryBlock(NULL,NULL,sizeof(samples),NULL,NULL,0,sizeof(samples),0,&data) &&
+        !CMBlockBufferReplaceDataBytes(samples,data,0,sizeof(samples)) &&
         !CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL,data,format,1600,
                 CMTimeMake(index*1600,48000),NULL,&buffer)) {
-        for (int i=0; i<200 && !audio.readyForMoreMediaData; ++i) usleep(10000);
-        ok = audio.readyForMoreMediaData && [audio appendSampleBuffer:buffer];
+        ok = [audio appendSampleBuffer:buffer];
     }
     if (buffer) CFRelease(buffer);
     if (data) CFRelease(data);
@@ -1955,9 +2242,33 @@ static BOOL writeSilence(AVAssetWriterInput *audio, int index) {
     return ok;
 }
 
-// A full second of generated frames exercises delayed H.264 encoders too.
+static BOOL writeFixtureFrame(AVAssetWriterInputPixelBufferAdaptor *adaptor, int frame, int flashAt) {
+    CVPixelBufferRef pixels = NULL;
+    if (CVPixelBufferCreate(NULL, 320, 180, kCVPixelFormatType_32BGRA, NULL, &pixels) != kCVReturnSuccess) {
+        return NO;
+    }
+    if (CVPixelBufferLockBaseAddress(pixels, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(pixels);
+        return NO;
+    }
+    BOOL flash = flashAt >= 0 && frame >= flashAt && frame < flashAt+4;
+    if (flashAt >= 0) {
+        uint8_t *base = CVPixelBufferGetBaseAddress(pixels);
+        for (size_t y=0; y<180; ++y) {
+            uint32_t *row = (uint32_t *)(base+y*CVPixelBufferGetBytesPerRow(pixels));
+            for (size_t x=0; x<320; ++x) row[x] = flash ? 0xffeeeeee : 0xff101010;
+        }
+    } else {
+        memset(CVPixelBufferGetBaseAddress(pixels), 8*frame, CVPixelBufferGetDataSize(pixels));
+    }
+    CVPixelBufferUnlockBaseAddress(pixels, 0);
+    BOOL ok = [adaptor appendPixelBuffer:pixels withPresentationTime:CMTimeMake(frame, 30)];
+    CVPixelBufferRelease(pixels);
+    return ok;
+}
+
 // No display, microphone, screen permission or user's files are involved.
-static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
+static int writeMovieFixture(NSURL *url, BOOL includeAudio, int frameCount, int flashAt) {
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url
                                                      fileType:AVFileTypeMPEG4 error:NULL];
     NSDictionary *settings = @{ AVVideoCodecKey: AVVideoCodecTypeH264,
@@ -1971,7 +2282,7 @@ static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
     if (![writer canAddInput:input]) return MovieCodec;
     [writer addInput:input];
     AVAssetWriterInput *audio = nil;
-    if (silentTrack) {
+    if (includeAudio) {
         audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
             outputSettings:@{AVFormatIDKey:@(kAudioFormatMPEG4AAC),AVSampleRateKey:@48000,
                              AVNumberOfChannelsKey:@1,AVEncoderBitRateKey:@64000}];
@@ -1980,37 +2291,45 @@ static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
     }
     if (![writer startWriting]) return MovieCodec;
     [writer startSessionAtSourceTime:kCMTimeZero];
-    for (int frame = 0; frame < 30; ++frame) {
-        CVPixelBufferRef pixels = NULL;
-        if (CVPixelBufferCreate(NULL, 320, 180, kCVPixelFormatType_32BGRA, NULL, &pixels) != kCVReturnSuccess) {
-            [writer cancelWriting];
+    // AAC and H.264 may back-pressure each other after different amounts
+    // of buffered data. Feed whichever input is ready with its own clock.
+    int videoFrame = 0, audioFrame = audio ? 0 : frameCount;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 15;
+    while (videoFrame < frameCount || audioFrame < frameCount) {
+        BOOL progress = NO, ok = YES;
+        if (videoFrame < frameCount && input.readyForMoreMediaData) {
+            ok = writeFixtureFrame(adaptor,videoFrame,flashAt);
+            if (ok && ++videoFrame == frameCount && audioFrame < frameCount) [input markAsFinished];
+            progress = YES;
+        }
+        if (ok && audioFrame < frameCount && audio.readyForMoreMediaData) {
+            BOOL pulse = flashAt >= 0 && audioFrame >= flashAt && audioFrame < flashAt+4;
+            ok = writeFixturePCM(audio,audioFrame,pulse);
+            if (ok && ++audioFrame == frameCount && videoFrame < frameCount) [audio markAsFinished];
+            progress = YES;
+        }
+        if (!ok || writer.status != AVAssetWriterStatusWriting ||
+            NSProcessInfo.processInfo.systemUptime >= deadline) {
+            fprintf(stderr,"RustShot fixture stopped: video=%d audio=%d frames=%d error=%ld\n",
+                    videoFrame,audioFrame,frameCount,(long)writer.error.code);
+            if (writer.status == AVAssetWriterStatusWriting) [writer cancelWriting];
             return MovieFailed;
         }
-        if (CVPixelBufferLockBaseAddress(pixels, 0) != kCVReturnSuccess) {
-            CVPixelBufferRelease(pixels);
-            [writer cancelWriting];
-            return MovieFailed;
-        }
-        memset(CVPixelBufferGetBaseAddress(pixels), 8*frame, CVPixelBufferGetDataSize(pixels));
-        CVPixelBufferUnlockBaseAddress(pixels, 0);
-        for (int i = 0; i < 200 && !input.readyForMoreMediaData; ++i) usleep(10000);
-        BOOL ok = input.readyForMoreMediaData &&
-            [adaptor appendPixelBuffer:pixels withPresentationTime:CMTimeMake(frame, 30)];
-        CVPixelBufferRelease(pixels);
-        if (!ok || (audio && !writeSilence(audio,frame))) {
-            [writer cancelWriting];
-            return MovieFailed;
-        }
+        if (!progress) usleep(2000);
     }
-    [writer endSessionAtSourceTime:CMTimeMake(30, 30)];
-    [input markAsFinished];
-    [audio markAsFinished];
+    [writer endSessionAtSourceTime:CMTimeMake(frameCount, 30)];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)))
         return MovieTimeout;
     return writer.status == AVAssetWriterStatusCompleted ? MovieOK : MovieFailed;
 }
+
+static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
+    return writeMovieFixture(url,silentTrack,30,-1);
+}
+
+#import "macos_record_sync_test.h"
 
 #ifdef RUSTSHOT_SMOKE
 // The offscreen player test needs an actual AAC track, without using a
@@ -2101,10 +2420,12 @@ int rustshot_movie_pause_test(void) {
                 // A destination collision cannot discard the captured parts.
                 NSData *existing = [@"keep" dataUsingEncoding:NSUTF8StringEncoding];
                 if (![existing writeToURL:target options:NSDataWritingWithoutOverwriting error:NULL]) return 6;
-                if (saveParts(parts,target,NULL) != MovieExists || !parts[0].unchanged || !parts[1].unchanged ||
+                if (saveParts(parts,target,NULL,NULL) != MovieExists || !parts[0].unchanged || !parts[1].unchanged ||
                     ![[NSData dataWithContentsOfURL:target] isEqual:existing]) return 7;
                 struct stat output, actual;
-                if (unlink(target.fileSystemRepresentation) || saveParts(parts,target,&output)) return 8;
+                BOOL missingAudio = YES;
+                if (unlink(target.fileSystemRepresentation) || saveParts(parts,target,&output,&missingAudio)) return 8;
+                if (missingAudio) return 27;
                 if (!movieIdentity(target,&actual) || output.st_ino != actual.st_ino ||
                     output.st_dev != actual.st_dev) return 19;
                 AVURLAsset *joined = [AVURLAsset URLAssetWithURL:target options:nil];
@@ -2116,7 +2437,8 @@ int rustshot_movie_pause_test(void) {
                 if (stageMovie(single,&pending) ||
                     ![NSFileManager.defaultManager copyItemAtURL:target toURL:pending error:NULL]) return 12;
                 RSMoviePart *part = [[RSMoviePart alloc] initWithSealedURL:pending];
-                if (!part || saveParts(@[part],single,NULL)) return 13;
+                if (!part || saveParts(@[part],single,NULL,&missingAudio)) return 13;
+                if (missingAudio) return 28;
                 pending = nil;
                 BOOL valid = hasVideo(single);
                 unlink(single.fileSystemRepresentation);

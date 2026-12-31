@@ -84,12 +84,13 @@ const PDF: u32 = 11;
 const EXPORT: u32 = 12;
 const INSPECT: u32 = 13;
 const ADJUST: u32 = 14;
+const GIF: u32 = 15;
 
 fn accepts_images(action: u32, lengths: impl ExactSizeIterator<Item = usize>) -> bool {
     let count = lengths.len();
     let allowed = match action {
         PIN => 1..=24,
-        STITCH => 2..=128,
+        STITCH | GIF => 2..=128,
         PDF | EXPORT => 1..=128,
         INSPECT => 1..=2,
         ADJUST => 1..=1,
@@ -139,6 +140,7 @@ unsafe extern "C" fn rustshot_gallery_image_action(
     let failed = match action {
         PIN => crate::macos_pin::pin_images(&images).is_err(),
         STITCH => crate::macos_image_tools::open_images(&images).is_err(),
+        GIF => crate::macos_image_tools::make_gif(&images).is_err(),
         PDF => crate::macos_image_tools::images_to_pdf(&images).is_err(),
         EXPORT => unsafe { crate::macos_image_batch::open_with_names(&images, leaves) }.is_err(),
         INSPECT => crate::macos_image_inspect::open(&images).is_err(),
@@ -302,6 +304,7 @@ mod tests {
         let valid = |action, count| accepts_images(action, std::iter::repeat_n(1, count));
         assert!(valid(PIN, 24) && !valid(PIN, 25));
         assert!(valid(STITCH, 2) && !valid(STITCH, 1));
+        assert!(valid(GIF, 2) && valid(GIF, 128) && !valid(GIF, 1) && !valid(GIF, 129));
         assert!(valid(PDF, 128) && !valid(PDF, 129));
         assert!(valid(INSPECT, 2) && !valid(INSPECT, 3));
         assert!(valid(ADJUST, 1) && !valid(ADJUST, 2));

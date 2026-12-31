@@ -4,12 +4,10 @@
 // accepts fixed-length opaque keys, never filenames or arbitrary URLs.
 #import <CommonCrypto/CommonDigest.h>
 
-extern BOOL rsgOpenHeldMovie(NSDictionary *, NSFileHandle *, AVURLAsset *, id);
-
 typedef bool (*GERowSink)(void *,const uint8_t *,const uint8_t *,size_t,uint32_t,int64_t,uint64_t,bool);
 typedef void (*GEDataSink)(void *,const uint8_t *,size_t);
 enum { GEWrongThread=1, GEUnavailable, GEChanged, GEUnsupported, GEBusy, GEClipboard,
-       GEStarFailed, GEFailed, GESelection, GEImageLimit, GEImageRead };
+       GEStarFailed, GEFailed, GESelection, GEImageLimit, GEImageRead, GEVideoLimit };
 enum { GEStar=100, GESetStar, GEClearStar };
 typedef struct {
     uint8_t key[64];
@@ -214,7 +212,8 @@ void rustshot_embedded_thumbnail(const uint8_t *bytes, void *context, GEDataSink
 }
 
 @interface GERequest : NSObject
-@property(nonatomic) uint64_t epoch, revision;
+@property(nonatomic) uint64_t epoch, revision, size;
+@property(nonatomic) int64_t added;
 @property(nonatomic) uint32_t action, kind;
 @property(nonatomic) BOOL starred;
 @property(nonatomic) int64_t pasteboard;
@@ -236,7 +235,24 @@ void rustshot_embedded_thumbnail(const uint8_t *bytes, void *context, GEDataSink
 static BOOL geSupported(uint32_t kind, uint32_t action) {
     if (kind > 2) return NO;
     return action == GOpen || action == GCopy || action == GEStar ||
+        (kind == 2 && (action == GConvert || action == GSaveMovie)) ||
         (!kind && (action == GPin || action == GEdit));
+}
+
+static GERequest *geSingleRequest(RSGEmbedded *s, const GEBatchItem *item, uint32_t action) {
+    if (!item || !geSupported(item->kind,action) || item->starred > 1 ||
+        !item->size || item->size > INT64_MAX) return nil;
+    GERequest *request = [GERequest new];
+    request.key = geDecodeKey(item->key);
+    if (!request.key) return nil;
+    request.epoch = atomic_load(&s->epoch);
+    request.revision = atomic_load(&s->revision);
+    request.kind = item->kind;
+    request.size = item->size;
+    request.added = item->added;
+    request.starred = item->starred;
+    request.action = action;
+    return request;
 }
 
 static BOOL geCurrentRequest(RSGEmbedded *s, GERequest *request) {
@@ -251,8 +267,9 @@ static GERequest *geBatchRequest(RSGEmbedded *s, const GEBatchItem *items, size_
     if (!items || !count || count > MaxGroup) return nil;
     switch (action) {
         case GESetStar: case GEClearStar: case GReveal: case GPdf: case GExport: break;
-        case GInspect: if (count != 2) return nil; break;
-        case GStitch: if (count < 2) return nil; break;
+        case GAdjust: if (count != 1) return nil; break;
+        case GInspect: if (count > 2) return nil; break;
+        case GStitch: case GMakeGIF: if (count < 2) return nil; break;
         case GPin: if (count > MaxPins) return nil; break;
         default: return nil;
     }
@@ -351,11 +368,15 @@ static NSData *geFirstFrame(NSData *bytes) {
 // playback asset, finishes before the main-queue presentation block.
 static int gePrepare(RSGEmbedded *s, GERequest *request) {
     if (request.batch) return gePrepareBatch(s,request);
+    if (!geCurrentRequest(s,request)) return GEChanged;
     GalleryEntry row = geLookup(s,request.epoch,request.key);
-    if (!row || geKind(row) != request.kind || [row[@"star"] boolValue] != request.starred) return GEChanged;
+    if (!row || geKind(row) != request.kind || [row[@"star"] boolValue] != request.starred ||
+        [row[@"size"] unsignedLongLongValue] != request.size ||
+        [row[@"added"] longLongValue] != request.added) return GEChanged;
     uint32_t action = request.action;
     if (!geSupported(request.kind,action)) return GEUnsupported;
     request.row = row;
+    request.stamp = s.stamp;
     if (action == GEStar) {
         if (!gStillCurrent(row)) return GEChanged;
         NSUInteger skipped = 0;
@@ -363,16 +384,19 @@ static int gePrepare(RSGEmbedded *s, GERequest *request) {
         // the publication boundary. Cancellation cannot undo a committed star.
         NSArray *rows = gUpdateGuarded(s.folder.fileDescriptor,GStar,nil,@[row],nil,&skipped,(RSGFileID){0},^BOOL{
             return [row isEqual:geLookup(s,request.epoch,request.key)] && gStillCurrent(row) &&
-                   request.epoch == atomic_load(&s->epoch);
+                   geCurrentRequest(s,request);
         });
         if (!rows) return GEStarFailed;
         geCatalogChanged(s);
         return 0;
     }
     if (request.kind == 2) {
+        if (action == GConvert && request.size > 512ULL*1024*1024) return GEVideoLimit;
         request.file = rsgHoldMovie(row);
-        if (!request.file) return GEChanged;
-        if (action == GOpen) {
+        if (!request.file || !geCurrentRequest(s,request)) return GEChanged;
+        if (action == GOpen || action == GSaveMovie || action == GConvert) {
+            // Each invocation owns a fresh loader and budget. For conversion
+            // the 512 MiB input cap also bounds playback's loader to 4 GiB.
             id lease = nil;
             request.asset = rsgPlaybackAsset(row,request.file,&lease);
             request.lease = lease;
@@ -380,10 +404,13 @@ static int gePrepare(RSGEmbedded *s, GERequest *request) {
         }
         if (!rsgHeldMovieCurrent(row,request.file)) return GEChanged;
     } else {
+        if (request.size > MaxImage) return GEImageLimit;
         int fd = gCurrent(row);
         if (fd < 0) return GEChanged;
         @try {
-            NSData *bytes = gRead(fd,MaxImage);
+            if (!geCurrentRequest(s,request)) return GEChanged;
+            NSData *bytes = gRead(fd,request.size);
+            if (!geCurrentRequest(s,request)) return GEChanged;
             NSString *type = gRaster(bytes,request.kind == 1,NO);
             if (!type || bytes.length != [row[@"size"] unsignedLongLongValue]) return GEFailed;
             request.bytes = request.kind == 1 && action == GOpen ? geFirstFrame(bytes) : bytes;
@@ -391,17 +418,30 @@ static int gePrepare(RSGEmbedded *s, GERequest *request) {
             if (!request.bytes || ![gIdentity(fd) isEqual:row[@"identity"]]) return GEChanged;
         } @finally { close(fd); }
     }
-    if (![row isEqual:geLookup(s,request.epoch,request.key)] || !gStillCurrent(row)) return GEChanged;
-    request.revision = atomic_load(&s->revision);
+    if (![row isEqual:geLookup(s,request.epoch,request.key)] || !gStillCurrent(row) ||
+        !geCurrentRequest(s,request)) return GEChanged;
     return 0;
 }
 
-static int geDeliver(GERequest *request, NSPasteboard *board) {
+// As for batches, verify the original index and file again after the main
+// queue wait. Never let an old click inherit a newer revision or movie URL.
+static BOOL geSingleCurrent(RSGEmbedded *s, GERequest *request) {
+    if (!geCurrentRequest(s,request) || !request.row || ![request.stamp isEqual:geStamp(s)]) return NO;
+    BOOL matches = request.kind == 2 ? rsgHeldMovieCurrent(request.row,request.file) : gStillCurrent(request.row);
+    return matches && [request.stamp isEqual:geStamp(s)] && geCurrentRequest(s,request);
+}
+
+static int geDeliver(RSGEmbedded *s, GERequest *request, NSPasteboard *board) {
+    if (!geSingleCurrent(s,request)) return GEChanged;
     NSData *bytes = request.bytes;
     switch (request.action) {
+        case GConvert:
+            return rsgOpenHeldGIF(request.row,request.asset,request.lease) ? 0 : GEFailed;
+        case GSaveMovie:
+            return rsgOpenHeldMovie(request.row,request.file,request.asset,request.lease,YES) ? 0 : GEFailed;
         case GOpen: {
             if (request.file)
-                return rsgOpenHeldMovie(request.row,request.file,request.asset,request.lease) ? 0 : GEFailed;
+                return rsgOpenHeldMovie(request.row,request.file,request.asset,request.lease,NO) ? 0 : GEFailed;
             RSGImage one = {bytes.bytes,bytes.length};
             return rustshot_gallery_image_action(GInspect,&one,1,NULL) ? GEFailed : 0;
         }
@@ -451,7 +491,7 @@ static int geEnqueue(RSGEmbedded *s, GERequest *request) {
                     } else if (!code) {
                         if (!geCurrentRequest(s,request)) result = GEChanged;
                         else if (request.batch) result = geDeliverBatch(s,request);
-                        else result = geDeliver(request,action == GCopy ? NSPasteboard.generalPasteboard : nil);
+                        else result = geDeliver(s,request,action == GCopy ? NSPasteboard.generalPasteboard : nil);
                     }
                 } @catch (NSException *e) { result = GEFailed; }
                 if (request.epoch == atomic_load(&s->epoch)) {
@@ -464,20 +504,15 @@ static int geEnqueue(RSGEmbedded *s, GERequest *request) {
     return 0;
 }
 
-int rustshot_embedded_perform(const uint8_t *bytes, uint32_t kind, bool starred, uint32_t action) {
+int rustshot_embedded_perform(const GEBatchItem *item, uint32_t action) {
     if (!NSThread.isMainThread) return GEWrongThread;
     @autoreleasepool {
         RSGEmbedded *s = geInstalled();
         if (!s || !gallery || !NSApp) return GEUnavailable;
-        if (!geSupported(kind,action)) return GEUnsupported;
+        if (!item || !geSupported(item->kind,action)) return GEUnsupported;
         if (s.active || gallery.acting || gallery.pending) return GEBusy;
-        GERequest *request = [GERequest new];
-        request.epoch = atomic_load(&s->epoch);
-        request.key = geDecodeKey(bytes);
-        if (!request.key) return GEChanged;
-        request.kind = kind;
-        request.starred = starred;
-        request.action = action;
+        GERequest *request = geSingleRequest(s,item,action);
+        if (!request) return GEChanged;
         int64_t version = -1;
         if (action == GCopy && rustshot_macos_clipboard_version(&version)) return GEFailed;
         request.pasteboard = version;
