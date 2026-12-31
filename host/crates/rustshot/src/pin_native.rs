@@ -400,9 +400,27 @@ fn complete_initial_pin(
     completion: &mut Option<InitialPinCompletion>,
     result: std::result::Result<PinVisibleReady, String>,
     cx: &mut gpui::AsyncApp,
+    ordinary_error: &Option<std::rc::Rc<std::cell::RefCell<Option<String>>>>,
 ) {
     if let Some(completion) = completion.take() {
         completion(result, cx);
+    } else if let Err(error) = result {
+        // No screenshot owner is waiting for a handoff. Preserve failure in
+        // the standalone pin worker's final result, not in discarded stderr.
+        crate::capture_failure::record("pin_first_show", &error);
+        retain_worker_startup_error(ordinary_error.as_deref(), error);
+    }
+}
+
+fn retain_worker_startup_error(
+    error_slot: Option<&std::cell::RefCell<Option<String>>>,
+    error: String,
+) {
+    if let Some(slot) = error_slot {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(error);
+        }
     }
 }
 #[link(name = "dwmapi")]
@@ -545,6 +563,9 @@ pub(crate) fn place_initial_pin_with_completion(
     let initial_foreground = unsafe { GetForegroundWindow() };
     let mut original_owner = 0;
     let original_thread = unsafe { GetWindowThreadProcessId(h, Some(&mut original_owner)) };
+    let ordinary_error = cx
+        .try_global::<crate::pin_app::PinStartupErrors>()
+        .map(|state| state.0.clone());
     cx.spawn(async move |cx| {
         use gpui::AppContext;
         let mut timing = PinHandoffTiming::begin();
@@ -560,6 +581,7 @@ pub(crate) fn place_initial_pin_with_completion(
                     &mut completion,
                     Err("原截图已取消，未显示本次贴图".into()),
                     cx,
+                    &ordinary_error,
                 );
                 return;
             }
@@ -608,6 +630,7 @@ pub(crate) fn place_initial_pin_with_completion(
                     &mut completion,
                     Err("贴图首显前原窗口已关闭或身份变更".into()),
                     cx,
+                    &ordinary_error,
                 );
                 return;
             }
@@ -632,6 +655,7 @@ pub(crate) fn place_initial_pin_with_completion(
                         &mut completion,
                         Err(format!("贴图隐藏定位失败：{error}")),
                         cx,
+                        &ordinary_error,
                     );
                     return;
                 }
@@ -669,6 +693,7 @@ pub(crate) fn place_initial_pin_with_completion(
                         &mut completion,
                         Err(format!("贴图隐藏视口同步失败：{error}")),
                         cx,
+                        &ordinary_error,
                     );
                     return;
                 }
@@ -778,6 +803,41 @@ pub(crate) fn place_initial_pin_with_completion(
                             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h));
                         }
                     }
+                    if show {
+                        // If native part creation failed while hidden, retry
+                        // only for this exact, now-visible original PinView.
+                        // Native creation/refresh can synchronously deliver
+                        // window messages; perform it outside the App borrow.
+                        let retry = cx.update_window(window, |view, w, cx| {
+                            if crate::gpui_capture::hwnd(w) != h {
+                                return None;
+                            }
+                            let pin = view.downcast::<crate::pin_view::PinView>().ok()?;
+                            let pin = pin.read(cx);
+                            (pin.shadow.is_none() && pin.state.shadow_enabled)
+                                .then(|| (pin.state.shadow_enabled, crate::theme::palette(cx).muted))
+                        }).ok().flatten();
+                        if let Some((enabled, color)) = retry {
+                            match crate::pin_shadow::PinShadow::new(h, enabled, color) {
+                                Ok(shadow) => {
+                                    let _ = cx.update_window(window, |view, w, cx| {
+                                        if crate::gpui_capture::hwnd(w) == h {
+                                            if let Ok(pin) = view.downcast::<crate::pin_view::PinView>() {
+                                                pin.update(cx, |v, _| {
+                                                    if v.shadow.is_none() {
+                                                        v.shadow = Some(shadow);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    crate::capture_failure::record("pin_shadow_create", &error.to_string());
+                                }
+                            }
+                        }
+                    }
                     crate::pin_shadow::sync_native(h);
                     if completion.is_some() {
                         if !show {
@@ -857,6 +917,7 @@ pub(crate) fn place_initial_pin_with_completion(
                         &mut completion,
                         Err(format!("贴图首显失败：{error}")),
                         cx,
+                        &ordinary_error,
                     );
                 } else {
                     complete_initial_pin(
@@ -872,6 +933,7 @@ pub(crate) fn place_initial_pin_with_completion(
                             timing,
                         }),
                         cx,
+                        &ordinary_error,
                     );
                     // 首帧和截图交接完成后再启动选字，隐藏分组等首次显示。
                     if show {
@@ -905,6 +967,7 @@ pub(crate) fn place_initial_pin_with_completion(
                     &mut completion,
                     Err("贴图首帧未成功呈现，已取消显示".into()),
                     cx,
+                    &ordinary_error,
                 );
                 return;
             }
@@ -1075,6 +1138,16 @@ pub fn manage(owners: &[u32], action: Manage) -> usize {
 #[cfg(test)]
 mod viewport_tests {
     use super::pin_viewport_matches;
+
+    #[test]
+    fn standalone_pin_worker_keeps_first_async_startup_error() {
+        use super::retain_worker_startup_error;
+        let slot = std::cell::RefCell::new(None);
+        retain_worker_startup_error(Some(&slot), "first show timed out".into());
+        retain_worker_startup_error(Some(&slot), "later cleanup failed".into());
+        assert_eq!(slot.into_inner().as_deref(), Some("first show timed out"));
+        retain_worker_startup_error(None, "no standalone pin worker".into());
+    }
 
     #[test]
     fn fractional_dpi_roundoff_is_accepted_but_a_stale_physical_pixel_is_not() {

@@ -334,6 +334,7 @@ pub(crate) struct PinShadowCore {
     inactive_color: Cell<u32>,
     outline: Cell<Option<ShadowOutline>>,
     busy: Cell<bool>,
+    reported_visible_failure: Cell<bool>,
     ledger: Arc<PinShadowLedger>,
 }
 /// 唯一强所有者放在 PinView；native 同步登记只保留 Weak，不能延长窗口寿命。
@@ -369,6 +370,7 @@ impl PinShadow {
             inactive_color: Cell::new(inactive_color),
             outline: Cell::new(None),
             busy: Cell::new(false),
+            reported_visible_failure: Cell::new(false),
             ledger,
         });
         let mut result = Self { core };
@@ -414,12 +416,18 @@ impl PinShadow {
             mutable.ledger.update(|s| s.created_windows += 1);
             crate::remote_display::exclude_from_capture(h)?;
         }
-        result.refresh()?;
+        // The owner is still hidden and its final DPI / layered presentation
+        // may not be readable yet. Keep the successfully created, protected
+        // strips registered; refresh hides them on failure and the hidden
+        // placement / first visible frame will try the same instance again.
         SHADOWS.with(|registry| {
             registry
                 .borrow_mut()
                 .insert(owner.0 as usize, Rc::downgrade(&result.core));
         });
+        if let Err(error) = result.refresh() {
+            eprintln!("pin shadow initial upload failed: {error}");
+        }
         Ok(result)
     }
     pub(crate) fn set_presentation(
@@ -526,12 +534,17 @@ impl PinShadowCore {
         let mut alpha = 255;
         if style & WS_EX_LAYERED.0 as isize != 0 {
             let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
-            unsafe {
-                GetLayeredWindowAttributes(self.owner, None, Some(&mut alpha), Some(&mut flags))?;
-            }
-            if flags.0 & LWA_ALPHA.0 == 0 {
-                alpha = 255;
-            }
+            let readback = unsafe {
+                GetLayeredWindowAttributes(self.owner, None, Some(&mut alpha), Some(&mut flags))
+            };
+            // A per-pixel layered/composition owner need not expose a global
+            // alpha via GetLayeredWindowAttributes. Use our own pin opacity
+            // when that optional query fails, not a failed shadow upload.
+            alpha = shadow_alpha(
+                readback.ok().map(|_| (alpha, flags.contains(LWA_ALPHA))),
+                unsafe { GetPropW(self.owner, w!("RustShot.Pin.Opacity")) }.0 as usize,
+                style & WS_EX_TRANSPARENT.0 as isize != 0,
+            );
         }
         Ok((
             content,
@@ -573,6 +586,13 @@ impl PinShadowCore {
         let result = self.refresh_inner(force);
         if let Err(error) = &result {
             self.fail(error.to_string());
+            if self.enabled.get()
+                && self.owner_valid().is_ok()
+                && unsafe { IsWindowVisible(self.owner) }.as_bool()
+                && !self.reported_visible_failure.replace(true)
+            {
+                crate::capture_failure::record("pin_shadow_refresh", &error.to_string());
+            }
         }
         result
     }
@@ -985,6 +1005,23 @@ fn shadow_extent(dpi: u32) -> Result<u32> {
     }
     Ok((dpi * 10).div_ceil(96))
 }
+/// A native uniform-alpha readback wins; otherwise use the owner's own
+/// configured opacity. This fallback only affects decoration, never the HWND.
+fn shadow_alpha(native: Option<(u8, bool)>, configured: usize, click_through: bool) -> u8 {
+    if let Some((alpha, uniform)) = native {
+        return if uniform { alpha } else { 255 };
+    }
+    let alpha = u8::try_from(configured)
+        .ok()
+        .filter(|alpha| *alpha != 0)
+        .unwrap_or(255);
+    if click_through {
+        alpha.min(153)
+    } else {
+        alpha
+    }
+}
+
 fn presentation_perimeter(
     enabled: bool,
     content: ShadowRect,
@@ -1210,6 +1247,69 @@ fn shadow_pixel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_shadow_uniform_alpha_readback_and_composition_fallback_are_distinct() {
+        assert_eq!(shadow_alpha(Some((26, true)), 240, false), 26);
+        assert_eq!(shadow_alpha(Some((0, true)), 240, true), 0);
+        assert_eq!(shadow_alpha(Some((12, false)), 120, false), 255);
+        assert_eq!(shadow_alpha(None, 220, false), 220);
+        assert_eq!(shadow_alpha(None, 220, true), 153);
+        assert_eq!(shadow_alpha(None, 90, true), 90);
+        assert_eq!(shadow_alpha(None, 0, false), 255);
+        assert_eq!(shadow_alpha(None, 256, false), 255);
+    }
+
+    #[test]
+    fn pin_shadow_recovers_initial_upload_without_recreating_hidden_strips() {
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP,
+                100, 100, 160, 120, None, None,
+                Some(HINSTANCE(GetModuleHandleW(None).unwrap().0)), None,
+            ).unwrap()
+        };
+        struct HiddenOwner(HWND);
+        impl Drop for HiddenOwner {
+            fn drop(&mut self) {
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+        let _owner = HiddenOwner(owner);
+        crate::pin_native::mark(owner).unwrap();
+        let injected = Rc::new(Cell::new(false));
+        let failure = injected.clone();
+        let observe = observe_uploads_for_qa(Rc::new(move |_, _| {
+            if !failure.replace(true) {
+                Err("injected transient first upload failure".into())
+            } else {
+                Ok(())
+            }
+        })).unwrap();
+        let shadow = PinShadow::new(owner, true, 0x555555).unwrap();
+        assert!(injected.get(), "must exercise a real hidden strip upload");
+        let ledger = shadow.ledger();
+        let failed = ledger.snapshot();
+        assert_eq!(failed.created_windows, 4);
+        assert!(failed.errors.iter().any(|e| e.contains("injected transient")));
+        let parts = shadow.probe().unwrap().parts;
+        assert!(parts.iter().all(|part| !part.visible));
+        drop(observe);
+        sync_native(owner);
+        let recovered = ledger.snapshot();
+        assert!(recovered.successful_uploads > failed.successful_uploads);
+        assert_eq!(recovered.created_windows, failed.created_windows);
+        let after = shadow.probe().unwrap().parts;
+        assert_eq!(
+            parts.iter().map(|p| (p.hwnd, p.token)).collect::<Vec<_>>(),
+            after.iter().map(|p| (p.hwnd, p.token)).collect::<Vec<_>>(),
+        );
+        assert!(after.iter().all(|p| !p.visible));
+        drop(shadow);
+        let closed = ledger.snapshot();
+        assert!(closed.closed);
+        assert_eq!(closed.destroyed_or_already_gone_windows, 4);
+    }
 
     #[test]
     fn pin_shadow_follows_rounded_outline_and_keeps_corners_clear() {

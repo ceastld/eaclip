@@ -361,6 +361,17 @@ pub(crate) fn preview(image: Image) -> Result<Arc<RenderImage>> {
     )])))
 }
 impl PinView {
+    // A driver can reject native shadow creation during hidden initialization.
+    // Retry once at first show, and let a user's explicit toggle retry later.
+    pub(crate) fn ensure_native_shadow(&mut self, w: &Window, cx: &App) -> Result<()> {
+        if self.shadow.is_none() {
+            self.shadow = Some(crate::pin_shadow::PinShadow::new(
+                hwnd(w), self.state.shadow_enabled, crate::theme::palette(cx).muted,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn open(image: Image, origin: (i32, i32), cx: &mut App) -> Result<()> {
         let state = PinState {
             zoom: pin_model::fit((image.width, image.height), native::work_area(origin)),
@@ -1235,13 +1246,8 @@ impl PinView {
         let initialized = handle.update(cx, |v, w, cx| -> Result<()> {
             crate::pin_native::begin_initial_pin(hwnd(w), show)?;
             crate::pin_handoff_smoke::mark("pin_shadow_begin");
-            match crate::pin_shadow::PinShadow::new(
-                hwnd(w),
-                v.state.shadow_enabled,
-                crate::theme::palette(cx).muted,
-            ) {
-                Ok(shadow) => v.shadow = Some(shadow),
-                Err(error) => eprintln!("贴图阴影创建失败：{error}"),
+            if let Err(error) = v.ensure_native_shadow(w, cx) {
+                eprintln!("贴图阴影创建失败：{error}");
             }
             crate::pin_handoff_smoke::mark("pin_shadow_end");
             crate::pin_handoff_smoke::mark("pin_drop_begin");
@@ -3457,6 +3463,9 @@ impl PinView {
                 }
                 PinAction::Shadow => {
                     self.state.shadow_enabled = !self.state.shadow_enabled;
+                    if self.state.shadow_enabled {
+                        self.ensure_native_shadow(w, cx)?;
+                    }
                     if let Some(shadow) = &self.shadow {
                         shadow.set_presentation(
                             self.state.shadow_enabled,

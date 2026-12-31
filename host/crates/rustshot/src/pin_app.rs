@@ -11,6 +11,12 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 #[path = "pin_initial_position_tests.rs"]
 mod initial_position_tests;
 
+/// A single-pin worker reports errors only after GPUI returns. Keep the same
+/// error slot alive through asynchronous native first-show so a failed worker
+/// cannot silently exit successfully merely because the HWND was constructed.
+pub(crate) struct PinStartupErrors(pub(crate) Rc<RefCell<Option<String>>>);
+impl gpui::Global for PinStartupErrors {}
+
 fn decode(bytes: &[u8]) -> Result<Image> {
     let fail = |error: &dyn std::fmt::Display| -> Box<dyn std::error::Error> {
         trf!(
@@ -508,6 +514,9 @@ fn run_with(
         .with_assets(crate::toolbar_icons::IconAssets)
         .run(move |cx: &mut App| {
             crate::theme::install_with_preferences(cx, &preferences);
+            if matches!(mode.as_str(), "--pin-file" | "--pin-edit-file" | "--pin-clipboard") {
+                cx.set_global(PinStartupErrors(errors.clone()));
+            }
             let mut cursor = windows::Win32::Foundation::POINT::default();
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
