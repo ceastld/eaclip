@@ -1,6 +1,6 @@
 name: macOS Release packaging probe
 
-# Build and discard an ad hoc signed image. No credentials, uploads or tags.
+# Discard ad hoc builds by default. Manual device tests can retain ciphertext for one day.
 on:
   push:
     branches: [codex/macos-probe]
@@ -26,6 +26,10 @@ on:
         type: choice
         options: [macos-15, macos-26]
         default: macos-15
+      test_recipient:
+        description: Optional age public key for a private device test on codex/macos-probe
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -75,9 +79,29 @@ jobs:
             echo 'Release clipboard code still depends on the unavailable Clang helper.' >&2
             exit 1
           fi
+      - name: Prepare encryption for an explicitly requested device test
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_recipient != '' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          TEST_RECIPIENT: ${{ inputs.test_recipient }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/codex/macos-probe && "$TEST_RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]]
+          command -v age >/dev/null || brew install age
+          printf 'EaClip' | age -r "$TEST_RECIPIENT" >/dev/null
       - name: Install the disposable DMG and test the isolated clipboard on ZIP replacement and rollback
+        env:
+          EACLIP_TEST_RECIPIENT: ${{ inputs.test_recipient }}
         run: |
           python3 -B scripts/verify_macos_release.py | tee "$RUNNER_TEMP/install-check.txt"
           grep -F 'Installed the read-only DMG in isolation, detached it and rendered a Chinese GPUI search result.' "$RUNNER_TEMP/install-check.txt"
           grep -F 'The installed app reopened an isolated clipboard record after ZIP replacement and DMG rollback.' "$RUNNER_TEMP/install-check.txt"
           grep -F 'Verified arm64 Release binary, app, icon, fixture and disposable DMG' "$RUNNER_TEMP/install-check.txt"
+      - name: Keep the encrypted device test for one day
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/macos-probe' && inputs.test_recipient != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eaclip-device-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/EaClip-test.dmg.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

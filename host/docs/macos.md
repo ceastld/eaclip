@@ -388,6 +388,12 @@ python -B -m unittest discover -s scripts -p 'test_macos*py'
 
 验证结束后清理临时目录。不会写入系统应用目录或真实剪贴板，不使用开发者凭据。跨版本迁移、Developer ID 签名、公证和从浏览器下载后首次打开的 Gatekeeper 行为仍需单独验收。
 
+### 在自己的 Mac 试用验证包
+
+默认不保留安装包。需要在自己的设备上验收时，在本机用 `age-keygen -o mac-test.key` 生成一次性密钥。手动运行打包验证工作流，选择 `codex/macos-probe`，在 `test_recipient` 中只填以 `age1` 开头的公钥。私钥留在本机，切勿放进仓库或 Actions 输入。
+
+验证全部通过后，工作流只上传加密的 `EaClip-test.dmg.age`，保留一天。取回后用 `age -d -i mac-test.key -o EaClip-test.dmg EaClip-test.dmg.age` 解密，用 `shasum -a 256 EaClip-test.dmg` 对照同一次运行的 `Device test DMG SHA-256`。使用独立测试账户打开，避免与已有数据混用。此包只带临时签名，未公证，仅用于个人验收。
+
 在 `host/` 下使用 Python 3.11 或更新版本。下面的预检只读取项目版本、特性、图标和标识，不提交公证，也不会创建安装包。
 
 ```bash

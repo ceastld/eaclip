@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -212,6 +213,27 @@ def verify(stage, target, run, start=launch):
     return image.stat().st_size
 
 
+def device_test(image, env, run):
+    """Only a manual probe can export the verified image, encrypted to one recipient."""
+    key = env.get("EACLIP_TEST_RECIPIENT")
+    if not key:
+        return
+    if (env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or env.get("GITHUB_REF") != "refs/heads/codex/macos-probe"
+            or not re.fullmatch("age1[a-z0-9]{58}", key)):
+        raise ValueError("Expected a manual device test and an age public key")
+    destination = Path(env["RUNNER_TEMP"]) / "EaClip-test.dmg.age"
+    if not destination.is_absolute() or os.path.lexists(destination):
+        raise ValueError("Expected a fresh runner output")
+    with image.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    run("age", "-r", key, "-o", destination, image)
+    with destination.open("rb") as stream:
+        if stream.readline(64) != b"age-encryption.org/v1\n":
+            raise ValueError("Expected an encrypted age file")
+    print("Device test DMG SHA-256", digest)
+
+
 if __name__ == "__main__":
     if sys.platform != "darwin" or platform.machine() != "arm64":
         sys.exit("Run on an Apple Silicon Mac")
@@ -219,4 +241,5 @@ if __name__ == "__main__":
         sys.exit("The disposable check accepts no signing or output options")
     with tempfile.TemporaryDirectory(prefix="eaclip-release-check-") as folder:
         size = verify(Path(folder), release.HOST / "target/macos-dist-build", release.command)
+        device_test(Path(folder) / "EaClip-Release-Check.dmg", os.environ, release.command)
     print(f"Verified arm64 Release binary, app, icon, fixture and disposable DMG ({size} bytes)")
