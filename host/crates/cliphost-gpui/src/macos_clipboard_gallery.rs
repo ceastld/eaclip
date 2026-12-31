@@ -480,7 +480,9 @@ impl Panel {
         #[cfg(target_os = "macos")]
         if self.pending.is_none()
             && self.host.is_some()
-            && (self.loading || self.reading.iter().any(|&i| !self.entries[i].is_pin()))
+            && (self.loading
+                || self.measurement.is_some()
+                || self.reading.iter().any(|&i| !self.entries[i].is_pin()))
         {
             files::cancel_pending();
         }

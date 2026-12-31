@@ -200,8 +200,8 @@ static uint64_t geDimensions(RSGEmbedded *s, NSString *key, uint64_t epoch) {
     return current ? ((uint64_t)width << 32) | (uint64_t)height : 0;
 }
 
-uint64_t rustshot_embedded_dimensions(const uint8_t *bytes) {
-    if (NSThread.isMainThread) return 0;
+uint64_t rustshot_embedded_dimensions(const uint8_t *bytes, uint64_t *observed) {
+    if (NSThread.isMainThread || !observed) return 0;
     @autoreleasepool {
         RSGEmbedded *s = geInstalled();
         NSString *key = geDecodeKey(bytes);
@@ -214,7 +214,46 @@ uint64_t rustshot_embedded_dimensions(const uint8_t *bytes) {
                 @catch (NSException *error) { size = 0; }
             }
         });
-        return epoch == atomic_load(&s->epoch) ? size : 0;
+        if (!size || epoch != atomic_load(&s->epoch)) return 0;
+        *observed = epoch;
+        return size;
+    }
+}
+
+// Later videos can take seconds to measure. Check the matched originals
+// together just before publication. Only file identity is needed here, not
+// another ImageIO/AVFoundation pass. Keep I/O off the catalog writer queue.
+static bool geCheckDimensionHits(RSGEmbedded *s, uint64_t epoch, const uint8_t *keys,
+                                 size_t count, uint8_t *valid) {
+    if (!s || !keys || !valid || !count || count > MaxEntries || epoch != atomic_load(&s->epoch))
+        return false;
+    __block NSDictionary<NSString *,GalleryEntry> *snapshot = nil;
+    __block NSString *stamp = nil;
+    dispatch_sync(s.queue,^{
+        snapshot = geSnapshot(s,epoch);
+        stamp = s.stamp;
+    });
+    if (!snapshot) return false;
+    for (size_t i=0; i<count; ++i) @autoreleasepool {
+        if (epoch != atomic_load(&s->epoch)) return false;
+        NSString *key = geDecodeKey(keys + 64*i);
+        GalleryEntry row = key ? snapshot[key] : nil;
+        valid[i] = row && gStillCurrent(row) ? 1 : 0;
+    }
+    __block BOOL current = NO;
+    dispatch_sync(s.queue,^{
+        current = geSnapshot(s,epoch) && [stamp isEqual:s.stamp];
+    });
+    return current && epoch == atomic_load(&s->epoch);
+}
+
+bool rustshot_embedded_check_dimensions(uint64_t epoch, const uint8_t *keys, size_t count, uint8_t *valid) {
+    if (NSThread.isMainThread) return false;
+    @autoreleasepool {
+        RSGEmbedded *s = geInstalled();
+        if (!s) return false;
+        @try { return geCheckDimensionHits(s,epoch,keys,count,valid); }
+        @catch (NSException *error) { return false; }
     }
 }
 

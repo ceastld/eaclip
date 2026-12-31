@@ -1,5 +1,5 @@
-//! Explicit one-shot return to the source app. Ordinary Enter and Copy never
-//! use this route. The host validates the actual records and target again.
+//! One-shot return to the source app. Plain Return requires explicit opt-in
+//! for this session. The host validates the records and target again.
 use super::ListEditTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

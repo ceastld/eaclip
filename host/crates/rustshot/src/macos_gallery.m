@@ -1697,7 +1697,9 @@ int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDat
             struct stat absent;
             if (!fstatat(parent,"RustShotGallery",&absent,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 18;
             other = gCatalog(base);
+            uint8_t currentHit = 0;
             if (other < 0 || !gStore(other,gLoad(dir),nil) || geBound(s) ||
+                geCheckDimensionHits(s,2,item.key,1,&currentHit) ||
                 !geList(s,2,NULL,geIgnore) || geThumbnail(s,key,2) || !gePrepare(s,request) ||
                 gStarred(gLoad(dir)) || gStarred(gLoad(other))) return 19;
             RSGEmbedded *replacement = geBind(base,other,queue);
@@ -1812,10 +1814,23 @@ int rustshot_embedded_batch_fixture(void *context, GERowSink sink,
             dispatch_sync(queue,^{});
             if (geBatchCurrent(s,pending) || gePrepare(s,cancel) != GEChanged ||
                 ![gLoad(dir) isEqualToArray:starred] || geList(s,2,NULL,geIgnore)) return 21;
+            // A matches first. It can be replaced while C is still being
+            // measured, without any change to the index or the search epoch.
+            uint8_t hitKeys[128], currentHits[2] = {0};
+            memcpy(hitKeys,pair[1].key,64);
+            memcpy(hitKeys+64,pair[0].key,64);
+            uint64_t expectedSize = ((uint64_t)8 << 32) | 4;
+            if (geCheckDimensionHits(s,1,hitKeys,2,currentHits) ||
+                geDimensions(s,geDecodeKey(hitKeys),2) != expectedSize ||
+                !geCheckDimensionHits(s,2,hitKeys,2,currentHits) || !currentHits[0] || !currentHits[1])
+                return 30;
             reveal = geBatchRequest(s,pair,2,GReveal);
             pending = geBatchRequest(s,pair,2,GPdf);
             if (gePrepare(s,reveal) || gePrepare(s,pending) || renameat(parent,"a.png",parent,"original.png") ||
                 ![first writeToURL:a options:NSDataWritingWithoutOverwriting error:NULL]) return 22;
+            if (geDimensions(s,geDecodeKey(hitKeys+64),2) != expectedSize ||
+                !geCheckDimensionHits(s,2,hitKeys,2,currentHits) || currentHits[0] || !currentHits[1])
+                return 31;
             if (gAllCurrent(rows) || geBatchCurrent(s,reveal) || geBatchCurrent(s,pending) ||
                 gePrepare(s,geBatchRequest(s,pair,2,GEClearStar)) != GEChanged ||
                 gePrepare(s,geBatchRequest(s,pair,2,GExport)) != GEChanged ||
@@ -1823,9 +1838,13 @@ int rustshot_embedded_batch_fixture(void *context, GERowSink sink,
             if (unlinkat(parent,"a.png",0) || symlinkat("original.png",parent,"a.png") ||
                 !gePrepare(s,geBatchRequest(s,pair,2,GReveal)) ||
                 !gePrepare(s,geBatchRequest(s,pair,2,GEClearStar))) return 24;
+            if (!geCheckDimensionHits(s,2,hitKeys,2,currentHits) || currentHits[0] || !currentHits[1])
+                return 32;
             if (unlinkat(parent,"a.png",0) || renameat(parent,"original.png",parent,"a.png") ||
                 !gUpdateChecked(dir,GImport,@[a],nil,nil,&skipped,any) || geList(s,2,NULL,geIgnore) ||
                 gePrepare(s,geBatchRequest(s,pair,2,GEClearStar)) != GEChanged) return 25;
+            if (!geCheckDimensionHits(s,2,hitKeys,2,currentHits) || currentHits[0] || !currentHits[1])
+                return 33;
             if (![first isEqual:[NSData dataWithContentsOfURL:a]] ||
                 ![last isEqual:[NSData dataWithContentsOfURL:c]]) return 26;
             return 0;

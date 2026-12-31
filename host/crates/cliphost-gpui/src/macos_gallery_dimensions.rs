@@ -50,19 +50,53 @@ pub(super) fn take_filters(
     filters
 }
 
-fn measure(origin: Origin) -> Option<(u32, u32)> {
+struct Measured {
+    size: (u32, u32),
+    #[cfg(target_os = "macos")]
+    hit: Option<files::DimensionHit>,
+}
+
+fn measure(origin: Origin) -> Option<Measured> {
     match origin {
         #[cfg(target_os = "macos")]
-        Origin::File(entry) => files::dimensions(&entry),
+        Origin::File(entry) => files::measure_dimensions(&entry).map(|hit| Measured {
+            size: hit.size,
+            hit: Some(hit),
+        }),
         #[cfg(target_os = "macos")]
         Origin::Pin(_) => None,
         #[cfg(any(test, debug_assertions))]
-        Origin::Sample(seed) => Some(match seed {
-            2 => (1920, 1080),
-            0 => (1280, 800),
-            _ => (640, 480),
+        Origin::Sample(seed) => Some(Measured {
+            size: match seed {
+                2 => (1920, 1080),
+                0 => (1280, 800),
+                _ => (640, 480),
+            },
+            #[cfg(target_os = "macos")]
+            hit: None,
         }),
     }
+}
+
+fn retain_current(
+    matches: &mut Vec<usize>,
+    sizes: &mut HashMap<usize, (u32, u32)>,
+    valid: Option<&[bool]>,
+) {
+    let Some(valid) = valid.filter(|flags| flags.len() == matches.len()) else {
+        matches.clear();
+        sizes.clear();
+        return;
+    };
+    let mut flags = valid.iter();
+    matches.retain(|index| {
+        if flags.next() == Some(&true) {
+            true
+        } else {
+            sizes.remove(index);
+            false
+        }
+    });
 }
 
 impl Panel {
@@ -89,6 +123,8 @@ impl Panel {
             Timer::after(Duration::from_millis(230)).await;
             let mut matches = Vec::new();
             let mut sizes = HashMap::new();
+            #[cfg(target_os = "macos")]
+            let mut hits = Vec::new();
             for index in candidates {
                 let Ok(Some(origin)) = this.update(cx, |panel, cx| {
                     if !panel.scanning(scan, cx) {
@@ -102,12 +138,29 @@ impl Panel {
                     .background_executor()
                     .spawn(async move { measure(origin) })
                     .await;
-                if let Some(size) =
-                    size.filter(|size| filters.iter().all(|filter| filter.matches(*size)))
+                if let Some(measured) =
+                    size.filter(|item| filters.iter().all(|filter| filter.matches(item.size)))
                 {
                     matches.push(index);
-                    sizes.insert(index, size);
+                    sizes.insert(index, measured.size);
+                    #[cfg(target_os = "macos")]
+                    if let Some(hit) = measured.hit {
+                        hits.push(hit);
+                    }
                 }
+            }
+            // A file found early in the scan may have moved while later
+            // videos were being measured. Fixtures never enter the provider.
+            #[cfg(target_os = "macos")]
+            if !hits.is_empty() {
+                if !matches!(this.update(cx, |panel, cx| panel.scanning(scan, cx)), Ok(true)) {
+                    return;
+                }
+                let valid = cx
+                    .background_executor()
+                    .spawn(async move { files::current_dimension_hits(&hits) })
+                    .await;
+                retain_current(&mut matches, &mut sizes, valid.as_deref());
             }
             let _ = this.update(cx, |panel, cx| {
                 // Publish the ordered list and its selection together. A
@@ -152,6 +205,14 @@ mod tests {
         assert!(filters.iter().all(|f| f.matches((1920, 1080))));
         assert!(!filters.iter().all(|f| f.matches((1920, 10800))));
         assert!(!filters.iter().all(|f| f.matches((1080, 1920))));
+
+        let mut matches = vec![8, 2, 5];
+        let mut sizes = HashMap::from([(8, (1, 2)), (2, (1, 2)), (5, (1, 2))]);
+        retain_current(&mut matches, &mut sizes, Some(&[true, false, true]));
+        assert_eq!(matches, [8, 5]);
+        assert!(!sizes.contains_key(&2) && sizes.len() == 2);
+        retain_current(&mut matches, &mut sizes, None);
+        assert!(matches.is_empty() && sizes.is_empty());
     }
 
     #[test]

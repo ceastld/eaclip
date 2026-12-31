@@ -68,7 +68,13 @@ type PngSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 unsafe extern "C" {
     fn rustshot_embedded_list(context: *mut c_void, sink: RowSink) -> i32;
     fn rustshot_embedded_thumbnail(key: *const u8, context: *mut c_void, sink: PngSink);
-    fn rustshot_embedded_dimensions(key: *const u8) -> u64;
+    fn rustshot_embedded_dimensions(key: *const u8, observed: *mut u64) -> u64;
+    fn rustshot_embedded_check_dimensions(
+        epoch: u64,
+        keys: *const u8,
+        count: usize,
+        valid: *mut u8,
+    ) -> bool;
     fn rustshot_embedded_perform(item: *const BatchItem, action: u32) -> i32;
     fn rustshot_embedded_batch(items: *const BatchItem, count: usize, action: u32) -> i32;
     fn rustshot_embedded_revision() -> u64;
@@ -192,15 +198,53 @@ unsafe extern "C" fn receive_png(context: *mut c_void, data: *const u8, len: usi
     }
 }
 
-/// Resolve orientation-aware dimensions on the worker using the same
-/// opaque catalog key as thumbnail retrieval.
-pub fn dimensions(entry: &Entry) -> Option<(u32, u32)> {
+/// The opaque key and the catalog epoch are bound to the same measurement.
+#[derive(Clone, Copy, Debug)]
+pub struct DimensionHit {
+    pub size: (u32, u32),
+    key: [u8; 64],
+    epoch: u64,
+}
+
+/// Worker only. Retain the lookup identity for a final, metadata-only check.
+pub fn measure_dimensions(entry: &Entry) -> Option<DimensionHit> {
     if !valid_key(&entry.key) {
         return None;
     }
-    let raw = unsafe { rustshot_embedded_dimensions(entry.key.as_ptr()) };
+    let key: [u8; 64] = entry.key.as_bytes().try_into().ok()?;
+    let mut epoch = 0;
+    let raw = unsafe { rustshot_embedded_dimensions(key.as_ptr(), &mut epoch) };
     let (w, h) = ((raw >> 32) as u32, raw as u32);
-    (w > 0 && h > 0).then_some((w, h))
+    (w > 0 && h > 0 && epoch != 0).then_some(DimensionHit {
+        size: (w, h),
+        key,
+        epoch,
+    })
+}
+
+pub fn dimensions(entry: &Entry) -> Option<(u32, u32)> {
+    measure_dimensions(entry).map(|hit| hit.size)
+}
+
+/// Worker only. One flag per input, or None if the entire scan expired.
+pub fn current_dimension_hits(hits: &[DimensionHit]) -> Option<Vec<bool>> {
+    let epoch = hits.first()?.epoch;
+    if hits.len() > 2000 || hits.iter().any(|hit| hit.epoch != epoch) {
+        return None;
+    }
+    let keys: Vec<[u8; 64]> = hits.iter().map(|hit| hit.key).collect();
+    let mut valid = vec![0u8; hits.len()];
+    // Native consumes the contiguous keys synchronously, writes one byte
+    // per row, and never stores either pointer. Discard partial results.
+    let current = unsafe {
+        rustshot_embedded_check_dimensions(
+            epoch,
+            keys.as_ptr().cast(),
+            keys.len(),
+            valid.as_mut_ptr(),
+        )
+    };
+    current.then(|| valid.into_iter().map(|bit| bit == 1).collect())
 }
 
 /// Worker only. Returns a small PNG or None for unavailable or stale media.
@@ -504,6 +548,14 @@ mod tests {
             starred: false,
         };
         assert!(thumbnail(&entry).is_none());
+        assert!(dimensions(&entry).is_none());
+        let hit = DimensionHit {
+            size: (600, 300),
+            key: [b'a'; 64],
+            epoch: 1,
+        };
+        let later = DimensionHit { epoch: 2, ..hit };
+        assert!(current_dimension_hits(&[hit, later]).is_none());
         assert!(perform(&entry, Action::Copy).is_err());
         entry.key = "a".repeat(64);
         for kind in [Kind::Gif, Kind::Movie] {
