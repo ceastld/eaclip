@@ -539,6 +539,25 @@ fn pin_viewport_matches(logical: [f32; 2], dpi: f32, expected: (u32, u32)) -> bo
         && (logical[1] * dpi).round() == expected.1 as f32
 }
 
+/// WM_DPICHANGED applies the system suggested rect synchronously during
+/// SetWindowPos. In ordinary pins that can replace the requested physical
+/// origin. Retry only the hidden original pin, never an already visible pin
+/// or the capture handoff, and keep the exact client/Present gate.
+fn retry_hidden_pin_placement(
+    ordinary_pin: bool,
+    visible: bool,
+    attempts: u8,
+    elapsed: std::time::Duration,
+    actual: Option<Placement>,
+    expected: Placement,
+) -> bool {
+    ordinary_pin
+        && !visible
+        && (1..3).contains(&attempts)
+        && elapsed >= std::time::Duration::from_millis(32)
+        && actual.is_some_and(|p| p != expected)
+}
+
 /// 首建保持隐藏，等尺寸正确的 GPUI 成功 Present 后再显示；不重放初始缓存尺寸。
 /// 所有原生显示/焦点操作均在 App/Window 借用结束后，且绑定原 WindowHandle。
 pub(crate) fn place_initial_pin(
@@ -570,7 +589,8 @@ pub(crate) fn place_initial_pin_with_completion(
         use gpui::AppContext;
         let mut timing = PinHandoffTiming::begin();
         let since = std::time::Instant::now();
-        let mut placed = false;
+        let mut placement_attempts = 0;
+        let mut last_placement = since;
         let mut initial_serial = 0;
         let mut frame_hint = None;
         loop {
@@ -634,9 +654,19 @@ pub(crate) fn place_initial_pin_with_completion(
                 );
                 return;
             }
-            if !placed {
+            if placement_attempts == 0
+                || retry_hidden_pin_placement(
+                    completion.is_none(),
+                    unsafe { IsWindowVisible(h) }.as_bool(),
+                    placement_attempts,
+                    last_placement.elapsed(),
+                    rect(h).ok(),
+                    p,
+                )
+            {
                 // 工厂闭包时 Window 尚未登记，原生尺寸回调无法回填它的 viewport。
-                // 在 App 借用外补一次隐藏定位；完成真正的布局后才允许 Present/首显。
+                // 在 App 借用外隐藏定位；跨 DPI 的 suggested-rect 若改变物理原点，
+                // 普通贴图有限重试，仍然等真实布局、客户区尺寸和 Present。
                 let positioned = unsafe {
                     SetWindowPos(
                         h,
@@ -700,7 +730,9 @@ pub(crate) fn place_initial_pin_with_completion(
                 if let Some(timing) = &mut timing {
                     timing.hidden_placement_completed_qpc = handoff_qpc();
                 }
-                placed = true;
+                placement_attempts += 1;
+                last_placement = std::time::Instant::now();
+                frame_hint = None;
                 continue;
             }
             let serial = unsafe { GetPropW(h, w!("RustShot.GpuiPresentSerial")) }.0 as usize;
@@ -1138,6 +1170,27 @@ pub fn manage(owners: &[u32], action: Manage) -> usize {
 #[cfg(test)]
 mod viewport_tests {
     use super::pin_viewport_matches;
+
+    #[test]
+    fn mixed_dpi_hidden_pin_reapplies_only_stale_native_geometry_within_budget() {
+        use super::{retry_hidden_pin_placement, Placement};
+        use std::time::Duration;
+        let expected = Placement { x: -800, y: 60, width: 420, height: 310 };
+        let moved = Placement { x: -763, width: 525, ..expected };
+        let retry = |ordinary, visible, attempts, ms, actual| {
+            retry_hidden_pin_placement(
+                ordinary, visible, attempts, Duration::from_millis(ms), actual, expected,
+            )
+        };
+        assert!(retry(true, false, 1, 32, Some(moved)));
+        assert!(retry(true, false, 2, 60, Some(moved)));
+        assert!(!retry(true, false, 1, 31, Some(moved)));
+        assert!(!retry(true, false, 3, 60, Some(moved)));
+        assert!(!retry(true, true, 1, 60, Some(moved)));
+        assert!(!retry(false, false, 1, 60, Some(moved)));
+        assert!(!retry(true, false, 1, 60, Some(expected)));
+        assert!(!retry(true, false, 1, 60, None));
+    }
 
     #[test]
     fn standalone_pin_worker_keeps_first_async_startup_error() {
