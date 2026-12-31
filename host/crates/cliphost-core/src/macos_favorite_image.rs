@@ -14,7 +14,7 @@ fn invalid() -> String {
     .into()
 }
 
-fn allowed_path(path: &Path) -> bool {
+pub(super) fn allowed_path(path: &Path) -> bool {
     path.to_str().and_then(classify) == Some(Kind::Image) && extension(path).is_some()
 }
 
@@ -38,7 +38,7 @@ pub(super) struct Import {
 }
 
 impl Import {
-    fn read(path: &Path) -> Result<Self, String> {
+    pub(super) fn read(path: &Path) -> Result<Self, String> {
         let expected = extension(path).ok_or_else(invalid)?;
         let pin = macos_local_paths::open_for_reveal(path, true).ok_or_else(invalid)?;
         let stamp = Stamp::read(&pin).map_err(|_| invalid())?;
@@ -70,6 +70,20 @@ impl Import {
 
     pub(super) fn verify(&self) -> Result<(), String> {
         self.stamp.verify(&self.path)
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.original.bytes
+    }
+
+    pub(super) fn preview(&self) -> (&[u8], &'static str, u32, u32, usize) {
+        (
+            &self.preview,
+            self.original.extension,
+            self.width,
+            self.height,
+            self.original.bytes.len(),
+        )
     }
 
     pub(super) fn publish(&self, library: &Path) -> Result<Asset, String> {
@@ -112,13 +126,7 @@ impl MacClipboardFavorite {
         let Media::LocalImage(image) = &self.media else {
             return None;
         };
-        Some((
-            &image.preview,
-            image.original.extension,
-            image.width,
-            image.height,
-            image.original.bytes.len(),
-        ))
+        Some(image.preview())
     }
 }
 

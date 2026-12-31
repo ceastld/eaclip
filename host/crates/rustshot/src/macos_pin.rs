@@ -403,6 +403,7 @@ pub enum ItemAction {
     SendToDevice = 1 << 39,
     Table = 1 << 40,
     OpenUrl = 1 << 41,
+    SaveImageToHistory = 1 << 42,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {
@@ -564,6 +565,17 @@ mod tests {
         assert_eq!(menu_choice(&actions, tag | 1), None);
         assert_eq!(menu_choice(&[Copy], tag), None);
         assert_ne!(menu_mask(&actions) & tag, 0);
+    }
+
+    #[test]
+    fn macos_history_image_menu_requires_an_explicit_allowed_command() {
+        use ItemAction::*;
+        let choices = [Copy, PreviewImage, SaveImageToHistory];
+        let tag = 1u64 << 42;
+        assert_eq!(menu_mask(&choices) & tag, tag);
+        assert_eq!(menu_choice(&choices, tag), Some(SaveImageToHistory));
+        assert_eq!(menu_choice(&choices[..2], tag), None);
+        assert_eq!(menu_choice(&choices, tag | PreviewImage as u64), None);
     }
 
     #[test]

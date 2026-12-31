@@ -568,16 +568,19 @@ static NSArray<NSString *> *gBatchLeaves(NSArray<GalleryEntry> *chosen, GalleryA
 
 // Worker only. Reject the entire selection if one item is stale, unavailable,
 // animated, too large or mislabelled. Never reopen source files in the tools.
-static NSArray<NSData *> *gSnapshots(NSArray<GalleryEntry> *chosen, GalleryAction action) {
+static NSArray<NSData *> *gSnapshotsWhile(NSArray<GalleryEntry> *chosen, GalleryAction action,
+                                         GMayPublish current) {
     if (!gAllowsImages(chosen,action)) return nil;
     NSMutableArray<NSData *> *images = [NSMutableArray arrayWithCapacity:chosen.count];
     NSUInteger remaining = MaxImage;
     for (GalleryEntry entry in chosen) @autoreleasepool {
+        if (current && !current()) return nil;
         int fd = gCurrent(entry);
         if (fd < 0) return nil;
         @try {
             NSData *bytes = gRead(fd,MIN(remaining,[entry[@"size"] unsignedIntegerValue]));
-            if (bytes.length != [entry[@"size"] unsignedIntegerValue] || !gRaster(bytes,NO,NO) ||
+            if ((current && !current()) || bytes.length != [entry[@"size"] unsignedIntegerValue] ||
+                !gRaster(bytes,NO,NO) ||
                 ![gIdentity(fd) isEqual:entry[@"identity"]]) return nil;
             remaining -= bytes.length;
             [images addObject:bytes];
@@ -586,14 +589,84 @@ static NSArray<NSData *> *gSnapshots(NSArray<GalleryEntry> *chosen, GalleryActio
     return [images copy];
 }
 
-static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) {
+static NSArray<NSData *> *gSnapshots(NSArray<GalleryEntry> *chosen, GalleryAction action) {
+    return gSnapshotsWhile(chosen,action,nil);
+}
+
+// For a group from one folder, walk each directory component just twice
+// (before and after), not once per image on the AppKit handoff. Each leaf
+// still passes the same local, resident, regular-file and identity checks.
+static BOOL gCurrentInFolder(NSArray<GalleryEntry> *chosen, NSString *folder, GMayPublish current) {
+    int parent = gLocal(folder,YES);
+    if (parent < 0) return NO;
+    @try {
+        for (GalleryEntry entry in chosen) @autoreleasepool {
+            if (current && !current()) return NO;
+            NSString *path = entry[@"path"];
+            if (!gPathOK(path)) return NO;
+            int fd = gChild(parent,path.lastPathComponent.fileSystemRepresentation,NO);
+            if (fd < 0) return NO;
+            struct stat info;
+            BOOL valid = [gIdentity(fd) isEqual:entry[@"identity"]] && !fstat(fd,&info) &&
+                (uint64_t)info.st_size == [entry[@"size"] unsignedLongLongValue];
+            close(fd);
+            if (!valid) return NO;
+        }
+        int again = gLocal(folder,YES);
+        if (again < 0) return NO;
+        struct stat a, b;
+        BOOL same = !fstat(parent,&a) && !fstat(again,&b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+        close(again);
+        return same && (!current || current());
+    } @finally { close(parent); }
+}
+
+static BOOL gAllCurrentWhile(NSArray<GalleryEntry> *chosen, GMayPublish current) {
     if (!chosen.count || chosen.count > MaxGroup) return NO;
+    if (chosen.count >= 3) {
+        NSString *folder = [chosen.firstObject[@"path"] stringByDeletingLastPathComponent];
+        BOOL shared = folder.length > 1;
+        for (GalleryEntry row in chosen) {
+            if (![[row[@"path"] stringByDeletingLastPathComponent] isEqual:folder]) {
+                shared = NO;
+                break;
+            }
+        }
+        if (shared) return gCurrentInFolder(chosen,folder,current);
+    }
     for (GalleryEntry entry in chosen) @autoreleasepool {
+        if (current && !current()) return NO;
         int fd = gCurrent(entry);
         if (fd < 0) return NO;
+        struct stat info;
+        BOOL valid = !fstat(fd,&info) && (uint64_t)info.st_size == [entry[@"size"] unsignedLongLongValue];
         close(fd);
+        if (!valid) return NO;
     }
     return YES;
+}
+
+static BOOL gAllCurrent(NSArray<GalleryEntry> *chosen) { return gAllCurrentWhile(chosen,nil); }
+
+// Both gallery surfaces use exactly one ordered handoff. No tool receives
+// partially loaded input, filesystem paths or a caller-provided output name.
+static BOOL gOpenImages(NSArray<GalleryEntry> *chosen, NSArray<NSData *> *images, GalleryAction action) {
+    if (images.count != chosen.count || !gAllowsImages(chosen,action)) return NO;
+    RSGImage parts[MaxGroup];
+    for (NSUInteger i=0; i<images.count; ++i) {
+        if (images[i].length != [chosen[i][@"size"] unsignedLongLongValue]) return NO;
+        parts[i] = (RSGImage){images[i].bytes,images[i].length};
+    }
+    __attribute__((objc_precise_lifetime)) NSArray *leaves = gBatchLeaves(chosen,action);
+    if (action == GExport && images.count > 1 && leaves.count != images.count) return NO;
+    return !rustshot_gallery_image_action((uint32_t)action,parts,images.count,(__bridge const void *)leaves);
+}
+
+static NSArray<NSURL *> *gRevealURLs(NSArray<GalleryEntry> *chosen) {
+    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:chosen.count];
+    for (GalleryEntry row in chosen)
+        [urls addObject:[NSURL fileURLWithPath:row[@"path"] isDirectory:NO]];
+    return urls.copy;
 }
 
 @interface RSGWindow : NSWindow
@@ -1053,11 +1126,7 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                 @try {
                     rows = gUpdateGuarded(bound.folder.fileDescriptor,change,urls,chosen,shown,&skipped,expected,
                                           ^BOOL{ return geBound(bound); });
-                    if (rows && change != GReload) {
-                        bound.listed = 0;
-                        bound.items = nil;
-                        atomic_fetch_add(&bound->revision,1);
-                    }
+                    if (rows && change != GReload) geCatalogChanged(bound);
                 }
                 @catch (NSException *error) {}
             }
@@ -1179,22 +1248,11 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                 }
                 @try {
                     if (reveal) {
-                        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:chosen.count];
-                        for (GalleryEntry row in chosen)
-                            [urls addObject:[NSURL fileURLWithPath:row[@"path"] isDirectory:NO]];
-                        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:urls];
-                    } else {
-                        RSGImage parts[MaxGroup];
-                        for (NSUInteger i=0; i<images.count; ++i)
-                            parts[i] = (RSGImage){images[i].bytes,images[i].length};
-                        __attribute__((objc_precise_lifetime)) NSArray *leaves = gBatchLeaves(chosen,action);
-                        int status = rustshot_gallery_image_action((uint32_t)action,parts,images.count,
-                            (__bridge const void *)leaves);
-                        if (status) {
-                            self.status.stringValue = gText(@"无法打开工具，请检查图片数量、大小或稍后重试。",
-                                @"Tool unavailable. Check the image count and size or try again later.");
-                            return;
-                        }
+                        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:gRevealURLs(chosen)];
+                    } else if (!gOpenImages(chosen,images,action)) {
+                        self.status.stringValue = gText(@"无法打开工具，请检查图片数量、大小或稍后重试。",
+                            @"Tool unavailable. Check the image count and size or try again later.");
+                        return;
                     }
                     [self showSelection];
                 } @catch (NSException *error) {
@@ -1585,6 +1643,123 @@ int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDat
                 unlinkat(parent,"Original.png",0);
                 unlinkat(parent,"RustShotGallery",AT_REMOVEDIR);
                 unlinkat(parent,"old",AT_REMOVEDIR);
+                close(parent);
+            }
+            rmdir(root);
+        }
+    }
+}
+
+// Private catalog and synthetic media only. Run the real selection ABI and
+// worker stages, stopping before any AppKit, Finder or tool presentation.
+int rustshot_embedded_batch_fixture(void *context, GERowSink sink,
+                                    bool (*selectPair)(const void *,GEBatchItem *,size_t)) {
+    @autoreleasepool {
+        char root[] = "/private/tmp/eaclip-gallery-batch-XXXXXX";
+        if (!mkdtemp(root)) return 1;
+        NSString *base = [NSString stringWithUTF8String:root];
+        int parent = gLocal(base,YES), dir = gCatalog(base);
+        @try {
+            if (parent < 0 || dir < 0) return 2;
+            dispatch_queue_t queue = dispatch_queue_create("cc.alinko.gallery.batch.test",DISPATCH_QUEUE_SERIAL);
+            RSGEmbedded *s = geBind(base,dir,queue);
+            NSURL *folder = [NSURL fileURLWithPath:base isDirectory:YES];
+            NSURL *a = [folder URLByAppendingPathComponent:@"a.png"];
+            NSURL *b = [folder URLByAppendingPathComponent:@"b.png"];
+            NSURL *c = [folder URLByAppendingPathComponent:@"c.png"];
+            NSData *first = gFixtureColor(.1), *last = gFixtureColor(.9);
+            NSData *bad = [@"not an image" dataUsingEncoding:NSUTF8StringEncoding];
+            if (!s || [first isEqual:last] ||
+                ![first writeToURL:a options:NSDataWritingWithoutOverwriting error:NULL] ||
+                ![bad writeToURL:b options:NSDataWritingWithoutOverwriting error:NULL] ||
+                ![last writeToURL:c options:NSDataWritingWithoutOverwriting error:NULL]) return 3;
+            NSUInteger skipped = 0;
+            RSGFileID any = {0};
+            NSArray<GalleryEntry> *rows = gUpdateChecked(dir,GImport,@[a,b,c],nil,nil,&skipped,any);
+            if (rows.count != 3 || skipped || !gUpdateChecked(dir,GStar,nil,@[rows[0]],nil,&skipped,any) ||
+                geList(s,1,context,sink)) return 4;
+            __block NSUInteger checked = 0;
+        if (!gAllCurrent(rows) || gAllCurrentWhile(rows,^BOOL{ return ++checked < 2; }) ||
+            checked != 2) return 26;
+        GEBatchItem pair[2] = {0};
+            if (!selectPair(context,pair,2) || pair[0].starred || !pair[1].starred) return 5;
+            if (geBatchRequest(s,pair,1,GInspect) || geBatchRequest(s,pair,MaxGroup+1,GReveal) ||
+                geBatchRequest(s,pair,2,GCopy)) return 6;
+            GERequest *reveal = geBatchRequest(s,pair,2,GReveal);
+            if (gePrepare(s,reveal) || reveal.urls.count != 2 || ![reveal.urls[0].path isEqual:c.path] ||
+                ![reveal.urls[1].path isEqual:a.path] || reveal.images ||
+                !geBatchCurrent(s,reveal)) return 7;
+            for (NSNumber *action in @[@(GExport),@(GPdf),@(GInspect),@(GStitch),@(GPin)]) {
+                GERequest *images = geBatchRequest(s,pair,2,action.unsignedIntValue);
+                if (gePrepare(s,images) || ![images.images isEqualToArray:@[last,first]] ||
+                    ![images.chosen isEqualToArray:reveal.chosen] || images.urls) return 8;
+                if (images.action == GExport && ![gBatchLeaves(images.chosen,GExport)
+                    isEqualToArray:@[@"c.png",@"a.png"]]) return 9;
+            }
+            __block NSUInteger reads = 0;
+            if (gSnapshotsWhile(reveal.chosen,GPdf,^BOOL{ return ++reads < 3; }) || reads != 3) return 10;
+            GEBatchItem changed[2] = {pair[0],pair[0]};
+            if (gePrepare(s,geBatchRequest(s,changed,2,GESetStar)) != GESelection) return 11;
+            changed[1] = pair[1];
+            ++changed[1].size;
+            if (gePrepare(s,geBatchRequest(s,changed,2,GPdf)) != GEChanged) return 12;
+            // A bad second image leaves no partial snapshot to hand off.
+            changed[1] = pair[0];
+            changed[1].size = bad.length;
+            changed[1].added = [rows[1][@"added"] longLongValue];
+            NSString *badKey = geKey(s,rows[1]);
+            if (badKey.length != 64) return 13;
+            memcpy(changed[1].key,badKey.UTF8String,64);
+            GERequest *invalid = geBatchRequest(s,changed,2,GPdf);
+            if (gePrepare(s,invalid) != GEImageRead || invalid.images) return 14;
+            // A mixed selection can explicitly unstar. No-op requests do
+            // not toggle or publish a second index. The middle row stays out.
+            GERequest *stale = geBatchRequest(s,pair,2,GESetStar);
+            if (gePrepare(s,geBatchRequest(s,pair,2,GEClearStar)) ||
+                geCurrentRequest(s,reveal) || gePrepare(s,stale) != GEChanged ||
+                ![gLoad(dir) isEqualToArray:rows] || geList(s,1,NULL,geIgnore)) return 15;
+            if (gePrepare(s,geBatchRequest(s,pair,2,GESetStar)) != GEChanged) return 16;
+            pair[1].starred = 0;
+            NSString *stamp = geStamp(s);
+            if (gePrepare(s,geBatchRequest(s,pair,2,GEClearStar)) || ![geStamp(s) isEqual:stamp]) return 17;
+            if (gePrepare(s,geBatchRequest(s,pair,2,GESetStar)) || geList(s,1,NULL,geIgnore)) return 18;
+            NSArray<GalleryEntry> *starred = gLoad(dir);
+            if (starred.count != 3 || !gStarred(@[starred[0],starred[2]]) ||
+                ![starred[1] isEqual:rows[1]] || atomic_load(&s->revision) != 3) return 19;
+            pair[0].starred = pair[1].starred = 1;
+            GERequest *cancel = geBatchRequest(s,pair,2,GEClearStar);
+            GERequest *pending = geBatchRequest(s,pair,2,GPin);
+            if (gePrepare(s,pending)) return 20;
+            geCancel(s);
+            dispatch_sync(queue,^{});
+            if (geCurrentRequest(s,pending) || gePrepare(s,cancel) != GEChanged ||
+                ![gLoad(dir) isEqualToArray:starred] || geList(s,2,NULL,geIgnore)) return 21;
+            reveal = geBatchRequest(s,pair,2,GReveal);
+            pending = geBatchRequest(s,pair,2,GPdf);
+            if (gePrepare(s,reveal) || gePrepare(s,pending) || renameat(parent,"a.png",parent,"original.png") ||
+                ![first writeToURL:a options:NSDataWritingWithoutOverwriting error:NULL]) return 22;
+            if (gAllCurrent(rows) || geBatchCurrent(s,reveal) || geBatchCurrent(s,pending) ||
+                gePrepare(s,geBatchRequest(s,pair,2,GEClearStar)) != GEChanged ||
+                gePrepare(s,geBatchRequest(s,pair,2,GExport)) != GEChanged ||
+                ![gLoad(dir) isEqualToArray:starred]) return 23;
+            if (unlinkat(parent,"a.png",0) || symlinkat("original.png",parent,"a.png") ||
+                !gePrepare(s,geBatchRequest(s,pair,2,GReveal)) ||
+                !gePrepare(s,geBatchRequest(s,pair,2,GEClearStar))) return 24;
+            if (unlinkat(parent,"a.png",0) || renameat(parent,"original.png",parent,"a.png") ||
+                !gUpdateChecked(dir,GImport,@[a],nil,nil,&skipped,any) || geList(s,2,NULL,geIgnore) ||
+                gePrepare(s,geBatchRequest(s,pair,2,GEClearStar)) != GEChanged) return 25;
+            if (![first isEqual:[NSData dataWithContentsOfURL:a]] ||
+                ![last isEqual:[NSData dataWithContentsOfURL:c]]) return 26;
+            return 0;
+        } @catch (NSException *error) { return 27; }
+        @finally {
+            if (dir >= 0) { unlinkat(dir,IndexName,0); close(dir); }
+            if (parent >= 0) {
+                unlinkat(parent,"a.png",0);
+                unlinkat(parent,"b.png",0);
+                unlinkat(parent,"c.png",0);
+                unlinkat(parent,"original.png",0);
+                unlinkat(parent,"RustShotGallery",AT_REMOVEDIR);
                 close(parent);
             }
             rmdir(root);

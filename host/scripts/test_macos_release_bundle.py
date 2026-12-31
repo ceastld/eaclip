@@ -1,15 +1,19 @@
 """Offline release checks. No Apple tools, credentials or real signatures."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
 import plistlib
+import shutil
+import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 import macos_release_bundle as release
-import verify_macos_release
+import verify_macos_release as probe
 from test_macos_dev_bundle import executable
 
 
@@ -22,7 +26,7 @@ class MacReleaseTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve()
         self.output = self.root / "new output"
         self.flags = ["--output", str(self.output), "--build-number", "12", "--beta", "3"]
         self.commands = []
@@ -93,31 +97,187 @@ class MacReleaseTests(unittest.TestCase):
         for flag in ("--locked", "--release", "--features", "fusion", release.TARGET):
             self.assertIn(flag, self.commands[0])
 
-    def test_disposable_release_check_has_no_distribution_identity_or_service(self):
+    def disposable_tool(self, *args):
+        result = self.tool(*args)
+        if args[:2] == (probe.HDIUTIL, "create"):
+            args[-1].write_bytes(b"synthetic")
+        if args[:2] == (probe.HDIUTIL, "attach"):
+            self.assertIn("-readonly", args)
+            self.assertIn("-nobrowse", args)
+            self.mount = args[args.index("-mountpoint") + 1]
+            shutil.copytree(self.root / "volume/EaClip.app", self.mount / "EaClip.app")
+        if args[:2] == (probe.HDIUTIL, "detach"):
+            self.assertEqual(self.mount, args[-1])
+            shutil.rmtree(self.mount / "EaClip.app")
+            self.mount = None
+        if args[0] == probe.DITTO:
+            if args[1] == "-c":
+                self.assertIn("--keepParent", args)
+                with zipfile.ZipFile(args[-1], "w") as archive:
+                    for path in args[-2].rglob("*"):
+                        if path.is_file():
+                            archive.write(path, path.relative_to(args[-2].parent))
+            elif args[1] == "-x":
+                with zipfile.ZipFile(args[-2]) as archive:
+                    archive.extractall(args[-1])
+            else:
+                shutil.copytree(args[-2], args[-1])
+        return result
+
+    def disposable_start(self, sandbox, binary, *args):
+        self.assertIsNone(self.mount)
+        self.assertTrue(binary.is_relative_to(self.root / "模拟安装 Applications"))
+        self.assertTrue(sandbox.is_relative_to(self.root))
+        info = plistlib.loads((binary.parents[1] / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "cc.alinko.eaclip.release-check")
+        if "--inspect" in args:
+            return json.dumps({"mode": "fixture", "productionHostStarted": False,
+                               "captureLanguage": "zh-CN", "editMenu": "编辑",
+                               "page": {"rows": [{"item": {"id": "fixture-short"}}]}})
+        path = args[args.index("--report") + 1]
+        self.assertEqual(path.parent, sandbox)
+        view = dict(isolated=True, productionHostStarted=False, nativeHostStarted=False)
+        if "--fixture" in args:
+            view.update(mode="fixture", language="zh-CN", query="快速复制", viewRenderCount=2,
+                        rowsBuilt=1, returnedRows=1, rowBounds=[dict(width=320, height=40)])
+        else:
+            self.assertIn("--headless", args)
+            self.assertIn("--test-instance", args)
+            self.assertEqual(args[args.index("--api-port") + 1], "0")
+            self.versions.append(info["CFBundleVersion"])
+            root = args[args.index("--data-root") + 1]
+            self.assertEqual(root.parent, sandbox)
+            root.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(root / "userdata.db")) as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS clip_item (
+                    id TEXT PRIMARY KEY, kind TEXT, body_text TEXT, create_time INTEGER,
+                    update_time INTEGER, source_process TEXT, content_hash TEXT, extra_json TEXT)""")
+                count, = db.execute("SELECT COUNT(*) FROM clip_item").fetchone()
+            self.assertEqual(args[args.index("--query") + 1], probe.HISTORY_TEXT)
+            view.update(mode="live", nativeHostStarted=True, returnedRows=count, query=probe.HISTORY_TEXT,
+                        isolatedHistoryFirstId=probe.HISTORY_ID if count else None,
+                        selectedIds=[probe.HISTORY_ID] if count else [],
+                        historyReturnTop={"activeId": probe.HISTORY_ID if count else ""})
+        path.write_text(json.dumps(view), encoding="utf-8")
+
+    def run_probe(self, start=None, tool=None):
         target = self.root / "build"
         binary = target / release.TARGET / "release" / release.EXE
         binary.parent.mkdir(parents=True)
         binary.write_bytes(executable())
-
-        def local(*args):
-            result = self.tool(*args)
-            if args[1:3] == ("--fixture", "--inspect"):
-                return json.dumps({"mode": "fixture", "productionHostStarted": False,
-                                   "page": {"rows": [{"item": {"id": "fixture-short"}}]}})
-            if args[0:2] == ("/usr/bin/hdiutil", "create"):
-                args[-1].write_bytes(b"synthetic")
+        self.versions = []
+        with patch.object(probe, "check_volume") as check, redirect_stdout(StringIO()):
+            result = probe.verify(self.root, target, tool or self.disposable_tool, start or self.disposable_start)
+            check.assert_called_once()
             return result
 
-        self.assertEqual(verify_macos_release.verify(self.root, target, local), 9)
-        info = plistlib.loads((self.root / "volume/EaClip.app/Contents/Info.plist").read_bytes())
-        self.assertEqual(info["CFBundleIdentifier"], "cc.alinko.eaclip.release-check")
+    def test_disposable_release_copies_offline_and_reopens_history_on_replacement_and_rollback(self):
+        self.assertEqual(self.run_probe(), 9)
+        self.assertEqual(self.versions, ["1", "1", "2", "1"])
+        self.assertFalse(self.output.exists())
         signs = [cmd for cmd in self.commands if "--sign" in cmd]
-        self.assertEqual(len(signs), 1)
-        self.assertEqual(signs[0][signs[0].index("--sign") + 1], "-")
-        self.assertIn("--timestamp=none", signs[0])
-        self.assertEqual(signs[0][-3:-1], ("--entitlements", release.ENTITLEMENTS))
+        self.assertEqual(len(signs), 2)
+        for sign in signs:
+            self.assertEqual(sign[sign.index("--sign") + 1], "-")
+            self.assertIn("--timestamp=none", sign)
+            self.assertEqual(sign[-3:-1], ("--entitlements", release.ENTITLEMENTS))
         self.assertFalse(any("notarytool" in c or "stapler" in c for c in self.commands))
-        self.assertEqual(self.commands[-1][:2], ("/usr/bin/hdiutil", "verify"))
+        self.assertEqual([cmd[1] for cmd in self.commands if cmd[0] == probe.HDIUTIL],
+                         ["create", "verify", "attach", "detach"])
+        self.assertEqual(sum(cmd[0] == probe.CODESIGN and "--verify" in cmd
+                             and cmd[-1].parent.name == "模拟安装 Applications" for cmd in self.commands), 3)
+
+    def test_invalid_volume_or_app_never_launches_and_always_detaches(self):
+        def corrupt(*args):
+            result = self.disposable_tool(*args)
+            if args[:2] == (probe.HDIUTIL, "attach"):
+                (self.mount / "EaClip.app/Contents/Resources/EaClip.icns").write_bytes(b"wrong")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "differs from the signed source"):
+            self.run_probe(start=lambda *_: self.fail("unexpected launch"), tool=corrupt)
+        self.assertIsNone(self.mount)
+        self.assertEqual(self.commands[-1][1], "detach")
+
+    def test_failed_install_detaches_without_running_the_app(self):
+        def fail_copy(*args):
+            if args[0] == probe.DITTO:
+                raise OSError("copy failed")
+            return self.disposable_tool(*args)
+
+        with self.assertRaisesRegex(OSError, "copy failed"):
+            self.run_probe(tool=fail_copy)
+        self.assertIsNone(self.mount)
+        self.assertEqual(self.commands[-1][1], "detach")
+
+    def test_install_rejects_wrong_shortcut_or_writable_mount(self):
+        mount = self.root
+        with patch.object(Path, "is_mount", return_value=True), \
+                patch.object(probe.os, "statvfs", create=True) as stat, \
+                patch.object(probe.os, "ST_RDONLY", 1, create=True), \
+                patch.object(probe.os, "readlink", return_value="/Applications") as link:
+            stat.return_value.f_flag = 0
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                probe.check_volume(mount)
+            stat.return_value.f_flag = 1
+            probe.check_volume(mount)
+            link.return_value = "/tmp"
+            with self.assertRaisesRegex(ValueError, "shortcut"):
+                probe.check_volume(mount)
+
+    def test_launch_must_render_and_remain_isolated(self):
+        def blank(sandbox, binary, *args):
+            result = self.disposable_start(sandbox, binary, *args)
+            if "--report" in args:
+                path = args[args.index("--report") + 1]
+                report = json.loads(path.read_bytes())
+                report["rowBounds"] = []
+                path.write_text(json.dumps(report), encoding="utf-8")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "GPUI"):
+            self.run_probe(start=blank)
+        self.assertFalse(self.versions)
+
+    def test_replacement_must_show_the_expected_id_even_when_database_is_correct(self):
+        def select_another(sandbox, binary, *args):
+            result = self.disposable_start(sandbox, binary, *args)
+            if len(self.versions) == 3:
+                path = args[args.index("--report") + 1]
+                view = json.loads(path.read_bytes())
+                view.update(selectedIds=["different"], historyReturnTop={"activeId": "different"})
+                path.write_text(json.dumps(view), encoding="utf-8")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "selection during replacement"):
+            self.run_probe(start=select_another)
+
+    def test_hidden_window_requires_the_saved_result_even_after_resetting_selection(self):
+        def hide(sandbox, binary, *args):
+            result = self.disposable_start(sandbox, binary, *args)
+            if len(self.versions) > 1:
+                path = args[args.index("--report") + 1]
+                view = json.loads(path.read_bytes())
+                view.update(selectedIds=[], historyReturnTop={"activeId": ""}, keyboard={"visible": False})
+                if len(self.versions) == 4:
+                    view["isolatedHistoryFirstId"] = "another"
+                path.write_text(json.dumps(view), encoding="utf-8")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "search result during rollback"):
+            self.run_probe(start=hide)
+
+    def test_rollback_checks_record_contents_even_if_the_window_lists_one_row(self):
+        def replace_text(sandbox, binary, *args):
+            result = self.disposable_start(sandbox, binary, *args)
+            if len(self.versions) == 4:
+                root = args[args.index("--data-root") + 1]
+                with closing(sqlite3.connect(root / "userdata.db")) as db, db:
+                    db.execute("UPDATE clip_item SET body_text='changed'")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "survive rollback"):
+            self.run_probe(start=replace_text)
 
     def package(self, kind, notarize=True):
         flags = self.flags + ["--format", kind, "--execute", "--identity", IDENTITY]

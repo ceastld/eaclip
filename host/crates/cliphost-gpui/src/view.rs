@@ -7294,6 +7294,13 @@ impl ClipboardPreview {
             "presentation": "row-index", "shortcutCount": self.page.rows.len().min(10),
             "hintVisible": false, "popupShown": false, "popupHwnd": 0,
         });
+        // Hiding a window intentionally clears the selection. An isolated
+        // installation test must be able to check the loaded history row
+        // without keeping a paste target alive or exposing the row body.
+        #[cfg(target_os = "macos")]
+        if isolated && cliphost_core::is_headless() && matches!(self.model, UiModel::Live(_)) {
+            report["isolatedHistoryFirstId"] = json!(self.page.rows.first().map(|row| &row.item.id));
+        }
         if let Some(host) = self.model.host() {
             report["clipboardKeyboardMode"] = json!(format!("{:?}", host.clipboard_keyboard_mode()));
         }

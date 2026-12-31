@@ -8,8 +8,15 @@ extern BOOL rsgOpenHeldMovie(NSDictionary *, NSFileHandle *, AVURLAsset *, id);
 
 typedef bool (*GERowSink)(void *,const uint8_t *,const uint8_t *,size_t,uint32_t,int64_t,uint64_t,bool);
 typedef void (*GEDataSink)(void *,const uint8_t *,size_t);
-enum { GEWrongThread=1, GEUnavailable, GEChanged, GEUnsupported, GEBusy, GEClipboard, GEStarFailed, GEFailed };
-enum { GEStar=100 };
+enum { GEWrongThread=1, GEUnavailable, GEChanged, GEUnsupported, GEBusy, GEClipboard,
+       GEStarFailed, GEFailed, GESelection, GEImageLimit, GEImageRead };
+enum { GEStar=100, GESetStar, GEClearStar };
+typedef struct {
+    uint8_t key[64];
+    uint64_t size;
+    int64_t added;
+    uint32_t kind, starred;
+} GEBatchItem;
 
 @interface RSGEmbedded : NSObject {
 @public
@@ -125,8 +132,8 @@ static int geList(RSGEmbedded *s, uint64_t epoch, void *context, GERowSink sink)
     return 0;
 }
 
-static GalleryEntry geLookup(RSGEmbedded *s, uint64_t epoch, NSString *key) {
-    if (!key || epoch != atomic_load(&s->epoch) || s.listed != epoch) return nil;
+static NSDictionary<NSString *,GalleryEntry> *geSnapshot(RSGEmbedded *s, uint64_t epoch) {
+    if (epoch != atomic_load(&s->epoch) || s.listed != epoch) return nil;
     if (![s.stamp isEqual:geStamp(s)]) {
         // A changed index invalidates all old lookups, even for unchanged
         // paths. Issue one refresh signal for this obsolete snapshot.
@@ -135,7 +142,11 @@ static GalleryEntry geLookup(RSGEmbedded *s, uint64_t epoch, NSString *key) {
         atomic_fetch_add(&s->revision,1);
         return nil;
     }
-    return s.items[key];
+    return s.items;
+}
+
+static GalleryEntry geLookup(RSGEmbedded *s, uint64_t epoch, NSString *key) {
+    return key ? geSnapshot(s,epoch)[key] : nil;
 }
 
 int rustshot_embedded_list(void *context, GERowSink sink) {
@@ -213,6 +224,11 @@ void rustshot_embedded_thumbnail(const uint8_t *bytes, void *context, GEDataSink
 @property(nonatomic,strong) NSFileHandle *file;
 @property(nonatomic,strong) AVURLAsset *asset;
 @property(nonatomic,strong) id lease;
+@property(nonatomic,copy) NSData *batch;
+@property(nonatomic,copy) NSString *stamp;
+@property(nonatomic,copy) NSArray<GalleryEntry> *chosen;
+@property(nonatomic,copy) NSArray<NSData *> *images;
+@property(nonatomic,copy) NSArray<NSURL *> *urls;
 @end
 @implementation GERequest
 @end
@@ -221,6 +237,99 @@ static BOOL geSupported(uint32_t kind, uint32_t action) {
     if (kind > 2) return NO;
     return action == GOpen || action == GCopy || action == GEStar ||
         (!kind && (action == GPin || action == GEdit));
+}
+
+static BOOL geCurrentRequest(RSGEmbedded *s, GERequest *request) {
+    return request.epoch == atomic_load(&s->epoch) && request.revision == atomic_load(&s->revision);
+}
+
+static BOOL geStarAction(uint32_t action) {
+    return action == GEStar || action == GESetStar || action == GEClearStar;
+}
+
+static GERequest *geBatchRequest(RSGEmbedded *s, const GEBatchItem *items, size_t count, uint32_t action) {
+    if (!items || !count || count > MaxGroup) return nil;
+    switch (action) {
+        case GESetStar: case GEClearStar: case GReveal: case GPdf: case GExport: break;
+        case GInspect: if (count != 2) return nil; break;
+        case GStitch: if (count < 2) return nil; break;
+        case GPin: if (count > MaxPins) return nil; break;
+        default: return nil;
+    }
+    GERequest *request = [GERequest new];
+    request.epoch = atomic_load(&s->epoch);
+    request.revision = atomic_load(&s->revision);
+    request.action = action;
+    request.batch = [NSData dataWithBytes:items length:count*sizeof(*items)];
+    return request;
+}
+
+// Immutable request state only. This also guards the last Finder handoff:
+// Finder consumes live paths, unlike tools receiving detached image bytes.
+static BOOL geBatchCurrent(RSGEmbedded *s, GERequest *request) {
+    GMayPublish current = ^BOOL{ return geCurrentRequest(s,request); };
+    return current() && [request.stamp isEqual:geStamp(s)] &&
+        gAllCurrentWhile(request.chosen,current) && [request.stamp isEqual:geStamp(s)] && current();
+}
+
+static void geCatalogChanged(RSGEmbedded *s) {
+    s.listed = 0;
+    s.items = nil;
+    atomic_fetch_add(&s->revision,1);
+}
+
+// Catalog queue. Resolve every opaque reference against a single live index.
+// Selection order is independent of catalog sort order and filename order.
+static int gePrepareBatch(RSGEmbedded *s, GERequest *request) {
+    if (!geCurrentRequest(s,request)) return GEChanged;
+    NSDictionary *snapshot = geSnapshot(s,request.epoch);
+    if (!snapshot) return GEChanged;
+    size_t count = request.batch.length / sizeof(GEBatchItem);
+    if (!count || count > MaxGroup || count*sizeof(GEBatchItem) != request.batch.length) return GESelection;
+    NSMutableSet *keys = [NSMutableSet setWithCapacity:count];
+    NSMutableArray<GalleryEntry> *chosen = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i=0; i<count; ++i) {
+        GEBatchItem item;
+        [request.batch getBytes:&item range:NSMakeRange(i*sizeof(item),sizeof(item))];
+        NSString *key = geDecodeKey(item.key);
+        GalleryEntry row = key ? snapshot[key] : nil;
+        if (!row || geKind(row) != item.kind || [row[@"star"] boolValue] != item.starred ||
+            [row[@"size"] unsignedLongLongValue] != item.size || [row[@"added"] longLongValue] != item.added)
+            return GEChanged;
+        if ([keys containsObject:key]) return GESelection;
+        [keys addObject:key];
+        [chosen addObject:row];
+    }
+    request.stamp = s.stamp;
+    request.chosen = chosen;
+    uint32_t action = request.action;
+    if (geStarAction(action)) {
+        if (!geBatchCurrent(s,request)) return GEChanged;
+        // The native transaction toggles a uniform group. Change only rows
+        // needing the requested value, but still guard the entire selection,
+        // including the unchanged rows, at the one atomic publication point.
+        NSMutableArray *changed = [NSMutableArray array];
+        for (GalleryEntry row in chosen)
+            if ([row[@"star"] boolValue] != (action == GESetStar)) [changed addObject:row];
+        if (!changed.count) return 0;
+        NSUInteger skipped = 0;
+        NSArray *result = gUpdateGuarded(s.folder.fileDescriptor,GStar,nil,changed,nil,&skipped,(RSGFileID){0},
+                                         ^BOOL{ return geBatchCurrent(s,request); });
+        if (!result) return GEStarFailed;
+        geCatalogChanged(s);
+        return 0;
+    }
+    if (action == GReveal) {
+        if (!geBatchCurrent(s,request)) return GEChanged;
+        request.urls = gRevealURLs(chosen);
+        return request.urls.count == count ? 0 : GEFailed;
+    }
+    if (!gAllowsImages(chosen,action)) return GEImageLimit;
+    NSArray *images = gSnapshotsWhile(chosen,action,^BOOL{ return geCurrentRequest(s,request); });
+    if (!geBatchCurrent(s,request)) return GEChanged;
+    if (images.count != count) return GEImageRead;
+    request.images = images;
+    return 0;
 }
 
 // GIF previews are deliberately still. Preserve the original animation on
@@ -241,6 +350,7 @@ static NSData *geFirstFrame(NSData *bytes) {
 // Catalog queue. All filesystem work, including the movie file URL and
 // playback asset, finishes before the main-queue presentation block.
 static int gePrepare(RSGEmbedded *s, GERequest *request) {
+    if (request.batch) return gePrepareBatch(s,request);
     GalleryEntry row = geLookup(s,request.epoch,request.key);
     if (!row || geKind(row) != request.kind || [row[@"star"] boolValue] != request.starred) return GEChanged;
     uint32_t action = request.action;
@@ -256,9 +366,7 @@ static int gePrepare(RSGEmbedded *s, GERequest *request) {
                    request.epoch == atomic_load(&s->epoch);
         });
         if (!rows) return GEStarFailed;
-        s.listed = 0;
-        s.items = nil;
-        atomic_fetch_add(&s->revision,1);
+        geCatalogChanged(s);
         return 0;
     }
     if (request.kind == 2) {
@@ -311,8 +419,49 @@ static int geDeliver(GERequest *request, NSPasteboard *board) {
     }
 }
 
-static BOOL geCurrentRequest(RSGEmbedded *s, GERequest *request) {
-    return request.epoch == atomic_load(&s->epoch) && request.revision == atomic_load(&s->revision);
+static int geDeliverBatch(RSGEmbedded *s, GERequest *request) {
+    // The main queue may have been delayed after the worker finished. Recheck
+    // metadata at the handoff just as the native gallery does, never reread
+    // image contents or re-resolve a new selection for an old click.
+    if (!geBatchCurrent(s,request)) return GEChanged;
+    if (request.action == GReveal) {
+        if (request.urls.count != request.chosen.count) return GEChanged;
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:request.urls];
+        return 0;
+    }
+    return gOpenImages(request.chosen,request.images,request.action) ? 0 : GEFailed;
+}
+
+static int geEnqueue(RSGEmbedded *s, GERequest *request) {
+    if (s.active || gallery.acting || gallery.pending) return GEBusy;
+    uint32_t action = request.action;
+    s.active = YES;
+    s.result = -1;
+    dispatch_async(s.queue,^{
+        @autoreleasepool {
+            int code = GEChanged;
+            @try { code = gePrepare(s,request); }
+            @catch (NSException *e) { code = GEFailed; }
+            dispatch_async(dispatch_get_main_queue(),^{
+                if (request.epoch != atomic_load(&s->epoch)) return;
+                int result = code;
+                @try {
+                    if (!code && geStarAction(action)) {
+                        if (gallery.window.visible) [gallery update:GReload urls:nil];
+                    } else if (!code) {
+                        if (!geCurrentRequest(s,request)) result = GEChanged;
+                        else if (request.batch) result = geDeliverBatch(s,request);
+                        else result = geDeliver(request,action == GCopy ? NSPasteboard.generalPasteboard : nil);
+                    }
+                } @catch (NSException *e) { result = GEFailed; }
+                if (request.epoch == atomic_load(&s->epoch)) {
+                    s.result = result;
+                    s.active = NO;
+                }
+            });
+        }
+    });
+    return 0;
 }
 
 int rustshot_embedded_perform(const uint8_t *bytes, uint32_t kind, bool starred, uint32_t action) {
@@ -332,32 +481,19 @@ int rustshot_embedded_perform(const uint8_t *bytes, uint32_t kind, bool starred,
         int64_t version = -1;
         if (action == GCopy && rustshot_macos_clipboard_version(&version)) return GEFailed;
         request.pasteboard = version;
-        s.active = YES;
-        s.result = -1;
-        dispatch_async(s.queue,^{
-            @autoreleasepool {
-                int code = GEChanged;
-                @try { code = gePrepare(s,request); }
-                @catch (NSException *e) { code = GEFailed; }
-                dispatch_async(dispatch_get_main_queue(),^{
-                    if (request.epoch != atomic_load(&s->epoch)) return;
-                    int result = code;
-                    @try {
-                        if (!code && action == GEStar) {
-                            if (gallery.window.visible) [gallery update:GReload urls:nil];
-                        } else if (!code) {
-                            result = geCurrentRequest(s,request) ?
-                                geDeliver(request,action == GCopy ? NSPasteboard.generalPasteboard : nil) : GEChanged;
-                        }
-                    } @catch (NSException *e) { result = GEFailed; }
-                    if (request.epoch == atomic_load(&s->epoch)) {
-                        s.result = result;
-                        s.active = NO;
-                    }
-                });
-            }
-        });
-        return 0;
+        return geEnqueue(s,request);
+    }
+}
+
+int rustshot_embedded_batch(const GEBatchItem *items, size_t count, uint32_t action) {
+    if (!NSThread.isMainThread) return GEWrongThread;
+    @autoreleasepool {
+        @try {
+            RSGEmbedded *s = geInstalled();
+            if (!s || !gallery || !NSApp) return GEUnavailable;
+            GERequest *request = geBatchRequest(s,items,count,action);
+            return request ? geEnqueue(s,request) : GESelection;
+        } @catch (NSException *error) { return GEFailed; }
     }
 }
 

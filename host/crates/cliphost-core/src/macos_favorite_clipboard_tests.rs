@@ -759,6 +759,186 @@ fn animation() -> Vec<u8> {
 }
 
 #[test]
+fn macos_history_image_preserves_png_jpeg_and_animated_gif_without_replacing_the_file_row() {
+    fn worker<T: Send>() {}
+    worker::<MacHistoryImageOffer>();
+    worker::<MacHistoryImage>();
+    let (root, host, _board) = fixture();
+    host.inner.lock().ui.clipboard_route = "/clipboard".into();
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(3, 2)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    for (ext, stored, data) in [
+        ("PNG", "png", png(35)),
+        ("jpeg", "jpg", jpeg.into_inner()),
+        ("gif", "gif", animation()),
+    ] {
+        let path = root.path().join(format!("原始文件-name.{ext}"));
+        let row = history_image_row(&host, &path);
+        // Menu preparation does not even require the file to exist. The
+        // private fixture only bypasses the production isolation/.tmp gate.
+        let offer = history_offer(&host, &row).unwrap();
+        fs::write(&path, &data).unwrap();
+        let plan = offer.load(&host, Instant::now()).unwrap();
+        let (preview, format, width, height, size) = plan.preview();
+        assert_eq!((format, width, height, size), (stored, 3, 2, data.len()));
+        assert_eq!(
+            image::guess_format(preview).unwrap(),
+            image::ImageFormat::Png
+        );
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 1);
+        plan.save(&host, || {}).unwrap();
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+        fs::remove_file(&path).unwrap();
+        let original = host.store().lock().get_clip(&row.id).unwrap();
+        assert_eq!(original.kind, ClipKind::FileClipItem);
+        assert_eq!(original.file_paths, row.file_paths);
+        let digest = crate::model::sha256_hex(&data);
+        let saved = host
+            .store()
+            .lock()
+            .list_clips()
+            .unwrap()
+            .into_iter()
+            .find(|other| other.kind == ClipKind::ImageClipItem && other.content_hash == digest)
+            .unwrap();
+        assert_ne!(saved.id, row.id);
+        assert!(saved.file_paths.is_empty() && saved.title.is_none() && saved.body_text.is_none());
+        let managed = Path::new(saved.image_path.as_deref().unwrap());
+        assert_eq!(
+            managed.parent(),
+            Some(host.inner.lock().paths.image_temp.as_path())
+        );
+        assert_eq!(managed.extension().unwrap().to_str(), Some(stored));
+        assert!(!managed
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("name"));
+        assert_eq!(
+            host.read_macos_managed_image(&saved, Some(&digest))
+                .unwrap(),
+            data
+        );
+        assert!(host.release_native_context_menu(86));
+    }
+    assert!(host.inner.lock().cleanup_pending);
+}
+
+fn history_image_row(host: &HostState, file: &Path) -> ClipRecord {
+    let row = crate::clipboard::file_drop_record(&[file.to_string_lossy().into_owned()], "Finder");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    row
+}
+
+fn history_offer(host: &HostState, row: &ClipRecord) -> Result<MacHistoryImageOffer, String> {
+    assert!(host.acquire_native_context_menu(86, "clipboard"));
+    MacHistoryImageOffer::capture(
+        host,
+        &row.id,
+        &row.file_paths[0],
+        86,
+        &host.capture_native_clipboard_action(None)?,
+    )
+}
+
+#[test]
+fn macos_history_image_rejects_stale_menu_masked_hidden_and_deleted_sources() {
+    let (root, host, _board) = fixture();
+    let file = root.path().join("private.png");
+    fs::write(&file, png(1)).unwrap();
+    let row = history_image_row(&host, &file);
+    assert!(history_offer(&host, &row).is_err()); // Favorites
+    host.inner.lock().ui.clipboard_route = "/clipboard".into();
+    let offer = || history_offer(&host, &row).unwrap();
+    let plan = || offer().load(&host, Instant::now()).unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    assert!(host
+        .macos_history_image_offer(&row.id, &row.file_paths[0], 86, &ticket)
+        .is_none());
+    assert!(offer().prepare(&host, Instant::now()).is_err()); // headless
+    assert!(offer()
+        .load(&host, Instant::now() - Duration::from_secs(6))
+        .is_err());
+    let expired = offer();
+    host.release_native_context_menu(86);
+    assert!(expired.load(&host, Instant::now()).is_err());
+    let masked = plan();
+    host.inner.lock().config.mask_sensitive_text = true;
+    assert!(!masked.current(&host));
+    assert!(history_offer(&host, &row).is_err());
+    host.inner.lock().config.mask_sensitive_text = false;
+    host.inner.lock().macos_mask_epoch += 2;
+    assert!(masked.save(&host, || panic!()).is_err());
+    let hidden = plan();
+    host.inner
+        .lock()
+        .deferred_hidden
+        .lock()
+        .insert(row.id.clone());
+    assert!(hidden.save(&host, || panic!()).is_err());
+    host.inner.lock().deferred_hidden.lock().remove(&row.id);
+    let edited = plan();
+    let mut changed = row.clone();
+    changed.title = Some("revised".into());
+    host.store().lock().save_clip(&changed).unwrap();
+    assert!(edited.save(&host, || panic!()).is_err());
+    let deleted = plan();
+    host.store().lock().delete_clip(&row.id).unwrap();
+    assert!(deleted.save(&host, || panic!()).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    assert!(fs::read_dir(&host.inner.lock().paths.image_temp)
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[test]
+fn macos_history_image_confirmation_rechecks_file_identity_capacity_and_rollback() {
+    let (root, host, _board) = fixture();
+    host.inner.lock().ui.clipboard_route = "/clipboard".into();
+    let directory = host.inner.lock().paths.image_temp.clone();
+    let file = root.path().join("local.png");
+    fs::write(&file, png(8)).unwrap();
+    let row = history_image_row(&host, &file);
+    let prepare = || {
+        history_offer(&host, &row)
+            .unwrap()
+            .load(&host, Instant::now())
+    };
+    drop(prepare().unwrap());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    let changed = prepare().unwrap();
+    fs::write(&file, png(9)).unwrap();
+    assert!(changed.save(&host, || panic!()).is_err());
+    let replacement = root.path().join("new.png");
+    fs::write(&replacement, png(9)).unwrap();
+    assert!(prepare()
+        .unwrap()
+        .save(&host, || {
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+            fs::rename(&replacement, &file).unwrap();
+        })
+        .is_err());
+    assert!(prepare()
+        .unwrap()
+        .save(&host, || host.retire_native_clipboard_list_input())
+        .is_err());
+    let pending = prepare().unwrap();
+    host.inner.lock().config.max_item_size = 1;
+    assert!(pending.save(&host, || panic!()).is_err());
+    assert!(prepare().is_err());
+    assert!(fs::read_dir(&directory).unwrap().next().is_none());
+    assert_eq!(host.store().lock().counts().unwrap(), (1, 0));
+    let mut pinned = row.clone();
+    pinned.is_top = true;
+    host.store().lock().save_clip(&pinned).unwrap();
+    prepare().unwrap().save(&host, || {}).unwrap();
+    assert_eq!(host.store().lock().counts().unwrap(), (1, 1));
+}
+
+#[test]
 fn macos_favorite_image_preserves_originals_after_move_in_root_and_folder() {
     let (root, host, _board) = fixture();
     let folder = host.favor_folder_create(&json!({"title":"album"})).unwrap();

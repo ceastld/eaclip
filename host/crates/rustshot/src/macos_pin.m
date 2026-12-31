@@ -3968,6 +3968,7 @@ bool rustshot_macos_pin_menu(uint64_t actions, uint64_t submenu, const uint8_t *
                 add(134217728, @"预览文本文件…", @"Preview Text File…");
                 add(1ull << 35, @"选择文件预览…", @"Choose File to Preview…");
                 add(268435456, @"查看图片…", @"View Image…");
+                add(1ull << 42, @"将图片副本保存到历史…", @"Save Image Copy to History…");
                 add(2, @"贴到屏幕", @"Pin to Screen");
                 add(32768, @"多图贴到屏幕", @"Pin Selected Images");
                 add(4, @"标注图片…", @"Annotate Image…");

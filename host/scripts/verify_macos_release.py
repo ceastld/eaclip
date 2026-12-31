@@ -1,37 +1,214 @@
-"""Disposable Apple Silicon Release build check. No Developer ID or publishing."""
+"""Exercise a disposable Apple Silicon install without distribution credentials."""
 
+from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
 import platform
+import plistlib
+import sqlite3
+import subprocess
 import sys
 import tempfile
 
 import macos_release_bundle as release
 
 
-def verify(stage, target, run):
-    # Use the same release profile, resource layout, framework allow-list and
-    # disk image recipe as the candidate. Keep this app's identity distinct.
+HDIUTIL = "/usr/bin/hdiutil"
+DITTO = "/usr/bin/ditto"
+CODESIGN = "/usr/bin/codesign"
+HISTORY_TEXT = "EaClip upgrade check"
+HISTORY_ID = "ea9f890854d74a10a2691bc1af845ce1"
+
+
+def sign_local(app, run):
+    run(CODESIGN, "--force", "--sign", "-", "--options", "runtime", "--timestamp=none",
+        "--entitlements", release.ENTITLEMENTS, app)
+    run(CODESIGN, "--verify", "--deep", "--strict", app)
+
+
+def check_volume(mount):
+    if not mount.is_mount() or not os.statvfs(mount).f_flag & os.ST_RDONLY:
+        raise ValueError("Expected a read-only mount at the requested location")
+    if os.readlink(mount / "Applications") != "/Applications":
+        raise ValueError("Unexpected Applications shortcut in DMG")
+
+
+def copy_image(image, destination, run):
+    # Keep the mount outside the staging tree. Even a failed detach must
+    # never put a mounted filesystem inside TemporaryDirectory.cleanup().
+    mount = Path(tempfile.mkdtemp(prefix="eaclip-mount-")).resolve()
+    try:
+        run(HDIUTIL, "attach", "-readonly", "-nobrowse", "-mountpoint", mount, image)
+        try:
+            check_volume(mount)
+            source = mount / "EaClip.app"
+            if source.is_symlink() or not source.is_dir() or os.path.lexists(destination):
+                raise ValueError("Expected a standalone app and a fresh destination")
+            run(DITTO, source, destination)
+        finally:
+            run(HDIUTIL, "detach", mount)
+    finally:
+        # hdiutil can remove the empty mount point on detach.
+        if mount.exists() and not mount.is_mount():
+            mount.rmdir()
+
+
+def fingerprint(app):
+    result = {}
+    for relative in ("Contents/Info.plist", "Contents/Resources/EaClip.icns",
+                     "Contents/MacOS/" + release.EXE):
+        path = app / relative
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Missing or redirected bundle member: {relative}")
+        with path.open("rb") as fp:
+            result[relative] = hashlib.file_digest(fp, "sha256").hexdigest()
+    return result
+
+
+def check_bundle(app, expected, run):
+    if fingerprint(app) != expected:
+        raise ValueError("The installed app differs from the signed source")
+    release.check_macho(app / "Contents/MacOS" / release.EXE)
+    run(CODESIGN, "--verify", "--deep", "--strict", app)
+
+
+def launch(sandbox, binary, *args):
+    # Start outside the checkout. The fixture and headless test host cannot
+    # share the product library, user preferences, real clipboard or API port.
+    env = dict(os.environ, HOME=str(sandbox), CFFIXED_USER_HOME=str(sandbox),
+               CLIPHOST_GPUI_TEST_ROOT=str(sandbox), CLIPHOST_GPUI_ISOLATED="1",
+               RUSTSHOT_DATA_DIR=str(sandbox / "capture"))
+    return subprocess.run([binary, *args], check=True, cwd=sandbox, env=env,
+                          stdout=subprocess.PIPE, timeout=60).stdout
+
+
+def check_preview(sandbox, binary, start):
+    args = ("--fixture", "--language", "zh-CN", "--type", "text", "--query", "快速复制")
+    report = json.loads(start(sandbox, binary, *args, "--inspect"))
+    if (report.get("mode") != "fixture" or report.get("productionHostStarted") is not False
+            or report.get("captureLanguage") != "zh-CN" or report.get("editMenu") != "编辑"
+            or not any(row["item"]["id"] == "fixture-short" for row in report["page"]["rows"])):
+        raise ValueError("The installed app failed its isolated clipboard and RustShot query")
+    path = sandbox / "preview.json"
+    start(sandbox, binary, *args, "--no-focus", "--exit-after-ms", "5000", "--report", path)
+    view = json.loads(path.read_bytes())
+    if (view.get("mode") != "fixture" or view.get("isolated") is not True
+            or view.get("productionHostStarted") is not False or view.get("nativeHostStarted") is not False
+            or view.get("error") or view.get("language") != "zh-CN" or view.get("query") != "快速复制"
+            or not all(view.get(key, 0) > 0 for key in ("viewRenderCount", "rowsBuilt", "returnedRows"))
+            or not any(row["width"] > 0 and row["height"] > 0 for row in view.get("rowBounds", []))):
+        raise ValueError("No isolated GPUI search result rendered from the installed app")
+
+
+def history_row():
+    # Synthetic ClipRecord::new_text, including its BLAKE3("text:" + body) hash.
+    now = datetime.now(timezone.utc)
+    digest = "5eeb4c17db4c76b7b9bda629c9ae9dd15a5db497123c95c117b699a55a80802c"
+    item = dict(id=HISTORY_ID, kind="TextClipItem", bodyText=HISTORY_TEXT, filePaths=[], isTop=False,
+                createTime=now.isoformat(), updateTime=now.isoformat(), sourceProcessName="EaClip QA",
+                contentHash=digest, usageCount=0)
+    ms = int(now.timestamp() * 1000)
+    return HISTORY_ID, item["kind"], HISTORY_TEXT, ms, ms, item["sourceProcessName"], digest, json.dumps(item)
+
+
+def check_library(sandbox, binary, phase, start):
+    root = sandbox / "隔离数据"
+    db = root / "userdata.db"
+    initial = phase == "first"
+    if os.path.lexists(root) == initial or root.resolve() != root:
+        raise ValueError(f"Unexpected data directory before {phase}")
+    report = sandbox / f"{phase}.json"
+    start(sandbox, binary, "--test-instance", "--headless", "--api-port", "0",
+          "--data-root", root, "--query", HISTORY_TEXT, "--exit-after-ms", "5000", "--report", report)
+    view = json.loads(report.read_bytes())
+    if (view.get("mode") != "live" or view.get("nativeHostStarted") is not True
+            or view.get("isolated") is not True or view.get("productionHostStarted") is not False
+            or view.get("error") or not db.is_file() or db.resolve() != db):
+        raise ValueError(f"Isolated clipboard host did not start during {phase}")
+    # Only the new disposable database created above can receive the test row.
+    with closing(sqlite3.connect(db.as_uri() + ("?mode=rw" if initial else "?mode=ro"), uri=True)) as con:
+        if con.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError(f"History integrity check failed during {phase}")
+        if initial:
+            with con:
+                con.execute("""INSERT INTO clip_item
+                    (id,kind,body_text,create_time,update_time,source_process,content_hash,extra_json)
+                    VALUES (?,?,?,?,?,?,?,?)""", history_row())
+        else:
+            row = con.execute("SELECT body_text,extra_json FROM clip_item WHERE id=?", (HISTORY_ID,)).fetchone()
+            if not row or row[0] != HISTORY_TEXT or json.loads(row[1])["bodyText"] != HISTORY_TEXT:
+                raise ValueError(f"Database text did not survive {phase}")
+            # Auto-scroll may clear the selection on hide. Require the actual
+            # query result in both states, and reject a different selected ID.
+            selected = view.get("selectedIds")
+            active = view.get("historyReturnTop", {}).get("activeId")
+            match = view.get("isolatedHistoryFirstId") == HISTORY_ID
+            valid_selection = (selected == [] and active == "") or (selected == [HISTORY_ID] and active == HISTORY_ID)
+            print(f"History {phase}: database matched, rows={view.get('returnedRows')}, "
+                  f"ID matched={match}, query matched={view.get('query') == HISTORY_TEXT}, "
+                  f"selection cleared={selected == []}, selection valid={valid_selection}, "
+                  f"visible={view.get('keyboard', {}).get('visible')}, elapsed={view.get('elapsedMs')} ms", flush=True)
+            if not match or view.get("returnedRows") != 1 or view.get("query") != HISTORY_TEXT:
+                raise ValueError(f"Unexpected clipboard search result during {phase}")
+            if not valid_selection:
+                raise ValueError(f"Unexpected clipboard selection during {phase}")
+
+
+def verify(stage, target, run, start=launch):
+    stage = stage.resolve(strict=True)
     _, _, _, info = release.plan(release.options(["--output", str(stage / "candidate")]))
     info["CFBundleIdentifier"] = "cc.alinko.eaclip.release-check"
     info["CFBundleDisplayName"] = "EaClip Release Check"
     app = release.assemble(stage, target, info, run)
-    codesign = "/usr/bin/codesign"
-    run(codesign, "--force", "--sign", "-", "--options", "runtime", "--timestamp=none",
-        "--entitlements", release.ENTITLEMENTS, app)
-    run(codesign, "--verify", "--deep", "--strict", app)
-    binary = app / "Contents/MacOS" / release.EXE
-    report = json.loads(run(binary, "--fixture", "--inspect", "--language", "zh-CN",
-                            "--type", "text", "--query", "快速复制"))
-    if report.get("mode") != "fixture" or report.get("productionHostStarted") is not False:
-        raise ValueError("Release fixture isolation check failed")
-    if not any(row["item"]["id"] == "fixture-short" for row in report["page"]["rows"]):
-        raise ValueError("Release fixture could not find the Chinese query")
+    sign_local(app, run)
+    original = fingerprint(app)
     image = stage / "EaClip-Release-Check.dmg"
     release.disk_image(app, image, run)
-    run("/usr/bin/hdiutil", "verify", image)
+    run(HDIUTIL, "verify", image)
     if image.stat().st_size == 0:
         raise ValueError("Release disk image is empty")
+
+    sandbox = stage / "Isolated home"
+    sandbox.mkdir()
+    install = stage / "模拟安装 Applications" / app.name
+    install.parent.mkdir()
+    copy_image(image, install, run)
+    check_bundle(install, original, run)
+    binary = install / "Contents/MacOS" / release.EXE
+    check_preview(sandbox, binary, start)
+    check_library(sandbox, binary, "first", start)
+    check_library(sandbox, binary, "reopen", start)
+    print("Installed the read-only DMG in isolation, detached it and rendered a Chinese GPUI search result.")
+
+    # Exercise replacement with the other supported archive format. Only the
+    # build number changes. This does not simulate a historical schema change.
+    upgrade = stage / "upgrade" / app.name
+    upgrade.parent.mkdir()
+    run(DITTO, app, upgrade)
+    info["CFBundleVersion"] = "2"
+    (upgrade / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    sign_local(upgrade, run)
+    updated = fingerprint(upgrade)
+    archive = stage / "EaClip-Upgrade-Check.zip"
+    release.zip_app(upgrade, archive, run)
+    unpacked = stage / "unpacked"
+    unpacked.mkdir()
+    run(DITTO, "-x", "-k", archive, unpacked)
+    check_bundle(unpacked / app.name, updated, run)
+
+    previous = stage / "previous.app"
+    install.rename(previous)
+    (unpacked / app.name).rename(install)
+    check_bundle(install, updated, run)
+    check_library(sandbox, binary, "replacement", start)
+    install.rename(unpacked / app.name)
+    previous.rename(install)
+    check_bundle(install, original, run)
+    check_library(sandbox, binary, "rollback", start)
+    print("The installed app reopened an isolated clipboard record after ZIP replacement and DMG rollback.")
     return image.stat().st_size
 
 

@@ -88,6 +88,92 @@ mod tests {
             .unwrap();
         assert!(thumbnail(data.into_inner()).is_none());
     }
+
+    #[test]
+    fn macos_embedded_gallery_selection_tracks_anchor_order_and_exact_keys() {
+        let visible = [0, 3, 6, 7, 9];
+        let start = Selection::single(Some(6));
+        let added = start.clone().choose(&visible, 0, true, false);
+        assert_eq!(added.order, [6, 0]);
+        assert_eq!(added.sole(), None);
+        assert_eq!(added.clone().choose(&visible, 0, true, false), start);
+        assert_eq!(
+            added.clone().choose(&visible, 3, true, true).order,
+            [6, 0, 3]
+        );
+        assert_eq!(added.clone().choose(&visible, 1, true, false), added);
+        let range = start.choose(&visible, 0, false, true);
+        assert_eq!(range.order, [0, 3, 6]);
+        assert_eq!(range.active, Some(0));
+        assert_eq!(range.choose(&visible, 7, false, true).order, [6, 7]);
+        assert_eq!(Selection::all(&visible).order, visible);
+        let mut rows = sample_rows();
+        let keys = vec![rows[6].key.clone(), rows[0].key.clone()];
+        rows.swap(0, 6);
+        assert_eq!(
+            Selection::restore(Some(&keys), &rows, &visible).order,
+            [0, 6]
+        );
+        rows[6].key.push_str("-replaced");
+        assert_eq!(
+            Selection::restore(Some(&keys), &rows, &visible),
+            Selection::default()
+        );
+        assert_eq!(Selection::restore(None, &rows, &visible).sole(), Some(0));
+        assert_eq!(
+            Selection::restore(Some(&[]), &rows, &visible),
+            Selection::default()
+        );
+        assert_eq!(
+            Selection::restore(Some(&keys[1..]), &rows, &visible),
+            Selection::default()
+        );
+    }
+
+    #[test]
+    fn macos_embedded_gallery_batch_rejects_hidden_private_mixed_and_oversize_media() {
+        use Batch::*;
+        let mut rows = sample_rows();
+        let visible: Vec<_> = (0..93).collect();
+        let tools = |rows: &[Row], indices: &[usize], mask| {
+            selection::available(rows, &visible, &Selection::all(indices), mask)
+        };
+        assert_eq!(tools(&rows, &[3], false), [Reveal, Pdf, Export]);
+        assert_eq!(
+            tools(&rows, &[3, 0], false),
+            [Star, Reveal, Inspect, Stitch, Pin, Pdf, Export]
+        );
+        assert_eq!(tools(&rows, &[0, 7], false)[0], Unstar);
+        assert_eq!(tools(&rows, &[0, 1, 2], false), [Star, Reveal]);
+        assert_eq!(tools(&rows, &[0, 3], true), [Star]);
+        assert!(tools(&rows, &[0], true).is_empty());
+        assert!(tools(&rows, &[0, 0], false).is_empty());
+        assert!(tools(&rows, &[0, 94], false).is_empty());
+        assert!(tools(&rows, &[2000], false).is_empty());
+        assert!(
+            selection::available(&rows, &[93, 95], &Selection::all(&[93, 95]), false).is_empty()
+        );
+        assert!(selection::available(&rows, &[0, 95], &Selection::all(&[0, 95]), false).is_empty());
+        let indices: Vec<_> = (3..28).collect();
+        assert!(!tools(&rows, &indices, false).contains(&Pin));
+        assert!(tools(&rows, &indices[..24], false).contains(&Pin));
+        rows[3].size = 33 * 1024 * 1024;
+        assert!(!tools(&rows, &[3, 0], false).contains(&Export));
+        rows[0].size = u64::MAX;
+        assert_eq!(tools(&rows, &[3, 0], false), [Star, Reveal]);
+        let many: Vec<_> = (0..129)
+            .map(|i| Row {
+                key: format!("many-{i}"),
+                ..rows[4].clone()
+            })
+            .collect();
+        let ids: Vec<_> = (0..129).collect();
+        assert!(selection::available(&many, &ids, &Selection::all(&ids), false).is_empty());
+        assert!(
+            selection::available(&many, &ids, &Selection::all(&ids[..128]), false)
+                .contains(&Stitch)
+        );
+    }
 }
 
 // The Mac visual probe has a real GPUI window but no live profile or
@@ -121,12 +207,30 @@ impl ClipboardPreview {
             assert_eq!(p.query, "蓝色");
             assert_eq!(p.visible, [0]);
             p.escape_search(window, cx);
-            p.navigate("down", window, cx);
-            assert_eq!(p.selected, Some(1));
+            p.navigate("down", false, window, cx);
+            assert_eq!(p.selection.sole(), Some(1));
+            p.choose(4, false, false, cx);
+            p.choose(3, true, false, cx);
+            let current = p.view_generation;
+            p.perform(Action::Copy, current, 3, window, cx);
+            assert!(p.message.is_none());
+            p.batch(Batch::Inspect, current, window, cx);
+            assert_eq!(p.message.as_deref(), Some("Inspect [4, 3]"));
+            p.choose(6, true, false, cx);
+            p.batch(Batch::Stitch, current, window, cx);
+            assert!(p.message.is_none());
+            let batch_epoch = p.view_generation;
+            p.filter(None, cx);
+            p.batch(Batch::Reveal, batch_epoch, window, cx);
+            assert!(p.message.is_none());
+            assert_eq!(p.selection.sole(), Some(0));
             let stale = p.view_generation;
             p.category = Category::Pins;
             p.reload(cx);
             assert_eq!(p.visible, [93, 94]);
+            p.choose(94, true, true, cx);
+            assert_eq!(p.selection.sole(), Some(94));
+            assert!(p.choices().is_empty());
             p.perform(Action::Locate, stale, 93, window, cx);
             assert!(p.message.is_none());
             p.category = Category::Closed;
@@ -152,10 +256,18 @@ impl ClipboardPreview {
         self.gallery.suspend(window, cx);
         assert!(panel.read(cx).stamp.is_none());
         assert!(panel.read(cx).entries.is_empty());
+        assert!(panel.read(cx).selection.order.is_empty());
         assert!(panel.read(cx).reading.is_empty() && panel.read(cx).cache.is_empty());
         self.primary_tab = ClipboardTab::History;
         self.gallery.enabled = false;
         self.focus.focus(window);
         cx.notify();
+    }
+
+    pub fn gallery_selection_visual(&self, cx: &gpui::App) -> Vec<usize> {
+        let p = self.gallery.workspace.as_ref().unwrap().0.read(cx);
+        assert!(p.fixture && p.host.is_none());
+        assert_ne!(p.message.as_deref(), Some("Copy"));
+        p.selection.order.clone()
     }
 }
