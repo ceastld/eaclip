@@ -316,6 +316,7 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -372,6 +373,11 @@ impl TextLayout {
 
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && text_layout.size.is_some()
+                    // A flex column may first measure an ellipsized label at
+                    // zero width, then again at its final width. NoWrap has
+                    // no wrap_width, but its visible prefix still depends on
+                    // the width offered for this particular pass.
+                    && truncate_width == text_layout.truncate_width
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
                 {
                     return text_layout.size.unwrap();
@@ -428,6 +434,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -446,6 +453,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width,
                     size: Some(size),
                     bounds: None,
                 });

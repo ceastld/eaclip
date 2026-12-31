@@ -805,6 +805,8 @@ pub struct NativeFavoritesView {
     native_hover_tickets: hover_binding::HoverBindings,
     #[cfg(target_os = "macos")]
     macos_hover: crate::view::macos_hover::Controller,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    hover_paste: Option<crate::view::macos_return_ui::HoverPress>,
     native_dragging: bool,
     native_drag_over: Option<u64>,
     native_suppress_click: Option<Instant>,
@@ -948,6 +950,8 @@ impl NativeFavoritesView {
     fn retire_native_interactions(&mut self) {
         self.cancel_scrollbar_drags();
         self.cancel_native_hover();
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        { self.hover_paste = None; }
         self.native_session = next_native_session();
         self.native_drag_over = None;
         self.native_dragging = false;
@@ -1276,6 +1280,8 @@ impl NativeFavoritesView {
             native_hover_tickets: hover_binding::HoverBindings::default(),
             #[cfg(target_os = "macos")]
             macos_hover: crate::view::macos_hover::Controller::default(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            hover_paste: None,
             native_dragging: false,
             native_drag_over: None,
             native_suppress_click: None,
@@ -2417,6 +2423,7 @@ impl NativeFavoritesView {
         item: &FavorItemDto,
         group: SharedString,
         width: f32,
+        _index: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let weak = cx.weak_entity();
@@ -2446,6 +2453,8 @@ impl NativeFavoritesView {
             width,
             false,
             self.menu_lease.is_some() || self.dialog.is_some(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            _index.and_then(|index| self.macos_toolbar_paste(index, item, cx)),
             handler,
         )
     }
@@ -2567,7 +2576,7 @@ impl NativeFavoritesView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (snapshot, _) = self.sidebar.as_ref()?;
-        Some(self.item_toolbar(snapshot.tree.items.get(id)?, group, width, cx))
+        Some(self.item_toolbar(snapshot.tree.items.get(id)?, group, width, None, cx))
     }
 
     pub(crate) fn dismiss_item_menu(&mut self, lease: u64, cx: &mut Context<Self>) -> bool {
@@ -4159,7 +4168,7 @@ impl NativeFavoritesView {
         let metadata = RowMetadata::new(&item.source_process_name, &item.update_time.to_rfc3339());
         let group = SharedString::from(format!("favorite-group-{occurrence}"));
         let generation = self.generation;
-        let actions = self.item_toolbar(&item, group.clone(), self.row_width, cx);
+        let actions = self.item_toolbar(&item, group.clone(), self.row_width, Some(index), cx);
         let drag_path = self.row_path(index);
         let target_path = drag_path.clone();
         let drop_path = drag_path.clone();

@@ -18,7 +18,7 @@ typedef struct {
 
 @interface RSGEmbedded : NSObject {
 @public
-    atomic_uint_fast64_t epoch, revision;
+    atomic_uint_fast64_t epoch, revision, command;
 }
 @property(nonatomic,copy) NSString *path, *stamp;
 @property(nonatomic,strong) NSFileHandle *folder;
@@ -55,6 +55,7 @@ static RSGEmbedded *geBind(NSString *root, int directory, dispatch_queue_t queue
     if (!s.folder) { close(copy); return nil; }
     atomic_init(&s->epoch,1);
     atomic_init(&s->revision,1);
+    atomic_init(&s->command,1);
     s.result = -1;
     return s;
 }
@@ -288,7 +289,7 @@ void rustshot_embedded_thumbnail(const uint8_t *bytes, void *context, GEDataSink
 }
 
 @interface GERequest : NSObject
-@property(nonatomic) uint64_t epoch, revision, size;
+@property(nonatomic) uint64_t epoch, revision, command, size;
 @property(nonatomic) int64_t added;
 @property(nonatomic) uint32_t action, kind;
 @property(nonatomic) BOOL starred;
@@ -321,6 +322,7 @@ static GERequest *geSingleRequest(RSGEmbedded *s, const GEBatchItem *item, uint3
     GERequest *request = [GERequest new];
     request.key = geDecodeKey(item->key);
     if (!request.key) return nil;
+    request.command = atomic_load(&s->command);
     request.epoch = atomic_load(&s->epoch);
     request.revision = atomic_load(&s->revision);
     request.kind = item->kind;
@@ -331,8 +333,12 @@ static GERequest *geSingleRequest(RSGEmbedded *s, const GEBatchItem *item, uint3
     return request;
 }
 
+static BOOL geOwnsCommand(RSGEmbedded *s, GERequest *request) {
+    return request.epoch == atomic_load(&s->epoch) && request.command == atomic_load(&s->command);
+}
+
 static BOOL geCurrentRequest(RSGEmbedded *s, GERequest *request) {
-    return request.epoch == atomic_load(&s->epoch) && request.revision == atomic_load(&s->revision);
+    return geOwnsCommand(s,request) && request.revision == atomic_load(&s->revision);
 }
 
 static BOOL geStarAction(uint32_t action) {
@@ -350,6 +356,7 @@ static GERequest *geBatchRequest(RSGEmbedded *s, const GEBatchItem *items, size_
         default: return nil;
     }
     GERequest *request = [GERequest new];
+    request.command = atomic_load(&s->command);
     request.epoch = atomic_load(&s->epoch);
     request.revision = atomic_load(&s->revision);
     request.action = action;
@@ -559,7 +566,7 @@ static int geEnqueue(RSGEmbedded *s, GERequest *request) {
             @try { code = gePrepare(s,request); }
             @catch (NSException *e) { code = GEFailed; }
             dispatch_async(dispatch_get_main_queue(),^{
-                if (request.epoch != atomic_load(&s->epoch)) return;
+                if (!geOwnsCommand(s,request)) return;
                 int result = code;
                 @try {
                     if (!code && geStarAction(action)) {
@@ -570,7 +577,7 @@ static int geEnqueue(RSGEmbedded *s, GERequest *request) {
                         else result = geDeliver(s,request,action == GCopy ? NSPasteboard.generalPasteboard : nil);
                     }
                 } @catch (NSException *e) { result = GEFailed; }
-                if (request.epoch == atomic_load(&s->epoch)) {
+                if (geOwnsCommand(s,request)) {
                     s.result = result;
                     s.active = NO;
                 }
@@ -622,11 +629,24 @@ int rustshot_embedded_result(void) {
     return result;
 }
 
+// One window can abandon its own command while a second window is still
+// using the shared catalog, thumbnails and dimension measurements.
+static void geCancelCommand(RSGEmbedded *s) {
+    atomic_fetch_add(&s->command,1);
+    s.active = NO;
+    s.result = -1;
+}
+
+void rustshot_embedded_cancel_command(void) {
+    if (!NSThread.isMainThread) return;
+    RSGEmbedded *s = geInstalled();
+    if (s) geCancelCommand(s);
+}
+
 static void geCancel(RSGEmbedded *s) {
     atomic_fetch_add(&s->epoch,1);
     atomic_fetch_add(&s->revision,1);
-    s.active = NO;
-    s.result = -1;
+    geCancelCommand(s);
     dispatch_async(s.queue,^{
         if (s.listed != atomic_load(&s->epoch)) {
             s.items = nil;
@@ -640,4 +660,28 @@ void rustshot_embedded_cancel(void) {
     if (!NSThread.isMainThread) return;
     RSGEmbedded *s = geInstalled();
     if (s) geCancel(s);
+}
+
+// An isolated command slot. No installed gallery, files, pasteboard or UI.
+bool rustshot_embedded_window_fixture(void) {
+    @autoreleasepool {
+        RSGEmbedded *s = [RSGEmbedded new];
+        atomic_init(&s->epoch,13);
+        atomic_init(&s->revision,7);
+        atomic_init(&s->command,1);
+        s.listed = 13;
+        s.active = YES;
+        s.result = GEChanged;
+        GEBatchItem item = {0};
+        memset(item.key,'a',sizeof(item.key));
+        item.size = 512;
+        GERequest *first = geSingleRequest(s,&item,GCopy);
+        GERequest *batch = geBatchRequest(s,&item,1,GReveal);
+        if (!geCurrentRequest(s,first) || !geCurrentRequest(s,batch)) return false;
+        geCancelCommand(s);
+        GERequest *next = geSingleRequest(s,&item,GOpen);
+        return !s.active && s.result == -1 && atomic_load(&s->revision) == 7 &&
+            s.listed == atomic_load(&s->epoch) && !geOwnsCommand(s,first) &&
+            !geOwnsCommand(s,batch) && geCurrentRequest(s,next);
+    }
 }

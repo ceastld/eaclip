@@ -79,6 +79,7 @@ unsafe extern "C" {
     fn rustshot_embedded_batch(items: *const BatchItem, count: usize, action: u32) -> i32;
     fn rustshot_embedded_revision() -> u64;
     fn rustshot_embedded_cancel();
+    fn rustshot_embedded_cancel_command();
     fn rustshot_embedded_result() -> i32;
 }
 
@@ -346,6 +347,12 @@ pub fn cancel_pending() {
     unsafe { rustshot_embedded_cancel() }
 }
 
+/// Main thread. Only the owner of an accepted command may abandon it.
+/// Keep other mounted windows' reads and catalog revisions intact.
+pub fn cancel_command() {
+    unsafe { rustshot_embedded_cancel_command() }
+}
+
 /// Main thread. Consume a single completion, if available.
 pub fn take_result() -> Option<Result<(), String>> {
     let code = unsafe { rustshot_embedded_result() };
@@ -357,6 +364,7 @@ mod tests {
     use super::*;
 
     unsafe extern "C" {
+        fn rustshot_embedded_window_fixture() -> bool;
         fn rustshot_embedded_batch_fixture(
             context: *mut c_void,
             sink: RowSink,
@@ -368,6 +376,11 @@ mod tests {
             output: *mut c_void,
             png_sink: PngSink,
         ) -> i32;
+    }
+
+    #[test]
+    fn macos_embedded_gallery_abandoning_a_command_keeps_other_window_reads_valid() {
+        assert!(unsafe { rustshot_embedded_window_fixture() });
     }
 
     #[test]

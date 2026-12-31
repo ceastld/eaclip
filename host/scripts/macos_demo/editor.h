@@ -115,6 +115,8 @@ int rustshot_editor_demo(void) {
         // parked stitching canvas, even when the panel stays offscreen.
         window.contentView = v;
         [v configure];
+        // Match the live editor's responder chain without showing the window.
+        if (![window makeFirstResponder:v] || window.firstResponder != v || window.visible) return 23;
         [v layoutSubtreeIfNeeded];
         if (!NSEqualRects(v.frameForImage,v.bounds)) return 3;
         __block NSPoint pointer = NSMakePoint(366,245);
@@ -146,7 +148,7 @@ int rustshot_editor_demo(void) {
             take(NO);
         };
         BOOL (^click)(RSETool,int) = ^BOOL(RSETool tool,int travel) {
-            NSButton *button = (NSButton *)[v.bar viewWithTag:tool];
+            NSButton *button = [v visibleCommand:tool];
             if (!button.enabled || button.hidden || v.bar.hidden) return NO;
             NSPoint center = NSMakePoint(NSMidX(button.bounds),NSMidY(button.bounds));
             move([button convertPoint:center toView:v],travel,NO);
@@ -165,8 +167,17 @@ int rustshot_editor_demo(void) {
         move(NSMakePoint(597,294),6,NO);
         drag(437,370,12);
         hold(4);
-        if (v.marks.lastObject.tool != RSEArrow || !click(RSEHighlight,7) ||
-            !click(RSEColour,5) || !click(RSEColour,0)) return 5;
+        // Select the visible Markup slot, then use its actual cycle key to
+        // choose Highlighter. Hidden alternatives are not clickable controls.
+        if (v.marks.lastObject.tool != RSEArrow || !click(RSEPen,7) || v.tool != RSEPen) return 5;
+        [v showStripOptions:[v commandForTag:RSEPen]];
+        if (![v.captureBar.flyout viewWithTag:RSEHighlight]) return 26;
+        ecDemoFrame(v,@"flyout",0,pointer,NO);
+        [v keyDown:rseSmokeDigit(@"3",0,NO)];
+        [v layoutSubtreeIfNeeded];
+        if (v.tool != RSEHighlight || [v.bar viewWithTag:RSEHighlight].hidden ||
+            ![v.bar viewWithTag:RSEPen].hidden) return 24;
+        if (!click(RSEColour,5) || !click(RSEColour,0)) return 25;
         move(NSMakePoint(135,380),6,NO);
         drag(407,380,12);
         hold(4);
@@ -199,7 +210,7 @@ int rustshot_editor_demo(void) {
         if (v.picks.count != 2 || v.picks.firstObject.tool != RSEArrow ||
             v.picked.tool != RSEHighlight || !v.allowsCustomColour) return 12;
         NSUInteger history = v.history.count;
-        RSEColourButton *button = (RSEColourButton *)[v.bar viewWithTag:RSEColour];
+        NSButton *button = [v visibleCommand:RSEColour];
         if (!button.enabled || button.hidden) return 13;
         move([button convertPoint:NSMakePoint(NSWidth(button.bounds)-6,NSMidY(button.bounds)) toView:v],5,NO);
         [button highlight:YES];

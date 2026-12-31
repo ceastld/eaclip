@@ -134,13 +134,16 @@ const DEVICES_PAGE: &str = "devices";
 const UPDATE_PAGE: &str = "about";
 /// Unified main window pages hosted beside the settings categories.
 const HOME_PAGE: &str = "home";
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "fusion_pages.rs"]
 mod fusion_pages;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_capture_settings.rs"]
+mod capture_settings;
 fn capture_page(id: &str) -> bool {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     return fusion_pages::find(id).is_some();
-    #[cfg(not(all(windows, feature = "fusion")))]
+    #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
     { let _ = id; false }
 }
 // Keep the original field values and save queues intact when changing modules.
@@ -186,9 +189,9 @@ fn full_bleed_settings_page(id: &str) -> bool {
 fn settings_nav_group(id: &str) -> usize {
     match settings_navigation_id(id) {
         HOME_PAGE => 0,
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         "shot-gallery" | "shot-pins" => 0,
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         "shot-capture" => 1,
         "global" | "trigger" | "clip" => 1,
         DATA_PAGE | HELP_PAGE | UPDATE_PAGE => 3,
@@ -227,7 +230,7 @@ fn home_page_label() -> &'static str {
 
 /// Search metadata for main window pages, so one search finds tools and settings.
 fn main_page_search_schema(id: &str) -> Option<Value> {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if let Some(schema) = fusion_pages::schema(id) { return Some(schema); }
     let (label, fields) = match id {
         HOME_PAGE => (home_page_label(), json!([
@@ -321,7 +324,7 @@ fn settings_page_id(config_id: &str) -> &str {
 }
 
 fn settings_navigation_id(config_id: &str) -> &str {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if let Some(page) = fusion_pages::find(config_id) { return page.parent; }
     match settings_page_id(config_id) {
         "user" => "menu_global",
@@ -384,47 +387,42 @@ fn settings_default_size(height: f32, min_width: f32, min_height: f32) -> (f32, 
     (900.0_f32.max(min_width), height.max(640.0).max(min_height))
 }
 
-#[cfg(all(feature = "fusion", any(target_os = "macos", test)))]
-fn macos_workspace_size(sidebar: f32, min: gpui::Size<Pixels>, screen: Option<gpui::Size<Pixels>>) -> gpui::Size<Pixels> {
-    let preferred = size(px(sidebar + 900.), px(760.));
-    let limit = screen.map_or(preferred, |area| size(area.width - px(48.), area.height - px(100.)));
-    size(preferred.width.min(limit.width).max(min.width), preferred.height.min(limit.height).max(min.height))
-}
-
 /// Reserve 900 logical pixels for the gallery and tools regardless of language.
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 fn fusion_default_bounds(
     sidebar_width: f32,
     height: f32,
     min: gpui::Size<Pixels>,
-    work: Option<cliphost_core::window_place::OverlayWorkArea>,
     cx: &App,
-) -> Bounds<Pixels> {
+) -> (Bounds<Pixels>, Option<gpui::DisplayId>) {
     let preferred = size(
         px(sidebar_width + 900.).max(min.width),
         px(height.max(760.)).max(min.height),
     );
-    work.and_then(|area| fit_workspace(preferred, min, area))
-        .unwrap_or_else(|| Bounds::centered(None, preferred, cx))
+    crate::platform::initial_work_area(cx)
+        .and_then(|(area, display)| fit_workspace(preferred, min, area).map(|bounds| (bounds, display)))
+        .unwrap_or_else(|| (Bounds::centered(None, preferred, cx), None))
 }
 
-#[cfg(all(windows, feature = "fusion"))]
+#[cfg(all(feature = "fusion", any(windows, target_os = "macos", test)))]
 fn fit_workspace(
     preferred: gpui::Size<Pixels>,
     min: gpui::Size<Pixels>,
     area: cliphost_core::window_place::OverlayWorkArea,
 ) -> Option<Bounds<Pixels>> {
-    let axis = |physical: f64, dpi: f64, preferred: Pixels, min: Pixels| {
+    let axis = |offset: f64, physical: f64, dpi: f64, preferred: Pixels, min: Pixels| {
         let span = (physical / dpi).floor() as f32;
-        if !span.is_finite() || span <= 0. {
+        let start = (offset / dpi) as f32;
+        if !span.is_finite() || span <= 0. || !start.is_finite() {
             return None;
         }
         let extent = preferred.min(px(span - 32.)).max(min);
-        Some((px(span * 0.5), extent))
+        // Preserve the minimum on extremely small displays, keeping the
+        // title bar reachable instead of centering it behind a menu bar.
+        Some((px(start + (span * 0.5).max(f32::from(extent) * 0.5)), extent))
     };
-    let (x, w) = axis(area.work.width, area.dpi_scale_x, preferred.width, min.width)?;
-    let (y, h) = axis(area.work.height, area.dpi_scale_y, preferred.height, min.height)?;
-    // GPUI applies WINDOWPLACEMENT in primary monitor workspace coordinates.
+    let (x, w) = axis(area.work.left, area.work.width, area.dpi_scale_x, preferred.width, min.width)?;
+    let (y, h) = axis(area.work.top, area.work.height, area.dpi_scale_y, preferred.height, min.height)?;
     Some(Bounds::centered_at(point(x, y), size(w, h)))
 }
 
@@ -459,7 +457,7 @@ fn settings_window_tokens(
 }
 
 fn settings_nav_icon(id: &str) -> &'static str {
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if let Some(page) = fusion_pages::find(id) { return page.icon; }
     match id {
         "trigger" => "keyboard",
@@ -547,7 +545,7 @@ fn settings_pages(host: &HostState) -> Vec<(String, String)> {
         (HOME_PAGE.into(), home_page_label().into()),
         (TEXT_ACTIONS_PAGE.into(), tr("文本操作", "Text actions").into()),
     ]);
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     if host.capture_enabled() {
         pages.extend(fusion_pages::PAGES.iter().map(|p| (p.id.into(), p.title().into())));
     }
@@ -5349,8 +5347,8 @@ pub struct SettingsWindow {
     device_sync_observer: Option<Subscription>,
     update_page: Option<Entity<UpdateSettingsPage>>,
     update_observer: Option<Subscription>,
-    #[cfg(all(windows, feature = "fusion"))]
-    shot: Option<rustshot::embedded_view::Workspace>,
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+    shot: Option<fusion_pages::Workspace>,
     #[cfg(all(windows, feature = "fusion"))]
     action_filter: Option<bool>,
     #[cfg(all(windows, feature = "fusion"))]
@@ -5651,6 +5649,13 @@ impl SettingsWindow {
             return;
         }
         if capture_page(&self.active) && !self.search_query.is_active() {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if !self.search_input.read(cx).focus_handle().is_focused(window)
+                && self.shot.as_ref().is_some_and(|s| s.key(event, window, cx))
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             #[cfg(all(windows, feature = "fusion"))]
             if settings_navigation_id(&self.active) == "trigger"
                 && !self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx))
@@ -6032,20 +6037,9 @@ impl SettingsWindow {
         }
         let s = &tokens.settings;
         let min = size(px(s.min_width), px(s.min_height));
-        #[cfg(all(windows, feature = "fusion"))]
-        let bounds = fusion_default_bounds(
-            SettingsGeometry::sidebar_width(s),
-            s.height,
-            min,
-            cliphost_core::window_place::overlay_work_area_from_point(0, 0),
-            cx,
-        );
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let bounds = {
-            let screen = cx.primary_display().map(|display| display.bounds().size);
-            let preferred = macos_workspace_size(SettingsGeometry::sidebar_width(s), min, screen);
-            Bounds::centered(None, preferred, cx)
-        };
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+        let (bounds, display_id) =
+            fusion_default_bounds(SettingsGeometry::sidebar_width(s), s.height, min, cx);
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let bounds = {
             let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
@@ -6056,6 +6050,8 @@ impl SettingsWindow {
                 WindowOptions {
                     titlebar: None,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+                    display_id,
                     // Native presentation handles focus after GPUI releases
                     // its borrow, without the framework's synthetic Alt key.
                     focus: false,
@@ -6238,7 +6234,7 @@ impl SettingsWindow {
                         this.pages = settings_pages(&this.host);
                         if changed {
                             previous_capture = capture;
-                            #[cfg(all(windows, feature = "fusion"))]
+                            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
                             this.refresh_capture_pages(window, cx);
                         }
                         window.set_window_title("EaClip");
@@ -6294,7 +6290,7 @@ impl SettingsWindow {
             lan_page: None,
             lan_subscriptions: Vec::new(),
             device_sync_page: None,
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             shot: None,
             #[cfg(all(windows, feature = "fusion"))]
             action_filter: requested_flows,
@@ -6483,7 +6479,7 @@ impl SettingsWindow {
     /// Creates or refreshes the dedicated native view while retaining its drafts.
     /// Pairing uses a settings-only entity; conversations stay beside history.
     fn ensure_native_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if capture_page(page) { self.ensure_workspace(window,cx); return; }
         match page {
             "user" => self.ensure_reopen_page(window, cx),
@@ -6897,7 +6893,7 @@ impl SettingsWindow {
             return;
         }
         self.deferred_search.take_when_ready(true);
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if (capture_page(&self.active) || self.active == "trigger") && !query.trim().is_empty() && !self.search_query.is_active() {
             if !self.check_workspace_leave(window,cx) {
                 self.search_input.update(cx, |input,cx| input.set_text(String::new(), window,cx));
@@ -7196,7 +7192,7 @@ impl SettingsWindow {
     }
 
     fn request_leave(&mut self, leave: SettingsLeave, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if !self.closed && !self.check_workspace_leave(window,cx) { return; }
         if matches!(leave, SettingsLeave::Close { .. }) {
             self.retire_system_request();
@@ -7347,7 +7343,7 @@ impl SettingsWindow {
         self.search_input
             .update(cx, |input, cx| input.set_read_only(false, cx));
         self.window_message = None;
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if capture_page(&self.active) || self.active == "trigger" {
             if let Some(shot) = &mut self.shot { shot.suspend(window,cx); }
         }
@@ -8317,6 +8313,10 @@ impl Render for SettingsWindow {
         } else if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
             Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
         } else { full_bleed_body };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let full_bleed_body = if let Some(page) = fusion_pages::find(&self.active).filter(|_| !searching) {
+            Some(self.shot_body(page, (f32::from(window.viewport_size().width)-sidebar_width).max(1.), window, cx))
+        } else { full_bleed_body };
         #[cfg(all(windows, feature = "fusion"))]
         let trigger_strip =
             self.trigger_navigation(f32::from(window.viewport_size().width) - sidebar_width, cx);
@@ -8753,7 +8753,7 @@ mod tests {
         assert!(action.is_some());
     }
 
-    #[cfg(all(windows, feature = "fusion"))]
+    #[cfg(feature = "fusion")]
     #[test]
     fn fusion_main_window_fits_scaled_work_area_without_raising_minimum() {
         use cliphost_core::{edge_hide::Rect, window_place::OverlayWorkArea};
@@ -8791,14 +8791,21 @@ mod tests {
     #[test]
     #[cfg(feature = "fusion")]
     fn macos_workspace_allows_two_cards_and_fits_small_screens() {
+        use cliphost_core::{edge_hide::Rect, window_place::OverlayWorkArea};
         let min = size(px(560.), px(420.));
         for sidebar in [160., 217.] {
-            let large = macos_workspace_size(sidebar, min, Some(size(px(1440.), px(900.))));
-            assert_eq!(large, size(px(sidebar + 900.), px(760.)));
-            assert_eq!(macos_workspace_size(sidebar, min, None), large);
-            let small = macos_workspace_size(sidebar, min, Some(size(px(1024.), px(720.))));
-            assert_eq!(small, size(px(976.), px(620.)));
-            assert_eq!(macos_workspace_size(sidebar, min, Some(min)), min);
+            let preferred = size(px(sidebar + 900.), px(760.));
+            let fit = |left, top, width, height| fit_workspace(preferred, min, OverlayWorkArea {
+                work: Rect { left, top, width, height },
+                dpi_scale_x: 1., dpi_scale_y: 1.,
+            }).unwrap();
+            assert_eq!(fit(0., 24., 1440., 876.).size, preferred);
+            let small = fit(56., 24., 968., 696.);
+            assert_eq!(small.size, size(px(936.), px(664.)));
+            assert_eq!(small.origin, point(px(72.), px(40.)));
+            let tiny = fit(0., 24., 490., 396.);
+            assert_eq!(tiny.size, min);
+            assert_eq!(tiny.origin, point(px(0.), px(24.)));
         }
     }
 

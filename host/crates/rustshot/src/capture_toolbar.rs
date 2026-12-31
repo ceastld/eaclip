@@ -11,6 +11,7 @@ use crate::{
         PanelRect, ToolbarFlyout, ToolbarLayout, ToolbarPanel, FLYOUT_GAP, FLYOUT_PADDING,
         FLYOUT_TIP_HEIGHT, FLYOUT_TIP_WIDTH,
     },
+    toolbar_primary::{self, Kind, PADDING_Y as PRIMARY_PADDING_Y},
 };
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba, Context, MouseButton, PathBuilder, SharedString,
@@ -122,7 +123,6 @@ const EXTRA: &[(&str, &str, &str, Tool)] = &[
 
 /// 主栏按钮的 GPUI 悬停组名；角标只在所属按钮悬停时显示。
 const BUTTON_GROUP: &str = "toolbar-button";
-const PRIMARY_PADDING_Y: f32 = 7.;
 
 /// “更多”弹层顶部页签高度与对象图标按钮边长。
 const MORE_TAB_HEIGHT: f32 = 26.;
@@ -336,15 +336,17 @@ pub(crate) struct Palette {
 }
 impl Palette {
     pub fn new(light: bool) -> Self {
+        let [background, foreground, muted, border, hover, selected, accent] =
+            toolbar_primary::colors(light);
         if light {
             Self {
-                background: 0xfafcfe,
-                foreground: 0x374351,
-                muted: 0x667482,
-                border: 0xdce3e9,
-                hover: 0xeaf0f3,
-                selected: 0xdcefe7,
-                accent: 0x126d4e,
+                background,
+                foreground,
+                muted,
+                border,
+                hover,
+                selected,
+                accent,
                 on_accent: 0xffffff,
                 danger: 0xc62828,
                 track: 0xeef2f5,
@@ -364,13 +366,13 @@ impl Palette {
             }
         } else {
             Self {
-                background: 0x1d222a,
-                foreground: 0xd9e2e9,
-                muted: 0x8997a6,
-                border: 0x3d4651,
-                hover: 0x303a45,
-                selected: 0x28473d,
-                accent: 0x40ce9d,
+                background,
+                foreground,
+                muted,
+                border,
+                hover,
+                selected,
+                accent,
                 on_accent: 0x10231c,
                 danger: 0xff737f,
                 track: 0x262c35,
@@ -492,9 +494,9 @@ impl CaptureView {
     }
     pub(crate) fn separator(&self) -> gpui::Div {
         div()
-            .w(px(1.))
-            .h(px(18.))
-            .mx(px(4.))
+            .w(px(toolbar_primary::SEPARATOR_WIDTH))
+            .h(px(toolbar_primary::SEPARATOR_HEIGHT))
+            .mx(px(toolbar_primary::SEPARATOR_MARGIN))
             .flex_shrink_0()
             .bg(rgb(Palette::new(self.light_theme).border))
     }
@@ -543,8 +545,7 @@ impl CaptureView {
             .relative()
             .id(id)
             .group(BUTTON_GROUP)
-            .h(px(32.))
-            .w(px(32.))
+            .size(px(TOOL_WIDTH))
             .flex()
             .items_center()
             .justify_center()
@@ -591,7 +592,7 @@ impl CaptureView {
             .relative()
             .id(id)
             .group(BUTTON_GROUP)
-            .size(px(32.))
+            .size(px(TOOL_WIDTH))
             .flex()
             .items_center()
             .justify_center()
@@ -985,7 +986,7 @@ impl CaptureView {
             .id("toolbar-grip")
             .group("toolbar-grip")
             .w(px(GRIP_WIDTH))
-            .h(px(32.))
+            .h(px(TOOL_WIDTH))
             .flex()
             .items_center()
             .justify_center()
@@ -1037,163 +1038,166 @@ impl CaptureView {
         let origin = layout.primary;
         let mut bar = self
             .panel("primary-toolbar", origin)
-            .px_2()
+            .px(px(toolbar_primary::PADDING_X))
             .py(px(PRIMARY_PADDING_Y))
             .flex()
             .flex_wrap()
-            .gap(px(2.))
-            .items_center()
-            .child(self.toolbar_grip(origin, cx));
-        for tool in [Tool::Crop, Tool::Edit]
-            .into_iter()
-            .filter(|tool| *tool != Tool::Crop || self.image_canvas.is_some() || self.pin_mode)
-        {
-            let (id, hint) = tool_description(tool);
-            let badge = if self.editor.long_clip().is_some() {
-                Some(SharedString::from(if tool == Tool::Crop {
-                    "1"
-                } else {
-                    "2"
-                }))
-            } else {
-                (tool == Tool::Edit).then(|| SharedString::from("0"))
-            };
-            bar = bar.child(self.tool_button(id, hint, tool, badge, cx));
-        }
-        for (index, slot) in self.toolbar_config.slots().into_iter().enumerate() {
-            let shortcut = if self.editor.long_clip().is_some() {
-                Some(SharedString::from((index + 3).to_string()))
-            } else {
-                toolbar_groups::shortcut_number(index).map(|n| SharedString::from(n.to_string()))
-            };
-            bar = match slot {
-                Slot::Tool(tool) => {
-                    let (id, hint) = tool_description(tool);
-                    bar.child(self.tool_button(id, hint, tool, shortcut, cx))
+            .gap(px(toolbar_primary::GAP))
+            .items_center();
+        let slots = self.toolbar_config.slots();
+        let editor = self.image_canvas.is_some() || self.pin_mode;
+        let output = !editor && !self.processing;
+        let long_clip = self.editor.long_clip().is_some();
+        for item in toolbar_primary::items(slots.len(), editor) {
+            let (id, icon, hint, action, enabled, badge) = match item.kind {
+                Kind::Grip => {
+                    bar = bar.child(self.toolbar_grip(origin, cx));
+                    continue;
                 }
-                Slot::Group(group) => bar.child(self.group_button(group, shortcut, cx)),
+                Kind::Crop | Kind::Edit => {
+                    let crop = item.kind == Kind::Crop;
+                    let tool = if crop { Tool::Crop } else { Tool::Edit };
+                    let (id, hint) = tool_description(tool);
+                    let badge = if long_clip {
+                        Some(SharedString::from(if crop { "1" } else { "2" }))
+                    } else {
+                        (!crop).then(|| SharedString::from("0"))
+                    };
+                    bar = bar.child(self.tool_button(id, hint, tool, badge, cx));
+                    continue;
+                }
+                Kind::Slot => {
+                    let index = item.index;
+                    let shortcut = if long_clip {
+                        Some(SharedString::from((index + 3).to_string()))
+                    } else {
+                        toolbar_groups::shortcut_number(index)
+                            .map(|n| SharedString::from(n.to_string()))
+                    };
+                    bar = match slots[index] {
+                        Slot::Tool(tool) => {
+                            let (id, hint) = tool_description(tool);
+                            bar.child(self.tool_button(id, hint, tool, shortcut, cx))
+                        }
+                        Slot::Group(group) => bar.child(self.group_button(group, shortcut, cx)),
+                    };
+                    continue;
+                }
+                Kind::Separator => {
+                    bar = bar.child(self.separator());
+                    continue;
+                }
+                Kind::Recognize => {
+                    bar = bar.child(self.recognize_button(cx));
+                    continue;
+                }
+                Kind::Undo => (
+                    "undo",
+                    Icon::Undo,
+                    tr!("撤销 · Ctrl+Z", "Undo · Ctrl+Z"),
+                    Action::Undo,
+                    self.editor.document.can_undo(),
+                    None,
+                ),
+                Kind::Redo => (
+                    "redo",
+                    Icon::Redo,
+                    tr!("重做 · Ctrl+Y", "Redo · Ctrl+Y"),
+                    Action::Redo,
+                    self.editor.document.can_redo(),
+                    None,
+                ),
+                Kind::More => (
+                    "more",
+                    Icon::More,
+                    tr!("全部工具与更多操作", "All tools and more actions"),
+                    Action::More,
+                    true,
+                    None,
+                ),
+                Kind::LongCapture => (
+                    "long-capture-primary",
+                    Icon::LongCapture,
+                    tr!(
+                        "长截图 · L · 框选滚动内容后连续采集",
+                        "Long capture · L · select scrolling content to capture continuously"
+                    ),
+                    Action::LongCapture,
+                    output,
+                    Some("L"),
+                ),
+                Kind::Video => (
+                    "record-primary",
+                    Icon::Video,
+                    tr!(
+                        "录屏 · G · 框选范围后录制 MP4 / GIF",
+                        "Record · G · record the selected area as MP4 / GIF"
+                    ),
+                    Action::Record,
+                    output,
+                    Some("G"),
+                ),
+                Kind::Pin => (
+                    "pin",
+                    Icon::Pin,
+                    if self.t_translates() {
+                        tr!("贴图 · 中键", "Pin · middle-click")
+                    } else {
+                        tr!("贴图 · T", "Pin · T")
+                    },
+                    Action::Pin,
+                    true,
+                    (!self.t_translates()).then_some("T"),
+                ),
+                Kind::Save => (
+                    "save",
+                    Icon::Save,
+                    if self.image_canvas.is_some() {
+                        tr!("另存为 · Ctrl+S", "Save as · Ctrl+S")
+                    } else {
+                        tr!(
+                            "另存为 Ctrl+S · 快速保存 Ctrl+Shift+S",
+                            "Save as Ctrl+S · Quick save Ctrl+Shift+S"
+                        )
+                    },
+                    Action::Save,
+                    true,
+                    None,
+                ),
+                Kind::Cancel => (
+                    "cancel",
+                    Icon::Close,
+                    if self.image_canvas.is_some() {
+                        tr!("关闭当前图片 · Esc", "Close image · Esc")
+                    } else {
+                        tr!("取消 · Esc", "Cancel · Esc")
+                    },
+                    Action::Cancel,
+                    true,
+                    None,
+                ),
+                Kind::Confirm => (
+                    "copy",
+                    Icon::Confirm,
+                    if crate::capture_result_cli::active() {
+                        tr!(
+                            "完成选区 · Enter / Ctrl+C",
+                            "Confirm selection · Enter / Ctrl+C"
+                        )
+                    } else if self.image_canvas.is_some() {
+                        tr!("复制图片 · Enter / Ctrl+C", "Copy image · Enter / Ctrl+C")
+                    } else {
+                        tr!(
+                            "完成 · Enter（Ctrl+C 复制图片）",
+                            "Finish · Enter (Ctrl+C copies image)"
+                        )
+                    },
+                    Action::Confirm,
+                    true,
+                    None,
+                ),
             };
-        }
-        bar = bar.child(self.separator());
-        for (id, icon, hint, action, enabled) in [
-            (
-                "undo",
-                Icon::Undo,
-                tr!("撤销 · Ctrl+Z", "Undo · Ctrl+Z"),
-                Action::Undo,
-                self.editor.document.can_undo(),
-            ),
-            (
-                "redo",
-                Icon::Redo,
-                tr!("重做 · Ctrl+Y", "Redo · Ctrl+Y"),
-                Action::Redo,
-                self.editor.document.can_redo(),
-            ),
-            (
-                "more",
-                Icon::More,
-                tr!("全部工具与更多操作", "All tools and more actions"),
-                Action::More,
-                true,
-            ),
-        ]
-        .into_iter()
-        .filter(|(id, ..)| *id != "more" || self.image_canvas.is_some() || self.pin_mode)
-        {
-            bar = bar.child(self.action_button(id, icon, hint, action, enabled, None, cx));
-        }
-        // 按用途分组：采集模式 | 识别与翻译 | 贴图／保存 ✕ ✓；“完成”放最右，
-        // 与主流截图工具一致，取消与完成相邻但完成在末端。
-        let output = self.image_canvas.is_none() && !self.pin_mode && !self.processing;
-        for (id, icon, hint, action, enabled, badge) in [
-            (
-                "long-capture-primary",
-                Icon::LongCapture,
-                tr!(
-                    "长截图 · L · 框选滚动内容后连续采集",
-                    "Long capture · L · select scrolling content to capture continuously"
-                ),
-                Action::LongCapture,
-                output,
-                Some("L"),
-            ),
-            (
-                "record-primary",
-                Icon::Video,
-                tr!(
-                    "录屏 · G · 框选范围后录制 MP4 / GIF",
-                    "Record · G · record the selected area as MP4 / GIF"
-                ),
-                Action::Record,
-                output,
-                Some("G"),
-            ),
-            (
-                "pin",
-                Icon::Pin,
-                if self.t_translates() {
-                    tr!("贴图 · 中键", "Pin · middle-click")
-                } else {
-                    tr!("贴图 · T", "Pin · T")
-                },
-                Action::Pin,
-                true,
-                (!self.t_translates()).then_some("T"),
-            ),
-            (
-                "save",
-                Icon::Save,
-                if self.image_canvas.is_some() {
-                    tr!("另存为 · Ctrl+S", "Save as · Ctrl+S")
-                } else {
-                    tr!(
-                        "另存为 Ctrl+S · 快速保存 Ctrl+Shift+S",
-                        "Save as Ctrl+S · Quick save Ctrl+Shift+S"
-                    )
-                },
-                Action::Save,
-                true,
-                None,
-            ),
-            (
-                "cancel",
-                Icon::Close,
-                if self.image_canvas.is_some() {
-                    tr!("关闭当前图片 · Esc", "Close image · Esc")
-                } else {
-                    tr!("取消 · Esc", "Cancel · Esc")
-                },
-                Action::Cancel,
-                true,
-                None,
-            ),
-            (
-                "copy",
-                Icon::Confirm,
-                if crate::capture_result_cli::active() {
-                    tr!("完成选区 · Enter / Ctrl+C", "Confirm selection · Enter / Ctrl+C")
-                } else if self.image_canvas.is_some() {
-                    tr!("复制图片 · Enter / Ctrl+C", "Copy image · Enter / Ctrl+C")
-                } else {
-                    tr!(
-                        "完成 · Enter（Ctrl+C 复制图片）",
-                        "Finish · Enter (Ctrl+C copies image)"
-                    )
-                },
-                Action::Confirm,
-                true,
-                None,
-            ),
-        ] {
-            if matches!(id, "long-capture-primary" | "pin") {
-                bar = bar.child(self.separator());
-            }
             bar = bar.child(self.action_button(id, icon, hint, action, enabled, badge, cx));
-            if id == "record-primary" {
-                // 识别、翻译、表格与二维码共用一个按钮和悬停气泡。
-                bar = bar.child(self.separator()).child(self.recognize_button(cx));
-            }
         }
         bar.child(self.probe("primary-toolbar"))
     }

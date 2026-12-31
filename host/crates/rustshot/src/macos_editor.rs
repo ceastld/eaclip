@@ -8,6 +8,15 @@ use crate::{
 };
 use std::{ffi::c_void, fmt};
 
+#[path = "macos_save_profile.rs"]
+mod save_configuration;
+#[cfg(debug_assertions)]
+pub use save_configuration::fixture_save_profile;
+pub use save_configuration::{
+    apply_save_profile, choose_save_folder, default_save_pattern, preview_save_name, save_profile,
+    use_recent_save_folder, SaveProfile,
+};
+
 // Use the Windows template language for both the live example and publication.
 // macOS also limits the UTF-8 leaf size and hides names starting with a dot.
 #[no_mangle]
@@ -690,7 +699,12 @@ pub fn check_offscreen_canvas() -> i32 {
     unsafe extern "C" {
         fn rustshot_macos_canvas_smoke() -> i32;
     }
-    unsafe { rustshot_macos_canvas_smoke() }
+    let code = unsafe { rustshot_macos_canvas_smoke() };
+    if code == 0 {
+        save_configuration::check_workspace()
+    } else {
+        code
+    }
 }
 
 #[cfg(test)]

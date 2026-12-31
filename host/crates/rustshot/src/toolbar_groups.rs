@@ -3,13 +3,8 @@
 use crate::{annotation::Tool, i18n::Text};
 use std::time::Duration;
 
-/// 主栏按钮的逻辑边长。
-pub(crate) const TOOL_WIDTH: f32 = 32.;
-/// 主栏拖拽把手宽度；渲染与布局宽度共用，避免把手加宽后末尾按钮折行。
-pub(crate) const GRIP_WIDTH: f32 = 14.;
-/// 悬停展开与离开收起的延时：快速掠过不弹出，移入气泡不闪断。
-pub(crate) const HOVER_OPEN_DELAY: Duration = Duration::from_millis(60);
-pub(crate) const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(120);
+pub(crate) use crate::toolbar_popup::{HOVER_CLOSE_DELAY, HOVER_OPEN_DELAY};
+pub(crate) use crate::toolbar_primary::{GRIP_WIDTH, TOOL_WIDTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ToolGroup {

@@ -11,6 +11,15 @@ mod geometry;
 mod pin_color_display;
 
 #[cfg(any(windows, target_os = "macos"))]
+mod toolbar_defaults;
+#[cfg(target_os = "macos")]
+mod toolbar_icons;
+#[cfg(any(windows, target_os = "macos"))]
+mod toolbar_popup;
+#[cfg(any(windows, target_os = "macos"))]
+mod toolbar_primary;
+
+#[cfg(any(windows, target_os = "macos"))]
 mod ocr_sensitive_formats;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_pin_ocr;

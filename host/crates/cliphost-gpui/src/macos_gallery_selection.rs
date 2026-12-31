@@ -307,7 +307,8 @@ impl Panel {
                 return;
             };
             self.message = None;
-            match files::perform_batch(&entries, command.native()) {
+            let Some(session) = &self.session else { return };
+            match session.submit(|| files::perform_batch(&entries, command.native())) {
                 Ok(()) => self.pending = Some(Action::Batch(command)),
                 Err(error) => self.message = Some(error),
             }

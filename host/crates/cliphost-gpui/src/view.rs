@@ -83,7 +83,7 @@ mod gallery_picker;
 use gallery_picker::FilterPanel;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), all(test, windows, feature = "fusion")))]
 #[path = "macos_clipboard_gallery.rs"]
-mod macos_clipboard_gallery;
+pub(crate) mod macos_clipboard_gallery;
 use clipboard_gallery::{ClipboardTab, Gallery};
 
 #[path = "hover_binding.rs"]
@@ -4615,7 +4615,7 @@ impl ClipboardPreview {
 
     fn dismiss(&mut self, window: &mut Window) {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        if self.gallery_active() { rustshot::macos_gallery::embedded::cancel_pending(); }
+        if self.gallery_active() { macos_clipboard_gallery::cancel_clipboard_pending(); }
         self.cancel_column_scrollbars();
         if let Some(host) = self.model.host() {
             host.window_hide();
@@ -7029,6 +7029,8 @@ impl ClipboardPreview {
             row_width,
             self.snapshot,
             self.menu_lease.is_some(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            history_offer.as_deref().and_then(|offer| self.history_toolbar_paste(offer, index, &id, cx)),
             Rc::new(move |invocation, window, cx| {
                 let _ = action_view
                     .update(cx, |this, cx| this.hover_action(invocation, generation, window, cx));
@@ -7904,7 +7906,7 @@ impl Render for ClipboardPreview {
                                     }
                                     this.cancel_native_hover();
                                     #[cfg(feature = "fusion")]
-                                    if this.gallery_active() { rustshot::macos_gallery::embedded::cancel_pending(); }
+                                    if this.gallery_active() { macos_clipboard_gallery::cancel_clipboard_pending(); }
                                     this.focus.focus(_window);
                                 }
                                 this.window_action("setCollapsed", "isCollapsed", cx)

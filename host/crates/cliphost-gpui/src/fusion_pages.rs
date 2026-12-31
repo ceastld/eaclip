@@ -1,6 +1,12 @@
 //! A single page directory drives navigation, search and embedded content.
 use super::*;
-use rustshot::embedded_view::Workspace;
+#[cfg(windows)]
+pub(super) use rustshot::embedded_view::Workspace;
+#[cfg(target_os = "macos")]
+#[path = "macos_fusion.rs"]
+mod mac;
+#[cfg(target_os = "macos")]
+pub(super) use mac::Workspace;
 
 pub(super) struct Page {
     pub id: &'static str,
@@ -35,15 +41,23 @@ macro_rules! page {
 pub(super) const PAGES: &[Page] = &[
     page!("gallery","shot-gallery","image","图库","Library","截图历史 图片库 录屏 视频 查看器 多选 筛选 最近 截屏 媒体 相册 library history capture recording video image viewer"),
     page!("pins","shot-pins","pins","贴图管理","Pins","贴图 分组 穿透 恢复 锁定 重新打开 贴图工作区 显示器 pin groups workspace restore"),
+    #[cfg(windows)]
     page!("tools","shot-gallery","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
+    #[cfg(windows)]
     page!("quick-actions","trigger","play","动作流程","Action flows","快捷动作 动作快捷键 快捷动作快捷键 快捷动作热键 动作绑定 按键 录入 组合键 quick action shortcuts hotkeys bindings 自定义 编辑动作 采集方式 输出步骤 截图配方 识别并复制 快速保存 框选即保存 框选即复制并保存 框选即贴图 复制并贴图 识别表格并复制 图片翻译贴图 当前屏保存 复制并快速保存 截图后保存 截图后立即保存 保存快捷键 quick save select & save copy & save 运行 quick action workflow recipe editor"),
     page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选 放大镜 辅助线 自动吸附 完成动作 双击 编辑 capture selection magnifier annotation finish"),
+    #[cfg(windows)]
     page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 边框 阴影 贴图比例 缩放 启动恢复 pinning restore zoom border shadow"),
+    #[cfg(windows)]
     page!("translation","shot-capture","ocr","翻译","Translate","翻译 OCR 识别 提供方 翻译引擎 图片翻译 译文 language translation text recognition provider"),
     page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 快速保存位置 快速保存目录 截图保存路径 上次保存位置 文件名 目录 格式 导出 模板 quick save naming folder path export output"),
+    #[cfg(windows)]
     page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
+    #[cfg(windows)]
     page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 theme appearance capture preferences archive"),
+    #[cfg(windows)]
     page!("hotkeys","trigger","keyboard","更多组合","Extra bindings","高级触发 截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts advanced triggers mouse wheel prefix"),
+    #[cfg(windows)]
     page!("help","help","file","截图帮助","Capture help","截图操作 帮助与快捷键 录制标注 贴图操作 按键提示 操作说明 help keyboard guide"),
 ];
 
@@ -84,7 +98,8 @@ impl SettingsWindow {
     // Keep unrelated forms and drafts. Only discard an idle embedded workspace.
     pub(super) fn refresh_capture_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.host.capture_enabled() {
-            self.action_filter = None;
+            #[cfg(windows)]
+            { self.action_filter = None; }
             if capture_page(&self.active) {
                 self.navigate(HOME_PAGE, window, cx);
             }
@@ -107,10 +122,15 @@ impl SettingsWindow {
         if self.shot.is_some() {
             return;
         }
-        let host = self.host.clone();
-        let mut workspace = Workspace::new(window, cx);
-        workspace.on_navigate(move |page| host.open_capture_page(page));
-        self.shot = Some(workspace);
+        #[cfg(windows)]
+        {
+            let host = self.host.clone();
+            let mut workspace = Workspace::new(window, cx);
+            workspace.on_navigate(move |page| host.open_capture_page(page));
+            self.shot = Some(workspace);
+        }
+        #[cfg(target_os = "macos")]
+        { self.shot = Some(Workspace::new(window, cx)); }
     }
 
     pub(super) fn check_workspace_leave(
@@ -136,6 +156,7 @@ impl SettingsWindow {
         true
     }
 
+    #[cfg(windows)]
     pub(super) fn action_body(
         &mut self,
         width: f32,
@@ -233,7 +254,9 @@ impl SettingsWindow {
                                 )
                             }),
                     )
-                    .child(tab("shot-help", tr("帮助", "Help"))),
+                    .when(find("shot-help").is_some(), |bar| {
+                        bar.child(tab("shot-help", tr("帮助", "Help")))
+                    }),
             );
         } else if page.id == "shot-help" {
             let (target, name) = ("shot-capture", tr("截图与标注", "Capture"));
@@ -267,6 +290,21 @@ impl SettingsWindow {
                 ),
             );
         }
+        #[cfg(target_os = "macos")]
+        let page_view = {
+            if !self.host.capture_enabled() || !crate::macos_capture_feature::enabled() {
+                // A settings reload may retire the capture backend while a
+                // local draft is open. Keep Cancel available in that case.
+                if !matches!(page.id, "shot-save" | "shot-capture") || !self.capture_edit_pending(cx) {
+                    return column.into_any_element();
+                }
+            }
+            self.ensure_workspace(window, cx);
+            self.shot.as_mut().unwrap().panel(
+                page, self.host.clone(), self.tokens.clone(), self.dark, width, window, cx,
+            )
+        };
+        #[cfg(windows)]
         let page_view = self
             .shot
             .as_mut()
@@ -279,6 +317,7 @@ impl SettingsWindow {
                 window,
                 cx,
             );
+        #[cfg(windows)]
         if page.id == "shot-hotkeys" {
             if let Some(form) = self.forms.get("trigger") {
                 if let Some(action) = form.update(cx, |form, _| form.take_extra_target()) {
@@ -306,6 +345,7 @@ impl SettingsWindow {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn clipboard_only_search_keeps_the_switch_and_omits_capture_destinations() {
         for page in PAGES {
@@ -336,6 +376,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn fusion_native_pages_share_navigation_and_search() {
         let mut unique = HashSet::new();

@@ -2,13 +2,14 @@
 use crate::{
     annotation::Tool,
     geometry::Rect,
-    toolbar_groups::{Slot, TOOL_WIDTH},
+    toolbar_groups::Slot,
+    toolbar_primary::{self, primary_height, primary_rows, primary_width},
 };
 
-pub(crate) const FLYOUT_PADDING: f32 = 4.;
-pub(crate) const FLYOUT_GAP: f32 = 3.;
-pub(crate) const FLYOUT_TIP_WIDTH: f32 = 14.;
-pub(crate) const FLYOUT_TIP_HEIGHT: f32 = 8.;
+pub use crate::toolbar_popup::PanelRect;
+pub(crate) use crate::toolbar_popup::{
+    ToolbarFlyout, FLYOUT_GAP, FLYOUT_PADDING, FLYOUT_TIP_HEIGHT, FLYOUT_TIP_WIDTH,
+};
 
 // The standalone editor has its own command bar and a movable drawing strip.
 // Keep the same measurements for viewport fitting, hit tests, drag and paint.
@@ -186,38 +187,6 @@ pub(crate) fn parameter_popup_size(panel: ToolbarPanel, tool: Tool) -> Option<(f
         }
         _ => None,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PanelRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-impl PanelRect {
-    pub(crate) fn from_physical(rect: Rect, scale: f32) -> Self {
-        Self {
-            x: rect.x as f32 / scale,
-            y: rect.y as f32 / scale,
-            width: rect.width as f32 / scale,
-            height: rect.height as f32 / scale,
-        }
-    }
-    pub fn right(self) -> f32 {
-        self.x + self.width
-    }
-    pub fn bottom(self) -> f32 {
-        self.y + self.height
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ToolbarFlyout {
-    pub panel: PanelRect,
-    pub above: bool,
-    /// 尖角相对气泡左缘的横坐标。
-    pub tip_x: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -404,7 +373,7 @@ impl ToolbarLayout {
         let available = (monitor.width - 24.).max(64.);
         let width = target_width.min(available);
         let rows = primary_rows(items, width);
-        let main_height = rows * 32. + (rows - 1.) * 2. + 16.;
+        let main_height = primary_height(rows);
         let budget = part.width.max(width).min(available);
         // 始终为最高的属性栏（含对象段）保留空间；选工具、悬停、打开面板不会挪动主栏。
         let reserve_height =
@@ -575,77 +544,13 @@ impl ToolbarLayout {
         count: usize,
         properties: bool,
     ) -> ToolbarFlyout {
-        // 主栏换行时先贴近按钮所在行，减少气泡与按钮之间隔着的控件。
-        let lower_row =
-            self.primary.height > 48. && anchor.1 > self.primary.y + self.primary.height / 2.;
-        ToolbarFlyout::place(
+        ToolbarFlyout::for_button(
             self.monitor,
             self.primary,
-            anchor.0,
+            anchor,
             count,
-            !lower_row,
             properties.then_some(self.properties).as_slice(),
         )
-    }
-}
-
-impl ToolbarFlyout {
-    pub(crate) fn place(
-        monitor: PanelRect,
-        bar: PanelRect,
-        anchor_x: f32,
-        count: usize,
-        prefer_above: bool,
-        avoid: &[PanelRect],
-    ) -> Self {
-        let left = monitor.x + 12.;
-        let right = monitor.right() - 12.;
-        let top = monitor.y + 12.;
-        let bottom = monitor.bottom() - 12.;
-        let insets = 2. * (FLYOUT_PADDING + 1.);
-        let step = TOOL_WIDTH + FLYOUT_GAP;
-        let count = count.max(1);
-        let columns = (((right - left - insets + FLYOUT_GAP) / step) as usize).clamp(1, count);
-        let size = |items| items as f32 * step - FLYOUT_GAP + insets;
-        let width = size(columns);
-        let height = size(count.div_ceil(columns));
-        let x = (anchor_x - width / 2.).clamp(left, (right - width).max(left));
-        let upper = (bar.y - FLYOUT_TIP_HEIGHT - height, true);
-        let lower = (bar.bottom() + FLYOUT_TIP_HEIGHT, false);
-        let candidates = if prefer_above {
-            [upper, lower]
-        } else {
-            [lower, upper]
-        };
-        let fits = |y| y >= top && y + height <= bottom;
-        let clear = |y| {
-            avoid.iter().all(|rect| {
-                x + width <= rect.x
-                    || x >= rect.right()
-                    || y + height <= rect.y
-                    || y >= rect.bottom()
-            })
-        };
-        let (y, above) = candidates
-            .into_iter()
-            .find(|&(y, _)| fits(y) && clear(y))
-            .or_else(|| candidates.into_iter().find(|&(y, _)| fits(y)))
-            .unwrap_or(if bar.y - top >= bottom - bar.bottom() {
-                upper
-            } else {
-                lower
-            });
-        let tip_inset = FLYOUT_TIP_WIDTH / 2. + 4.;
-        ToolbarFlyout {
-            panel: PanelRect {
-                x,
-                y: y.clamp(top, (bottom - height).max(top)),
-                width,
-                height,
-            },
-            above,
-            tip_x: (anchor_x - x).clamp(tip_inset, width - tip_inset),
-        }
     }
 }
 
@@ -676,27 +581,7 @@ fn reserved_property_height(budget: f32) -> f32 {
 }
 
 fn primary_items(slots: &[Slot], fixed_controls: bool) -> Vec<f32> {
-    use crate::toolbar_groups::GRIP_WIDTH;
-    let mut items = Vec::with_capacity(slots.len() + 15);
-    items.push(GRIP_WIDTH); // 拖拽把手
-                            // 截图用一个鼠标模式切换项；图片编辑保留独立 Crop/Edit。
-    items.extend(std::iter::repeat_n(
-        TOOL_WIDTH,
-        if fixed_controls { 2 } else { 1 },
-    ));
-    items.extend(std::iter::repeat_n(TOOL_WIDTH, slots.len()));
-    // 撤销/重做 | 长截图/录屏 | 识别 | 贴图/保存/取消/完成；
-    // 不受绘制工具配置影响。
-    items.extend([9., TOOL_WIDTH, TOOL_WIDTH]);
-    if fixed_controls {
-        // 图片编辑没有上方选区条，保留主栏“更多”。
-        items.push(TOOL_WIDTH);
-    }
-    items.extend([
-        9., TOOL_WIDTH, TOOL_WIDTH, 9., TOOL_WIDTH, 9., TOOL_WIDTH, TOOL_WIDTH, TOOL_WIDTH,
-        TOOL_WIDTH,
-    ]);
-    items
+    toolbar_primary::widths(slots.len(), fixed_controls)
 }
 
 /// 选区跨屏时工具栏锚定结束点所在显示器；但那块屏只沾到选区一条窄边（重叠不到选区宽或高的
@@ -720,27 +605,6 @@ pub fn anchor_monitor(crop: Rect, end: usize, screens: &[Rect]) -> usize {
         })
         .max_by_key(|(area, index)| (*area, std::cmp::Reverse(*index)))
         .map_or(end, |(_, index)| index)
-}
-
-fn primary_rows(items: &[f32], width: f32) -> f32 {
-    let mut rows = 1_f32;
-    let mut used = 0_f32;
-    // Count actual wrapped items, including the gap and the handle.
-    for &item in items {
-        let next = if used == 0. { item } else { used + 2. + item };
-        if next > width - 18. && used > 0. {
-            rows += 1.;
-            used = item;
-        } else {
-            used = next;
-        }
-    }
-    rows
-}
-
-fn primary_width(items: &[f32]) -> f32 {
-    // 与 primary-toolbar 的 border + px_2 + gap(2) 一致。
-    items.iter().sum::<f32>() + items.len().saturating_sub(1) as f32 * 2. + 18.
 }
 
 #[cfg(test)]

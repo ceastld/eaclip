@@ -1,0 +1,311 @@
+//! Toolbar flyout geometry in window points, with the origin at top left.
+//! Both the GPUI and AppKit hosts supply actual button positions.
+use crate::toolbar_primary::{primary_height, TOOL_WIDTH};
+use std::time::Duration;
+
+pub(crate) const FLYOUT_PADDING: f32 = 4.;
+pub(crate) const FLYOUT_GAP: f32 = 3.;
+pub(crate) const FLYOUT_TIP_WIDTH: f32 = 14.;
+pub(crate) const FLYOUT_TIP_HEIGHT: f32 = 8.;
+
+/// 悬停展开与离开收起的延时：快速掠过不弹出，移入气泡不闪断。
+pub(crate) const HOVER_OPEN_DELAY: Duration = Duration::from_millis(60);
+pub(crate) const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+impl PanelRect {
+    #[cfg(windows)]
+    pub(crate) fn from_physical(rect: crate::geometry::Rect, scale: f32) -> Self {
+        Self {
+            x: rect.x as f32 / scale,
+            y: rect.y as f32 / scale,
+            width: rect.width as f32 / scale,
+            height: rect.height as f32 / scale,
+        }
+    }
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToolbarFlyout {
+    pub panel: PanelRect,
+    pub above: bool,
+    /// 尖角相对气泡左缘的横坐标。
+    pub tip_x: f32,
+}
+
+impl ToolbarFlyout {
+    pub(crate) fn for_button(
+        monitor: PanelRect,
+        bar: PanelRect,
+        anchor: (f32, f32),
+        count: usize,
+        avoid: &[PanelRect],
+    ) -> Self {
+        // 主栏换行时先贴近按钮所在行，减少气泡与按钮之间隔着的控件。
+        let lower_row = bar.height > primary_height(1.) && anchor.1 > bar.y + bar.height / 2.;
+        Self::place(monitor, bar, anchor.0, count, !lower_row, avoid)
+    }
+
+    pub(crate) fn place(
+        monitor: PanelRect,
+        bar: PanelRect,
+        anchor_x: f32,
+        count: usize,
+        prefer_above: bool,
+        avoid: &[PanelRect],
+    ) -> Self {
+        let left = monitor.x + 12.;
+        let right = monitor.right() - 12.;
+        let top = monitor.y + 12.;
+        let bottom = monitor.bottom() - 12.;
+        let insets = 2. * (FLYOUT_PADDING + 1.);
+        let step = TOOL_WIDTH + FLYOUT_GAP;
+        let count = count.max(1);
+        let columns = (((right - left - insets + FLYOUT_GAP) / step) as usize).clamp(1, count);
+        let size = |items| items as f32 * step - FLYOUT_GAP + insets;
+        let width = size(columns);
+        let height = size(count.div_ceil(columns));
+        let x = (anchor_x - width / 2.).clamp(left, (right - width).max(left));
+        let upper = (bar.y - FLYOUT_TIP_HEIGHT - height, true);
+        let lower = (bar.bottom() + FLYOUT_TIP_HEIGHT, false);
+        let candidates = if prefer_above {
+            [upper, lower]
+        } else {
+            [lower, upper]
+        };
+        let fits = |y| y >= top && y + height <= bottom;
+        let clear = |y| {
+            avoid.iter().all(|rect| {
+                x + width <= rect.x
+                    || x >= rect.right()
+                    || y + height <= rect.y
+                    || y >= rect.bottom()
+            })
+        };
+        let (y, above) = candidates
+            .into_iter()
+            .find(|&(y, _)| fits(y) && clear(y))
+            .or_else(|| candidates.into_iter().find(|&(y, _)| fits(y)))
+            .unwrap_or(if bar.y - top >= bottom - bar.bottom() {
+                upper
+            } else {
+                lower
+            });
+        let tip_inset = FLYOUT_TIP_WIDTH / 2. + 4.;
+        ToolbarFlyout {
+            panel: PanelRect {
+                x,
+                y: y.clamp(top, (bottom - height).max(top)),
+                width,
+                height,
+            },
+            above,
+            tip_x: (anchor_x - x).clamp(tip_inset, width - tip_inset),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_popup_delay(opening: bool) -> u32 {
+    let delay = if opening {
+        HOVER_OPEN_DELAY
+    } else {
+        HOVER_CLOSE_DELAY
+    };
+    delay.as_millis() as u32
+}
+
+/// # Safety
+/// Non-null input pointers each address four readable floats (x, y, w, h).
+/// The result must have room for six floats. It is untouched on failure.
+/// The tip x coordinate is relative to the left edge of the returned panel.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_toolbar_popup(
+    width: f32,
+    height: f32,
+    bar: *const f32,
+    avoid: *const f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    count: usize,
+    result: *mut f32,
+) -> bool {
+    if result.is_null()
+        || bar.is_null()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !(1..=64).contains(&count)
+    {
+        return false;
+    }
+    let monitor = PanelRect {
+        x: 0.,
+        y: 0.,
+        width,
+        height,
+    };
+    let rect = |[x, y, w, h]: [f32; 4]| {
+        let r = PanelRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        (x >= 0. && y >= 0. && w > 0. && h > 0. && r.right() <= width && r.bottom() <= height)
+            .then_some(r)
+    };
+    let Some(bar) = rect(unsafe { bar.cast::<[f32; 4]>().read_unaligned() }) else {
+        return false;
+    };
+    if !(bar.x..=bar.right()).contains(&anchor_x) || !(bar.y..=bar.bottom()).contains(&anchor_y) {
+        return false;
+    }
+    let avoid = if avoid.is_null() {
+        None
+    } else {
+        let Some(r) = rect(unsafe { avoid.cast::<[f32; 4]>().read_unaligned() }) else {
+            return false;
+        };
+        Some(r)
+    };
+    let popup =
+        ToolbarFlyout::for_button(monitor, bar, (anchor_x, anchor_y), count, avoid.as_slice());
+    let r = popup.panel;
+    // A very small or transiently collapsed window cannot host all rows.
+    if r.right() > width - 12. || r.bottom() > height - 12. {
+        return false;
+    }
+    let values = [
+        r.x,
+        r.y,
+        r.width,
+        r.height,
+        popup.tip_x,
+        if popup.above { 1. } else { 0. },
+    ];
+    unsafe { result.cast::<[f32; 6]>().write_unaligned(values) };
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    fn popup(
+        size: (f32, f32),
+        bar: [f32; 4],
+        avoid: Option<[f32; 4]>,
+        anchor: (f32, f32),
+        count: usize,
+    ) -> Option<[f32; 6]> {
+        let mut out = [-1.; 6];
+        let ok = unsafe {
+            rustshot_toolbar_popup(
+                size.0,
+                size.1,
+                bar.as_ptr(),
+                avoid.as_ref().map_or(ptr::null(), |r| r.as_ptr()),
+                anchor.0,
+                anchor.1,
+                count,
+                out.as_mut_ptr(),
+            )
+        };
+        if !ok {
+            assert_eq!(out, [-1.; 6]);
+        }
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn shared_toolbar_popup_tracks_button_row_and_avoids_properties() {
+        assert_eq!(rustshot_popup_delay(true), 60);
+        assert_eq!(rustshot_popup_delay(false), 120);
+        let size = (1200., 750.);
+        let bar = [300., 400., 620., 48.];
+        let anchor = (600., 424.);
+        let upper = [491.5, 350., 217., 42., 108.5, 1.];
+        assert_eq!(popup(size, bar, None, anchor, 6), Some(upper));
+        assert_eq!(
+            popup(size, bar, Some([350., 350., 500., 42.]), anchor, 6),
+            Some([491.5, 456., 217., 42., 108.5, 0.])
+        );
+        let wrapped = [300., 400., 360., 82.];
+        assert_eq!(popup(size, wrapped, None, anchor, 6), Some(upper));
+        assert_eq!(
+            popup(size, wrapped, None, (600., 458.), 6),
+            Some([491.5, 490., 217., 42., 108.5, 0.])
+        );
+    }
+
+    #[test]
+    fn shared_toolbar_popup_wraps_and_keeps_its_tip_inside_the_panel() {
+        let size = (212., 640.);
+        let bar = [12., 12., 188., 82.];
+        assert_eq!(
+            popup(size, bar, None, (16., 36.), 6),
+            Some([12., 102., 182., 77., 11., 0.])
+        );
+        assert_eq!(
+            popup(size, bar, None, (199., 36.), 6),
+            Some([18., 102., 182., 77., 171., 0.])
+        );
+    }
+
+    #[test]
+    fn shared_toolbar_popup_rejects_malformed_inputs_without_writing() {
+        let size = (800., 600.);
+        let bar = [20., 300., 620., 48.];
+        let anchor = (300., 324.);
+        for count in [0, 65, usize::MAX] {
+            assert!(popup(size, bar, None, anchor, count).is_none());
+        }
+        for bad in [f32::NAN, f32::INFINITY, -1., 0.] {
+            assert!(popup((bad, 600.), bar, None, anchor, 3).is_none());
+            assert!(popup(size, [20., 300., bad, 48.], None, anchor, 3).is_none());
+            assert!(popup(size, bar, Some([1., 1., 2., bad]), anchor, 3).is_none());
+            assert!(popup(size, bar, None, (bad, 324.), 3).is_none());
+            assert!(popup(size, bar, None, (300., bad), 3).is_none());
+        }
+        assert!(popup((80., 100.), [12., 12., 56., 48.], None, (33., 33.), 6).is_none());
+        let mut out = [0.; 6];
+        unsafe {
+            assert!(!rustshot_toolbar_popup(
+                800.,
+                600.,
+                ptr::null(),
+                ptr::null(),
+                300.,
+                324.,
+                6,
+                out.as_mut_ptr()
+            ));
+            assert!(!rustshot_toolbar_popup(
+                800.,
+                600.,
+                bar.as_ptr(),
+                ptr::null(),
+                300.,
+                324.,
+                6,
+                ptr::null_mut()
+            ));
+        }
+        assert_eq!(out, [0.; 6]);
+    }
+}

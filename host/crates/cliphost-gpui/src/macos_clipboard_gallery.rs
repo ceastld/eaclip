@@ -33,6 +33,10 @@ mod menu;
 mod rows;
 #[path = "macos_gallery_selection.rs"]
 mod selection;
+#[path = "macos_gallery_session.rs"]
+mod session;
+#[path = "macos_gallery_settings.rs"]
+mod settings;
 #[cfg(any(test, debug_assertions))]
 use fixtures::{sample_image, sample_rows};
 use selection::{Batch, Selection};
@@ -247,6 +251,21 @@ impl Category {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Page {
+    Clipboard,
+    Settings { pins: bool },
+}
+
+impl Page {
+    fn allows(self, category: Category) -> bool {
+        match self {
+            Self::Clipboard => true,
+            Self::Settings { pins } => category.pins() == pins,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     Preview,
     Convert,
@@ -307,6 +326,8 @@ struct Stamp {
 
 pub(super) struct Panel {
     host: Option<Arc<HostState>>,
+    page: Option<Page>,
+    session: Option<session::Session>,
     search: Entity<SearchInput>,
     focus: FocusHandle,
     _input: Subscription,
@@ -341,6 +362,8 @@ pub(super) struct Panel {
     cache: HashMap<usize, Option<Arc<RenderImage>>>,
     #[cfg(any(debug_assertions, test))]
     fixture: bool,
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    sample_labels: std::cell::RefCell<Option<(gpui::TextLayout, gpui::TextLayout)>>,
 }
 
 impl Panel {
@@ -357,10 +380,10 @@ impl Panel {
                     (panel.current(cx)
                         && panel.pending.is_none()
                         && panel.menu.is_none()
-                        && panel
-                            .host
-                            .as_ref()
-                            .is_none_or(|host| crate::input::list_search::host_available(host)))
+                        && (panel.page != Some(Page::Clipboard)
+                            || panel.host.as_ref().is_none_or(|host| {
+                                crate::input::list_search::host_available(host)
+                            })))
                     .then_some(crate::input::list_search::List::Gallery)
                 });
             });
@@ -380,6 +403,8 @@ impl Panel {
         });
         Self {
             host: None,
+            page: None,
+            session: None,
             search,
             focus,
             _input: input,
@@ -412,10 +437,16 @@ impl Panel {
             cache: HashMap::new(),
             #[cfg(any(debug_assertions, test))]
             fixture: false,
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            sample_labels: Default::default(),
         }
     }
 
     fn stamp_now(&self, cx: &App) -> Option<Stamp> {
+        let page = self.page?;
+        if !page.allows(self.category) {
+            return None;
+        }
         let feature = feature::epoch();
         let masked = cx.try_global::<gpui::TextPaintMask>().is_some();
         #[cfg(any(debug_assertions, test))]
@@ -428,13 +459,20 @@ impl Panel {
             });
         }
         let host = self.host.as_ref()?;
-        if !feature::current(feature)
-            || !host.native_clipboard_list_presented()
-            || host.native_clipboard_route() != "/gallery"
-            || !host.capture_enabled()
-        {
+        if !feature::current(feature) || !host.capture_enabled() {
             return None;
         }
+        let presentation = match page {
+            Page::Clipboard => {
+                if !host.native_clipboard_list_presented()
+                    || host.native_clipboard_route() != "/gallery"
+                {
+                    return None;
+                }
+                host.native_clipboard_presentation_stamp()
+            }
+            Page::Settings { pins } => (1, self.session.as_ref()?.0, u64::from(pins), true),
+        };
         #[cfg(target_os = "macos")]
         let revision = if self.category.pins() {
             pins::revision()
@@ -447,7 +485,7 @@ impl Panel {
             feature,
             masked,
             revision,
-            presentation: host.native_clipboard_presentation_stamp(),
+            presentation,
         })
     }
 
@@ -470,22 +508,16 @@ impl Panel {
     fn cancel(&mut self) {
         if self.pending.take().is_some() {
             #[cfg(target_os = "macos")]
-            files::cancel_pending();
+            if let Some(session) = &self.session {
+                session.cancel();
+            }
         }
     }
 
     fn reset(&mut self, cx: &mut App) {
         self.menu = None;
-        // Retire queued decoder work as well as the accepted command.
-        #[cfg(target_os = "macos")]
-        if self.pending.is_none()
-            && self.host.is_some()
-            && (self.loading
-                || self.measurement.is_some()
-                || self.reading.iter().any(|&i| !self.entries[i].is_pin()))
-        {
-            files::cancel_pending();
-        }
+        // The generation retires this panel's reads. The other window may
+        // still be using the same native catalog and decoder queue.
         self.next_viewport = None;
         self.cancel();
         self.generation = self.generation.wrapping_add(1);
@@ -495,6 +527,8 @@ impl Panel {
         self.dimensions.clear();
         self.loading = false;
         self.visible.clear();
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        self.sample_labels.take();
         self.entries.clear();
         self.selection = Selection::default();
         self.tools_open = false;
@@ -513,7 +547,7 @@ impl Panel {
         }
         #[cfg(target_os = "macos")]
         if self.pending.is_some() {
-            if let Some(result) = files::take_result() {
+            if let Some(result) = self.session.as_ref().and_then(session::Session::poll) {
                 let action = self.pending.take();
                 self.message = match result {
                     Ok(()) if action == Some(Action::Copy) => Some(tr("已复制", "Copied").into()),
@@ -556,6 +590,9 @@ impl Panel {
         #[cfg(any(debug_assertions, test))]
         if self.fixture {
             self.entries = sample_rows();
+            if let Some(Page::Settings { pins }) = self.page {
+                self.entries.retain(|row| row.is_pin() == pins);
+            }
             self.filter(selected.as_deref(), cx);
             return;
         }
@@ -791,7 +828,8 @@ impl Panel {
                     Action::Star => files::Action::Star,
                     _ => return,
                 };
-                match files::perform(file, op) {
+                let Some(session) = &self.session else { return };
+                match session.submit(|| files::perform(file, op)) {
                     Ok(()) => self.pending = Some(action),
                     Err(error) => self.message = Some(error),
                 }
@@ -885,35 +923,59 @@ impl Panel {
     }
 }
 
-pub(super) struct Workspace(Entity<Panel>);
+#[cfg(target_os = "macos")]
+pub(crate) fn cancel_clipboard_pending() {
+    session::cancel_clipboard();
+}
+
+pub(crate) struct Workspace(Entity<Panel>);
+
+impl Panel {
+    fn retire(&mut self, cx: &mut App) {
+        self.poll = None;
+        self.page = None;
+        self.host = None;
+        self.reset(cx);
+        self.session = None;
+    }
+
+    fn mount(&mut self, page: Page, host: Arc<HostState>, cx: &mut Context<Self>) {
+        self.retire(cx);
+        self.page = Some(page);
+        self.search_style = None;
+        #[cfg(any(debug_assertions, test))]
+        if self.fixture {
+            self.reload(cx);
+            return;
+        }
+        self.host = Some(host);
+        self.session = Some(session::Session::new(page == Page::Clipboard));
+        self.reload(cx);
+        self.poll = Some(cx.spawn(async move |this, cx| loop {
+            Timer::after(Duration::from_millis(280)).await;
+            if this.update(cx, |panel, cx| panel.tick(cx)).is_err() {
+                break;
+            }
+        }));
+    }
+}
 
 impl Workspace {
-    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut App) -> Self {
         Self(cx.new(|cx| Panel::new(window, cx)))
     }
 
     pub(super) fn activate(&self, host: Arc<HostState>, cx: &mut App) {
-        self.0.update(cx, |panel, cx| {
-            panel.host = Some(host);
-            panel.reload(cx);
-            panel.poll = Some(cx.spawn(async move |this, cx| loop {
-                Timer::after(Duration::from_millis(280)).await;
-                if this.update(cx, |panel, cx| panel.tick(cx)).is_err() {
-                    break;
-                }
-            }));
-        });
+        self.0
+            .update(cx, |panel, cx| panel.mount(Page::Clipboard, host, cx));
     }
 
-    pub(super) fn suspend(&self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn suspend(&self, window: &mut Window, cx: &mut App) {
         self.0.update(cx, |panel, cx| {
-            #[cfg(target_os = "macos")]
-            if panel.host.is_some() && panel.pending.is_none() {
-                files::cancel_pending();
+            if panel.page.is_none() {
+                return;
             }
-            panel.poll = None;
-            panel.host = None;
-            panel.reset(cx);
+            panel.retire(cx);
             panel.search.update(cx, |input, cx| {
                 input.set_text(panel.query.clone(), window, cx)
             });
@@ -921,11 +983,11 @@ impl Workspace {
         });
     }
 
-    pub(super) fn can_leave(&self, cx: &App) -> bool {
+    pub(crate) fn can_leave(&self, cx: &App) -> bool {
         !self.0.read(cx).search.read(cx).is_composing()
     }
 
-    pub(super) fn is_overlay_open(&self, cx: &App) -> bool {
+    pub(crate) fn is_overlay_open(&self, cx: &App) -> bool {
         self.0.read(cx).menu.is_some() || !self.can_leave(cx)
     }
 
@@ -993,6 +1055,11 @@ impl Workspace {
             );
             if panel.search_style.as_ref() != Some(&style) {
                 panel.search_style = Some(style);
+                let placeholder = if panel.page == Some(Page::Settings { pins: true }) {
+                    tr("搜索贴图", "Search pins")
+                } else {
+                    tr("搜索图库", "Search gallery")
+                };
                 panel.search.update(cx, |input, cx| {
                     input.set_colors(
                         InputColors {
@@ -1011,7 +1078,7 @@ impl Workspace {
                         0.,
                         cx,
                     );
-                    input.set_placeholder(tr("搜索图库", "Search gallery"), cx);
+                    input.set_placeholder(placeholder, cx);
                 });
             }
             if before != panel.columns() {
@@ -1062,17 +1129,30 @@ impl ClipboardPreview {
         if !workspace.0.read(cx).focus.is_focused(window) {
             return false;
         }
+        let handled = workspace.grid_key(event, window, cx);
+        if !handled && !modifiers.modified() && key == "escape" {
+            self.set_clipboard_route("/clipboard", window, cx);
+            return true;
+        }
+        handled
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Workspace {
+    fn grid_key(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
         if modifiers.platform && modifiers.number_of_modifiers() == 1 && key == "a" {
             if !event.is_held {
-                workspace
-                    .0
+                self.0
                     .update(cx, |p, cx| p.select_all(p.view_generation, window, cx));
             }
             return true;
         }
         if modifiers.platform && modifiers.number_of_modifiers() == 1 && key == "c" {
             if !event.is_held {
-                workspace.0.update(cx, |p, cx| {
+                self.0.update(cx, |p, cx| {
                     if let Some(index) = p.selection.sole() {
                         p.perform(Action::Copy, p.view_generation, index, window, cx);
                     }
@@ -1087,20 +1167,14 @@ impl ClipboardPreview {
             return false;
         }
         if key == "backspace" {
-            let field = workspace.0.read(cx).search.clone();
+            let field = self.0.read(cx).search.clone();
             field.update(cx, |input, cx| input.list_search_backspace(cx));
             return true;
         }
         if event.is_held && matches!(key, "enter" | "space" | "escape") {
             return true;
         }
-        let handled = workspace
-            .0
-            .update(cx, |p, cx| p.navigate(key, extend, window, cx));
-        if !handled && key == "escape" {
-            self.set_clipboard_route("/clipboard", window, cx);
-            return true;
-        }
-        handled
+        self.0
+            .update(cx, |p, cx| p.navigate(key, extend, window, cx))
     }
 }

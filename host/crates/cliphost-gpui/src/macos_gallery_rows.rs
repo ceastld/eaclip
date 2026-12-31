@@ -215,6 +215,9 @@ impl Panel {
             .h(px(36.))
             .gap(px(2.));
         for (i, category) in Category::TABS.into_iter().enumerate() {
+            if !self.page.is_some_and(|page| page.allows(category)) {
+                continue;
+            }
             let (symbol, label, help) = category.tab();
             let width = category.tab_width(self.width);
             let active = self.category == category;
@@ -419,6 +422,12 @@ impl Panel {
         if let Some((w, h)) = self.dimensions.get(&index) {
             details = format!("{w}×{h}  ·  {details}");
         }
+        let title = gpui::StyledText::new(row.label.clone());
+        let metadata = gpui::StyledText::new(details);
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if self.fixture && self.visible.first() == Some(&index) {
+            self.sample_labels.replace(Some((title.layout().clone(), metadata.layout().clone())));
+        }
         let text = div()
             .flex()
             .flex_col()
@@ -434,7 +443,7 @@ impl Panel {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(color(&t.text))
-                    .child(row.label.clone()),
+                    .child(title),
             )
             .child(
                 div()
@@ -443,7 +452,7 @@ impl Panel {
                     .text_size(px(10.))
                     .line_height(px(15.))
                     .text_color(color(&t.text_muted))
-                    .child(details),
+                    .child(metadata),
             );
         div()
             .id(("gallery-card", index))
@@ -769,7 +778,7 @@ impl Panel {
                 })),
             );
         }
-        if !self.category.pins() {
+        if !self.category.pins() && self.page == Some(Page::Clipboard) {
             footer = footer.child(
                 button(
                     tokens,
@@ -847,6 +856,12 @@ impl Render for Panel {
                 }),
             )
         });
+        #[cfg(target_os = "macos")]
+        let body = if let Some(Page::Settings { pins }) = self.page {
+            body.child(self.settings_header(pins, tokens, t, cx))
+        } else {
+            body
+        };
         let mut body = body.child(self.header(tokens, t, cx));
         if let Some(message) = self
             .message
@@ -875,6 +890,10 @@ impl Render for Panel {
                 tr("没有符合条件的项目", "No matching items")
             } else {
                 match self.category {
+                    Category::Library if self.page != Some(Page::Clipboard) => tr(
+                        "用右上角的“导入与管理”添加图片或视频",
+                        "Use Import & manage above to add images or videos",
+                    ),
                     Category::Library => tr(
                         "用右下角的图库按钮导入图片或视频",
                         "Open the gallery below to import media",

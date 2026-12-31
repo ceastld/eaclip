@@ -1,4 +1,4 @@
-//! Only adapts the current GPUI root HWND; no child windows or other apps.
+//! Placement and native presentation of application-owned GPUI windows.
 
 #[cfg(windows)]
 use cliphost_core::i18n::tr;
@@ -1798,7 +1798,66 @@ pub(crate) fn initialize_centered_geometry(
     set_geometry(window, None, Some(client_size))
 }
 
-#[cfg(any(windows, test))]
+/// A new GPUI window needs its display and coordinates from the same sample.
+/// Windows creates in primary workspace coordinates and corrects popup DPI
+/// after creating the hidden HWND. AppKit accepts a destination up front.
+#[cfg(any(target_os = "macos", all(windows, feature = "fusion")))]
+pub(crate) fn initial_work_area(
+    cx: &gpui::App,
+) -> Option<(cliphost_core::window_place::OverlayWorkArea, Option<gpui::DisplayId>)> {
+    #[cfg(target_os = "macos")]
+    {
+        let (area, id) = crate::macos_window::tool_work_area(cx)?;
+        Some((area, Some(id)))
+    }
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        let mut area = cliphost_core::window_place::overlay_work_area_from_point(0, 0)?;
+        // WINDOWPLACEMENT already adds the primary taskbar inset.
+        area.work.left = 0.;
+        area.work.top = 0.;
+        Some((area, None))
+    }
+}
+
+/// Initial placement only. Retained windows keep the user's position, size,
+/// focus and activation policy when hidden and shown again.
+pub(crate) fn initial_popup_bounds(
+    preferred: gpui::Size<gpui::Pixels>,
+    minimum: gpui::Size<gpui::Pixels>,
+    cx: &gpui::App,
+) -> (gpui::Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
+    #[cfg(target_os = "macos")]
+    if let Some((area, display)) = initial_work_area(cx) {
+        if let Some(bounds) = popup_bounds_in_points(preferred, minimum, area) {
+            return (bounds, display);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = minimum;
+    (gpui::Bounds::centered(None, preferred, cx), None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn popup_bounds_in_points(
+    preferred: gpui::Size<gpui::Pixels>,
+    minimum: gpui::Size<gpui::Pixels>,
+    area: cliphost_core::window_place::OverlayWorkArea,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    use gpui::{point, px, size, Bounds};
+    let fit = |want: gpui::Pixels, min: gpui::Pixels, span: f64| {
+        f64::from(f32::from(want)).min(span).max(f64::from(f32::from(min)))
+    };
+    let extent = (
+        fit(preferred.width, minimum.width, area.work.width),
+        fit(preferred.height, minimum.height, area.work.height),
+    );
+    let (x, y, w, h) = ceabox_initial_rect((0, 0), area, extent)?;
+    Some(Bounds::new(point(px(x as f32), px(y as f32)), size(px(w as f32), px(h as f32))))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
 fn ceabox_initial_rect(
     pointer: (i32, i32),
     area: cliphost_core::window_place::OverlayWorkArea,
@@ -1824,6 +1883,23 @@ mod ceabox_placement_tests {
     fn area(left: f64, top: f64, width: f64, height: f64, scale: f64) -> OverlayWorkArea {
         OverlayWorkArea { work: Rect { left, top, width, height },
             dpi_scale_x: scale, dpi_scale_y: scale }
+    }
+
+    #[test]
+    fn macos_tool_popup_uses_the_shared_center_and_respects_visible_edges() {
+        use gpui::{point, px, size};
+        let desired = size(px(680.), px(510.));
+        let minimum = size(px(400.), px(300.));
+        let work = area(72., 28., 1368., 872., 1.);
+        let popup = super::popup_bounds_in_points(desired, minimum, work).unwrap();
+        assert_eq!(popup.origin, point(px(416.), px(209.)));
+        assert_eq!(popup.size, desired);
+        let small = super::popup_bounds_in_points(desired, minimum, area(40., 20., 600., 410., 1.)).unwrap();
+        assert_eq!(small.origin, point(px(40.), px(20.)));
+        assert_eq!(small.size, size(px(600.), px(410.)));
+        let tiny = super::popup_bounds_in_points(desired, minimum, area(0., 30., 300., 240., 1.)).unwrap();
+        assert_eq!(tiny.origin, point(px(0.), px(30.)));
+        assert_eq!(tiny.size, minimum);
     }
 
     #[test]

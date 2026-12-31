@@ -537,6 +537,10 @@ mod native {
     pub(crate) enum HistoryGesture {
         Row(MacHistoryShortcut),
         Enter(MacHistoryShortcut),
+        // An explicit toolbar click needs no digit or row-click permission.
+        // Retain the page stamp or the favorite tree revision through preparation.
+        HoverHistory(MacHistoryShortcut),
+        HoverFavorite(String),
     }
 
     pub(crate) fn paste(
@@ -556,17 +560,22 @@ mod native {
             || !s.current()
             || s.stage() != CHOOSING
             || shortcut.as_ref().is_some_and(|seen| {
-                favorite
-                    || plain
+                plain
                     || prepared.is_some()
                     || match seen {
                         HistoryGesture::Row(page) => {
-                            ids.len() != 1
+                            favorite || ids.len() != 1
                                 || !(target.shortcuts.numbers || target.shortcuts.pointer())
                                 || !page.current(&host)
                         }
                         HistoryGesture::Enter(page) => {
-                            !target.shortcuts.enter || !page.current(&host)
+                            favorite || !target.shortcuts.enter || !page.current(&host)
+                        }
+                        HistoryGesture::HoverHistory(page) => {
+                            favorite || ids.len() != 1 || !page.current(&host)
+                        }
+                        HistoryGesture::HoverFavorite(revision) => {
+                            !favorite || ids.len() != 1 || revision.is_empty()
                         }
                     }
             })
@@ -583,6 +592,7 @@ mod native {
         {
             return Err(stale());
         }
+        let toolbar = matches!(&shortcut, Some(HistoryGesture::HoverHistory(_) | HistoryGesture::HoverFavorite(_)));
         cx.refresh_windows();
         cx.spawn(async move |cx| {
             let prepared = if let Some(batch) = prepared {
@@ -596,8 +606,11 @@ mod native {
                         let plan = worker
                             .macos_prepare_list_paste(&ids, favorite, plain, version, &request)?;
                         if shortcut.as_ref().is_some_and(|seen| match seen {
-                            HistoryGesture::Row(page) => !plan.matches_history_shortcut(page),
+                            HistoryGesture::Row(page) | HistoryGesture::HoverHistory(page) =>
+                                !plan.matches_history_shortcut(page),
                             HistoryGesture::Enter(page) => !plan.matches_history_enter(page, &ids),
+                            HistoryGesture::HoverFavorite(revision) =>
+                                worker.favorite_drag_revision().as_ref().ok() != Some(revision),
                         }) {
                             return Err(stale());
                         }
@@ -606,6 +619,10 @@ mod native {
                     .await
             };
             let result = match prepared {
+                Ok(_) if toolbar && !cx.update(|cx| {
+                    !crate::macos_menu_url::masked(cx) && !cx.has_active_drag()
+                        && !crate::editor::has_active_input_windows()
+                }).unwrap_or(false) => Err(stale()),
                 Ok(data) => s.deliver(data, cx).await,
                 Err(error) => Err(error),
             };
@@ -650,6 +667,23 @@ mod tests {
             activation: (31, 5),
             favorites_page,
             claimed: Cell::new(false),
+        }
+    }
+
+    #[test]
+    fn macos_hover_paste_without_row_shortcuts_still_needs_the_original_target() {
+        for favorite in [false, true] {
+            let mut offer = sample(favorite);
+            let target = offer.destination.clone();
+            assert!(!target.shortcuts.pointer() && !target.shortcuts.enter && !target.shortcuts.numbers);
+            let mut same_app = target.clone();
+            same_app.token += 1;
+            assert!(!offer.claim(&same_app, 1, favorite));
+            assert!(offer.claim(&target, 1, favorite));
+            assert!(!offer.claim(&target, 1, favorite));
+            offer.destination.token = 0;
+            offer.claimed.set(false);
+            assert!(!offer.claim(&offer.destination, 1, favorite));
         }
     }
 

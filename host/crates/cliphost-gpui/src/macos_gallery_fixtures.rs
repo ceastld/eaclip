@@ -8,6 +8,9 @@ pub(super) fn sample_rows() -> Vec<Row> {
                 0 => "蓝色窗口.png".into(),
                 1 => "Capture-1 窗口.gif".into(),
                 2 => "Capture-2 窗口.mp4".into(),
+                93 => "文字贴图 · 18 字".into(),
+                94 => "图片贴图 · 120×90".into(),
+                95 => "最近关闭的图片".into(),
                 _ => format!("Capture-{i} 窗口.png"),
             },
             kind: match i {
@@ -318,6 +321,7 @@ impl ClipboardPreview {
         let workspace = self.gallery.workspace.as_ref().unwrap();
         workspace.0.update(cx, |p, cx| {
             p.fixture = true;
+            p.page = Some(Page::Clipboard);
             p.reload(cx);
             assert_eq!(p.visible.len(), 93);
             assert!(p.host.is_none());

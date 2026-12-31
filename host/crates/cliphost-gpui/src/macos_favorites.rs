@@ -6,7 +6,7 @@ use crate::macos_file_preview::{Candidate, Offer};
 use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
 use crate::native_dialog::PathPicker;
-use crate::view::macos_return_ui::{Mode, Selection};
+use crate::view::macos_return_ui::{FavoriteStamp, HoverOffer, HoverRow, Mode, Selection};
 use cliphost_core::host::{MacClipboardFavorite, NativeClipboardActionRequest};
 use cliphost_core::macos_file_preview::Kind;
 use cliphost_core::HostState;
@@ -628,6 +628,66 @@ impl NativeFavoritesView {
 
     pub(crate) fn macos_return_selected_id(&self) -> &str {
         &self.selected
+    }
+
+    fn toolbar_favorite_row(&self, index: usize, cx: &gpui::App) -> Option<HoverRow> {
+        if !self.active || !self.native_owner_enabled || self.sidebar.is_some() || self.loading
+            || self.blocks_external_navigation() || self.display_panel || self.menu_lease.is_some()
+            || self.native_dragging || self.native_drag_over.is_some() || self.scrollbar_drag_active()
+            || self.drag_ui.has_multiple_selection() || self.is_composing(cx) || cx.has_active_drag()
+            || macos_menu_url::masked(cx) || crate::editor::has_active_input_windows()
+            || self.tree.drag_revision.is_empty()
+        {
+            return None;
+        }
+        let item = self.visible.get(index)?;
+        if item.id.is_empty() || item.is_folder || item.kind == "Directory" {
+            return None;
+        }
+        Some(HoverRow {
+            id: item.id.clone(),
+            index,
+            generation: self.generation,
+            session: self.native_session,
+            favorite: Some(FavoriteStamp {
+                revision: self.tree.drag_revision.clone(),
+                preview: super::preview_key(item),
+                occurrence: self.occurrence_key(index),
+                dialog: self.dialog_generation,
+            }),
+        })
+    }
+
+    pub(super) fn macos_toolbar_paste(
+        &self, index: usize, item: &super::FavorItemDto, cx: &Context<Self>,
+    ) -> Option<crate::appearance::HoverPaste> {
+        let target = crate::macos_return::destination(&self.host)?;
+        if item.is_folder || !interactive() {
+            return None;
+        }
+        let row = self.toolbar_favorite_row(index, cx)?;
+        if row.id != item.id {
+            return None;
+        }
+        let mode = Mode::for_items(true, [(item.kind.as_str(), false, item.file_count, item.file_paths.len())])?;
+        let offer = HoverOffer { row, target, mode, stamp: None };
+        let weak = cx.weak_entity();
+        Some(offer.button(move |offer, event, window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if matches!(&event, crate::appearance::HoverGesture::Press(_)) {
+                    this.begin_pointer_sequence();
+                }
+                let current = this.toolbar_favorite_row(index, cx).filter(|_| {
+                    !this.content_drag_blocks_click()
+                        && !this.native_suppress_click.is_some_and(|until| Instant::now() < until)
+                });
+                if let Err(message) = offer.gesture(&mut this.hover_paste, current.as_ref(),
+                    event, this.host.clone(), window, cx)
+                {
+                    this.macos_return_error(message, cx);
+                }
+            });
+        }))
     }
 
     pub(crate) fn macos_return_favorite(&self, id: &str) -> Option<Selection> {
