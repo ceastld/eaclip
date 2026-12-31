@@ -3376,20 +3376,20 @@ impl NativeFavoritesView {
                 else {
                     return;
                 };
-                let path = if key == "reveal-folder" {
-                    std::path::Path::new(&path)
-                        .parent()
-                        .map(|parent| parent.to_string_lossy().to_string())
-                        .unwrap_or(path)
-                } else {
-                    path
+                if key == "open-file" {
+                    self.run(false, cx, move |host| host.shell_open_path(&json!({"path":path})));
+                    return;
+                }
+                let request = match self.host.capture_native_reveal() {
+                    Ok(request) => request,
+                    Err(error) => {
+                        self.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
                 };
                 self.run(false, cx, move |host| {
-                    if key == "open-file" {
-                        host.shell_open_path(&json!({"path":path}))
-                    } else {
-                        host.shell_reveal(&json!({"path":path}))
-                    }
+                    host.reveal_favorite_path_native(&path, key == "reveal-folder", &request)
                 });
             }
             _ => {}

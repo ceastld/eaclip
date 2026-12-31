@@ -2654,20 +2654,29 @@ impl PanelWindow {
                 else {
                     return;
                 };
-                let path = if key == "reveal-folder" {
-                    std::path::Path::new(&path)
-                        .parent()
-                        .map(|parent| parent.to_string_lossy().to_string())
-                        .unwrap_or(path)
-                } else {
-                    path
-                };
-                self.run(false, cx, move |host| {
-                    if key == "open-file" {
-                        host.shell_open_path(&json!({"path":path}))
-                    } else {
-                        host.shell_reveal(&json!({"path":path}))
+                if key == "open-file" {
+                    self.run(false, cx, move |host| host.shell_open_path(&json!({"path":path})));
+                    return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                match self.host.capture_native_panel_action(None) {
+                    Ok(request) => self.run(false, cx, move |host| {
+                        host.reveal_panel_path_native(&path, key == "reveal-folder", &request)
+                    }),
+                    Err(error) => {
+                        self.error = Some(error);
+                        cx.notify();
                     }
+                }
+                #[cfg(target_os = "macos")]
+                self.run(false, cx, move |host| {
+                    let path = if key == "reveal-folder" {
+                        std::path::Path::new(&path).parent()
+                            .map(|parent| parent.to_string_lossy().to_string()).unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    host.shell_reveal(&json!({"path":path}))
                 });
             }
             "rename" | "delete" | "move" | "new-folder" | "new-root-folder" | "add-text"

@@ -8221,16 +8221,7 @@ impl HostState {
             return Err("该剪贴项没有可用的文件路径。".into());
         }
         let path = self.project_output_path(&path)?;
-        let path = if locate_directory {
-            std::path::Path::new(&path)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "无法解析目标文件夹路径。".to_string())?
-        } else {
-            path
-        };
-        Ok(path)
+        crate::shell_reveal::reveal_target_path(path, locate_directory)
     }
 
     fn reveal_existing_local_path(&self, path: &str) -> Result<Value, String> {
@@ -10486,12 +10477,27 @@ impl HostState {
         self.menu_create_session_ex(action, files, 0, 0)
     }
 
+    fn is_external_menu_target(&self, hwnd: isize) -> bool {
+        let host_hwnd = {
+            let inner = self.inner.lock();
+            if hwnd == 0 || foreground_is_own_window(&inner, hwnd) {
+                return false;
+            }
+            inner.host_hwnd
+        };
+        crate::clipboard::is_headless() || !crate::host_hit_test::host_related_hwnd(host_hwnd, hwnd)
+    }
+
+    fn live_menu_foreground() -> Option<isize> {
+        (!crate::clipboard::is_headless())
+            .then(crate::clipboard::resolved_foreground_root_hwnd).flatten()
+    }
+
     /// Standalone hotkey and settings test use the same background root build.
     /// Reserve the generation and external target before leaving the caller;
     /// closing or opening a newer menu also cancels a not-yet-started worker.
     pub fn request_super_menu(&self) -> Result<(), String> {
-        let foreground = (!crate::clipboard::is_headless())
-            .then(crate::clipboard::resolved_foreground_root_hwnd).flatten();
+        let foreground = Self::live_menu_foreground();
         let action = self.super_menu_reopen_action();
         self.request_super_menu_loading_action(action, foreground, false,
             move |host, files| host.menu_build_context(action, files))
@@ -10501,8 +10507,7 @@ impl HostState {
     /// 2026-10-31 top-edge dock: the same opening as the hotkey, presented
     /// as category buttons at the top of the pointer's monitor.
     pub fn request_super_menu_docked(&self) -> Result<(), String> {
-        let foreground = (!crate::clipboard::is_headless())
-            .then(crate::clipboard::resolved_foreground_root_hwnd).flatten();
+        let foreground = Self::live_menu_foreground();
         let action = self.super_menu_reopen_action();
         self.request_super_menu_loading_action(action, foreground, true,
             move |host, files| host.menu_build_context(action, files))
@@ -10550,10 +10555,7 @@ impl HostState {
         docked: bool,
         load_context: impl FnOnce(&Self, &str) -> crate::menu_api::MenuBuildContext + Send + 'static,
     ) -> Result<thread::JoinHandle<Value>, String> {
-        let host_hwnd = self.inner.lock().host_hwnd;
-        let foreground = foreground.filter(|&hwnd| hwnd != 0
-            && !crate::input_target::belongs_to_host(hwnd)
-            && !crate::host_hit_test::host_related_hwnd(host_hwnd, hwnd));
+        let foreground = foreground.filter(|&hwnd| self.is_external_menu_target(hwnd));
         let (generation, target) = {
             let mut inner = self.inner.lock();
             inner.super_menu.native_keyboard.retire_presentation();
@@ -13725,7 +13727,9 @@ impl HostState {
                 })));
             }
         }
-        if let Some(hwnd) = ctx.map(|c| c.target_window_handle).filter(|&h| h != 0) {
+        let requested_target = ctx.map(|c| c.target_window_handle).filter(|&hwnd| hwnd != 0)
+            .filter(|&hwnd| !matches!(verb, HostVerb::Menu { .. }) || self.is_external_menu_target(hwnd as isize));
+        if let Some(hwnd) = requested_target {
             self.inner.lock().last_non_host_fg = hwnd as isize;
         }
         match verb {
@@ -13812,7 +13816,13 @@ impl HostState {
                         "native": true, "sessionId": Value::Null,
                     })));
                 }
-                let target = self.inner.lock().last_non_host_fg as i64;
+                // A foreground event can replace last_non_host_fg while parsing the
+                // command. Keep the launcher's original Open / Save As window.
+                let target = requested_target
+                    .or_else(|| Self::live_menu_foreground()
+                        .filter(|&hwnd| self.is_external_menu_target(hwnd))
+                        .map(|hwnd| hwnd as i64))
+                    .unwrap_or_else(|| self.inner.lock().last_non_host_fg as i64);
                 let created = self.menu_create_session_ex(action, &args.files, 0, target);
                 Ok(verb_ok(json!({
                     "executed": true,
@@ -20580,6 +20590,29 @@ mod tests {
         assert!(text.contains("// Log file:"));
         assert!(text.contains("// Exported:"));
         assert!(text.contains("host-log-body"));
+    }
+
+    #[test]
+    fn file_dialog_menu_verb_keeps_the_launch_target_across_category_changes() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+        host.set_host_hwnd(11);
+        host.set_super_menu_hwnd(12);
+        for (requested, expected) in [(33, 33), (0, 22), (11, 22), (12, 22)] {
+            host.inner.lock().last_non_host_fg = 22;
+            let context = crate::verb::VerbRunContext::from_json(Some(&json!({
+                "TargetWindowHandle": requested
+            })));
+            let opened = host.execute_verb_with_context("menu file", context.as_ref()).unwrap();
+            let session = opened["sessionId"].as_str().unwrap();
+            assert_eq!(host.menu_session_target_handle(session), expected);
+            let generation = host.super_menu_state_detail()["generation"].as_i64().unwrap() as i32;
+            host.inner.lock().last_non_host_fg = 44;
+            let switched = host.menu_create_session_for_current(session, generation, "text", 12).unwrap();
+            assert_eq!(host.menu_session_target_handle(switched["sessionId"].as_str().unwrap()), expected);
+            host.super_menu_hide_session();
+        }
     }
 
     #[test]

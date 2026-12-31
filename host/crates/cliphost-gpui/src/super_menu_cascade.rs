@@ -19,6 +19,12 @@ const WINDOW_SLIDE: Duration = Duration::from_millis(92);
 pub(super) const WINDOW_ENTER: Duration = Duration::from_millis(76);
 pub(super) const SHOW_LOADING: Duration = Duration::from_millis(140);
 
+fn expand_on_hover(node: &Value, file_dialog: bool) -> bool {
+    // A folder is a destination in Open / Save As. Leave its children on
+    // the disclosure arrow, but still expand groups such as Open folders.
+    expandable(node) && !(file_dialog && super::browser_workspace::browse_path(node).is_some())
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Branch {
     parent: String,
@@ -218,7 +224,7 @@ impl SuperMenuWindow {
         if self.hover_blocked() || !enabled(node) {
             return;
         }
-        let expand = expandable(node);
+        let expand = expand_on_hover(node, self.folder_target().0 == "dialog");
         let child = self.columns.get(index + 1);
         // Re-entering the trigger must also preserve an explicit right-click menu.
         if child.is_some_and(|col| col.requested().0 == node["id"]) || (!expand && child.is_none())
@@ -307,6 +313,22 @@ impl SuperMenuWindow {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn file_dialog_folder_hover_keeps_groups_and_explicit_expansion_available() {
+        for role in ["opened-folder", "file", "reopen"] {
+            let node = json!({
+                "role": role, "hasChildren": true, "invokeMode": "InvokeAndExpand",
+                "payload": { "path": "D:/工作", "isDirectory": true }
+            });
+            assert!(!expand_on_hover(&node, true));
+            assert!(expand_on_hover(&node, false));
+            assert!(expandable(&node));
+            assert!(super::super::primary_invokes(&node));
+        }
+        let group = json!({"role": "opened-folder", "kind": "Folder", "payload": {}});
+        assert!(expand_on_hover(&group, true));
+    }
 
     fn sample(parent: &str) -> Column {
         Column::from_page(

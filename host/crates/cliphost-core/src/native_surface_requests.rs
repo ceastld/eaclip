@@ -20,7 +20,7 @@ fn native_menu_output_files(store:&AppStore,paths:&[String])->Result<Vec<String>
 pub struct NativePanelPasteRequest {
     owner: usize,
     source_hwnd: isize,
-    target: Option<InputTarget>,
+    pub(super) target: Option<InputTarget>,
     input_epoch: ChromeInputEpoch,
     folder_id: Option<String>,
     no_focus: bool,
@@ -35,6 +35,9 @@ pub struct NativeSuperMenuPasteRequest {
     source_hwnd: isize,
     registry_target: isize,
     target: Option<InputTarget>,
+    // Once accepted for Open / Save As, a failed or vanished dialog must
+    // never turn the user's navigation into a shell open.
+    file_dialog_target: bool,
     session_id: String,
     generation: i32,
     keyboard: Option<NativeSuperMenuKeyIdentity>,
@@ -722,7 +725,7 @@ impl HostState {
         self.verify_native_panel_target(request, foreground)
     }
 
-    fn verify_native_panel_lifecycle(
+    pub(super) fn verify_native_panel_lifecycle(
         &self,
         request: &NativePanelPasteRequest,
     ) -> Result<(), String> {
@@ -1014,6 +1017,16 @@ impl HostState {
         generation: i32,
         source_hwnd: isize,
     ) -> Result<NativeSuperMenuPasteRequest, String> {
+        // GPUI captures once for the presentation and again on pointer clicks.
+        // Keep the original dialog and PID even if it closed between the two.
+        let dialog = self.inner.lock().super_menu.native_keyboard.presentation.as_ref()
+            .filter(|opened| opened.file_dialog_target && opened.session_id == session_id
+                && opened.generation == generation && opened.source_hwnd == source_hwnd)
+            .cloned();
+        if let Some(request) = dialog {
+            self.verify_super_menu_lifecycle(&request)?;
+            return Ok(request);
+        }
         self.capture_super_menu_request(session_id, generation, source_hwnd, false)
     }
 
@@ -1063,6 +1076,7 @@ impl HostState {
             source_hwnd,
             registry_target: target_hwnd,
             target,
+            file_dialog_target: crate::file_dialog_locate::is_file_dialog_hwnd(target_hwnd as i64),
             session_id: session_id.to_string(),
             generation,
             keyboard: None,
@@ -1531,6 +1545,16 @@ impl HostState {
                     let _operation = scoped.clipboard_operation.lock();
                     scoped.verify_super_menu_lifecycle(request)?;
                     crate::shell_file::cut(path)?;
+                }
+                Ok(invoke_ok(true, "None", Value::Null))
+            }
+            Some("file-locate") => {
+                // The generic locate command enumerates unrelated dialogs.
+                // Native context actions own the same receiver as a row click.
+                if !scoped.locate_native_menu_dialog(path, request)? {
+                    scoped.require_external_effects("locate a file in Explorer")?;
+                    scoped.verify_super_menu_lifecycle(request)?;
+                    crate::file_menu_extract::locate_in_explorer(path)?;
                 }
                 Ok(invoke_ok(true, "None", Value::Null))
             }
@@ -2007,29 +2031,20 @@ impl HostState {
         request: &NativeSuperMenuPasteRequest,
     ) -> Result<bool, String> {
         self.verify_super_menu_lifecycle(request)?;
-        if request.registry_target == 0
-            || !crate::file_dialog_locate::is_file_dialog_hwnd(request.registry_target as i64)
-        {
+        if !request.file_dialog_target {
             return Ok(false);
         }
+        self.require_external_effects("navigate an external file dialog")?;
         let target = self.activate_native_menu_target(request)?;
         let path = path.to_string();
         let guard = self.super_menu_request_guard(request);
-        let located = Arc::new(AtomicBool::new(false));
-        let result = located.clone();
         self.run_input(move || {
-            let hit = crate::file_dialog_locate::try_locate_hwnd_guarded(
-                target.hwnd() as i64,
-                &path,
-                || {
-                    guard()?;
-                    target.verify()
-                },
-            )?;
-            result.store(hit, Ordering::SeqCst);
-            Ok(())
+            crate::file_dialog_locate::locate_existing_dialog(target.hwnd() as i64, &path, || {
+                guard()?;
+                target.verify()
+            })
         })?;
-        Ok(located.load(Ordering::SeqCst))
+        Ok(true)
     }
 
     fn open_native_menu_path(
@@ -2074,13 +2089,8 @@ impl HostState {
         } else if !path.trim().is_empty() {
             // Existing Open / Save As targets retain the guarded same-dialog
             // workflow. Merely browsing internally needs no external effects.
-            if request.registry_target != 0
-                && crate::file_dialog_locate::is_file_dialog_hwnd(request.registry_target as i64)
-            {
-                self.require_external_effects("navigate an external file dialog")?;
-                if self.locate_native_menu_dialog(path, request)? {
-                    return Ok(invoke_ok(true, "None", Value::Null));
-                }
+            if self.locate_native_menu_dialog(path, request)? {
+                return Ok(invoke_ok(true, "None", Value::Null));
             }
             if prefer_internal {
                 let path = crate::file_browser::browser_normalize_path(path)?;
@@ -2125,7 +2135,7 @@ impl HostState {
             return ("other", String::new());
         }
         let info = crate::window_menu::query_target(hwnd);
-        let kind = if crate::file_dialog_locate::is_file_dialog_hwnd(hwnd) {
+        let kind = if request.file_dialog_target {
             "dialog"
         } else if crate::explorer::is_explorer_window_class(&info.class_name) {
             "explorer"
@@ -2148,13 +2158,8 @@ impl HostState {
         if path.trim().is_empty() {
             return Err("请选择一个文件夹。".into());
         }
-        if request.registry_target != 0
-            && crate::file_dialog_locate::is_file_dialog_hwnd(request.registry_target as i64)
-        {
-            self.require_external_effects("navigate an external file dialog")?;
-            if self.locate_native_menu_dialog(&path, request)? {
-                return Ok(invoke_ok(true, "None", Value::Null));
-            }
+        if self.locate_native_menu_dialog(&path, request)? {
+            return Ok(invoke_ok(true, "None", Value::Null));
         }
         self.require_external_effects("navigate external files or windows")?;
         self.verify_super_menu_lifecycle(request)?;
@@ -3413,6 +3418,64 @@ mod tests {
                 .unwrap(),
             node_id,
         )
+    }
+
+    #[test]
+    fn native_menu_file_dialog_failure_never_opens_the_item_or_switches_folders_elsewhere() {
+        let f = fixture();
+        f.host.inner.lock().extras.file_menu.prefer_internal_browser = true;
+        f.host.set_shell_open_runner(|_| panic!("a failed dialog must not open a shell target"));
+        let folder = f._root.path();
+        let file = folder.join("example.txt");
+        for (role, path) in [
+            ("file", file.as_path()),
+            ("file-locate", file.as_path()),
+            ("file", folder),
+            ("opened-folder", folder),
+            ("reopen", folder),
+        ] {
+            let node = crate::menu_api::command(role, role, json!({
+                "path": path, "isDirectory": path == folder,
+                "windowHandle": if role == "opened-folder" { 77 } else { 0 },
+            }));
+            let (mut request, id) = single_menu_node_fixture(&f.host, 42, node);
+            // Model a dialog present at acceptance but gone before navigation.
+            // Headless navigation returns false without contacting any window.
+            request.file_dialog_target = true;
+            f.host.bind_native_super_menu_keyboard_for_foreground(
+                &request, NativeSuperMenuKeyScope::Dismiss, 42,
+            ).unwrap();
+            let request = f.host.capture_native_super_menu_action(
+                &request.session_id, request.generation, 200,
+            ).unwrap();
+            assert!(request.file_dialog_target);
+            let result = f.host.menu_invoke_native(&id, &json!({"targetWindowHandle":77}), &request);
+            assert!(result.is_err(), "{role} must stop at the failed dialog");
+            if role == "file" && path == folder {
+                assert!(f.host.menu_go_to_folder_native(&folder.to_string_lossy(), &request).is_err());
+            }
+        }
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn native_menu_file_locate_respects_no_dialog_and_rejects_retargeting_while_queued() {
+        let f = fixture();
+        let node = crate::menu_api::command("定位文件", "file-locate", json!({"path": f._root.path()}));
+        let (mut request, id) = single_menu_node_fixture(&f.host, 42, node);
+        let reply = f.host.menu_invoke_native(&id, &json!({}), &request).unwrap();
+        assert_eq!(reply["closeMenu"], true);
+        assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+
+        request.file_dialog_target = true;
+        let menus = f.host.menus.clone();
+        let session = request.session_id.clone();
+        f.host.set_input_runner(move |job| {
+            menus.set_session_handles(&session, 200, 77);
+            job()
+        });
+        let error = f.host.menu_invoke_native(&id, &json!({}), &request).unwrap_err();
+        assert_eq!(error, SUPER_MENU_INPUT_RETIRED);
     }
 
     fn value_menu_fixture(host: &HostState, target: i64) -> (NativeSuperMenuRequest, String) {

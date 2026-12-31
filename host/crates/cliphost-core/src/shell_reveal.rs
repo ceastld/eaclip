@@ -1,5 +1,19 @@
 //! C# RevealExistingLocalPath: dialog first, otherwise select a file or open a folder.
 
+pub(crate) fn reveal_target_path(path: String, locate_directory: bool) -> Result<String, String> {
+    if !locate_directory {
+        return Ok(path);
+    }
+    let full = crate::shell_path::normalize_local_shell_path(&path)?;
+    let target = std::path::Path::new(&full);
+    if target.is_dir() {
+        return Ok(full);
+    }
+    target.parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .ok_or_else(|| "无法解析目标文件夹路径。".into())
+}
+
 pub(crate) fn reveal(
     path: &str,
     open_folder: impl FnOnce(&str) -> Result<(), String>,
@@ -88,6 +102,19 @@ fn select_file_native(path: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn file_path_actions_folder_keeps_a_directory_and_uses_a_files_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("样本 1.txt");
+        std::fs::write(&file, b"sample").unwrap();
+        for path in [dir.path(), &file] {
+            let uri = url::Url::from_file_path(path).unwrap();
+            let parent = reveal_target_path(uri.to_string(), true).unwrap();
+            assert_eq!(std::path::Path::new(&parent), dir.path());
+            assert_eq!(reveal_target_path(uri.to_string(), false).unwrap(), uri.as_str());
+        }
+    }
 
     #[test]
     fn file_path_actions_reveal_dialog_precedes_explorer_for_files_and_directories() {

@@ -97,34 +97,71 @@ impl HostState {
         self.verify_native_reveal(request)?;
         let path = self.reveal_item_path(params);
         after_read();
+        self.reveal_captured_path(path, request.target, || self.verify_native_reveal(request))
+    }
+
+    /// A favorite already carries a path. Keep the same destination and
+    /// lifetime checks as history, including during the folder change.
+    #[cfg(not(target_os = "macos"))]
+    pub fn reveal_favorite_path_native(
+        &self,
+        path: &str,
+        folder: bool,
+        request: &NativeRevealRequest,
+    ) -> Result<Value, String> {
         self.verify_native_reveal(request)?;
-        let path = path?;
+        let path = self.favorite_reveal_path(path, folder);
+        self.reveal_captured_path(path, request.target, || self.verify_native_reveal(request))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn reveal_panel_path_native(
+        &self,
+        path: &str,
+        folder: bool,
+        request: &NativePanelPasteRequest,
+    ) -> Result<Value, String> {
+        let verify = || {
+            self.verify_native_panel_lifecycle(request)?;
+            if let Some(target) = request.target {
+                target.verify_identity()?;
+            }
+            Ok(())
+        };
+        verify()?;
+        let path = self.favorite_reveal_path(path, folder);
+        self.reveal_captured_path(path, request.target, verify)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn favorite_reveal_path(&self, path: &str, folder: bool) -> Result<String, String> {
+        self.require_external_effects("reveal external files")?;
+        crate::shell_reveal::reveal_target_path(self.project_output_path(path)?, folder)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn reveal_captured_path(
+        &self,
+        path: Result<String, String>,
+        target: Option<InputTarget>,
+        verify: impl Fn() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        verify()?;
         crate::shell_reveal::reveal_with_dialog(
-            &path,
+            &path?,
             |full| {
-                self.verify_native_reveal(request)?;
-                let Some(target) = request.target else {
+                verify()?;
+                let Some(target) = target else {
                     return Ok(false);
                 };
                 if !crate::file_dialog_locate::is_file_dialog_hwnd(target.hwnd() as i64) {
                     return Ok(false);
                 }
-                let located = crate::file_dialog_locate::try_locate_hwnd_guarded(
-                    target.hwnd() as i64,
-                    full,
-                    || self.verify_native_reveal(request),
-                )?;
-                if !located {
-                    return Err(crate::i18n::tr(
-                        "文件窗口未能完成目录跳转，请重试。",
-                        "The file dialog could not navigate to the folder. Please retry.",
-                    )
-                    .into());
-                }
+                crate::file_dialog_locate::locate_existing_dialog(target.hwnd() as i64, full, &verify)?;
                 Ok(true)
             },
             |folder| {
-                self.verify_native_reveal(request)?;
+                verify()?;
                 self.open_shell_target(folder)
             },
         )?;
@@ -182,6 +219,42 @@ mod tests {
             !host.hide_snapshot().spa_modal_open,
             "a completed or retired request must release its automatic-hide hold"
         );
+    }
+
+    #[test]
+    fn native_reveal_favorites_and_panel_keep_the_directory_and_reject_stale_pages() {
+        crate::clipboard::force_headless(true);
+        let root = tempfile::tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(root.path().join("data")), 29065).unwrap();
+        host.set_window_runtime_ready(true);
+        host.set_clipboard_web_view_ready(true);
+        host.set_panel_web_view_ready(true);
+        {
+            let mut inner = host.inner.lock();
+            inner.host_hwnd = 100;
+            inner.window_visible = true;
+            inner.panel_hwnd = 101;
+        }
+        let folder = root.path().join("收藏目录");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.to_str().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        host.set_shell_open_runner(move |path| {
+            observed.lock().push(path.to_owned());
+            Ok(())
+        });
+        let favorite = host.capture_native_reveal().unwrap();
+        host.reveal_favorite_path_native(path, true, &favorite).unwrap();
+        host.window_hide();
+        assert!(host.reveal_favorite_path_native(path, true, &favorite).is_err());
+        drop(favorite);
+        host.inner.lock().ui.panel_visible = true;
+        let panel = host.capture_native_panel_action(None).unwrap();
+        host.reveal_panel_path_native(path, true, &panel).unwrap();
+        host.inner.lock().ui.panel_visible = false;
+        assert!(host.reveal_panel_path_native(path, true, &panel).is_err());
+        assert_eq!(*calls.lock(), vec![path, path]);
     }
 
     #[test]

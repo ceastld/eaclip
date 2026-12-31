@@ -44,7 +44,7 @@ mod native {
         FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+        AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
         GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, PeekMessageW, PostMessageW,
         RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, MSG,
         PM_REMOVE, SW_SHOWNORMAL, WM_CLOSE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
@@ -53,6 +53,7 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const FILE_NAME: &str = "cliphost-owned-另存为.txt";
+    const SAMPLE_FILE: &str = "定位 sample #1.txt";
     const CANCELLED: HRESULT = HRESULT(0x800704C7u32 as i32);
 
     #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,6 +86,7 @@ mod native {
 
     struct Fixture {
         dialog: IFileSaveDialog,
+        driver: Option<u32>,
         root: PathBuf,
         started: Instant,
         callback_active: bool,
@@ -298,7 +300,8 @@ mod native {
             "assertions": ["external process", "exact owned HWND", "two actual folders",
                 "HostState production reveal_item_native entry",
                 if background_source { "explicit background source capture" } else { "ClipHost source owns foreground at capture" },
-                "second visible Save As dialog remains unchanged", "original filename preserved",
+                "second visible Save As dialog remains unchanged", "folder jumps preserve the original filename",
+                "file jumps change directory and fill the full path without accepting",
                 "dialog remains open", "retired native menu request rejects navigation",
                 "retired guard rejects navigation"],
             "clipboard_access": false, "desktop_input": false, "product_data_access": false,
@@ -326,6 +329,7 @@ mod native {
         let child = Command::new(std::env::current_exe()?)
             .arg("--dialog-fixture")
             .arg(root)
+            .env("EACLIP_DIALOG_FIXTURE_DRIVER", std::process::id().to_string())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()?;
@@ -342,7 +346,7 @@ mod native {
         {
             let store = AppStore::open(&app_paths.db)?;
             for folder in folders {
-                let file = folder.join("context-menu-fixture.txt");
+                let file = folder.join(SAMPLE_FILE);
                 std::fs::write(&file, b"owned file for folder reveal")?;
                 let mut item = ClipRecord::new_text("", "owned-file-dialog-fixture");
                 item.kind = ClipKind::FileClipItem;
@@ -447,12 +451,12 @@ mod native {
         background_source: bool,
         capture_states: &mut Vec<CaptureState>,
     ) -> Result<()> {
-        let initial = wait_for_state(owned, paths[0], None, None)?;
+        let initial = wait_for_state(owned, paths[0], FILE_NAME, None, None)?;
         let hwnd = initial.hwnd;
         let pid = owned.child.id();
         states.push(initial);
         let decoy_initial = decoy.root.join("initial");
-        decoy_states.push(wait_for_state(decoy, &decoy_initial, None, None)?);
+        decoy_states.push(wait_for_state(decoy, &decoy_initial, FILE_NAME, None, None)?);
 
         let (host, ids) = prepare_reveal_host(&owned.root, &paths[1..])?;
         let source = DialogOwner::create_source()?;
@@ -466,20 +470,37 @@ mod native {
         };
         host.execute_verb_with_context("clip show", Some(&context))?;
 
-        for (path, id) in paths[1..].iter().zip(&ids) {
+        host.set_shell_open_runner(|_| Err("Unexpected shell fallback during navigation".into()));
+        let mut steps = vec![(0, "folder"), (1, "folder"), (1, "file"), (0, "file"), (1, "file")];
+        if !background_source {
+            steps.extend([(0, "menu-file"), (1, "file-locate")]);
+        }
+        for (index, target) in steps {
+            let path = paths[index + 1];
+            let file = path.join(SAMPLE_FILE);
+            let expected = if target == "folder" { FILE_NAME } else { file.to_str().unwrap() };
             verify_owned_window(hwnd, pid)?;
             prepare_source_capture(source.0, background_source, capture_states)?;
-            let request = host.capture_native_reveal()?;
-            let response =
-                host.reveal_item_native(&json!({ "id": id, "target": "folder" }), &request)?;
-            if response["ok"] != true {
-                return Err(format!("Reveal failed: {response}").into());
+            if matches!(target, "menu-file" | "file-locate") {
+                exercise_menu(&host, source_hwnd, hwnd, &ids[index], target == "file-locate")?;
+            } else {
+                let request = host.capture_native_reveal()?;
+                let response =
+                    host.reveal_item_native(&json!({ "id": ids[index], "target": target }), &request)?;
+                if response["ok"] != true {
+                    return Err(format!("Reveal failed: {response}").into());
+                }
             }
-            states.push(wait_for_state(owned, path, Some(hwnd), None)?);
+            let last = states.last().unwrap().elapsed_ms;
+            states.push(wait_for_state(owned, path, expected, Some(hwnd), Some(last))?);
+            if std::fs::read(&file)? != b"owned file for folder reveal" {
+                return Err("File navigation changed the sample file.".into());
+            }
             let previous = decoy_states.last().unwrap();
             decoy_states.push(wait_for_state(
                 decoy,
                 &decoy_initial,
+                FILE_NAME,
                 Some(previous.hwnd),
                 Some(previous.elapsed_ms),
             )?);
@@ -510,6 +531,7 @@ mod native {
         let final_state = wait_for_state(
             owned,
             paths[2],
+            &paths[2].join(SAMPLE_FILE).to_string_lossy(),
             Some(hwnd),
             Some(after_rejection.elapsed_ms),
         )?;
@@ -518,9 +540,46 @@ mod native {
         decoy_states.push(wait_for_state(
             decoy,
             &decoy_initial,
+            FILE_NAME,
             Some(previous.hwnd),
             Some(previous.elapsed_ms),
         )?);
+        Ok(())
+    }
+
+    // File nodes from the Clipboard category use the same primary and context
+    // actions as Files, without reading the system clipboard or enumerating Explorer.
+    fn exercise_menu(
+        host: &HostState,
+        source: HWND,
+        target: i64,
+        clip_id: &str,
+        context_menu: bool,
+    ) -> Result<()> {
+        host.set_super_menu_hwnd(source.0 as isize);
+        let created = host.menu_create_session_ex("clipboard", "", source.0 as i64, target);
+        let session = created["sessionId"].as_str().ok_or("missing menu session")?;
+        let generation = host.super_menu_state_detail()["generation"].as_i64().ok_or("missing generation")?;
+        let request = host.capture_native_super_menu_action(session, generation as i32, source.0 as isize)?;
+        if host.super_menu_folder_target(&request).0 != "dialog" {
+            return Err("Menu did not recognize the owned Save As window.".into());
+        }
+        let root = host.menu_clip_files_node(session, clip_id)?;
+        let rows = host.menu_nodes(session, root["id"].as_str().ok_or("no file root")?)?;
+        let file = rows["items"][0]["id"].as_str().ok_or("no file row")?;
+        let context;
+        let command = if context_menu {
+            context = host.menu_nodes_ex(session, file, "context-menu", None)?;
+            context["items"].as_array().and_then(|items| items.iter().find(|item| item["role"] == "file-locate"))
+                .and_then(|item| item["id"].as_str()).ok_or("missing locate command")?
+        } else {
+            file
+        };
+        let result = host.menu_invoke_native(command, &json!({}), &request);
+        host.menu_close_session(session);
+        if result?["closeMenu"] != true {
+            return Err("File menu did not complete navigation.".into());
+        }
         Ok(())
     }
 
@@ -648,6 +707,7 @@ mod native {
     fn wait_for_state(
         owned: &mut OwnedChild,
         expected: &Path,
+        expected_name: &str,
         hwnd: Option<i64>,
         after_elapsed_ms: Option<u128>,
     ) -> Result<DialogState> {
@@ -669,7 +729,7 @@ mod native {
                         && hwnd.is_none_or(|value| state.hwnd == value)
                         && after_elapsed_ms.is_none_or(|value| state.elapsed_ms > value)
                         && same_path(&state.folder, expected)
-                        && state.file_name == FILE_NAME
+                        && state.file_name == expected_name
                     {
                         verify_owned_window(state.hwnd, state.pid)?;
                         return Ok(state);
@@ -678,7 +738,7 @@ mod native {
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "Actual folder/filename did not match {} / {FILE_NAME}; last state: {last}",
+                    "Actual folder/filename did not match {} / {expected_name}; last state: {last}",
                     expected.display()
                 )
                 .into());
@@ -705,6 +765,7 @@ mod native {
         FIXTURE.with(|value| {
             *value.borrow_mut() = Some(Fixture {
                 dialog: dialog.clone(),
+                driver: std::env::var("EACLIP_DIALOG_FIXTURE_DRIVER").ok().and_then(|pid| pid.parse().ok()),
                 root: root.clone(),
                 started: Instant::now(),
                 callback_active: false,
@@ -754,9 +815,10 @@ mod native {
                 fixture.dialog.clone(),
                 fixture.root.clone(),
                 fixture.started,
+                fixture.driver,
             ))
         });
-        let Some((dialog, root, started)) = fixture else {
+        let Some((dialog, root, started, driver)) = fixture else {
             return;
         };
         let _callback = TickGuard;
@@ -796,6 +858,13 @@ mod native {
         let Ok(hwnd) = ole.GetWindow() else {
             return;
         };
+        // Each successful jump gives foreground to this child. Let only our
+        // driver take it back for the next menu, without desktop input.
+        if let Some(pid) = driver.filter(|pid| *pid != 0 && *pid != u32::MAX) {
+            if GetForegroundWindow() == hwnd {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
         let Ok(folder) = dialog.GetFolder() else {
             return;
         };
