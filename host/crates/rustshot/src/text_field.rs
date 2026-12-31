@@ -265,8 +265,11 @@ impl TextField {
         field
     }
     pub(crate) fn bare(mut self) -> Self {
-        self.bare = true;
+        self.set_bare();
         self
+    }
+    pub(crate) fn set_bare(&mut self) {
+        self.bare = true;
     }
     /// 复用水印栏的紧凑布局，焦点、组合输入和提交仍由原字段类型处理。
     pub(crate) fn compact(mut self) -> Self {

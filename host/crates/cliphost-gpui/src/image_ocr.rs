@@ -22,7 +22,7 @@ impl ClipboardPreview {
         };
         let session = self.native_session;
         let reply = self.action_reply_sequence;
-        let active = self.favorites_active;
+        let active = self.primary_tab;
         let window = self.window;
         self.image_ocr_pending = Some(session);
         self.cancel_native_hover();
@@ -50,7 +50,7 @@ impl ClipboardPreview {
                     // 路由相同不代表列表仍在原会话内。先复验输入票据，再决定是否请求焦点。
                     if this.exit_pending
                         || this.native_session != session
-                        || this.favorites_active != active
+                        || this.primary_tab != active
                         || this.action_reply_sequence != reply
                         || this.list_overlay_open()
                         || this.menu_lease.is_some()
@@ -88,7 +88,7 @@ impl ClipboardPreview {
                         Ok((folder, text)) => {
                             this.open_text_draft(folder, false, Some(text), window, cx)
                         }
-                        Err(error) if active => {
+                        Err(error) if active == ClipboardTab::Favorites => {
                             if let Some(view) = &this.favorites {
                                 view.update(cx, |v, cx| v.image_draft_error(error, cx));
                             }

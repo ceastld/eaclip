@@ -25,7 +25,7 @@ impl ClipboardPreview {
             let valid = |view: &ClipboardPreview, app: &gpui::App| {
                 (view.native_session, view.generation, view.action_reply_sequence) == scope
                     && !view.exit_pending
-                    && !view.favorites_active
+                    && !view.favorites_active()
                     && !view.loading
                     && view.generation == view.page_generation
                     && !view.list_overlay_open()

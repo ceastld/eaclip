@@ -111,6 +111,16 @@ pub(crate) fn favorite_hover_plan(item: &FavorItemDto) -> crate::hover::RowHover
     )
 }
 
+#[cfg(all(windows, feature = "fusion"))]
+pub(crate) fn start_favorite_capture<T: 'static>(
+    host: std::sync::Arc<cliphost_core::HostState>, folder: String, cx: &mut Context<T>,
+) {
+    cx.background_executor().spawn(async move {
+        if let Err(error) = host.capture_favorite_png(&folder) {
+            host.show_host_toast(&error, "error", None, Some(4000), None);
+        }
+    }).detach();
+}
 #[derive(Debug, Clone)]
 pub enum FavoritesEvent {
     Edit(String),
@@ -4359,6 +4369,11 @@ impl NativeFavoritesView {
         div().w_full().child(row).into_any_element()
     }
 
+    #[cfg(all(windows, feature = "fusion"))]
+    fn capture_to_folder(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder.clone().unwrap_or_default();
+        start_favorite_capture(self.host.clone(), folder, cx);
+    }
     /// Footer (DESIGN 2026-10-14): sidebar toggle and count on the left; add,
     /// sort, list/tree, panel, cloud editor, list display and app settings on the right.
     fn footer(
@@ -4443,6 +4458,14 @@ impl NativeFavoritesView {
                 button("favorite-add", "plus", false, tr("添加", "Add"))
                     .on_click(cx.listener(|this, _, _, cx| this.add_menu(cx))),
             )
+            .when(cfg!(all(windows, feature = "fusion")) && self.host.capture_enabled(), |footer| {
+                #[cfg(all(windows, feature = "fusion"))]
+                let footer = footer.child(
+                    button("favorite-capture", "capture", false, tr("截图收藏", "Capture to favorites"))
+                        .on_click(cx.listener(|this, _, _, cx| this.capture_to_folder(cx)))
+                );
+                footer
+            })
             .child(button("favorite-sort", "sort", self.sort_title, sort_tip).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.sort_title = !this.sort_title;

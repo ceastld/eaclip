@@ -351,7 +351,7 @@ impl ClipboardPreview {
 
     pub(super) fn history_width(&self, window: &Window) -> f32 {
         let width = f32::from(window.viewport_size().width);
-        if self.phrase_enabled() && !self.favorites_active {
+        if self.phrase_enabled() && self.history_active() {
             width / 2.
         } else {
             width
@@ -566,7 +566,7 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.favorites_active {
+        if !self.history_active() {
             return None;
         }
         let settings = AppearanceSettings::from_config(&self.configuration);
@@ -609,7 +609,7 @@ impl ClipboardPreview {
 
     pub(super) fn sidebar_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.phrase_enabled()
-            && !self.favorites_active
+            && self.history_active()
             && self
                 .favorites
                 .as_ref()
@@ -843,6 +843,19 @@ impl ClipboardPreview {
                 }))
             })
             .when(!can_add, |e| e.opacity(0.45));
+        #[cfg(all(windows, feature = "fusion"))]
+        let capture = self.model.host().filter(|host| host.capture_enabled()).map(|host| {
+            let target = add_target.clone();
+            self.tool_button("phrase-capture", "capture", ink, false, t)
+                .tooltip(preference_tooltip(tr("截图收藏", "Capture to favorites").into(), t.clone()))
+                .when(can_add, |e| e.on_click(cx.listener(move |_, _, _, cx| {
+                    crate::favorites::start_favorite_capture(host.clone(), target.clone(), cx);
+                })))
+                .when(!can_add, |e| e.opacity(0.45))
+                .into_any_element()
+        });
+        #[cfg(not(all(windows, feature = "fusion")))]
+        let capture: Option<AnyElement> = None;
         let cloud_editor = self
             .tool_button("phrase-cloud-editor", "cloud", ink, false, t)
             .tooltip(preference_tooltip(
@@ -878,9 +891,10 @@ impl ClipboardPreview {
                     None
                 }
             });
+        let header = div().flex_none().h(px(l.toolbar_height)).flex().items_center().gap(px(l.chip_gap))
+            .child(star).child(tabs).child(cloud_editor).children(capture).child(add);
         rsx! { <div flex_1 min_w_0 min_h_0 flex flex_col px={px(l.content_padding_x)} py={px(l.content_padding_y)}
-            border_l_1 border_color={color(&t.border)} bg={color(&t.surface)}>
-            <div flex_none h={px(l.toolbar_height)} flex items_center gap={px(l.chip_gap)}>{star}{tabs}{cloud_editor}{add}</div>
+            border_l_1 border_color={color(&t.border)} bg={color(&t.surface)}>{header}
         </div> }.when_some(self.favorites.as_ref().map(|view| view.read(cx).sidebar_focus()), |pane, focus| pane.track_focus(&focus))
             .child(div().flex_1().min_h_0().relative().flex().flex_col()
                 .children(status.map(|msg| div().p_2().text_color(ink).child(msg)))

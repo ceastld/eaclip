@@ -106,6 +106,7 @@ impl LazySessionBits {
             favor_menu: FavorMenuData::default(),
             target: MenuTargetWindow::default(),
             user_icon: UserIcon::default(),
+            favorite_capture: false,
         }
     }
 }
@@ -230,6 +231,7 @@ pub struct MenuBuildContext {
     pub favor_menu: FavorMenuData,
     pub target: MenuTargetWindow,
     pub user_icon: UserIcon,
+    pub favorite_capture: bool,
 }
 
 impl MenuBuildContext {
@@ -262,6 +264,7 @@ impl Default for MenuBuildContext {
             favor_menu: FavorMenuData::default(),
             target: MenuTargetWindow::default(),
             user_icon: UserIcon::default(),
+            favorite_capture: false,
         }
     }
 }
@@ -1279,7 +1282,7 @@ pub fn favor_root(ctx: &MenuBuildContext) -> (Vec<MenuItemNode>, HashMap<String,
     } else {
         if ctx.menu_cfg.show_adder_menu_item {
             let mut adder = favor_adder(
-                json!({"parentId": destination.map(|item| &item.id)}),
+                favorite_capture_payload(json!({"parentId": destination.map(|item| &item.id)}), ctx.favorite_capture),
                 destination,
             );
             if let Some(chooser) = selection_destinations(ctx, &mut extra) {
@@ -1484,7 +1487,7 @@ fn favor_config_nodes(
     for child in children {
         extra.insert(child.id.clone(), child);
     }
-    (vec![favor_folder_node(item, child_ids, &ctx.user_icon)], extra)
+    (vec![favor_folder_node(item, child_ids, &ctx.user_icon, ctx.favorite_capture)], extra)
 }
 
 fn reopen_root_node(paths: &[String]) -> MenuItemNode {
@@ -1797,7 +1800,7 @@ fn favor_action_template_node(item: &FavorRecord, ctx: &MenuBuildContext) -> Opt
         Some(crate::quicker_action::MenuActionTemplate::Adder) => {
             let parent = item.parent_id.as_deref().unwrap_or_default();
             Some(favor_adder(
-                json!({ "favorId": parent }),
+                favorite_capture_payload(json!({ "favorId": parent }), ctx.favorite_capture),
                 ctx.favors.iter().find(|folder| folder.id == parent && folder.is_folder),
             ))
         }
@@ -1950,7 +1953,7 @@ fn build_favor_level(
             }
             match pages.get(item.id.as_str()) {
                 Some(None) => continue,
-                Some(Some(ids)) => nodes.push(favor_folder_node(item, ids.clone(), &ctx.user_icon)),
+                Some(Some(ids)) => nodes.push(favor_folder_node(item, ids.clone(), &ctx.user_icon, ctx.favorite_capture)),
                 None => {
                     pages.insert(&item.id, None);
                     stack.push((item, remaining, nodes));
@@ -1966,13 +1969,13 @@ fn build_favor_level(
         let ids: Vec<_> = nodes.iter().map(|child| child.id.clone()).collect();
         extra.extend(nodes.into_iter().map(|child| (child.id.clone(), child)));
         pages.insert(&folder.id, Some(ids.clone()));
-        level.push(favor_folder_node(folder, ids, &ctx.user_icon));
+        level.push(favor_folder_node(folder, ids, &ctx.user_icon, ctx.favorite_capture));
         remaining = siblings;
         nodes = level;
     }
 }
 
-fn favor_folder_node(item: &FavorRecord, child_ids: Vec<String>, user_icon: &UserIcon) -> MenuItemNode {
+fn favor_folder_node(item: &FavorRecord, child_ids: Vec<String>, user_icon: &UserIcon, favorite_capture: bool) -> MenuItemNode {
     MenuItemNode {
         id: Uuid::new_v4().simple().to_string(),
         kind: "Folder".into(),
@@ -1985,7 +1988,7 @@ fn favor_folder_node(item: &FavorRecord, child_ids: Vec<String>, user_icon: &Use
         has_children: !child_ids.is_empty(),
         has_context_menu: true,
         role: Some("favor-folder".into()),
-        payload: json!({ "favorId": item.id }),
+        payload: favorite_capture_payload(json!({ "favorId": item.id }), favorite_capture),
         child_ids,
         context_ids: Vec::new(),
         check: None,
@@ -2393,12 +2396,14 @@ fn favor_selection_command(parent: Value) -> MenuItemNode {
 
 fn favor_adder_commands(payload: &Value) -> Vec<MenuItemNode> {
     let parent = favor_parent_payload(payload);
-    vec![
+    let mut commands = vec![
         favor_selection_command(parent.clone()),
         favor_clipboard_command(parent.clone()),
         command_icon("添加当前网址", "favor-add-link", parent.clone(), "fa:Light_Link"),
-        open_browser_tabs_node(parent),
-    ]
+        open_browser_tabs_node(parent.clone()),
+    ];
+    if parent["favoriteCapture"] == true { commands.insert(2, favorite_capture_command(parent)); }
+    commands
 }
 
 /// Include folders outside the active menu root. Reuse the favorites graph's
@@ -2440,6 +2445,30 @@ fn selection_destinations(
     Some(chooser)
 }
 
+#[cfg(test)]
+#[test]
+fn favorite_capture_menu_is_opt_in_and_keeps_the_current_folder() {
+    let disabled = json!({"parentId":"folder-a"});
+    assert!(!favor_adder_commands(&disabled).iter().any(|node| node.role.as_deref() == Some("favor-capture")));
+    let enabled = favorite_capture_payload(disabled, true);
+    for commands in [favor_adder_commands(&enabled), favor_adder_context(&enabled, true, false).0] {
+        let capture = commands.iter().find(|node| node.role.as_deref() == Some("favor-capture")).unwrap();
+        assert_eq!(capture.payload["parentId"], "folder-a");
+        assert!(!capture.keep_open_on_invoke);
+    }
+}
+
+fn favorite_capture_payload(mut payload: Value, enabled: bool) -> Value {
+    if enabled { payload["favoriteCapture"] = json!(true); }
+    payload
+}
+
+fn favorite_capture_command(parent: Value) -> MenuItemNode {
+    let mut node = command_icon(tr("截图收藏", "Capture to favorites"), "favor-capture", parent, "fa:Light_Camera");
+    node.description = tr("截取区域并直接收藏图片，不改变剪贴板。", "Capture a region directly into this folder without changing the clipboard.").into();
+    node
+}
+
 fn favor_clipboard_command(parent: Value) -> MenuItemNode {
     let mut node = command_icon(tr("从剪贴板添加", "Save from clipboard"), "favor-add-clipboard", parent, "fa:Light_Clipboard");
     node.description = tr("直接收藏剪贴板中已有的内容。", "Save the current clipboard contents.").into();
@@ -2452,7 +2481,7 @@ fn favor_parent_payload(payload: &Value) -> Value {
         .or_else(|| payload.get("favorId"))
         .cloned()
         .unwrap_or(Value::Null);
-    json!({ "parentId": id.clone(), "favorId": id })
+    favorite_capture_payload(json!({ "parentId": id.clone(), "favorId": id }), payload["favoriteCapture"] == true)
 }
 
 fn open_browser_tabs_node(parent: Value) -> MenuItemNode {
@@ -2487,6 +2516,7 @@ fn favor_adder_context(
         command("添加当前网址", "favor-add-link", p.clone()),
         open_browser_tabs_node(p.clone()),
     ];
+    if p["favoriteCapture"] == true { items.insert(2, favorite_capture_command(p.clone())); }
     if include_delete {
         items.push(command("删除", "favor-delete", p.clone()));
     }
@@ -3943,7 +3973,7 @@ mod tests {
     #[test]
     fn favor_host_icon_and_summary_match_csharp_wrapper() {
         let folder = rec("home", None, true, "首页", &[]);
-        let node = favor_folder_node(&folder, Vec::new(), &UserIcon::default());
+        let node = favor_folder_node(&folder, Vec::new(), &UserIcon::default(), false);
         assert_eq!(node.icon, "fa:Light_Folder");
         assert_eq!(node.description, "【收藏夹】");
         assert_eq!(node.title, "首页");
@@ -3967,7 +3997,7 @@ mod tests {
         icons.file = "fa:Solid_File".into();
         assert_eq!(favor_command_node(&text, &icons).icon, "fa:Solid_Font");
         assert_eq!(
-            favor_folder_node(&folder, Vec::new(), &icons).icon,
+            favor_folder_node(&folder, Vec::new(), &icons, false).icon,
             "fa:Solid_Star"
         );
         assert_eq!(file.host_icon_with(&icons), r"icon:D:\a\b.txt");
@@ -4486,7 +4516,7 @@ mod tests {
     #[test]
     fn host_invoke_mode_matches_csharp_click_run() {
         let folder = rec("home", None, true, "首页", &[]);
-        let node = favor_folder_node(&folder, Vec::new(), &UserIcon::default());
+        let node = favor_folder_node(&folder, Vec::new(), &UserIcon::default(), false);
         assert_eq!(node.invoke_mode, "None");
 
         assert_eq!(window_manage_folder_node().invoke_mode, "None");

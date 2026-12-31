@@ -1171,7 +1171,9 @@ impl CaptureView {
             (
                 "copy",
                 Icon::Confirm,
-                if self.image_canvas.is_some() {
+                if crate::capture_result_cli::active() {
+                    tr!("完成选区 · Enter / Ctrl+C", "Confirm selection · Enter / Ctrl+C")
+                } else if self.image_canvas.is_some() {
                     tr!("复制图片 · Enter / Ctrl+C", "Copy image · Enter / Ctrl+C")
                 } else {
                     tr!(

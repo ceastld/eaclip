@@ -289,6 +289,25 @@ pub(super) fn load_summary(dir: &Path) -> Result<WorkspaceSummary> {
     Ok(summary)
 }
 
+/// 沿用当前工作区的来源优先级，浏览时不导入旧清单或搬移资源。
+pub(super) fn load_summary_readonly(dir: &Path) -> Result<WorkspaceSummary> {
+    if let Some(mut connection) = crate::storage_db::open_workspace_readonly(dir)? {
+        let transaction = connection.transaction()?;
+        if initialized(&transaction)? {
+            let summary = read_summary(&transaction)?;
+            transaction.commit()?;
+            return Ok(summary);
+        }
+    }
+    summarize(load_legacy_in(dir)?, |pin| {
+        Ok((
+            pin.text_document.is_some(),
+            pin.raster_document.is_some(),
+            pin.text_document.as_ref().and_then(preview_text),
+        ))
+    })
+}
+
 fn read_summary(connection: &Connection) -> Result<WorkspaceSummary> {
     let workspace = read_wire(connection, false)?.into_model()?;
     let mut infos =
@@ -306,13 +325,23 @@ fn read_summary(connection: &Connection) -> Result<WorkspaceSummary> {
         })?
         .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
     drop(infos);
+    summarize(workspace, |pin| {
+        info.get(&pin.id)
+            .cloned()
+            .ok_or_else(|| "贴图摘要缺少来源字段".into())
+    })
+}
+
+fn summarize(
+    workspace: Workspace,
+    fields: impl Fn(&PinEntry) -> Result<(bool, bool, Option<String>)>,
+) -> Result<WorkspaceSummary> {
     let mut pins = Vec::with_capacity(workspace.pins.len());
     for pin in workspace.pins {
         validate_pin_id(&pin.id)?;
         validate_state(&pin.state, pin.placement)?;
         validate_window_sizing(pin.window_sizing, pin.placement)?;
-        let (text, has_raster_document, preview_text) =
-            info.get(&pin.id).cloned().ok_or("贴图摘要缺少来源字段")?;
+        let (text, has_raster_document, preview_text) = fields(&pin)?;
         pins.push(PinSummary {
             id: pin.id,
             group_id: pin.group_id,

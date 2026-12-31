@@ -74,6 +74,9 @@ pub(crate) mod macos_finder_drop;
 mod list_settings;
 #[path = "filter_popover.rs"]
 mod filter_popover;
+#[path = "clipboard_gallery.rs"]
+mod clipboard_gallery;
+use clipboard_gallery::{ClipboardTab, Gallery};
 
 #[path = "hover_binding.rs"]
 pub(crate) mod hover_binding;
@@ -434,7 +437,8 @@ pub struct ClipboardPreview {
     file_browser_window: Option<gpui::WindowHandle<FileBrowserWindow>>,
     favorites: Option<Entity<NativeFavoritesView>>,
     phrases: phrase_column::PhraseState,
-    favorites_active: bool,
+    primary_tab: ClipboardTab,
+    gallery: Gallery,
     sidebar_favorite_dialog: bool,
     favorites_visible: bool,
     favorites_subscription: Option<Subscription>,
@@ -813,7 +817,8 @@ impl ClipboardPreview {
             file_browser_window: None,
             favorites: None,
             phrases: Default::default(),
-            favorites_active: false,
+            primary_tab: ClipboardTab::History,
+            gallery: Gallery::default(),
             sidebar_favorite_dialog: false,
             favorites_visible: false,
             favorites_subscription: None,
@@ -888,6 +893,7 @@ impl ClipboardPreview {
             // design fixture size must not overwrite the live window afterward.
             result.window_state = host.window_state_dto();
             result.configuration = host.config_get();
+            result.gallery.enabled = Gallery::available(&host);
             crate::sensitive_text::configure(&result.configuration, cx);
             result.sync_window_background(cx);
             result.load_process_presets(false, window, cx);
@@ -906,7 +912,7 @@ impl ClipboardPreview {
                             this.cancel_native_hover();
                             this.sync_overlay_guard();
                             this.sync_native_interactions(cx);
-                            if !open && !this.favorites_active {
+                            if !open && this.history_active() {
                                 this.focus.focus(window);
                                 this.restore_no_focus(window);
                             }
@@ -1041,6 +1047,7 @@ impl ClipboardPreview {
                 }
             }
             let enabled = !self.exit_pending
+                && !self.gallery_active()
                 && self.list_settings.is_none()
                 && self.filter_panel.is_none()
                 && self.tag_editor.is_none()
@@ -1048,7 +1055,7 @@ impl ClipboardPreview {
                 && !self.process_open_pending
                 && !self.list_dialog_open()
                 && self.fifo_panel.is_none();
-            if self.favorites_active {
+            if self.favorites_active() {
                 self.cancel_column_scrollbars();
                 if let Some(favorites) = &self.favorites {
                     favorites.update(cx, |favorites, cx| {
@@ -1110,7 +1117,10 @@ impl ClipboardPreview {
                 return;
             };
             for event in events {
-                if self.favorites_active {
+                if self.gallery_active() {
+                    continue;
+                }
+                if self.favorites_active() {
                     if let Some(favorites) = &self.favorites {
                         favorites.update(cx, |favorites, cx| {
                             favorites.native_interaction_event(event, window, cx)
@@ -1176,7 +1186,7 @@ impl ClipboardPreview {
 
     #[cfg(target_os = "macos")]
     fn macos_history_drag_current(&self, drag: &crate::favorite_drag::ContentDrag, window: &Window, cx: &gpui::App) -> bool {
-        !self.exit_pending && !self.favorites_active && !self.loading
+        !self.exit_pending && self.history_active() && !self.loading
             && self.page_generation == self.generation && self.generation == drag.generation
             && self.native_session == drag.session && self.macos_history_drag_ready(cx)
             && (drag.item_ids.len() == 1 || self.selected_ids == drag.item_ids)
@@ -1192,7 +1202,7 @@ impl ClipboardPreview {
             drag.cancel();
             return;
         }
-        if self.favorites_active
+        if !self.history_active()
             || self.exit_pending
             || self.loading
             || self.list_dialog_open()
@@ -1270,7 +1280,7 @@ impl ClipboardPreview {
 
     #[cfg(any(windows, target_os = "macos"))]
     fn list_hover_current(&self, target: ListHoverTarget, id: &str) -> bool {
-        if self.favorites_active || self.native_session != target.session {
+        if !self.history_active() || self.native_session != target.session {
             return false;
         }
         match target.column {
@@ -1388,7 +1398,7 @@ impl ClipboardPreview {
             cx.new(|cx| NativeFavoritesView::new(host.clone(), tokens, dark, window, cx));
         let wakeup = host.chrome_command_notifier();
         self._subscriptions.push(cx.observe(&entity, move |this, favorites, cx| {
-            if !this.favorites_active && this.phrase_enabled() {
+            if this.history_active() && this.phrase_enabled() {
                 this.sidebar_favorite_dialog = favorites.read(cx).sidebar_dialog_open();
                 cx.notify();
             }
@@ -1401,7 +1411,7 @@ impl ClipboardPreview {
                 FavoritesEvent::AddTextInFolder(parent) => this.open_phrase_draft(parent.clone(), false, window, cx),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
                 FavoritesEvent::MacClipboardText { folder, text, ticket } => {
-                    if this.favorites_active && !this.exit_pending && !this.list_overlay_open()
+                    if this.favorites_active() && !this.exit_pending && !this.list_overlay_open()
                         && this.model.host().is_some_and(|host| host.is_native_clipboard_action_current(ticket))
                     {
                         this.open_clipboard_text_draft(folder.clone(), text.clone(), window, cx);
@@ -1409,7 +1419,7 @@ impl ClipboardPreview {
                 }
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
                 FavoritesEvent::MacImageOrPin(action, epoch) => {
-                    if this.favorites_active {
+                    if this.favorites_active() {
                         this.macos_open_selected_at(*action, *epoch, cx);
                     }
                 }
@@ -1492,7 +1502,7 @@ impl ClipboardPreview {
             return;
         };
         #[cfg(target_os = "macos")]
-        if self.favorites_active && self.favorite_navigation_busy(cx) {
+        if self.favorites_active() && self.favorite_navigation_busy(cx) {
             // Caption buttons are siblings of the modal, outside its input guard.
             host.show_host_toast(
                 tr("请先完成或取消当前收藏操作。", "Finish or cancel the current favorite first."),
@@ -1504,12 +1514,24 @@ impl ClipboardPreview {
             self.close_phrase_draft(window, cx);
             if self.phrases.draft.is_some() { return; }
         }
-        let active = route
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(route)
-            .starts_with("/favorites");
-        if active != self.favorites_active {
+        let tab = ClipboardTab::from_route(route, self.gallery.enabled && host.capture_enabled());
+        let route = if tab == ClipboardTab::History && route.starts_with("/gallery") {
+            tab.route()
+        } else {
+            route
+        };
+        if tab != self.primary_tab {
+            #[cfg(all(windows, feature = "fusion"))]
+            if self.gallery_active() {
+                if self.gallery.enabled && self.gallery.workspace.as_ref().is_some_and(|w| !w.can_leave(cx)) {
+                    host.show_host_toast(
+                        tr("请先完成当前输入或关闭图片工具。", "Finish editing or close the image tool first."),
+                        "warning", None, Some(3200), None,
+                    );
+                    return;
+                }
+                self.gallery.suspend(window, cx);
+            }
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             crate::macos_return::route_changed(&host, route);
             self.sidebar_favorite_dialog = false;
@@ -1531,12 +1553,13 @@ impl ClipboardPreview {
             self.close_process_editor(window, cx);
             self.close_fifo(cx);
             self.close_menu(cx);
+            self.more_menu = false;
             self.list_settings = None;
             self.filter_panel = None;
             self.tag_editor = None;
             if let Some(actions) = &self.history_actions {
                 actions.update(cx, |actions, cx| {
-                    if active {
+                    if tab != ClipboardTab::History {
                         actions.suspend(window, cx);
                     } else {
                         actions.resume(cx);
@@ -1549,10 +1572,10 @@ impl ClipboardPreview {
             host.apply_window_action("setSpaOverlayOpen", false);
             window.blur();
         }
-        self.favorites_active = active;
+        self.primary_tab = tab;
         host.chrome_web_action(&json!({"kind":"clipboardHostChrome", "route":route,
             "sourceHostWindow":"clipboard", "isClipboardEditing":crate::editor::has_active_input_windows()}));
-        if active {
+        if self.favorites_active() {
             self.ensure_favorites_view(host.clone(), window, cx);
             if let Some(favorites) = &self.favorites {
                 favorites.update(cx, |favorites, cx| favorites.set_route(route, window, cx));
@@ -1561,8 +1584,14 @@ impl ClipboardPreview {
             if let Some(favorites) = &self.favorites {
                 favorites.update(cx, |favorites, cx| favorites.suspend(cx));
             }
-            self.focus.focus(window);
-            self.restore_no_focus(window);
+            if self.history_active() {
+                self.focus.focus(window);
+                self.restore_no_focus(window);
+            }
+            #[cfg(all(windows, feature = "fusion"))]
+            if self.gallery_active() {
+                self.resume_gallery(window, cx);
+            }
         }
         self.sync_native_interactions(cx);
         cx.notify();
@@ -1590,7 +1619,7 @@ impl ClipboardPreview {
     #[cfg(target_os = "macos")]
     fn macos_search_list(&self, cx: &gpui::App) -> Option<crate::input::list_search::List> {
         // Keep accepting text while a previous search page is loading.
-        if self.favorites_active || self.exit_pending || self.main_transition_pending
+        if !self.history_active() || self.exit_pending || self.main_transition_pending
             || self.list_overlay_open() || self.menu_lease.is_some() || self.favorite_lease.is_some()
             || self.phrases.picking_source || self.native_dragging || self.native_drag_over.is_some()
             || self.scrollbar_drag_active(cx) || self.editor_window.is_some()
@@ -1650,7 +1679,7 @@ impl ClipboardPreview {
             let snapshot = host.hide_snapshot();
             let presented = host.native_clipboard_list_presented()
                 || (snapshot.is_collapsed && snapshot.behavior == cliphost_core::model::DismissBehavior::Fold);
-            (snapshot.visible && !self.favorites_active && !self.exit_pending,
+            (snapshot.visible && self.history_active() && !self.exit_pending,
                 host.clipboard_digit_routing_active() && presented && !snapshot.is_layout_busy
                     && !snapshot.move_interaction_active,
                 if snapshot.no_focus_session_active {
@@ -1659,7 +1688,7 @@ impl ClipboardPreview {
                     cliphost_core::ClipboardKeyboardMode::Full
                 })
         } else {
-            (!self.favorites_active && !self.exit_pending, self.no_focus,
+            (self.history_active() && !self.exit_pending, self.no_focus,
                 cliphost_core::ClipboardKeyboardMode::Full)
         };
         if keyboard_mode == cliphost_core::ClipboardKeyboardMode::Released && !editing {
@@ -1693,7 +1722,7 @@ impl ClipboardPreview {
         #[cfg(target_os = "macos")]
         let (visible, active, reason) = {
             let reason = self.macos_digit_copy(window, cx).inactive_reason();
-            let visible = !self.favorites_active && !self.exit_pending && window.is_window_active();
+            let visible = self.history_active() && !self.exit_pending && window.is_window_active();
             (visible, visible && reason.is_none(), reason)
         };
         let reason = reason.map(str::to_owned);
@@ -1982,7 +2011,7 @@ impl ClipboardPreview {
     /// Selection changes use the existing revision-checked editor lifecycle.
     /// Defer across Window borrows and never activate the editor while browsing.
     fn sync_editor_selection(&mut self, cx: &mut Context<Self>) {
-        if self.exit_pending || self.favorites_active
+        if self.exit_pending || !self.history_active()
             || self.editor_followed_selection.is_none() || !self.editor_is_open(cx)
         {
             return;
@@ -1998,7 +2027,7 @@ impl ClipboardPreview {
         let view = cx.weak_entity();
         cx.defer(move |cx| {
             let current = view.read_with(cx, |this, _| {
-                !this.exit_pending && !this.favorites_active
+                !this.exit_pending && this.history_active()
                     && this.editor_window == Some(handle) && this.selected_id == id
                     && this.editor_followed_selection.as_ref() == Some(&id)
             }).unwrap_or(false);
@@ -2045,7 +2074,7 @@ impl ClipboardPreview {
 
     fn open_history_dialog(&mut self, dialog: HistoryDialog, cx: &mut Context<Self>) {
         self.cancel_native_hover();
-        if self.favorites_active || self.exit_pending || self.phrases.draft.is_some() {
+        if !self.history_active() || self.exit_pending || self.phrases.draft.is_some() {
             return;
         }
         self.retire_process_editor(cx);
@@ -2059,7 +2088,7 @@ impl ClipboardPreview {
         cx.defer(move |cx| {
             let _ = root.update(cx, |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    if this.favorites_active || this.exit_pending {
+                    if !this.history_active() || this.exit_pending {
                         return;
                     }
                     if let Some(actions) = &this.history_actions {
@@ -2397,10 +2426,19 @@ impl ClipboardPreview {
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.process_editor.is_some() || self.process_open_pending || self.list_dialog_open() {
+        if self.process_editor.is_some() || self.process_open_pending || self.list_dialog_open()
+            || self.gallery_overlay(cx)
+        {
             return;
         }
-        if self.favorites_active {
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.gallery_active() {
+            if let Some(workspace) = &self.gallery.workspace {
+                workspace.focus_gallery_search(window, cx);
+            }
+            return;
+        }
+        if self.favorites_active() {
             if let Some(favorites) = &self.favorites {
                 favorites.update(cx, |favorites, cx| favorites.focus_search(window, cx));
             }
@@ -2410,6 +2448,7 @@ impl ClipboardPreview {
         // Activating from a deferred callback avoids Windows message reentry while
         // GPUI still holds the input event's App/Window borrow.
         cx.defer_in(window, |this, window, cx| {
+            if !this.history_active() { return; }
             let result = if let Some(host) = this.model.host() {
                 NativeWindow::request_search_focus(window, &host)
             } else {
@@ -2448,7 +2487,7 @@ impl ClipboardPreview {
 
     fn retire_history_query(&mut self, cx: &mut Context<Self>) {
         self.history_scrollbar.cancel();
-        if !self.favorites_active {
+        if self.history_active() {
             if let Some(host) = self.model.host() {
                 host.retire_native_clipboard_list_input();
             }
@@ -2665,7 +2704,7 @@ impl ClipboardPreview {
         let session = self.native_session;
         scrollbar.render(id, ScrollbarTarget::List(list.clone()), session, style, Rc::new(move |_, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.favorites_active || this.native_session != session {
+                if !this.history_active() || this.native_session != session {
                     return;
                 }
                 this.cancel_native_hover();
@@ -2854,11 +2893,11 @@ impl ClipboardPreview {
                         cx.defer(crate::favorite_drag::maintain);
                         #[cfg(target_os = "macos")]
                         {
-                            let stale_history = !this.favorites_active && this.history_content_drag.as_ref()
+                            let stale_history = this.history_active() && this.history_content_drag.as_ref()
                                 .is_some_and(|drag| drag.active() && !this.macos_history_drag_current(drag, window, cx));
                             crate::favorite_drag::maintain_macos(window,
                                 this.exit_pending || this.list_overlay_open() || stale_history, cx);
-                            if let Some(view) = this.favorites.as_ref().filter(|_| this.favorites_active) {
+                            if let Some(view) = this.favorites.as_ref().filter(|_| this.favorites_active()) {
                                 let enabled = !this.exit_pending && !this.list_overlay_open()
                                     && matches!(&this.model, UiModel::Live(service) if !service.isolated());
                                 view.update(cx, |view, cx| view.maintain_native_interactions(enabled, cx));
@@ -2871,7 +2910,7 @@ impl ClipboardPreview {
                             this.native_suppress_click=Some(Instant::now()+Duration::from_millis(300));
                             this.drag_tab_hover=None;
                             cx.notify();
-                            if !drag.is_claimed() && this.favorites_active {
+                            if !drag.is_claimed() && this.favorites_active() {
                                 this.set_clipboard_route("/clipboard",window,cx);
                             }
                         }
@@ -3057,6 +3096,10 @@ impl ClipboardPreview {
                             }
                         }
                         let snapshot = host.hide_snapshot();
+                        #[cfg(all(windows, feature = "fusion"))]
+                        this.sync_gallery(&host,
+                            (snapshot.visible && !snapshot.is_collapsed) || cliphost_core::is_headless(),
+                            window, cx);
                         let presentation = host.native_clipboard_presentation_stamp();
                         if (!snapshot.visible
                             || snapshot.is_collapsed
@@ -3073,9 +3116,9 @@ impl ClipboardPreview {
                         this.fill_content_resources(cx);
                         let state = host.window_state_dto();
                         let favorites_visible =
-                            this.favorites_active && host.hide_snapshot().visible;
+                            this.favorites_active() && host.hide_snapshot().visible;
                         let history_visible =
-                            !this.favorites_active && host.hide_snapshot().visible;
+                            this.history_active() && host.hide_snapshot().visible;
                         if let Some(actions) = &this.history_actions {
                             actions.update(cx, |actions, cx| {
                                 if history_visible != this.history_visible {
@@ -3104,7 +3147,7 @@ impl ClipboardPreview {
                                 .find(|tab| !tab.is_pinned())
                                 .map(|tab| tab.key.clone())
                                 .unwrap_or_else(|| "all".into());
-                            this.filter_panel = None;
+                            if this.history_active() { this.filter_panel = None; }
                             changed = true;
                         }
                         this.history_visible = history_visible;
@@ -3116,7 +3159,7 @@ impl ClipboardPreview {
                         );
                         let presence = if !snapshot.visible {
                             crate::history_idle::HistoryPresence::Hidden
-                        } else if !this.favorites_active && host.native_clipboard_list_presented() {
+                        } else if this.history_active() && host.native_clipboard_list_presented() {
                             crate::history_idle::HistoryPresence::Presented
                         } else {
                             crate::history_idle::HistoryPresence::Concealed
@@ -3171,7 +3214,7 @@ impl ClipboardPreview {
                                 if snapshot.is_collapsed {
                                     this.cancel_native_hover();
                                     this.focus.focus(window);
-                                } else if let Some(favorites) = this.favorites.as_ref().filter(|_| this.favorites_active) {
+                                } else if let Some(favorites) = this.favorites.as_ref().filter(|_| this.favorites_active()) {
                                     favorites.read(cx).focus_list(window);
                                 } else {
                                     this.focus.focus(window);
@@ -3250,7 +3293,7 @@ impl ClipboardPreview {
                         }
                         if favorites_changed {
                             this.invalidate_phrases(cx);
-                            let active = this.favorites_active;
+                            let active = this.favorites_active();
                             if let Some(favorites) = &this.favorites {
                                 favorites.update(cx, |favorites, cx| {
                                     // A sync can replace the backing file while the tab is hidden.
@@ -3275,7 +3318,7 @@ impl ClipboardPreview {
         if !host.prepare_chrome_task(task) {
             return;
         }
-        if !self.favorites_active && matches!(task.command(),
+        if self.history_active() && matches!(task.command(),
             ChromeCommand::RouteDigit { .. } | ChromeCommand::ClipboardNavKey { .. }
             | ChromeCommand::ClipboardSearchBackspace | ChromeCommand::ClipboardAppendSearch(_)
             | ChromeCommand::ClipboardActivateSearch | ChromeCommand::ClipboardKeyboardFocus)
@@ -3334,8 +3377,27 @@ impl ClipboardPreview {
                 return;
             }
         }
+        if self.gallery_active() {
+            match task.command() {
+                ChromeCommand::ClipboardSwitchTab { .. } => {
+                    if self.filter_panel.is_none() {
+                        self.set_clipboard_route("/clipboard", window, cx);
+                    }
+                    return;
+                }
+                ChromeCommand::ClipboardActivateSearch => {
+                    if self.filter_panel.is_none() { self.focus_search(window, cx); }
+                    return;
+                }
+                // No queued clipboard command may act on hidden history.
+                ChromeCommand::RouteDigit { .. } | ChromeCommand::ClipboardNavKey { .. }
+                | ChromeCommand::ClipboardSearchBackspace | ChromeCommand::ClipboardAppendSearch(_)
+                | ChromeCommand::ClipboardKeyboardFocus => return,
+                _ => {}
+            }
+        }
         if matches!(task.command(), ChromeCommand::ClipboardSwitchTab { .. }) {
-            let composing = if self.favorites_active {
+            let composing = if self.favorites_active() {
                 self.favorites.as_ref().is_some_and(|favorites| favorites.read(cx).is_composing(cx))
             } else {
                 self.search.read(cx).is_composing()
@@ -3347,12 +3409,12 @@ impl ClipboardPreview {
                 && !composing
             {
                 self.set_clipboard_route(
-                    crate::history_keyboard::primary_tab_route(self.favorites_active), window, cx,
+                    crate::history_keyboard::primary_tab_route(self.favorites_active()), window, cx,
                 );
             }
             return;
         }
-        if self.favorites_active {
+        if self.favorites_active() {
             if let Some(favorites) = &self.favorites {
                 if favorites.update(cx, |favorites, cx| {
                     favorites.handle_chrome_input(task, window, cx)
@@ -3445,7 +3507,7 @@ impl ClipboardPreview {
                 }
             }
             ChromeCommand::DismissContextMenu(lease) => {
-                if !self.favorites_active && self.favorites.as_ref().is_some_and(|view|
+                if self.history_active() && self.favorites.as_ref().is_some_and(|view|
                     view.update(cx, |view, cx| view.dismiss_item_menu(lease, cx))) {
                     return;
                 }
@@ -3730,13 +3792,13 @@ impl ClipboardPreview {
         let blocked = !window.is_window_active() || self.exit_pending || self.list_overlay_open()
             || self.menu_lease.is_some() || self.favorite_lease.is_some() || self.native_dragging
             || self.search.read(cx).is_composing();
-        let history = !self.favorites_active && self.focus.is_focused(window)
+        let history = self.history_active() && self.focus.is_focused(window)
             && self.page_generation == self.generation && !self.page.rows.is_empty();
         let favorite = self.favorites.as_ref().is_some_and(|view| {
-            let sidebar = (!self.favorites_active).then_some(self.phrases.selected.as_str());
+            let sidebar = (self.history_active()).then_some(self.phrases.selected.as_str());
             view.read(cx).macos_can_copy_list(sidebar, window, cx)
         });
-        ListEditTarget::focused(blocked, history, favorite && self.favorites_active,
+        ListEditTarget::focused(blocked, history, favorite && self.favorites_active(),
             favorite && self.sidebar_has_focus(window, cx))
     }
 
@@ -3764,7 +3826,7 @@ impl ClipboardPreview {
         // paste flow. No window activation or input injection is needed.
         #[cfg(target_os = "macos")]
         let operation = if operation == "paste" { "copy" } else { operation };
-        if self.favorites_active
+        if !self.history_active()
             || self.fifo_panel.is_some()
             || self.list_dialog_open()
             || self.process_editor.is_some()
@@ -3857,7 +3919,7 @@ impl ClipboardPreview {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.exit_pending
-                    || this.favorites_active
+                    || !this.history_active()
                     || reply_scope
                         != (
                             this.generation,
@@ -4305,7 +4367,7 @@ impl ClipboardPreview {
             });
             let _ = this.update(cx, |this, cx| {
                 if this.exit_pending
-                    || this.favorites_active
+                    || !this.history_active()
                     || scope
                         != (
                             this.generation,
@@ -4359,7 +4421,7 @@ impl ClipboardPreview {
             let _ = this.update(cx, |this, cx| {
                 for id in ids { this.history_delete_pending.remove(&id); }
                 if this.exit_pending { return; }
-                let show_reply = !this.favorites_active
+                let show_reply = this.history_active()
                     && this.action_reply_sequence == sequence && this.error == previous_error;
                 this.apply_confirmed_history_removals(&removed, true, cx);
                 if show_reply { this.error = error; }
@@ -4453,7 +4515,7 @@ impl ClipboardPreview {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.exit_pending
-                    || this.favorites_active
+                    || !this.history_active()
                     || reply_scope
                         != (
                             this.generation,
@@ -4532,7 +4594,7 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
-        if self.favorites_active
+        if !self.history_active()
             || self.list_dialog_open()
             || self.process_editor.is_some()
             || self.process_open_pending
@@ -4617,7 +4679,7 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.favorites_active
+        if !self.history_active()
             || self.fifo_panel.is_some()
             || self.list_dialog_open()
             || self.process_editor.is_some()
@@ -5004,7 +5066,7 @@ impl ClipboardPreview {
                         this.process_selection.reconcile(&this.process_presets);
                         this.refresh(cx);
                         if open
-                            && !this.favorites_active
+                            && this.history_active()
                             && !this.exit_pending
                             && host.native_clipboard_presentation_stamp() == presentation
                             && host.hide_snapshot().visible
@@ -5090,7 +5152,7 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.favorites_active || self.exit_pending || self.list_dialog_open() {
+        if !self.history_active() || self.exit_pending || self.list_dialog_open() {
             return;
         }
         self.close_process_editor(window, cx);
@@ -5369,7 +5431,7 @@ impl ClipboardPreview {
 
     fn fill_content_resources(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.model.host() else { return; };
-        if !self.favorites_active {
+        if self.history_active() {
             if let Some(favorites) = &self.favorites {
                 favorites.update(cx, |favorites, cx| favorites.reclaim_idle_content(cx));
             }
@@ -5384,7 +5446,7 @@ impl ClipboardPreview {
             self.content_cache.release_evicted(cx);
         }
         let visibility = host.hide_snapshot();
-        let away = self.favorites_active || !visibility.visible || visibility.is_collapsed;
+        let away = !self.history_active() || !visibility.visible || visibility.is_collapsed;
         if self.loading
             || away
             || self.exit_pending
@@ -5591,7 +5653,7 @@ impl ClipboardPreview {
         session: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.favorites_active
+        if !self.history_active()
             || self.list_dialog_open()
             || self.process_editor.is_some()
             || self.process_open_pending
@@ -5640,7 +5702,7 @@ impl ClipboardPreview {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.favorites_active
+        if !self.history_active()
             || self.list_dialog_open()
             || self.process_editor.is_some()
             || self.process_open_pending
@@ -5756,7 +5818,9 @@ impl ClipboardPreview {
     /// Text fields other than search need the same native activation handoff;
     /// the field's own mouse-down then takes GPUI focus.
     fn engage_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.defer_in(window, |this, window, cx| {
+        let tab = self.primary_tab;
+        cx.defer_in(window, move |this, window, cx| {
+            if this.primary_tab != tab { return; }
             let result = if let Some(host) = this.model.host() {
                 NativeWindow::request_search_focus(window, &host)
             } else {
@@ -5806,27 +5870,34 @@ impl ClipboardPreview {
     }
 
     fn toggle_filter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gallery_overlay(cx) { return; }
         self.close_process_editor(window, cx);
         if self.filter_panel.take().is_some() {
             self.close_filter_panel(window, cx);
             return;
         }
         self.list_settings = None;
+        if self.gallery_active() {
+            self.gallery.draft = self.gallery.filter.clone();
+            self.gallery.error = None;
+            self.focus.focus(window);
+        }
+        let advanced = self.current_filter();
         let fields = [
             self.make_field(
-                self.advanced.start.clone(),
+                advanced.start.clone(),
                 tr("开始 YYYY-MM-DD", "Start YYYY-MM-DD"),
                 window,
                 cx,
             ),
             self.make_field(
-                self.advanced.end.clone(),
+                advanced.end.clone(),
                 tr("结束 YYYY-MM-DD", "End YYYY-MM-DD"),
                 window,
                 cx,
             ),
             self.make_field(
-                self.advanced.date.clone(),
+                advanced.date.clone(),
                 tr("日期 YYYY-MM-DD", "Date YYYY-MM-DD"),
                 window,
                 cx,
@@ -5835,15 +5906,18 @@ impl ClipboardPreview {
         let mut subscriptions = Vec::new();
         for (index, field) in fields.iter().enumerate() {
             subscriptions.push(
-                cx.subscribe_in(field, window, move |this, _, event, _, cx| {
+                cx.subscribe_in(field, window, move |this, _, event, window, cx| {
                     if let SearchEvent::Changed(text) = event {
                         let text = text.trim().to_string();
-                        match index {
-                            0 => this.advanced.start = text,
-                            1 => this.advanced.end = text,
-                            _ => this.advanced.date = text,
-                        }
-                        this.refresh(cx);
+                        this.set_advanced(|filter| match index {
+                            0 => filter.start = text,
+                            1 => filter.end = text,
+                            _ => filter.date = text,
+                        }, cx);
+                    } else if this.gallery_active() && (matches!(event, SearchEvent::Escape)
+                        || matches!(event, SearchEvent::Submit) && this.gallery.error.is_none())
+                    {
+                        this.close_filter_panel(window, cx);
                     }
                 }),
             );
@@ -5854,12 +5928,26 @@ impl ClipboardPreview {
 
     fn close_filter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_panel = None;
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.gallery_active() {
+            if let Some(workspace) = &self.gallery.workspace {
+                workspace.focus_gallery(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.focus.focus(window);
         self.restore_no_focus(window);
         cx.notify();
     }
 
     fn set_advanced(&mut self, update: impl FnOnce(&mut AdvancedFilter), cx: &mut Context<Self>) {
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.gallery_active() {
+            self.gallery.set_filter(update, cx);
+            cx.notify();
+            return;
+        }
         let before = self.advanced.sort_type;
         update(&mut self.advanced);
         if self.advanced.sort_type != before {
@@ -6045,7 +6133,9 @@ impl ClipboardPreview {
             size.height.into(),
         );
         let compact = geometry.height < 240.0;
-        let advanced = &self.advanced;
+        let advanced = self.current_filter();
+        let gallery = self.gallery_active();
+        let error = self.gallery.error.filter(|_| gallery);
         let title = |text: &'static str| {
             rsx! {
                 <div pt={px(if compact { 3.0 } else { 8.0 })} pb={px(if compact { 1.0 } else { 4.0 })} text_size={px(12.0)}
@@ -6100,44 +6190,47 @@ impl ClipboardPreview {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let content =
             div().flex().flex_col().flex_none()
-                .child(title(tr("粘贴行为", "Paste mode")))
-                .child(
-                    rsx! {
-                        <div id={"filter-sort"} flex items_center justify_between cursor_pointer
-                            text_size={px(13.0)}>
-                            {tr("粘贴后置顶", "Pin after paste")}
-                        </div>
-                    }
+                .when(!gallery, |body| {
+                    body
+                        .child(title(tr("粘贴行为", "Paste mode")))
                         .child(
                             rsx! {
-                                <div w={px(s.switch_width)} h={px(s.switch_height)} flex_none
-                                    rounded_full p={px(2.0)} flex />
+                                <div id={"filter-sort"} flex items_center justify_between cursor_pointer
+                                    text_size={px(13.0)}>
+                                    {tr("粘贴后置顶", "Pin after paste")}
+                                </div>
                             }
-                                .when(sort_on, |track| track.justify_end())
-                                .bg(color(if sort_on {
-                                    &t.accent
-                                } else {
-                                    &t.border_secondary
+                                .child(
+                                    rsx! {
+                                        <div w={px(s.switch_width)} h={px(s.switch_height)} flex_none
+                                            rounded_full p={px(2.0)} flex />
+                                    }
+                                        .when(sort_on, |track| track.justify_end())
+                                        .bg(color(if sort_on {
+                                            &t.accent
+                                        } else {
+                                            &t.border_secondary
+                                        }))
+                                        .child(div().size(px(knob)).rounded_full().bg(gpui::white())),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_advanced(|a| a.sort_type = if sort_on { 0 } else { 1 }, cx)
+                                })),
+                        )
+                        .child(title(tr("按使用状态筛选", "Usage filter")))
+                        .child(div().flex().flex_wrap().gap(px(4.0)).children(usage.map(
+                            |(value, label)| {
+                                self.chip(
+                                    SharedString::from(format!("usage-{value}")),
+                                    label,
+                                    advanced.usage_filter == value,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_advanced(|a| a.usage_filter = value, cx)
                                 }))
-                                .child(div().size(px(knob)).rounded_full().bg(gpui::white())),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_advanced(|a| a.sort_type = if sort_on { 0 } else { 1 }, cx)
-                        })),
-                )
-                .child(title(tr("按使用状态筛选", "Usage filter")))
-                .child(div().flex().flex_wrap().gap(px(4.0)).children(usage.map(
-                    |(value, label)| {
-                        self.chip(
-                            SharedString::from(format!("usage-{value}")),
-                            label,
-                            advanced.usage_filter == value,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_advanced(|a| a.usage_filter = value, cx)
-                        }))
-                    },
-                )))
+                            },
+                        )))
+                })
                 .child(title(tr("按创建时间筛选", "Date filter")))
                 .child(div().flex().flex_wrap().gap(px(4.0)).children(created.map(
                     |(value, label)| {
@@ -6173,11 +6266,14 @@ impl ClipboardPreview {
                         },
                     )
                 })
+                .when_some(error, |body, message| {
+                    body.child(div().pt_1().text_size(px(12.)).text_color(color(&t.error)).child(message))
+                })
                 // Date fields need native keyboard activation in the no-focus window.
                 .capture_any_mouse_down(cx.listener(
                     |this, event: &gpui::MouseDownEvent, window, cx| {
                         if event.button == MouseButton::Left
-                            && matches!(this.advanced.create_time_filter, -1 | -2)
+                            && matches!(this.current_filter().create_time_filter, -1 | -2)
                         {
                             this.engage_keyboard(window, cx);
                         }
@@ -6207,9 +6303,11 @@ impl ClipboardPreview {
                             }),
                         ))
                         .child(div().flex_1())
-                        .child(button("filter-done", tr("完成", "Done"), true).on_click(
-                            cx.listener(|this, _, window, cx| this.close_filter_panel(window, cx)),
-                        )),
+                        .child(button("filter-done", tr("完成", "Done"), true)
+                            .when(error.is_some(), |done| done.opacity(0.5).cursor_default())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if error.is_none() { this.close_filter_panel(window, cx); }
+                            }))),
                 );
         div()
             .id("filter-backdrop")
@@ -6271,7 +6369,7 @@ impl ClipboardPreview {
     ) {
         assert!(matches!(self.model, UiModel::Fixture(_)) && cliphost_core::is_headless());
         self.ensure_favorites_view(host, window, cx);
-        self.favorites_active = true;
+        self.primary_tab = ClipboardTab::Favorites;
         self.favorites.as_ref().unwrap().update(cx, |favorites, cx| {
             favorites.set_route("/favorites", window, cx);
         });
@@ -6950,7 +7048,7 @@ impl ClipboardPreview {
             self.window_background.snapshot().is_some(),
         );
         #[cfg(target_os = "macos")]
-        let element = element.when(!self.snapshot && !self.loading && !self.favorites_active
+        let element = element.when(!self.snapshot && !self.loading && self.history_active()
             && generation == self.generation && !self.list_hover_blocked(cx)
             && !self.search.read(cx).is_composing(), |element| {
             element.children(self.model.host().and_then(|host| self.macos_hover.history(
@@ -7190,11 +7288,18 @@ impl ClipboardPreview {
                 report["historyTyping"] = json!(self.search.read(cx).blocks_auto_fold(window));
             }
             report["focus"] = json!({
-                "primaryPage": if self.favorites_active { "favorites" } else { "clipboard" },
+                "primaryPage": self.primary_tab.key(),
                 "historyList": self.focus.is_focused(window),
                 "historySearch": self.search.read(cx).focus_handle().is_focused(window),
                 "favorites": self.favorites.as_ref().map(|view| view.read(cx).search_focus_report(window, cx)),
+                "phraseDraft": self.phrase_editor_focus_report(window, cx),
             });
+            #[cfg(all(windows, feature = "fusion"))]
+            if let Some(workspace) = self.gallery.workspace.as_ref().filter(|_| self.gallery_active()) {
+                let (count, list, thumbnails) = workspace.gallery_diagnostics(cx);
+                report["gallery"] = json!({"visibleCount":count, "list":list, "thumbnails":thumbnails,
+                    "timeFilter": self.gallery.filter.create_time_filter, "filterOpen":self.filter_panel.is_some()});
+            }
             report["listSettings"] = self.list_settings_diagnostics(window, cx);
             report["filterPopover"] = self.filter_popover_diagnostics(window, cx);
             if self.qa_harness.is_some() {
@@ -7233,7 +7338,7 @@ impl ClipboardPreview {
     fn macos_unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_state["isCollapsed"] != true { return; }
         self.window_action("setCollapsed", "isCollapsed", cx);
-        if let Some(favorites) = self.favorites.as_ref().filter(|_| self.favorites_active) {
+        if let Some(favorites) = self.favorites.as_ref().filter(|_| self.favorites_active()) {
             favorites.read(cx).focus_list(window);
         } else {
             self.focus.focus(window);
@@ -7244,7 +7349,7 @@ impl ClipboardPreview {
     // input and favorite actions. A small viewport also covers the frame
     // between an Unfold command and AppKit applying the expanded size.
     fn macos_folded_bar(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let label = if self.favorites_active { tr("收藏", "Favorites") }
+        let label = if self.favorites_active() { tr("收藏", "Favorites") }
             else { tr("剪贴板历史", "Clipboard History") };
         let pinned = self.window_state["isPinned"] == true;
         let hover = color(&t.hover);
@@ -7281,7 +7386,7 @@ impl ClipboardPreview {
 impl Render for ClipboardPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::content_cache_owners::register(cx, |this, cx| {
-            if this.favorites_active || this.model.host().is_some_and(|host| {
+            if !this.history_active() || this.model.host().is_some_and(|host| {
                 let state = host.hide_snapshot(); !state.visible || state.is_collapsed
             }) {
                 this.content_cache.set_visible_items(std::iter::empty::<&str>());
@@ -7349,12 +7454,12 @@ impl Render for ClipboardPreview {
         }
         let l = &tokens.layout;
         let viewport_width = f32::from(window.viewport_size().width);
-        // Clipboard and favorites share the compact titlebar search.
-        let controls = crate::titlebar_layout::history_controls(
-            viewport_width, &tokens, self.titlebar_update.is_some(),
+        // Reserve caption space only for tabs that can actually be opened.
+        let controls = crate::titlebar_layout::clipboard_controls(
+            viewport_width, &tokens, self.titlebar_update.is_some(), self.gallery.enabled,
         );
         let titlebar_metrics = controls.sizing;
-        let split = !self.favorites_active && self.phrase_enabled();
+        let split = self.history_active() && self.phrase_enabled();
         let search_offset = if split {
             titlebar_metrics.center_offset(viewport_width, controls.search_left, &tokens)
         } else {
@@ -7453,8 +7558,9 @@ impl Render for ClipboardPreview {
         };
         let history_scrollbar = self.column_scrollbar(ClipboardColumn::History, scrollbar_style, cx);
         let views = [
-            ("clipboard", "剪贴板", "Clipboard"),
-            ("favorites", "收藏", "Favorites"),
+            (ClipboardTab::History, "clipboard", "剪贴板", "Clipboard"),
+            (ClipboardTab::Favorites, "star", "收藏", "Favorites"),
+            (ClipboardTab::Gallery, "capture", "截图", "Screenshots"),
         ];
         let process_owner = cx.weak_entity();
         let process_handler: crate::process_filters::ProcessTabHandler =
@@ -7467,9 +7573,23 @@ impl Render for ClipboardPreview {
                     this.refresh(cx);
                 });
             });
-        let filter_active = self.advanced.is_active() || self.filter_panel.is_some();
+        let filter_active = self.current_filter().is_active() || self.filter_panel.is_some();
+        #[cfg(all(windows, feature = "fusion"))]
+        let gallery_body = self.gallery_body(viewport_width, window, cx);
+        #[cfg(all(windows, feature = "fusion"))]
+        let gallery_search = self.gallery.workspace.as_ref()
+            .filter(|_| self.gallery_active()).map(|workspace| workspace.gallery_search(cx));
+        #[cfg(not(all(windows, feature = "fusion")))]
+        let gallery_search: Option<gpui::AnyElement> = None;
         let search_box = div()
             .relative()
+            .capture_any_mouse_down(cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                // The caption is outside the gallery preview/tool backdrop.
+                if this.gallery_overlay(cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             // GPUI also dispatches native caption presses as MouseDown before
             // Windows starts moving. Keep propagation/default intact for drag.
             .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -7498,8 +7618,8 @@ impl Render for ClipboardPreview {
                 gpui::transparent_black()
             })
             .pl(px(2.0))
-            .pr(px(8.0))
-            .gap(px(6.0))
+            .pr(px(if self.gallery_active() { 1. } else { 8. }))
+            .gap(px(if self.gallery_active() { 1. } else { 6. }))
             .child({
                 let hover = color(&t.hover);
                 rsx! {
@@ -7523,7 +7643,9 @@ impl Render for ClipboardPreview {
                         )
                     })
                     .child(self.search_filter_anchor.track(self.filter_panel.is_some(), cx))
-                    .tooltip(preference_tooltip(tr("筛选", "Filter").into(), t.clone()))
+                    .tooltip(preference_tooltip(if self.gallery_active() {
+                        tr("按创建时间筛选", "Date filter")
+                    } else { tr("筛选", "Filter") }.into(), t.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.more_menu = false;
@@ -7533,7 +7655,7 @@ impl Render for ClipboardPreview {
             .child(
                 rsx! {
                     <div flex_1 min_w_0>
-                        {self.search.clone()}
+                        {gallery_search.unwrap_or_else(|| self.search.clone().into_any_element())}
                     </div>
                 }
                     // Input selection stops bubbling. Native focus handoff must
@@ -7546,7 +7668,7 @@ impl Render for ClipboardPreview {
                         },
                     )),
             );
-        let titlebar_search = if let Some(favorites) = self.favorites.as_ref().filter(|_| self.favorites_active) {
+        let titlebar_search = if let Some(favorites) = self.favorites.as_ref().filter(|_| self.favorites_active()) {
             favorites.update(cx, |favorites, cx| favorites.titlebar_search(titlebar_metrics.search_width, window, cx))
         } else {
             search_box.into_any_element()
@@ -7571,9 +7693,11 @@ impl Render for ClipboardPreview {
                     <div flex items_center gap={px(controls.nav_gap)} flex_none min_w_0 overflow_hidden />
                 }
                     .mr(px(search_offset))
-                    .children(views.into_iter().map(|(key, zh, en)| {
+                    .children(views.into_iter().take(if self.gallery.enabled { 3 } else { 2 })
+                        .map(|(tab, icon, zh, en)| {
                         // Icon navigation keeps more caption space for dragging.
-                        let active = (key == "clipboard") != self.favorites_active;
+                        let key = tab.key();
+                        let active = tab == self.primary_tab;
                         let hover = color(&t.hover);
                         rsx! {
                             <div id={key} relative>
@@ -7583,15 +7707,10 @@ impl Render for ClipboardPreview {
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let route = if key == "clipboard" {
-                                    "/clipboard"
-                                } else {
-                                    "/favorites"
-                                };
-                                this.set_clipboard_route(route, window, cx)
+                                this.set_clipboard_route(tab.route(), window, cx)
                             }))
                             .on_drag_move(cx.listener(move |this,event:&gpui::DragMoveEvent<crate::favorite_drag::ContentDrag>,window,cx| {
-                                if key != "favorites" || this.favorites_active { return; }
+                                if key != "favorites" || this.favorites_active() { return; }
                                 let Some(drag) = event.dragged_item().downcast_ref::<crate::favorite_drag::ContentDrag>() else { return; };
                                 if !event.bounds.contains(&event.event.position) || !drag.active()
                                     || !matches!(drag.source, crate::favorite_drag::DragSource::History { .. }) {
@@ -7613,7 +7732,7 @@ impl Render for ClipboardPreview {
                                                     if drag.active() && crate::favorite_drag::active(cx) && bounds.contains(&window.mouse_position()) {
                                                         this.set_clipboard_route("/favorites",window,cx);
                                                         #[cfg(target_os = "macos")]
-                                                        if let Some(view) = this.favorites.as_ref().filter(|_| this.favorites_active) {
+                                                        if let Some(view) = this.favorites.as_ref().filter(|_| this.favorites_active()) {
                                                             view.update(cx, |view, _| view.accept_history_handoff(&drag));
                                                         }
                                                     }
@@ -7635,7 +7754,7 @@ impl Render for ClipboardPreview {
                             .when(active, |element| element.bg(neutral))
                             .when(!active, |element| element.hover(move |style| style.bg(hover)))
                             .tooltip(preference_tooltip(tr(zh, en).into(), t.clone()))
-                            .child(self.icon(if key == "clipboard" { "clipboard" } else { "star" }, l.icon_size, color(if active { &t.text } else { &t.text_secondary })))
+                            .child(self.icon(icon, l.icon_size, color(if active { &t.text } else { &t.text_secondary })))
                     })),
             )
             .child(titlebar_search)
@@ -7994,15 +8113,24 @@ impl Render for ClipboardPreview {
             .capture_any_mouse_down(cx.listener(|this, _event: &gpui::MouseDownEvent, _, _| {
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
                 this.first_history_click.mouse_down(_event);
-                if !this.favorites_active {
+                if this.history_active() {
                     this.cancel_native_hover();
                     this.history_idle.activity(Instant::now());
                 }
             }))
             .capture_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx| {
+                if this.gallery_active() && this.filter_panel.is_some()
+                    && event.keystroke.key == "escape" && !event.is_held
+                    && !this.filter_panel.as_ref().is_some_and(|(fields, _)|
+                        fields.iter().any(|field| field.read(cx).is_composing()))
+                {
+                    this.close_filter_panel(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
                 { this.first_history_click = macos_return_ui::FirstClick::default(); }
-                if !this.favorites_active {
+                if this.history_active() {
                     this.history_idle.activity(Instant::now());
                 }
                 if this.sidebar_favorite_dialog && event.keystroke.key == "escape" {
@@ -8035,7 +8163,9 @@ impl Render for ClipboardPreview {
             }))
             .key_context(if self.phrases.draft.is_some() || self.sidebar_favorite_dialog {
                 "ClipHistoryDialog"
-            } else if self.favorites_active || self.sidebar_has_focus(window, cx) {
+            } else if self.gallery_active() {
+                "ClipGallery"
+            } else if self.favorites_active() || self.sidebar_has_focus(window, cx) {
                 "ClipFavorites"
             } else if self.process_editor.is_some() || self.process_open_pending {
                 "ClipProcessFilter"
@@ -8046,19 +8176,35 @@ impl Render for ClipboardPreview {
             } else {
                 "ClipPreview"
             })
-            // Favorites owns its list focus. Tracking the history handle here
-            // would steal it back when caption or page padding is clicked.
-            .when(!self.favorites_active, |element| element.track_focus(&self.focus))
+            // Favorites and the gallery normally own their own focus.
+            // The date popover takes it while it covers the gallery.
+            .when(self.history_active() || self.gallery_active() && self.filter_panel.is_some(),
+                |element| element.track_focus(&self.focus))
             .on_scroll_wheel(cx.listener(|this, _, _, _| this.cancel_native_hover()))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.gallery_active() {
+                    if event.keystroke.key == "tab" && !event.is_held
+                        && event.keystroke.modifiers.number_of_modifiers() == u8::from(event.keystroke.modifiers.shift)
+                        && this.filter_panel.is_none()
+                    {
+                        this.set_clipboard_route("/clipboard", window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if event.keystroke.key=="escape" && crate::favorite_drag::cancel_active(window,cx) {
                     this.native_suppress_click=Some(Instant::now()+Duration::from_millis(300));
                     cx.stop_propagation(); return;
                 }
                 this.cancel_native_hover();
                 if this.phrases.draft.is_some() {
-                    if event.keystroke.key == "escape" { this.close_phrase_draft(window, cx); }
-                    cx.stop_propagation(); return;
+                    if event.keystroke.key == "escape" {
+                        this.close_phrase_draft(window, cx);
+                        cx.stop_propagation();
+                    }
+                    // Keep history shortcuts disabled while the editor is open, but let
+                    // unhandled keydowns reach the native text/IME translation path.
+                    return;
                 }
                 if this.process_editor.is_some() || this.process_open_pending {
                     if event.keystroke.key == "escape"
@@ -8095,7 +8241,7 @@ impl Render for ClipboardPreview {
                     cx.stop_propagation();
                     return;
                 }
-                if this.favorites_active {
+                if !this.history_active() {
                     return;
                 }
                 if this.more_menu {
@@ -8307,10 +8453,13 @@ impl Render for ClipboardPreview {
         let element = element.children(return_hint);
         let element = element
             .child(crate::favorite_drag::surface_events())
-            .when(self.favorites_active, |element| {
+            .when(self.favorites_active(), |element| {
                 element.children(self.favorites.clone())
-            })
-            .when(!self.favorites_active, |element| {
+            });
+        #[cfg(all(windows, feature = "fusion"))]
+        let element = element.children(gallery_body);
+        let element = element
+            .when(self.history_active(), |element| {
                 element.child(div().flex_1().min_h_0().flex().child(
                     rsx! {
                         <div flex_1 min_w_0 min_h_0 flex flex_col px={px(l.content_padding_x)}

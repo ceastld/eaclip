@@ -147,6 +147,81 @@ impl HostState {
     }
 }
 
+#[cfg(all(windows, feature = "fusion"))]
+impl HostState {
+    /// Capture into a caller-owned PNG and save to the folder selected at launch.
+    /// The screenshot worker never touches the clipboard or capture history.
+    pub fn capture_favorite_png(&self, parent: &str) -> Result<bool, String> {
+        use std::{fs, os::windows::process::CommandExt, process::Command, time::{SystemTime, UNIX_EPOCH}};
+        use crate::i18n::tr;
+        static CAPTURE: Mutex<()> = Mutex::new(());
+        let _capture = CAPTURE.try_lock().ok_or_else(|| tr("已在截图收藏，请先完成", "Finish the current favorite capture first").to_string())?;
+        if !self.capture_enabled() || crate::clipboard::is_headless() {
+            return Err(tr("截图功能未启用", "Screen capture is unavailable").into());
+        }
+        self.require_writable_document_view()?;
+        let parent = self.resolve_optional_favor_parent(Some(parent))?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = tempfile::Builder::new().prefix("eaclip-favorite-").tempdir().map_err(|e| e.to_string())?;
+        let session = dir.path().join(format!("capture-{id}"));
+        fs::create_dir(&session).map_err(|e| e.to_string())?;
+        // The super menu is a separate floating surface. Dismiss it before capture.
+        self.prepare_favorite_capture()?;
+        let deadline = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?
+            .as_millis() + 30_000;
+        let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .args([crate::fusion::WORKER_ARG, "--capture-result-json", "--request-id", &id, "--session-dir"])
+            .arg(&session).args(["--deadline-ms", &deadline.to_string()])
+            .creation_flags(0x0800_0000)
+            .output().map_err(|e| e.to_string())?;
+        let report: Value = serde_json::from_slice(&output.stdout).map_err(|_| tr("未获得截图结果", "No capture result returned").to_string())?;
+        if report["protocol"] != "raishot.capture-result-json" || report["version"] != 1
+            || report["request_id"] != id {
+            return Err(tr("截图回执不匹配", "Capture receipt mismatch").into());
+        }
+        if report["status"] == "cancelled" { return Ok(false); }
+        if !output.status.success() {
+            return Err(tr("截图未完成", "Capture did not complete").into());
+        }
+        let bytes = read_local_file_bounded(&session.join("image.png"), MAX_FAVORITE_PNG as u64)?;
+        self.import_captured_favorite_png(&report, &id, parent, &bytes)?;
+        self.show_host_toast(tr("已添加截图到收藏夹", "Screenshot added to favorites"), "success", None, Some(2300), None);
+        Ok(true)
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "fusion")))]
+impl HostState {
+    fn import_captured_favorite_png(&self, report: &Value, id: &str, parent: Option<String>, bytes: &[u8]) -> Result<Value, String> {
+        verify_capture_png(report, id, bytes)?;
+        let title = format!("{} {}", crate::i18n::tr("截图", "Screenshot"), chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        let payload = json!({
+            "schema_version": 1, "expected_data_root": self.data_root(), "test_profile": self.keyboard_input_qa,
+            "request_id": id, "sha256": sha256_hex(bytes), "png_base64": STANDARD.encode(bytes),
+            "parent_id": parent, "title": title,
+        });
+        self.import_favorite_png(&payload)
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "fusion")))]
+fn verify_capture_png(report: &Value, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let image = &report["image"];
+    let (width, height) = invocation::favorite_png_dimensions(bytes)?;
+    if report["protocol"] != "raishot.capture-result-json" || report["version"] != 1
+        || report["request_id"] != id || report["status"] != "completed"
+        || report["completion_scope"] != "png_file_only"
+        || report["automatic_clipboard_written"] != false || report["automatic_history_added"] != false
+        || image["file_name"] != "image.png" || image["format"] != "png"
+        || image["byte_length"].as_str().and_then(|v| v.parse::<usize>().ok()) != Some(bytes.len())
+        || image["sha256"] != sha256_hex(bytes)
+        || image["width"].as_u64() != Some(u64::from(width))
+        || image["height"].as_u64() != Some(u64::from(height))
+    {
+        return Err("favorite_capture_receipt_mismatch".into());
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +255,37 @@ mod tests {
             .write_to(&mut out, image::ImageFormat::Png)
             .unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn favorite_capture_requires_verified_receipt_and_never_accepts_cancelled_output() {
+        let bytes = png(8);
+        let mut report = json!({
+            "protocol":"raishot.capture-result-json", "version":1, "request_id":REQUEST,
+            "status":"completed", "completion_scope":"png_file_only",
+            "automatic_clipboard_written":false, "automatic_history_added":false,
+            "image":{"file_name":"image.png", "format":"png", "width":3, "height":2,
+                "byte_length":bytes.len().to_string(), "sha256":sha256_hex(&bytes)}
+        });
+        assert!(verify_capture_png(&report, REQUEST, &bytes).is_ok());
+        assert!(verify_capture_png(&report, REQUEST, &png(9)).is_err());
+        let (host, _temp) = fixture();
+        let folder = host.favor_folder_create(&json!({"name":"Capture target"})).unwrap();
+        let parent = folder["id"].as_str().unwrap().to_owned();
+        let before = host.store().lock().list_clips().unwrap().len();
+        let receipt = host.import_captured_favorite_png(&report, REQUEST, Some(parent.clone()), &bytes).unwrap();
+        let id = receipt["favoriteId"].as_str().unwrap();
+        assert_eq!(host.store().lock().get_favor(id).unwrap().parent_id.as_deref(), Some(parent.as_str()));
+        assert_eq!(host.favor_image_bytes(id).unwrap().0, bytes);
+        assert_eq!(host.store().lock().list_clips().unwrap().len(), before);
+        let count = host.store().lock().list_favors().unwrap().len();
+        report["status"] = json!("cancelled");
+        assert!(host.import_captured_favorite_png(&report, REQUEST, Some(parent), &bytes).is_err());
+        assert_eq!(host.store().lock().list_favors().unwrap().len(), count);
+        assert!(verify_capture_png(&report, REQUEST, &bytes).is_err());
+        report["status"] = json!("completed");
+        report["automatic_clipboard_written"] = json!(true);
+        assert!(verify_capture_png(&report, REQUEST, &bytes).is_err());
     }
 
     fn input(host: &HostState, bytes: &[u8]) -> Value {

@@ -35,7 +35,7 @@ mod fixture {
         platform,
         preview::{DesignTokens, TOKENS_JSON},
         service::{NativeHost, NativeHostOptions},
-        titlebar_layout::history_controls,
+        titlebar_layout::clipboard_controls,
         view::{ClipboardPreview, UiModel},
         DesignAssets,
     };
@@ -44,11 +44,22 @@ mod fixture {
     };
     use serde_json::{json, Value};
 
+    const GALLERY_SHOTS: usize = 240;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum View {
+        Clipboard,
+        Favorites,
+        Gallery,
+    }
+
     struct Options {
         dark: bool,
         width: f32,
         height: f32,
-        favorites: bool,
+        view: View,
+        capture_disabled: bool,
+        verify_gallery: bool,
         update_available: bool,
         update_progress: Option<u8>,
         verify_focus: bool,
@@ -63,7 +74,9 @@ mod fixture {
                 dark: true,
                 width: 420.0,
                 height: 560.0,
-                favorites: false,
+                view: View::Clipboard,
+                capture_disabled: false,
+                verify_gallery: false,
                 update_available: false,
                 update_progress: None,
                 verify_focus: false,
@@ -88,12 +101,15 @@ mod fixture {
                         value.height = args.next().context("--height requires a value")?.parse()?
                     }
                     "--view" => {
-                        value.favorites = match args.next().as_deref() {
-                            Some("clipboard") => false,
-                            Some("favorites") => true,
-                            _ => bail!("--view requires clipboard or favorites"),
+                        value.view = match args.next().as_deref() {
+                            Some("clipboard") => View::Clipboard,
+                            Some("favorites") => View::Favorites,
+                            Some("gallery") => View::Gallery,
+                            _ => bail!("--view requires clipboard, favorites or gallery"),
                         }
                     }
+                    "--capture-disabled" => value.capture_disabled = true,
+                    "--verify-gallery" => value.verify_gallery = true,
                     "--update-available" => value.update_available = true,
                     "--update-progress" => {
                         let percent: u8 = args.next().context("--update-progress requires 0..100")?.parse()?;
@@ -116,7 +132,9 @@ mod fixture {
                             .parse()?
                     }
                     "--help" | "-h" => {
-                        println!("titlebar_visual --theme dark|light --width 300|420 --height 560 --view clipboard|favorites --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership]");
+                        println!("titlebar_visual --theme dark|light --width 300|420 --height 560 --view clipboard|favorites|gallery --output <absolute repository .tmp directory> --exit-after-ms 5000 [--verify-focus | --verify-keyboard-ownership | --verify-gallery]");
+                        println!("--verify-gallery clicks through clipboard, gallery and favorites on this fixture's HWND. --view gallery stops on the isolated sample gallery. Both require Windows with fusion.");
+                        println!("--capture-disabled hides the gallery entrance in the isolated profile.");
                         println!("--update-available draws a local example only. No update request or install.");
                         println!("--update-progress 0..100 previews the spinner at 0 or the download ring at 1..100.");
                         println!("Fresh data only. No clipboard capture, global hooks, RPC, OLE or global input injection; a private loopback HTTP listener is reported.");
@@ -140,8 +158,19 @@ mod fixture {
             if !value.output.is_absolute() {
                 bail!("--output requires an absolute path under this repository's .tmp");
             }
-            if value.verify_keyboard_ownership && (value.verify_focus || value.favorites) {
+            if value.verify_keyboard_ownership && (value.verify_focus || value.view != View::Clipboard) {
                 bail!("--verify-keyboard-ownership requires --view clipboard and cannot combine with --verify-focus");
+            }
+            if value.verify_gallery || value.view == View::Gallery {
+                if !cfg!(all(windows, feature = "fusion")) || value.capture_disabled {
+                    bail!("gallery checks require Windows with fusion and capture enabled");
+                }
+                if value.verify_keyboard_ownership || value.verify_focus || value.view == View::Favorites {
+                    bail!("gallery checks cannot combine with other checks or --view favorites");
+                }
+                if value.verify_gallery && value.view == View::Gallery {
+                    bail!("use --verify-gallery for a round trip or --view gallery to stay on the page");
+                }
             }
             #[cfg(not(windows))]
             if value.verify_focus || value.verify_keyboard_ownership {
@@ -296,12 +325,48 @@ mod fixture {
         Ok(())
     }
 
+    /// Bypass normal retention to exercise browsing older files without touching
+    /// the user's gallery. File modification time is the capture's save time.
+    fn seed_gallery(root: &Path) -> Result<()> {
+        #[cfg(all(windows, feature = "fusion"))]
+        rustshot::embedded_view::seed_preview(&[]).map_err(|e| anyhow!(e.to_string()))?;
+        let history = root.join("history");
+        fs::create_dir(&history)?;
+        let now = std::time::SystemTime::now();
+        for variant in 0..6 {
+            let width = [192, 128, 160, 108, 224, 176][variant];
+            let image = image::RgbaImage::from_fn(width, 120, |x, y| {
+                let hue = variant as u8 * 28;
+                image::Rgba([hue + (x / 2) as u8, 76 + y as u8, 222 - hue, 255])
+            });
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png)?;
+            for index in (variant..GALLERY_SHOTS).step_by(6) {
+                let path = history.join(format!("shot-fixture-{index:03}.png"));
+                fs::write(&path, png.get_ref())?;
+                let age = Duration::from_secs((index as u64 * 4 * 60 + 5) * 60);
+                fs::File::options().write(true).open(path)?.set_modified(now - age)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gallery_snapshot(root: &Path) -> Result<Vec<(std::time::SystemTime, blake3::Hash)>> {
+        (0..GALLERY_SHOTS)
+            .map(|index| {
+                let path = root.join(format!("history/shot-fixture-{index:03}.png"));
+                Ok((path.metadata()?.modified()?, blake3::hash(&fs::read(path)?)))
+            })
+            .collect()
+    }
+
     #[cfg(windows)]
     fn native_report(
         window: &gpui::Window,
         tokens: &DesignTokens,
         favorites: bool,
         update_available: bool,
+        gallery: bool,
     ) -> Result<Value> {
         use windows::Win32::{
             Foundation::{LPARAM, POINT, RECT, WPARAM},
@@ -313,7 +378,7 @@ mod fixture {
         let scale = window.scale_factor();
         let l = &tokens.layout;
         let b = tokens.titlebar_search.button_size;
-        let bar = history_controls(width, tokens, update_available);
+        let bar = clipboard_controls(width, tokens, update_available, gallery);
         let sizing = bar.sizing;
         let search_left = bar.search_left;
         let controls_left = bar.controls_left + if update_available { b + bar.chrome_gap } else { 0. };
@@ -362,6 +427,9 @@ mod fixture {
                 1,
             ),
         ];
+        if gallery {
+            samples.push(("gallery", l.title_bar_padding_x + 2. * (b + bar.nav_gap) + b / 2., 1));
+        }
         if update_available {
             samples.push(("update", bar.controls_left + b / 2.0, 1));
         } else if !favorites {
@@ -411,7 +479,7 @@ mod fixture {
     }
 
     #[cfg(not(windows))]
-    fn native_report(_: &gpui::Window, _: &DesignTokens, _: bool, _: bool) -> Result<Value> {
+    fn native_report(_: &gpui::Window, _: &DesignTokens, _: bool, _: bool, _: bool) -> Result<Value> {
         Ok(json!({"supported":false,"reason":"WM_NCHITTEST requires Windows"}))
     }
 
@@ -420,6 +488,7 @@ mod fixture {
         Observe,
         Tab,
         Click(&'static str),
+        GalleryClick { target: &'static str, days: i32, list: bool },
         Text(&'static str),
     }
 
@@ -443,6 +512,40 @@ mod fixture {
     }
 
     impl FocusScenario {
+        fn gallery(verify: bool) -> Self {
+            let mut steps = Vec::new();
+            let mut add = |name: &str, action, page: &'static str| {
+                steps.push(FocusStep {
+                    name: name.into(),
+                    action,
+                    page,
+                    search: false,
+                    query: "",
+                });
+            };
+            add("initial-history", FocusAction::Observe, "clipboard");
+            let click = |target, days, list| FocusAction::GalleryClick { target, days, list };
+            add("open-gallery", click("gallery", 0, false), "gallery");
+            if verify {
+                for (name, target, days, list) in [
+                    ("open-filter", "search-icon", 0, false),
+                    ("last-day", "created-1", 1, false),
+                    ("close-filter", "drag", 1, false),
+                    ("list", "history-list", 1, true),
+                    ("thumbnails", "history-thumbnails", 1, false),
+                    ("reopen-filter", "search-icon", 1, false),
+                    ("clear-filter", "created-0", 0, false),
+                    ("dismiss-filter", "drag", 0, false),
+                ] {
+                    add(name, click(target, days, list), "gallery");
+                }
+                add("open-favorites", FocusAction::Click("favorites"), "favorites");
+                add("reopen-gallery", click("gallery", 0, false), "gallery");
+                add("return-to-history", FocusAction::Click("clipboard"), "clipboard");
+            }
+            Self::with_steps(steps)
+        }
+
         fn new(favorites: bool) -> Self {
             let mut steps = vec![];
             let mut page = if favorites { "favorites" } else { "clipboard" };
@@ -554,14 +657,11 @@ mod fixture {
                     query: "qa_history_314159",
                 });
             }
-            Self {
-                steps,
-                next: 0,
-                pending_since: None,
-                checks: vec![],
-                failed: false,
-                message_count: 0,
-            }
+            Self::with_steps(steps)
+        }
+
+        fn with_steps(steps: Vec<FocusStep>) -> Self {
+            Self { steps, next: 0, pending_since: None, checks: vec![], failed: false, message_count: 0 }
         }
 
         fn complete(&self) -> bool {
@@ -598,7 +698,7 @@ mod fixture {
             let step = &self.steps[self.next];
             if let Some(since) = self.pending_since {
                 let focus = &snapshot["main"]["focus"];
-                let (list, search, query) = if step.page == "clipboard" {
+                let (list, search, query) = if step.page != "favorites" {
                     (
                         &focus["historyList"],
                         &focus["historySearch"],
@@ -614,17 +714,31 @@ mod fixture {
                 let isolated = snapshot["native"]["foregroundIsFixture"] == false
                     && snapshot["native"]["noActivate"] == true
                     && snapshot["native"]["allHitTestsPassed"] == true;
-                let keyboard_pause_required = focus["primaryPage"] == "clipboard"
-                    && (focus["historySearch"] == true
+                let keyboard_pause_required = focus["primaryPage"] == "gallery"
+                    || (focus["primaryPage"] == "clipboard" && (focus["historySearch"] == true
                         || snapshot["main"]["query"]
                             .as_str()
-                            .is_some_and(|query| !query.is_empty()));
+                            .is_some_and(|query| !query.is_empty())));
                 let keyboard_active = snapshot["main"]["keyboardPasteStatus"]["active"].as_bool();
                 let keyboard_paused = !keyboard_pause_required || keyboard_active == Some(false);
+                let gallery = &snapshot["main"]["gallery"];
+                let (page_ready, expected) = if let FocusAction::GalleryClick { days, list, .. } = step.action {
+                    // One capture every four hours, newest five minutes ago.
+                    let count = if days == 0 { GALLERY_SHOTS } else { 6 };
+                    let ready = gallery["visibleCount"] == count
+                        && gallery["thumbnails"].as_u64().is_some_and(|n| n > 0 && n < GALLERY_SHOTS as u64)
+                        && gallery["list"] == list
+                        && gallery["timeFilter"] == days
+                        && snapshot["main"]["settings"].is_null();
+                    (ready, json!({"primaryPage":"gallery","visibleCount":count,"list":list,"timeFilter":days}))
+                } else {
+                    let ready = list.as_bool() == Some(!step.search)
+                        && search.as_bool() == Some(step.search)
+                        && query.as_str() == Some(step.query);
+                    (ready, json!({"primaryPage":step.page,"list":!step.search,"search":step.search,"query":step.query}))
+                };
                 let passed = focus["primaryPage"] == step.page
-                    && list.as_bool() == Some(!step.search)
-                    && search.as_bool() == Some(step.search)
-                    && query.as_str() == Some(step.query)
+                    && page_ready
                     && isolated
                     && keyboard_paused;
                 // A route/query may finish asynchronously. Observe the result
@@ -634,8 +748,8 @@ mod fixture {
                 }
                 self.checks.push(json!({
                     "name":step.name,"passed":passed,
-                    "expected":{"primaryPage":step.page,"list":!step.search,"search":step.search,"query":step.query},
-                    "actual":{"focus":focus,"query":query},
+                    "expected":expected,
+                    "actual":{"focus":focus,"query":query,"gallery":gallery},
                     "keyboardPastePause":{"checked":keyboard_pause_required,
                         "expectedActive":if keyboard_pause_required {Some(false)} else {None},
                         "actualActive":keyboard_active,"passed":keyboard_paused},
@@ -838,7 +952,7 @@ mod fixture {
                     && host.clipboard_keyboard_mode() == step.mode
                     && marker["active"].as_bool() == Some(step.active)
                     && marker["visible"] == true
-                    && marker["pinned"] == true
+                    && snapshot["main"]["windowState"]["isPinned"] == true
                     && query == Some(step.query)
                     && reason.contains(step.reason)
                     && core_digits == step.active;
@@ -1003,8 +1117,23 @@ mod fixture {
                     }
                     Ok(text.encode_utf16().count())
                 }
-                FocusAction::Click(name) => {
-                    let (x, y) = if name == "body-space" {
+                FocusAction::Click(name) | FocusAction::GalleryClick { target: name, .. } => {
+                    let (x, y) = if matches!(name, "created-0" | "created-1") {
+                        // Chinese fixture. The first two chips are on the first
+                        // row at all supported widths, under the date heading.
+                        let height = snapshot["viewport"]["height"].as_f64().context("missing height")?;
+                        let layout = &tokens.layout;
+                        let top = f64::from(layout.title_bar_height + layout.inline_icon_button_size) / 2. + 4.;
+                        let heading = if height - top - 8. < 240. { 22. } else { 30. };
+                        let x = if name == "created-0" { 44. } else { 88. };
+                        (x, top + heading + 12.)
+                    } else if matches!(name, "history-list" | "history-thumbnails") {
+                        // Right-aligned mode buttons precede Tools and More.
+                        let width = snapshot["viewport"]["width"].as_f64().context("missing width")?;
+                        let inset = if width < 480. { 12. } else { 20. };
+                        let offset = if name == "history-list" { 74. } else { 102. };
+                        (width - inset - offset, f64::from(tokens.layout.title_bar_height) + 19.)
+                    } else if name == "body-space" {
                         (
                             snapshot["main"]["width"]
                                 .as_f64()
@@ -1053,6 +1182,21 @@ mod fixture {
             return Ok(());
         };
         let (output, paths) = create_data(&options.output)?;
+        // Even a normal titlebar preview can open the gallery by clicking its tab.
+        // Isolate RustShot before starting any services or worker threads.
+        let capture_root = paths.data_root.join("capture");
+        fs::create_dir(&capture_root)?;
+        std::env::set_var("RUSTSHOT_DATA_DIR", &capture_root);
+        std::env::set_var("RUSTSHOT_QA_NO_RESIDENT_NOTIFY", "1");
+        let verify_gallery = options.verify_gallery;
+        let open_gallery = verify_gallery || options.view == View::Gallery;
+        if open_gallery {
+            seed_gallery(&capture_root)?;
+        }
+        let original_gallery = verify_gallery.then(|| gallery_snapshot(&capture_root)).transpose()?;
+        if options.capture_disabled {
+            fs::write(paths.configs.join("FeatureSettings.json"), br#"{"CaptureEnabled":false}"#)?;
+        }
         seed(&paths, options.dark)?;
         cliphost_core::force_headless(true);
         set_language(LanguageMode::Chinese);
@@ -1067,6 +1211,10 @@ mod fixture {
         })
         .map_err(|error| anyhow!(error))?;
         let host = service.state();
+        let gallery_enabled = cfg!(all(windows, feature = "fusion")) && host.capture_enabled();
+        if gallery_enabled && options.capture_disabled || !gallery_enabled && open_gallery {
+            bail!("isolated gallery feature switch does not match the requested scenario");
+        }
         host.remember_host_window_rect(
             "clipboard",
             60.0,
@@ -1089,7 +1237,7 @@ mod fixture {
         let port = host.api_port();
         let verify_focus = options.verify_focus;
         let verify_keyboard_ownership = options.verify_keyboard_ownership;
-        let timeout_ms = if verify_focus || verify_keyboard_ownership {
+        let timeout_ms = if verify_focus || verify_keyboard_ownership || verify_gallery {
             options.exit_ms.max(20_000)
         } else {
             options.exit_ms
@@ -1112,7 +1260,8 @@ mod fixture {
                 if options.update_available { preview.preview_titlebar_update(None); }
                 preview
             })).expect("create isolated titlebar fixture");
-            let route = if options.favorites { "/favorites?folderId=titlebar-a" } else { "/clipboard" };
+            let favorites = options.view == View::Favorites;
+            let route = if favorites { "/favorites?folderId=titlebar-a" } else { "/clipboard" };
             let mut discarded_startup_commands = vec![];
             window.update(cx, |_, window, _| {
                 platform::set_no_activate(window, true).expect("no-activate titlebar fixture");
@@ -1130,7 +1279,11 @@ mod fixture {
             cx.spawn(async move |cx| {
                 let mut shown = false;
                 let mut download_percent = options.update_progress;
-                let mut focus_checks = verify_focus.then(|| FocusScenario::new(options.favorites));
+                let mut focus_checks = if open_gallery {
+                    Some(FocusScenario::gallery(verify_gallery))
+                } else {
+                    verify_focus.then(|| FocusScenario::new(favorites))
+                };
                 let mut ownership_checks = verify_keyboard_ownership.then(OwnershipScenario::new);
                 // Keep this guard alive across GPUI's deferred focus handoff.
                 // request_search_focus inherits it; native activation/style jobs
@@ -1165,7 +1318,8 @@ mod fixture {
                             "viewport":{"width":f32::from(viewport.width),"height":f32::from(viewport.height),"scaleFactor":window.scale_factor()},
                             "httpListener":{"address":"127.0.0.1","port":port,"privateEphemeral":true},
                             "discardedStartupCommands":discarded_startup_commands,"nativePlacementPending":pending,"shownWithoutActivation":shown,
-                            "native":native_report(window,&evidence_tokens,favorites,options.update_available).unwrap_or_else(|error|json!({"error":error.to_string()})),
+                            "galleryEnabled":gallery_enabled,
+                            "native":native_report(window,&evidence_tokens,favorites,options.update_available,gallery_enabled).unwrap_or_else(|error|json!({"error":error.to_string()})),
                             "main":main,"nativeError":platform::take_error(window).ok().flatten(),"selfExit":self_exit})
                     });
                     let mut finished_focus = false;
@@ -1175,7 +1329,7 @@ mod fixture {
                             if let Some(checks) = &mut focus_checks {
                                 if self_exit {
                                     checks.timeout();
-                                } else if shown && value["nativePlacementPending"] == false {
+                                } else if !checks.complete() && shown && value["nativePlacementPending"] == false {
                                     if focus_guard.is_none() {
                                         focus_guard = Some(platform::guard_condition(|| false));
                                     }
@@ -1183,8 +1337,11 @@ mod fixture {
                                     // GPUI dispatch reenters the fixture window.
                                     checks.tick(&value, &evidence_tokens);
                                 }
-                                finished_focus = checks.complete();
-                                value["focusChecks"] = checks.report();
+                                finished_focus = checks.complete() && (verify_focus || verify_gallery || checks.failed);
+                                if checks.complete() {
+                                    focus_guard = None;
+                                }
+                                value[if open_gallery { "galleryChecks" } else { "focusChecks" }] = checks.report();
                                 value["inputInjected"] = json!(checks.message_count > 0);
                                 value["globalInputInjected"] = json!(false);
                                 value["selfExit"] = json!(self_exit || finished_focus);
@@ -1226,6 +1383,17 @@ mod fixture {
             }).detach();
         });
         service.shutdown();
+        if open_gallery {
+            let report: Value = serde_json::from_slice(&fs::read(output.join("report.json"))?)?;
+            if report["galleryChecks"]["passed"] != true {
+                bail!("gallery navigation failed; see {}", output.join("report.json").display());
+            }
+            if let Some(original) = original_gallery {
+                if gallery_snapshot(&capture_root)? != original {
+                    bail!("gallery browsing changed the fixture's saved image content or timestamps");
+                }
+            }
+        }
         if verify_focus {
             let report: Value = serde_json::from_slice(&fs::read(output.join("report.json"))?)?;
             if report["focusChecks"]["passed"] != true {

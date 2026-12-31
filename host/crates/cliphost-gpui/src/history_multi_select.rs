@@ -67,7 +67,7 @@ fn shortcuts_enabled(list_focused: bool, query: &str, composing: bool) -> bool {
 impl ClipboardPreview {
     pub(super) fn multi_select_snapshot(&self, window: &Window, cx: &gpui::App) -> Option<MultiSelection> {
         #[cfg(any(windows, all(target_os = "macos", feature = "fusion")))]
-        if self.selected_ids.len() < 2 || self.favorites_active || self.list_hover_blocked(cx) {
+        if self.selected_ids.len() < 2 || !self.history_active() || self.list_hover_blocked(cx) {
             return None;
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]

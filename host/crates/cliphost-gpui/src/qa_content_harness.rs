@@ -477,7 +477,7 @@ impl ClipboardPreview {
         let qa = self.qa_harness.as_ref()?;
         if !qa.fixture_ids.contains(id)
             || self.loading
-            || self.favorites_active
+            || !self.history_active()
             || self.page_generation != self.generation
         {
             return None;
@@ -682,7 +682,7 @@ impl ClipboardPreview {
             return self.validate_qa_editor_target(&command.target, cx);
         }
         let identity = self.qa_identity();
-        if self.favorites_active
+        if !self.history_active()
             || command.target.hwnd != window_hwnd(window)
             || identity.hwnd != window_hwnd(window)
             || !owned_hwnd(command.target.hwnd)
@@ -756,7 +756,7 @@ impl ClipboardPreview {
         let commands = qa.commands.borrow();
         let identity = self.qa_identity();
         let paint = qa.paint.borrow();
-        let current = !self.favorites_active
+        let current = self.history_active()
             && !self.loading
             && self.page_generation == self.generation
             && paint.identity.as_ref() == Some(&identity)

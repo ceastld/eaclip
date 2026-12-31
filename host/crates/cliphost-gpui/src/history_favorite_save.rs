@@ -79,7 +79,7 @@ impl ClipboardPreview {
                     let bottom = this.tokens.layout.footer_height
                         + this.tokens.layout.content_padding_y
                         + 10.0;
-                    let visible = !this.favorites_active
+                    let visible = this.history_active()
                         && f32::from(window.viewport_size().height)
                             >= bottom + this.tokens.layout.title_bar_height + 60.0;
                     let Some(feedback) = this.favorite_feedback.as_mut() else {
@@ -122,7 +122,7 @@ impl ClipboardPreview {
         let t = tokens.theme(self.dark);
         let bottom = tokens.layout.footer_height + tokens.layout.content_padding_y + 10.0;
         let height = f32::from(window.viewport_size().height);
-        if self.favorites_active || height < bottom + tokens.layout.title_bar_height + 60.0 {
+        if !self.history_active() || height < bottom + tokens.layout.title_bar_height + 60.0 {
             return None;
         }
         let width = (f32::from(window.viewport_size().width) - 20.0).clamp(0.0, 260.0);
@@ -319,7 +319,7 @@ impl ClipboardPreview {
     fn save_favorite_to_root(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         if self.favorite_root_saving
             || self.exit_pending
-            || self.favorites_active
+            || !self.history_active()
             || self.history_dialog
             || self.process_editor.is_some()
             || self.process_open_pending
@@ -391,7 +391,7 @@ impl ClipboardPreview {
             return;
         };
         if self.exit_pending
-            || self.favorites_active
+            || !self.history_active()
             || self.history_dialog
             || self.process_editor.is_some()
             || self.process_open_pending

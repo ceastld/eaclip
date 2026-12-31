@@ -115,8 +115,17 @@ impl SettingsView {
             self.history.external.insert(index, item.clone());
             self.history.items.insert(index, item.clone());
         }
-        let keys: Vec<String> = added.iter().map(|item| item.key.clone()).collect();
-        if !keys.is_empty() {
+        if !added.is_empty() {
+            let range = self.history.created_range();
+            let keys: Vec<String> = added
+                .iter()
+                .filter(|item| range.contains(item.created))
+                .map(|item| item.key.clone())
+                .collect();
+            if let Some(gallery) = &mut self.history.clipboard {
+                gallery.invalidate();
+                self.history.reset_clipboard_scroll();
+            }
             if self.history.filter != Filter::All {
                 self.history.filter = Filter::All;
             }
@@ -134,17 +143,17 @@ impl SettingsView {
                 }
             } else {
                 self.history_set_single(keys.first().cloned(), cx);
-                self.history.chosen = keys.clone();
+                self.history.chosen = keys;
             }
             self.history.scroll.set_offset(point(px(0.), px(0.)));
         }
-        let mut status = if keys.is_empty() {
+        let mut status = if added.is_empty() {
             String::new()
         } else {
             crate::trf!(
                 "已加入 {} 张外部图片（仅本次显示）",
                 "Added {} external images (this session only)",
-                keys.len()
+                added.len()
             )
         };
         let mut note = |text: String| {

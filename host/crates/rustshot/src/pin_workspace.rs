@@ -158,6 +158,9 @@ pub(crate) fn load_summary() -> Result<WorkspaceSummary> {
     relocation::reconcile(&dir)?;
     Ok(summary)
 }
+pub(crate) fn load_summary_readonly() -> Result<WorkspaceSummary> {
+    db::load_summary_readonly(&folder())
+}
 pub(crate) fn reconcile_legacy_assets() -> Result<()> {
     relocation::reconcile(&folder())
 }

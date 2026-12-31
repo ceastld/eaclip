@@ -64,6 +64,37 @@ fn text_document(body: &str) -> WireTextDocument {
 }
 
 #[test]
+fn pin_workspace_db_clipboard_summary_uses_existing_source_without_import() {
+    let fixture = Fixture::new();
+    let dir = &fixture.0;
+    assert!(load_summary_readonly(dir).unwrap().pins.is_empty());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    let workspace = Workspace {
+        pins: vec![entry(0, Some(text_document("贴图文字")))],
+        revision: 24,
+        ..Workspace::default()
+    };
+    let legacy = fixture.legacy(&workspace);
+    let summary = load_summary_readonly(dir).unwrap();
+    assert_eq!(summary.pins[0].preview_text.as_deref(), Some("贴图文字"));
+    assert!(!crate::storage_db::path_in(dir).exists());
+
+    // 只有图库索引的库也应沿用旧清单，不在浏览时导入。
+    drop(crate::storage_db::open_workspace(dir).unwrap());
+    assert_eq!(load_summary_readonly(dir).unwrap().revision, 24);
+    assert!(!existing_schema(dir).unwrap());
+    assert_eq!(std::fs::read(manifest(dir)).unwrap(), legacy);
+
+    // 导入完成后，旧清单即使被替换也不再参与只读浏览。
+    load(dir).unwrap();
+    fixture.legacy(&Workspace::default());
+    let summary = load_summary_readonly(dir).unwrap();
+    assert_eq!(summary.revision, 24);
+    assert_eq!(summary.pins[0].id, workspace.pins[0].id);
+    assert_eq!(summary.pins[0].preview_text.as_deref(), Some("贴图文字"));
+}
+
+#[test]
 fn pin_workspace_db_append_after_text_history_roundtrips_existing_document() {
     let fixture = Fixture::new();
     let document = text_document("带历史的贴图");

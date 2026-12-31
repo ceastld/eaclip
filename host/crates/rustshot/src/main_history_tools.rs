@@ -601,6 +601,9 @@ impl SettingsView {
             let (selected, chosen) = pick.restore;
             self.history.selected = selected;
             self.history.chosen = chosen;
+            if self.history.clipboard.is_some() {
+                self.history_retain_visible_selection(cx);
+            }
             self.finish_tool_pick(Some(paths), cx);
         } else {
             self.history_run_tool(tool, cx);
@@ -613,6 +616,9 @@ impl SettingsView {
             let (selected, chosen) = pick.restore;
             self.history.selected = selected;
             self.history.chosen = chosen;
+            if self.history.clipboard.is_some() {
+                self.history_retain_visible_selection(cx);
+            }
             self.history_clear_video_preview(cx);
             if pick.returning.is_some() {
                 self.finish_tool_pick(None, cx);
@@ -814,6 +820,7 @@ impl SettingsView {
         &self,
         origin: MenuOrigin,
         compact: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let label = if origin == MenuOrigin::Toolbar {
@@ -845,8 +852,17 @@ impl SettingsView {
             cx.notify();
         }));
         let menu = open.then(|| {
-            self.history_tools_menu(origin, compact, cx)
-                .into_any_element()
+            let menu = self.history_tools_menu(origin, compact, cx);
+            if self.history.clipboard.is_some() {
+                div()
+                    .id("clipboard-gallery-tools")
+                    .max_h((window.viewport_size().height - px(16.)).max(px(1.)))
+                    .overflow_y_scroll()
+                    .child(menu)
+                    .into_any_element()
+            } else {
+                menu.into_any_element()
+            }
         });
         self.history_menu_slot(origin, button, menu, cx)
     }
@@ -910,7 +926,8 @@ impl SettingsView {
     ) -> Stateful<Div> {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
-        let mut menu = menu_panel("history-tools-menu", cx);
+        let mut menu = menu_panel("history-tools-menu", cx)
+            .when(self.history.clipboard.is_some(), |menu| menu.w(px(280.)));
         let chosen = self.history_chosen();
         if chosen.is_empty() {
             if origin != MenuOrigin::Toolbar {
@@ -1199,6 +1216,7 @@ impl SettingsView {
     pub(super) fn history_action_bar(
         &self,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.history.tools.pick.is_some() {
@@ -1276,7 +1294,7 @@ impl SettingsView {
             );
         }
         if tools.all().count() > primary {
-            bar = bar.child(self.history_tools_trigger(MenuOrigin::Bar, compact, cx));
+            bar = bar.child(self.history_tools_trigger(MenuOrigin::Bar, compact, window, cx));
         }
         bar = bar.child(div().w(px(1.)).h(px(20.)).bg(rgb(surface.line)));
         if chosen.iter().all(|item| item.can_delete()) {

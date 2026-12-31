@@ -40,6 +40,7 @@ impl SettingsView {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
         let embedded = self.is_panel();
+        let clipboard = self.history.clipboard.is_some();
         let layout = if embedded {
             let measure =
                 |text: &'static str| widgets::text_width(window, text, 13., FontWeight::SEMIBOLD);
@@ -48,7 +49,16 @@ impl SettingsView {
                 .map(|filter| measure(filter.title()))
                 .sum();
             let menus = measure(crate::tr!("工具", "Tools")) + measure(crate::tr!("新建", "New"));
-            Layout::fit(width, tabs, menus)
+            if clipboard {
+                // 搜索和时间筛选位于剪贴板标题栏。留出列表、缩略图、工具和更多按钮。
+                if width >= tabs + 4. * 8. + 3. * 2. + 4. * 30. {
+                    Layout::IconMenus
+                } else {
+                    Layout::Icons
+                }
+            } else {
+                Layout::fit(width, tabs, menus)
+            }
         } else {
             Layout::Labels
         };
@@ -59,7 +69,13 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .flex_shrink_0()
-                .gap(px(if icons { 0. } else { 4. }))
+                .gap(px(if icons {
+                    0.
+                } else if clipboard {
+                    2.
+                } else {
+                    4.
+                }))
         } else {
             widgets::segmented(surface)
         };
@@ -69,7 +85,9 @@ impl SettingsView {
                 .items
                 .iter()
                 .filter(|item| {
-                    filter.accepts(item) && !self.history.pending.iter().any(|p| p.key == item.key)
+                    filter.accepts(item)
+                        && self.history.created_range().contains(item.created)
+                        && !self.history.pending.iter().any(|p| p.key == item.key)
                 })
                 .count();
             let title = filter.title();
@@ -91,7 +109,7 @@ impl SettingsView {
                 div()
                     .id(id)
                     .relative()
-                    .h(px(34.))
+                    .h(px(if clipboard { 30. } else { 34. }))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -112,7 +130,9 @@ impl SettingsView {
                         tab.w(px(28.))
                             .child(toolbar_icons::action(icon, tone).size(px(16.)))
                     })
-                    .when(!icons, |tab| tab.px(px(10.)).child(title))
+                    .when(!icons, |tab| {
+                        tab.px(px(if clipboard { 4. } else { 10. })).child(title)
+                    })
                     .when(active, |tab| {
                         tab.child(
                             div()
@@ -127,12 +147,16 @@ impl SettingsView {
             } else {
                 widgets::segment(id, label, active, palette, surface)
             };
-            filters = filters.child(button.on_click(cx.listener(move |view, _, _, cx| {
+            filters = filters.child(button.on_click(cx.listener(move |view, _, window, cx| {
                 if view.history.filter != filter && view.history.tools.pick.is_none() {
                     view.history_set_single(None, cx);
                     view.history.tools.menu = None;
                 }
                 view.history.filter = filter;
+                if clipboard {
+                    view.history.reset_clipboard_scroll();
+                    window.focus(&view.history.focus);
+                }
                 view.history_preview_tick(true, cx);
                 cx.notify();
             })));
@@ -144,6 +168,23 @@ impl SettingsView {
             .flex()
             .items_center()
             .child(filters);
+        if clipboard {
+            return bar
+                .pt(px(4.))
+                .pb(px(6.))
+                .gap(px(2.))
+                .child(div().flex_1())
+                .child(self.clipboard_gallery_modes(cx))
+                .when(
+                    width >= 232.
+                        && self.history.selected.is_none()
+                        && self.history.tools.pick.is_none(),
+                    |bar| {
+                        bar.child(self.history_tools_trigger(MenuOrigin::Toolbar, true, window, cx))
+                    },
+                )
+                .child(self.history_view_trigger(detail_fits, cx));
+        }
         let search = div().child(self.history.search.clone());
         if embedded {
             let show_tools = self.history.selected.is_none() && self.history.tools.pick.is_none();
@@ -164,7 +205,7 @@ impl SettingsView {
                         .child(search.flex_1().min_w(px(0.)).max_w(px(218.))),
                 )
                 .when(show_tools, |bar| {
-                    bar.child(self.history_tools_trigger(MenuOrigin::Toolbar, compact, cx))
+                    bar.child(self.history_tools_trigger(MenuOrigin::Toolbar, compact, window, cx))
                 })
                 .child(self.history_new_trigger(compact, cx))
                 .child(self.history_view_trigger(detail_fits, cx));
@@ -197,7 +238,7 @@ impl SettingsView {
                 .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
             )
             .child(self.history_new_trigger(false, cx))
-            .child(self.history_tools_trigger(MenuOrigin::Toolbar, false, cx))
+            .child(self.history_tools_trigger(MenuOrigin::Toolbar, false, window, cx))
             .when(detail_fits, |bar| {
                 bar.child(
                     widgets::icon_button("history-detail-toggle", Icon::Sliders, true, palette)

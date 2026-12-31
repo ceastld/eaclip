@@ -227,6 +227,65 @@ impl AdvancedFilter {
     pub fn is_active(&self) -> bool {
         self.sort_type != 0 || self.usage_filter != 0 || self.create_time_filter != 0
     }
+
+    /// Resolve once per filter change. Gallery timestamps use [start, end),
+    /// so the entire last calendar day is included at any file precision.
+    #[cfg(any(test, all(windows, feature = "fusion")))]
+    pub(crate) fn gallery_time_range(
+        &self,
+    ) -> Result<(Option<std::time::SystemTime>, Option<std::time::SystemTime>), &'static str> {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (first, last) = match self.create_time_filter {
+            -1 => (self.start.trim(), self.end.trim()),
+            -2 => (self.date.trim(), self.date.trim()),
+            preset => {
+                let start = clip_filter::recent_start(preset, chrono::Utc::now());
+                return Ok((start.map(Into::into), None));
+            }
+        };
+        let invalid = tr(
+            "请填写有效日期 YYYY-MM-DD",
+            "Enter a valid date (YYYY-MM-DD)",
+        );
+        if first.is_empty() && last.is_empty() {
+            return Err(invalid);
+        }
+        let boundary = |text: &str, after: bool| {
+            if text.is_empty() {
+                return Ok(None);
+            }
+            if text.len() != 10 {
+                return Err(invalid);
+            }
+            let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| invalid)?;
+            let day = if after {
+                day.succ_opt().ok_or(invalid)?
+            } else {
+                day
+            };
+            // Typed years can predate the Windows SystemTime epoch.
+            let seconds = clip_filter::local_day_start(day)
+                .ok_or(invalid)?
+                .timestamp();
+            let offset = Duration::from_secs(seconds.unsigned_abs());
+            let time = if seconds < 0 {
+                UNIX_EPOCH.checked_sub(offset)
+            } else {
+                UNIX_EPOCH.checked_add(offset)
+            };
+            time.map(Some).ok_or(invalid)
+        };
+        let start = boundary(first, false)?;
+        let end = boundary(last, true)?;
+        if matches!((start, end), (Some(a), Some(b)) if a >= b) {
+            return Err(tr(
+                "结束日期不能早于开始日期",
+                "End date must be on or after start",
+            ));
+        }
+        Ok((start, end))
+    }
 }
 
 /// One list query: the selected tab's filter item plus the advanced filter.
@@ -3408,6 +3467,68 @@ mod tests {
         assert_eq!(ListRequest::category("url").fixture_category(), "url");
         assert!(advanced.is_active());
         assert!(!AdvancedFilter::default().is_active());
+    }
+
+    #[test]
+    fn gallery_time_range_uses_whole_local_dates_and_open_bounds() {
+        use chrono::{Local, TimeZone};
+        let midnight = |month, day| -> Option<std::time::SystemTime> {
+            let time = Local.with_ymd_and_hms(2024, month, day, 0, 0, 0).unwrap();
+            Some(time.into())
+        };
+        let mut filter = AdvancedFilter {
+            create_time_filter: -2,
+            date: " 2024-02-29 ".into(),
+            start: "2024-02-28".into(),
+            end: "2024-02-29".into(),
+            ..Default::default()
+        };
+        let range = |f: &AdvancedFilter| f.gallery_time_range().unwrap();
+        assert_eq!(range(&filter), (midnight(2, 29), midnight(3, 1)));
+        filter.create_time_filter = -1;
+        assert_eq!(range(&filter), (midnight(2, 28), midnight(3, 1)));
+        filter.start.clear();
+        assert_eq!(range(&filter), (None, midnight(3, 1)));
+        filter.start = filter.end.clone();
+        assert_eq!(range(&filter), (midnight(2, 29), midnight(3, 1)));
+        filter.end.clear();
+        assert_eq!(range(&filter), (midnight(2, 29), None));
+        filter.create_time_filter = 0;
+        assert_eq!(range(&filter), (None, None));
+    }
+
+    #[test]
+    fn gallery_time_range_rejects_incomplete_invalid_and_reversed_dates() {
+        let mut filter = AdvancedFilter {
+            create_time_filter: -2,
+            ..Default::default()
+        };
+        for date in ["", "2026-10-1", "2026-02-29", "yesterday"] {
+            filter.date = date.into();
+            assert!(filter.gallery_time_range().is_err());
+        }
+        filter.create_time_filter = -1;
+        assert!(filter.gallery_time_range().is_err());
+        filter.start = "2026-10-12".into();
+        filter.end = "2026-10-11".into();
+        assert!(filter.gallery_time_range().is_err());
+    }
+
+    #[test]
+    fn gallery_time_range_presets_follow_clipboard_rolling_days() {
+        use std::time::{Duration, SystemTime};
+        for days in [1, 2, 7, 30] {
+            let filter = AdvancedFilter {
+                create_time_filter: days,
+                ..Default::default()
+            };
+            let duration = Duration::from_secs(days as u64 * 86_400);
+            let cutoff = || SystemTime::from(chrono::Utc::now()) - duration;
+            let before = cutoff();
+            let (start, end) = filter.gallery_time_range().unwrap();
+            assert!((before..=cutoff()).contains(&start.unwrap()));
+            assert!(end.is_none());
+        }
     }
 
     #[test]

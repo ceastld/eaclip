@@ -282,7 +282,7 @@ impl ClipboardPreview {
     pub(super) fn open_macos_history_commands(&mut self, cx: &mut Context<Self>) {
         if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
             || self.exit_pending
-            || self.favorites_active
+            || self.favorites_active()
             || self.list_dialog_open()
             || self.search.read(cx).is_composing()
             || self.favorite_lease.is_some()
@@ -330,7 +330,7 @@ impl ClipboardPreview {
             let _ = this.update(cx, |this, cx| {
                 if !key.is_empty()
                     && !this.exit_pending
-                    && !this.favorites_active
+                    && !this.favorites_active()
                     && !this.list_dialog_open()
                     && !this.search.read(cx).is_composing()
                     && (this.native_session, this.generation) == scope
@@ -351,7 +351,7 @@ impl ClipboardPreview {
             && !cliphost_core::is_headless()
             && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
             && !self.snapshot
-            && !self.favorites_active
+            && !self.favorites_active()
             && !self.loading
             && !self.exit_pending
             && !self.native_dragging
@@ -603,7 +603,7 @@ impl ClipboardPreview {
         }
         let mut file_preview = None;
         let mut return_mode = None;
-        let (id, ids, images, actions, generation, folder) = if self.favorites_active {
+        let (id, ids, images, actions, generation, folder) = if self.favorites_active() {
             let (item, generation) = self.favorites.as_ref()?.read(cx).macos_selected(cx)?;
             let actions = menu_actions(&[(&item.kind, false)], true);
             (
@@ -691,7 +691,7 @@ impl ClipboardPreview {
             id: id.clone(),
             ids,
             images,
-            favorite: self.favorites_active,
+            favorite: self.favorites_active(),
             folder,
             actions,
             return_mode,
@@ -702,7 +702,7 @@ impl ClipboardPreview {
     }
 
     pub(super) fn macos_return_history(&self, cx: &gpui::App) -> Option<Selection> {
-        if self.favorites_active || self.selected_ids.len() > 50 {
+        if self.favorites_active() || self.selected_ids.len() > 50 {
             return None;
         }
         let item = self.macos_selection(cx)?;

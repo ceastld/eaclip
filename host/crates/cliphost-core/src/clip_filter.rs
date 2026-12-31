@@ -1,5 +1,6 @@
 //! C# `ClipFilterCatalog` / `ClipFilterItemTypes`.
 
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -320,6 +321,22 @@ pub fn matches_record(item: &ClipRecord, type_key: &str) -> bool {
     matches_with_text(item.kind, item.is_top, item.body_text.as_deref(), type_key)
         || (requires_text(type_key)
             && matches_with_text(item.kind, item.is_top, item.title.as_deref(), type_key))
+}
+
+/// The clipboard's recent-day presets are rolling 24-hour periods.
+pub fn recent_start(filter: i32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match filter {
+        1 | 2 | 7 | 30 => Some(now - chrono::Duration::days(i64::from(filter))),
+        _ => None,
+    }
+}
+
+/// Resolve each calendar boundary separately across changes in UTC offset.
+pub fn local_day_start(day: NaiveDate) -> Option<DateTime<Utc>> {
+    Local
+        .from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
+        .earliest()
+        .map(|time| time.with_timezone(&Utc))
 }
 
 /// Browsing reads only indexed list fields unless a category needs body text.

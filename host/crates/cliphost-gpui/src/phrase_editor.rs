@@ -154,7 +154,7 @@ impl ClipboardPreview {
             host.apply_window_action("setSpaModalOpen", crate::editor::has_active_input_windows());
         }
         self.sync_overlay_guard();
-        if self.favorites_active {
+        if self.favorites_active() {
             if let Some(favorites) = &self.favorites {
                 favorites.read(cx).focus_list(window);
             }
@@ -230,7 +230,7 @@ impl ClipboardPreview {
                         this.invalidate_phrases(cx);
                         if exit_after_save {
                             this.request_exit(window, cx);
-                        } else if !compact && this.favorites_active {
+                        } else if !compact && this.favorites_active() {
                             this.open_phrase_folder(
                                 &target,
                                 value["createdIds"][0].as_str(),
@@ -259,6 +259,17 @@ impl ClipboardPreview {
         })
         .detach();
         cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(in crate::view) fn phrase_editor_focus_report(&self, window: &Window, cx: &gpui::App) -> Option<Value> {
+        let draft = self.phrases.draft.as_ref()?;
+        Some(json!({
+            "bodyFocused": draft.body.read(cx).focus_handle().is_focused(window),
+            "titleFocused": draft.title.read(cx).focus_handle().is_focused(window),
+            "bodyLength": draft.body.read(cx).text().chars().count(),
+            "titleLength": draft.title.read(cx).text().chars().count(),
+        }))
     }
 
     pub(in crate::view) fn phrase_editor(

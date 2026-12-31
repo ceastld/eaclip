@@ -1,5 +1,7 @@
-//! 主界面图库页：截图、贴图与录屏的统一缩略图时间线。
+//! 主界面图库页：截图、贴图与录屏的统一时间线。
 //! 模型与动作在 `library`；这里只管筛选、布局、选择、详情和可撤销删除，工具层在 `tools`。
+#[path = "main_history_clipboard.rs"]
+mod clipboard;
 #[path = "main_history_context.rs"]
 mod context;
 #[path = "main_history_external.rs"]
@@ -58,6 +60,7 @@ pub(crate) struct HistoryPage {
     /// 缩略图加载代次；历史页与贴图页共用缓存，后发起的加载取代先前的。
     thumb_generation: Arc<AtomicU64>,
     filter: Filter,
+    clipboard: Option<clipboard::ClipboardGallery>,
     search: Entity<TextField>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -121,25 +124,7 @@ impl HistoryPage {
             window,
             |view: &mut SettingsView, _, event, _, cx| {
                 if matches!(event, TextFieldEvent::Changed) {
-                    if view.history.tools.pick.is_none() {
-                        view.history.tools.menu = None;
-                        let visible: HashSet<String> = view
-                            .history_visible(cx)
-                            .into_iter()
-                            .map(|i| view.history.items[i].key.clone())
-                            .collect();
-                        view.history.chosen.retain(|key| visible.contains(key));
-                        if view
-                            .history
-                            .selected
-                            .as_ref()
-                            .is_some_and(|key| !visible.contains(key))
-                        {
-                            view.history.selected = view.history.chosen.last().cloned();
-                        }
-                    }
-                    view.history_preview_tick(true, cx);
-                    cx.notify();
+                    view.history_filter_changed(cx);
                 }
             },
         );
@@ -162,6 +147,7 @@ impl HistoryPage {
             generation: Arc::new(AtomicU64::new(0)),
             thumb_generation: Arc::new(AtomicU64::new(0)),
             filter: Filter::All,
+            clipboard: None,
             search,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -279,9 +265,15 @@ impl SettingsView {
         let generation = self.history.generation.clone();
         let token = generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.history.loading = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { library::scan(&|| generation.load(Ordering::Acquire) != token) });
+        let clipboard = self.history.clipboard.is_some();
+        let task = cx.background_executor().spawn(async move {
+            let cancelled = || generation.load(Ordering::Acquire) != token;
+            if clipboard {
+                library::scan_for_clipboard(&cancelled)
+            } else {
+                library::scan(&cancelled)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let scan = task.await;
             let _ = this.update(cx, |view, cx| view.history_scanned(token, scan, cx));
@@ -314,11 +306,19 @@ impl SettingsView {
             page.video_preview.clear(cx);
         }
         self.history_load_thumbs(cx);
+        if self.history.clipboard.is_some() {
+            self.history_retain_visible_selection(cx);
+        }
         cx.notify();
     }
 
     /// 按时间线顺序逐张解码，最新的先出现；扫描换代即停止。
     fn history_load_thumbs(&mut self, cx: &mut Context<Self>) {
+        if let Some(clipboard) = &mut self.history.clipboard {
+            // 剪贴板只在可见行布局后发起解码；重扫后相同位置也要检查素材版本。
+            clipboard.invalidate();
+            return;
+        }
         let jobs = self
             .history
             .items
@@ -416,19 +416,45 @@ impl SettingsView {
     }
 
     fn history_visible(&self, cx: &gpui::App) -> Vec<usize> {
-        let query = self.history.search.read(cx).text().to_owned();
-        let today = library::local_time(SystemTime::now());
+        clipboard::visible_items(
+            &self.history.items,
+            &self.history.pending,
+            self.history.filter,
+            self.history.created_range(),
+            self.history.search.read(cx).text(),
+        )
+    }
+
+    fn history_retain_visible_selection(&mut self, cx: &gpui::App) {
+        if self.history.tools.pick.is_some() {
+            return;
+        }
+        let visible: HashSet<&str> = self
+            .history_visible(cx)
+            .into_iter()
+            .map(|i| self.history.items[i].key.as_str())
+            .collect();
         self.history
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                self.history.filter.accepts(item)
-                    && !self.history.pending.iter().any(|p| p.key == item.key)
-                    && library::matches(item, &query, today.as_ref())
-            })
-            .map(|(index, _)| index)
-            .collect()
+            .chosen
+            .retain(|key| visible.contains(key.as_str()));
+        if self
+            .history
+            .selected
+            .as_deref()
+            .is_some_and(|key| !visible.contains(key))
+        {
+            self.history.selected = self.history.chosen.last().cloned();
+        }
+    }
+
+    fn history_filter_changed(&mut self, cx: &mut Context<Self>) {
+        if self.history.tools.pick.is_none() {
+            self.history.tools.menu = None;
+        }
+        self.history.reset_clipboard_scroll();
+        self.history_retain_visible_selection(cx);
+        self.history_preview_tick(true, cx);
+        cx.notify();
     }
 
     fn history_selected(&self) -> Option<&Item> {
@@ -437,7 +463,18 @@ impl SettingsView {
     }
 
     fn history_select(&mut self, key: String, cx: &mut Context<Self>) {
-        if let Some(&child) = self.history.child_index.get(&key) {
+        if let Some(clipboard) = &self.history.clipboard {
+            if let Some(position) = self
+                .history_visible(cx)
+                .iter()
+                .position(|&index| self.history.items[index].key == key)
+            {
+                clipboard.scroll.scroll_to_item(
+                    position / self.history.row_hint.max(1),
+                    gpui::ScrollStrategy::Center,
+                );
+            }
+        } else if let Some(&child) = self.history.child_index.get(&key) {
             self.history.scroll.scroll_to_item(child);
         }
         self.history_set_single(Some(key), cx);
@@ -684,6 +721,9 @@ impl SettingsView {
         }
         self.history.pending.clear();
         self.history.pending_serial += 1;
+        if self.history.clipboard.is_some() {
+            self.history_retain_visible_selection(cx);
+        }
         cx.notify();
     }
 
@@ -760,7 +800,7 @@ impl SettingsView {
     }
 
     fn history_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.media_popup.is_open() {
+        if self.media_popup.is_open() || (self.tool_popup.is_open() && !self.tool_popup_picking()) {
             return;
         }
         let search = self.history.search.read(cx);
@@ -1013,13 +1053,18 @@ impl SettingsView {
                 .into_any_element(),
             );
         }
-        if !self.preferences.history {
+        let clipboard = self.history.clipboard.is_some();
+        if !self.preferences.history && (!clipboard || self.history.filter == Filter::Shots) {
             notices.push(
                 notice(
-                    crate::tr!(
-                        "截图历史未开启：新的截图不会记录，已有的截图、贴图和录屏照常显示。",
-                        "Capture history is off: new captures aren't recorded; existing items still show."
-                    ),
+                    if clipboard {
+                        crate::tr!("截图历史未开启", "Capture history is off")
+                    } else {
+                        crate::tr!(
+                            "截图历史未开启：新的截图不会记录，已有的截图、贴图和录屏照常显示。",
+                            "Capture history is off: new captures aren't recorded; existing items still show."
+                        )
+                    },
                     palette,
                     surface,
                 )
@@ -1040,7 +1085,7 @@ impl SettingsView {
             notices.push(notice(warning.clone(), palette, surface).into_any_element());
         }
 
-        let grid = self.history_grid(&visible, grid_width, inset, cx);
+        let grid = self.history_grid(visible, grid_width, inset, window, cx);
         let (wide_toolbar, local_toolbar) = if embedded {
             (Some(toolbar), None)
         } else {
@@ -1060,7 +1105,7 @@ impl SettingsView {
                     .map(|n| div().px(px(inset)).pb_3().child(n)),
             )
             .child(grid);
-        let action_bar = self.history_action_bar(grid_width, cx);
+        let action_bar = self.history_action_bar(grid_width, window, cx);
         if !self.history.pending.is_empty() || action_bar.is_some() {
             let count = self.history.pending.len();
             let removed_only = self
@@ -1070,11 +1115,10 @@ impl SettingsView {
                 .all(|item| matches!(item.source, Source::File(_)));
             left = left.child(
                 div()
-                    .absolute()
-                    .left(px(0.))
-                    .right(px(0.))
-                    .bottom(px(16.))
-                    .px_4()
+                    .when(clipboard, |bar| bar.flex_shrink_0().p_2())
+                    .when(!clipboard, |bar| {
+                        bar.absolute().left_0().right_0().bottom(px(16.)).px_4()
+                    })
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1221,12 +1265,20 @@ impl SettingsView {
 
     fn history_grid(
         &mut self,
-        visible: &[usize],
+        visible: Vec<usize>,
         width: f32,
         inset: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = crate::theme::palette(cx);
+        self.history.child_index.clear();
+        if self.history.clipboard.is_some() {
+            if !visible.is_empty() {
+                return self.clipboard_gallery_rows(visible, width, inset, cx);
+            }
+            self.queue_clipboard_thumbs(Vec::new(), window, cx);
+        }
         let mut grid = div()
             .id("history-grid")
             .flex_1()
@@ -1249,10 +1301,25 @@ impl SettingsView {
             .flex_col()
             // 拖着外部文件经过时提示可以松手；落下由主窗口统一处理。
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(rgb(palette.hover)));
-        self.history.child_index.clear();
         if visible.is_empty() {
             let text = if self.history.loading && self.history.items.is_empty() {
                 crate::tr!("正在读取…", "Loading…")
+            } else if self.history.created_range().is_active() {
+                crate::tr!(
+                    "所选日期内没有匹配的记录。\n请更改或清除时间筛选。",
+                    "No matches for these dates.\nChange or clear the date filter."
+                )
+            } else if self.history.clipboard.is_some() {
+                if !self.history.search.read(cx).text().trim().is_empty() {
+                    crate::tr!("没有匹配的记录，请尝试其他关键词。", "No matches. Try another keyword.")
+                } else {
+                    match self.history.filter {
+                        Filter::All => crate::tr!("图库中还没有记录", "The gallery is empty"),
+                        Filter::Shots => crate::tr!("暂无截图记录", "No captures yet"),
+                        Filter::Pins => crate::tr!("暂无贴图记录", "No pins yet"),
+                        Filter::Recordings => crate::tr!("暂无录屏记录", "No recordings yet"),
+                    }
+                }
             } else if !self.history.search.read(cx).text().trim().is_empty() {
                 crate::tr!(
                     "没有匹配的条目。可以搜索标题、日期（2026-10-19、昨天）或尺寸（1920x1080）。",
@@ -1268,8 +1335,8 @@ impl SettingsView {
                 .child(
                     div()
                         .pt_16()
-                        .flex()
-                        .justify_center()
+                        .w_full()
+                        .text_center()
                         .text_size(px(13.))
                         .text_color(rgb(palette.muted))
                         .child(text),
@@ -1406,38 +1473,18 @@ impl SettingsView {
             _ => None,
         };
         let key = item.key.clone();
-        let mut badges = div().absolute().top(px(6.)).left(px(6.)).flex().gap_1();
-        match &item.source {
-            Source::Pin { state, text, .. } => {
-                let (label, dot) = match state {
-                    PinState::Live => (crate::tr!("屏幕上", "On screen"), 0x40ce9d),
-                    PinState::Idle => (crate::tr!("未打开", "Not open"), 0xe6b450),
-                    PinState::Closed => (crate::tr!("已关闭", "Closed"), 0x8997a6),
-                };
-                badges = badges.child(pill(label, Some(dot)));
-                if *text {
-                    badges = badges.child(pill(crate::tr!("文字", "Text"), None));
-                }
-            }
-            Source::Recording(_) => {
-                let text = item
-                    .duration()
-                    .map_or_else(|| "MP4".to_owned(), library::duration_text);
-                badges = badges.child(pill(text, None));
-            }
-            Source::File(_) => {
-                badges = badges.child(pill(crate::tr!("外部", "External"), None));
-            }
-            Source::Shot(_) => {}
-        }
+        let list = self.history.is_clipboard_list();
         // 夹取范围内的比例填满卡片；过宽或过长的完整显示，免得只剩中间一段被放大。
         let real = aspect(item);
-        let fit = if (library::aspect_clamp(real) - real).abs() > 0.01 {
+        let fit = if self.history.clipboard.is_some()
+            || (library::aspect_clamp(real) - real).abs() > 0.01
+        {
             ObjectFit::Contain
         } else {
             ObjectFit::Cover
         };
         let body: AnyElement = match self.history.thumbs.get(&item.key) {
+            preview if list => self.clipboard_list_item(item, preview, cx),
             Some(image) => img(image.clone())
                 .size_full()
                 .object_fit(fit)
@@ -1518,7 +1565,7 @@ impl SettingsView {
             })
             .when(refused, |card| card.opacity(0.3))
             .child(body)
-            .child(badges)
+            .when(!list, |card| card.child(history_badges(item)))
             .children(mark)
             .when(pick.is_none(), |card| {
                 let key = key.clone();
@@ -1833,6 +1880,38 @@ impl SettingsView {
             .child(actions)
             .into_any_element()
     }
+}
+
+fn pin_state_label(state: PinState) -> (&'static str, u32) {
+    match state {
+        PinState::Live => (crate::tr!("屏幕上", "On screen"), 0x40ce9d),
+        PinState::Idle => (crate::tr!("未打开", "Not open"), 0xe6b450),
+        PinState::Closed => (crate::tr!("已关闭", "Closed"), 0x8997a6),
+    }
+}
+
+fn history_badges(item: &Item) -> gpui::Div {
+    let mut badges = div().absolute().top(px(6.)).left(px(6.)).flex().gap_1();
+    match &item.source {
+        Source::Pin { state, text, .. } => {
+            let (label, dot) = pin_state_label(*state);
+            badges = badges.child(pill(label, Some(dot)));
+            if *text {
+                badges = badges.child(pill(crate::tr!("文字", "Text"), None));
+            }
+        }
+        Source::Recording(_) => {
+            let text = item
+                .duration()
+                .map_or_else(|| "MP4".to_owned(), library::duration_text);
+            badges = badges.child(pill(text, None));
+        }
+        Source::File(_) => {
+            badges = badges.child(pill(crate::tr!("外部", "External"), None));
+        }
+        Source::Shot(_) => {}
+    }
+    badges
 }
 
 fn pill(text: impl Into<SharedString>, dot: Option<u32>) -> gpui::Div {
