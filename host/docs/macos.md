@@ -15,7 +15,7 @@
 | [本地图库](../crates/rustshot/src/macos_gallery.m) | 已保存或手动添加的本地媒体、缩略图、搜索、分类、星标、定位、播放、视频截帧、多选管理和图片工具 | 实测外接盘断开、文件被移动、权限变更与批量导入 |
 | [贴图](../crates/rustshot/src/macos_pin.m)与[图片工具](../crates/rustshot/src/macos_image_tools.m) | 图文贴图、识字打码、分组、平铺、恢复最近关闭的贴图、手动快照和可选的启动恢复。图片调整、对比、拼接、分割、PDF、GIF 和批量导出 | 实测全屏应用、不同色彩空间和多屏重排后的快照恢复 |
 | [录屏](../crates/rustshot/src/macos_record.m) | 整屏或选区，支持实时标注、暂停和继续。可录为静音 GIF，或配置帧率、尺寸、光标和音频并保存为 H.264 MP4，也能从图库截取 GIF | 实录音画同步、暂停边界、标注图层与窗口过滤、麦克风拒权、断屏、磁盘不足和退出恢复 |
-| [本地历史迁移](../crates/cliphost-core/src/local_history_transfer.rs) | Windows 和 Mac 可按内容类型备份和导入历史。预览来源系统、日期、容量与重复项，单独确认原路径恢复 | 用不同系统实际生成的文件交叉恢复，检查大批图片、磁盘不足、文件权限和数据页退出 |
+| [本地历史迁移](../crates/cliphost-core/src/local_history_transfer.rs) | Windows 和 Mac 可按内容类型备份和导入历史。预览来源系统、日期、容量与重复项，单独确认原路径恢复 | 实测大批图片、磁盘不足、文件权限和数据页退出 |
 | [账号](../crates/cliphost-core/src/alinko/vault.rs)和[设备互传](../crates/cliphost-core/src/macos_history_share.rs) | 历史右键、会话点选与内部拖放走同一确认流程。入队前复查记录、原件和配对，离线重试使用经过校验的快照。[自动同步](../crates/cliphost-core/src/macos_device_sync.rs)只在本次记录会话中单独授权，限文字正文和单张静态图 | 实测两台设备配对、收件、断线和重新配对。用 [Keychain](https://developer.apple.com/documentation/security/adding-a-password-to-the-keychain) 保存凭据，补齐授权回调、注销、离线恢复 |
 | [构建检查](../../.github/workflows/macos-probe.yml)和[打包](../scripts/macos_release_bundle.py) | 检查默认的 `fusion`、`rustshot/embedded-host` 和 `gpui/font-kit`，测试独立粘贴板，链接后组装及临时签名开发包。正式脚本默认仅离线预检 | 确认正式标识、Developer ID 签名、公证、干净系统首次安装与升级回退 |
 
@@ -159,6 +159,7 @@
 
 - **历史备份**　在两个隔离目录验证 `.eaclip-history`。检查置顶、时间、来源、富文本、图片内容和同一时间多次复制。取消或替换文件后不得留下新历史或图片。重复导入不覆盖现有内容，不触发剪贴板采集或设备互传。确认文件组默认不读取原路径，手动恢复引用须先复核所有路径。检查普通表和兼容文档表，后者的图片文字说明并入描述。格式见 [history_archive.rs](../crates/cliphost-core/src/history_archive.rs)。
 - **迁移范围**　分别在备份和导入前选择文字、图片与文件路径。核对取消选择后旧按钮失效，最后一类无法取消。预览以所选子集计算时间范围、重复和容量。未选图片不读取本机原件。导入时仍校验整个归档，损坏的排除项也应拒绝。用相同文件再次导入，检查跳过重复项。
+- **Windows 与 Mac 往返**　[跨系统样本测试](../crates/cliphost-core/src/local_history_exchange_tests.rs)使用两端实际导出的合成归档，按 Base64 保留原始字节。Windows 导出置顶文字、HTML、透明图片和文件组。Mac 导入后追加一条文字和一个文件组，再导出。两端均须与各自样本逐字节一致，且拒绝将外系统文件组恢复为本机引用。Windows 在空库和原库复查内容、排序、重复项和原文件引用。样本不涉及系统剪贴板或真实用户数据。
 - **贴图直接选字**　检查显示后才开始本地识别，缩略、隐藏、穿透或受保护的图片不启动预识别。选词、拖选、取消或切换工具后验证快捷键和悬浮按钮可用。对照双击文字和双击空白，检查从选区新建文字贴图不会改写系统剪贴板。
 
 - **收藏迁移**　在设置的数据管理页导出到本地普通目录，换一个数据根预览并确认导入。核对根目录顺序、多级目录、共享引用、旧版仅有 ParentId 的项目、纯文字和图片字节。核对明文、图片元数据及同步提示。重复导入必须分配新 ID，不得覆盖原收藏、复制外部路径、注册动作或导入账号。检查导出同名冲突、取消、切换页面、文件替换、图片库变化、云占位、链接、损坏文件及提交失败回滚。文件格式和预算见 [favorite_transfer.rs](../crates/cliphost-core/src/favorite_transfer.rs)。

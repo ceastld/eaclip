@@ -550,9 +550,6 @@ jobs:
       - name: Test deduplication, Mac clipboard, data roots and Windows-only Quicker launch restriction
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         run: |
-          cargo test --locked -p cliphost-core --lib --features fusion -- \
-            macos_history_transfer_native_exchange_roundtrip --test-threads=1 --nocapture | \
-            grep -oE 'EACLIP_SYNTHETIC_REPLY=[A-Za-z0-9+/=]+'
           launch_test=quicker_action::tests::non_windows_quicker_launch_is_unavailable
           cargo test --locked -p cliphost-core --lib --features fusion -- \
             clip_dedupe::tests:: active_window::tests:: macos_ capture_switch_ clipboard_payload::macos::tests:: "$launch_test" \
