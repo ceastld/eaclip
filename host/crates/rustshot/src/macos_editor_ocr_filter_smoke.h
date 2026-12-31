@@ -1,6 +1,13 @@
 #pragma once
 // Synthetic line observations only. Exercise the real Rust selection model,
 // keyword geometry, copy projection, local fill, protection and editor history.
+// A plain crop may retain the larger source stride. Render every comparison
+// into the same tightly packed RGBA layout, including the unmarked undo state.
+static NSData *rseOCRPixels(RSECanvas *canvas, CGRect crop) {
+    id output = rseComposite((__bridge CGImageRef)canvas.source,crop,canvas.marks,nil);
+    return rseCompositePixels(output,crop);
+}
+
 static int rseSmokeOCRFilter(void) {
     CGRect crop = CGRectMake(16,16,128,96);
     NSArray<NSValue *> *rects = @[[NSValue valueWithRect:NSMakeRect(12,10,30,10)],
@@ -25,7 +32,7 @@ static int rseSmokeOCRFilter(void) {
     canvas.selection = crop;
     RSEFindPass *pass = [[RSEFindPass alloc] initWithCanvas:canvas];
     id pixels = rseRenderSelection((__bridge CGImageRef)source,crop,canvas.marks,nil,nil);
-    NSData *before = rseCompositePixels(pixels,crop);
+    NSData *before = rseOCRPixels(canvas,crop);
     if (!rseEffectPixel(before,20,15,0,0,255) || !rseEffectPixel(before,20,48,0,0,255)) return 1202;
     NSString *text = @"留🎨\n删\n留🎨";
     RSPinReading *reading = rsEditorReadingFixture(text,pixels,rects);
@@ -104,13 +111,13 @@ static int rseSmokeOCRFilter(void) {
     if (![filter commit:batch] || [filter commit:batch] || canvas.marks.count != 2 ||
         canvas.history.count != 1 || !rseProtected(canvas.marks.firstObject) ||
         !rseProtected(canvas.marks.lastObject)) return 1220;
-    NSData *after = rseWatermarkPixels(source,crop,canvas.marks,nil);
+    NSData *after = rseOCRPixels(canvas,crop);
     if (!rseEffectPixel(after,20,15,255,255,255) || !rseEffectPixel(after,20,48,255,255,255) ||
         !rseEffectPixel(after,20,78,0,0,255)) return 1221;
     [canvas invoke:RSEUndo];
-    if (![before isEqual:rseWatermarkPixels(source,crop,canvas.marks,nil)] || [filter commit:batch]) return 1222;
+    if (![before isEqual:rseOCRPixels(canvas,crop)] || [filter commit:batch]) return 1222;
     [canvas invoke:RSERedo];
-    if (![after isEqual:rseWatermarkPixels(source,crop,canvas.marks,nil)]) return 1223;
+    if (![after isEqual:rseOCRPixels(canvas,crop)]) return 1223;
     [form discard];
     if (form.filter || form.reading || form.body.string.length) return 1224;
     [canvas invoke:RSEUndo];
