@@ -362,6 +362,8 @@ pub(super) struct Panel {
     cache: HashMap<usize, Option<Arc<RenderImage>>>,
     #[cfg(any(debug_assertions, test))]
     fixture: bool,
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    sample_labels: std::cell::RefCell<Option<(gpui::TextLayout, gpui::TextLayout)>>,
 }
 
 impl Panel {
@@ -435,6 +437,8 @@ impl Panel {
             cache: HashMap::new(),
             #[cfg(any(debug_assertions, test))]
             fixture: false,
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            sample_labels: Default::default(),
         }
     }
 
@@ -523,6 +527,8 @@ impl Panel {
         self.dimensions.clear();
         self.loading = false;
         self.visible.clear();
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        self.sample_labels.take();
         self.entries.clear();
         self.selection = Selection::default();
         self.tools_open = false;

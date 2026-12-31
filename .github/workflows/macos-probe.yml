@@ -409,6 +409,7 @@ jobs:
           preview = folder.parent / "mac-feature-previews"
           preview.mkdir()
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
+          shutil.copyfile(folder / "editor-0114.png", preview / "editor-0114.png")
           for prefix in ("save", "preview", "style"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
@@ -524,6 +525,7 @@ jobs:
             --resize-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'GPUI workspace resized with the shared title bar and retained its home page.' "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'GPUI workspace retained the library, pins, capture and output pages and returned home.' "$RUNNER_TEMP/workspace-resize.txt"
+          grep -F 'GPUI measured the gallery labels and full output path in the mounted workbench.' "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'Capture settings checked isolated drafts, filename preview, conflicts and cancellation.' "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'GPUI capture actions saved and dispatched the reviewed steps once and rejected retired or disabled rows.' "$RUNNER_TEMP/workspace-resize.txt"
 

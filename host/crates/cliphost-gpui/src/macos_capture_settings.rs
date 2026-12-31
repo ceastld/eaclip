@@ -45,6 +45,8 @@ pub(super) struct Page {
     isolated: bool,
     #[cfg(debug_assertions)]
     fixture: Option<SaveProfile>,
+    #[cfg(debug_assertions)]
+    directory_layout: std::cell::RefCell<Option<gpui::TextLayout>>,
 }
 
 impl Page {
@@ -81,6 +83,8 @@ impl Page {
             isolated,
             #[cfg(debug_assertions)]
             fixture: isolated.then(shot::fixture_save_profile),
+            #[cfg(debug_assertions)]
+            directory_layout: Default::default(),
         }
     }
 
@@ -353,6 +357,12 @@ impl Page {
     pub(super) fn verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         assert!(self.isolated && cliphost_core::is_headless() && self.can_leave(cx));
         let original = self.fixture.clone().expect("isolated capture profile");
+        if self.tab == Some(Tab::Save) {
+            let shown = self.directory_layout.borrow();
+            let layout = shown.as_ref().expect("missing output folder");
+            assert_eq!(layout.text(), original.directory);
+            println!("GPUI measured the gallery labels and full output path in the mounted workbench.");
+        }
         let tab = self.tab.expect("capture settings must be visible");
         let tokens = self.tokens.clone().expect("visible settings need tokens");
         let dark = self.dark;
@@ -510,11 +520,18 @@ impl Surface<'_> {
             .child(self.group(tr("图库", "Gallery"), [history.into_any_element()]))
     }
 
-    fn path_row(&self, title: &'static str, path: &str, button: gpui::Stateful<Div>) -> AnyElement {
+    fn path_row(&self, page: &Page, title: &'static str, path: &str, button: gpui::Stateful<Div>) -> AnyElement {
+        let value = gpui::StyledText::new(path.to_owned());
+        #[cfg(debug_assertions)]
+        if page.isolated && page.base.as_ref().is_some_and(|base| base.directory == path) {
+            page.directory_layout.replace(Some(value.layout().clone()));
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = page;
         widgets::row(self.narrow, false, self.sizes)
             .child(widgets::label_column(self.narrow).child(self.label(title))
                 .child(widgets::description(self.palette).id(title).w_full().overflow_hidden()
-                    .whitespace_nowrap().text_ellipsis().child(path.to_owned())
+                    .whitespace_nowrap().text_ellipsis().child(value)
                     .tooltip(settings_help(path.to_owned(), self.theme.clone()))))
             .child(button)
             .into_any_element()
@@ -530,12 +547,12 @@ impl Surface<'_> {
         let s = self.sizes;
         let available = page.can_leave(cx) && page.interactive();
         let mut folders = vec![self.path_row(
-            tr("本地目录", "Local folder"), &profile.directory,
+            page, tr("本地目录", "Local folder"), &profile.directory,
             self.button("shot-directory", tr("选择…", "Choose…"), available.then_some(Action::Choose), cx),
         )];
         if let Some(recent) = profile.recent.as_deref().filter(|_| profile.history) {
             folders.push(self.path_row(
-                tr("上次保存", "Last saved in"), recent,
+                page, tr("上次保存", "Last saved in"), recent,
                 self.button("shot-recent", tr("使用上次位置", "Use last folder"), available.then_some(Action::Recent), cx),
             ));
         }

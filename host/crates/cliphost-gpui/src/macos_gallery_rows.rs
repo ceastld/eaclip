@@ -422,6 +422,12 @@ impl Panel {
         if let Some((w, h)) = self.dimensions.get(&index) {
             details = format!("{w}×{h}  ·  {details}");
         }
+        let title = gpui::StyledText::new(row.label.clone());
+        let metadata = gpui::StyledText::new(details);
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if self.fixture && self.visible.first() == Some(&index) {
+            self.sample_labels.replace(Some((title.layout().clone(), metadata.layout().clone())));
+        }
         let text = div()
             .flex()
             .flex_col()
@@ -437,7 +443,7 @@ impl Panel {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(color(&t.text))
-                    .child(row.label.clone()),
+                    .child(title),
             )
             .child(
                 div()
@@ -446,7 +452,7 @@ impl Panel {
                     .text_size(px(10.))
                     .line_height(px(15.))
                     .text_color(color(&t.text_muted))
-                    .child(details),
+                    .child(metadata),
             );
         div()
             .id(("gallery-card", index))

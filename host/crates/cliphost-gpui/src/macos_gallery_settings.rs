@@ -212,6 +212,17 @@ impl Workspace {
     #[cfg(debug_assertions)]
     pub(crate) fn settings_diagnostics(&self, cx: &App) -> (usize, bool, usize) {
         let panel = self.0.read(cx);
+        if panel.fixture && !panel.cache.is_empty() {
+            if let Some((title, metadata)) = panel.sample_labels.borrow().as_ref() {
+                let shown = title.text();
+                let detail = metadata.text();
+                let prefix = if panel.category.pins() { "文字贴图" } else { "蓝色窗口" };
+                assert!(shown.starts_with(prefix) && !detail.trim_matches('…').trim().is_empty(),
+                    "Missing visible gallery text: {shown:?} / {detail:?}");
+            } else {
+                return (panel.visible.len(), panel.category.pins(), 0);
+            }
+        }
         (
             panel.visible.len(),
             panel.page == Some(Page::Settings { pins: true }),

@@ -165,8 +165,13 @@ int rustshot_editor_demo(void) {
         move(NSMakePoint(597,294),6,NO);
         drag(437,370,12);
         hold(4);
-        if (v.marks.lastObject.tool != RSEArrow || !click(RSEHighlight,7) ||
-            !click(RSEColour,5) || !click(RSEColour,0)) return 5;
+        // Select the visible Markup slot, then use its actual cycle key to
+        // choose Highlighter. Hidden alternatives are not clickable controls.
+        if (v.marks.lastObject.tool != RSEArrow || !click(RSEPen,7) || v.tool != RSEPen) return 5;
+        [v keyDown:rseSmokeDigit(@"3",0,NO)];
+        [v layoutSubtreeIfNeeded];
+        if (v.tool != RSEHighlight || [v.bar viewWithTag:RSEHighlight].hidden ||
+            ![v.bar viewWithTag:RSEPen].hidden || !click(RSEColour,5) || !click(RSEColour,0)) return 5;
         move(NSMakePoint(135,380),6,NO);
         drag(407,380,12);
         hold(4);
