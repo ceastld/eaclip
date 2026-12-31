@@ -33,36 +33,117 @@ fn native_close_clipboard_ends_fake_focus_and_allows_next_show() {
 
 #[cfg(feature = "fusion")]
 #[test]
-fn fusion_hotkey_keeps_workspace_and_only_waits_for_transient_windows() {
+fn capture_source_dismisses_only_its_own_surface_and_preserves_pinning() {
+    use crate::fusion::CaptureSource;
     crate::clipboard::force_headless(true);
     let dir = tempdir().unwrap();
     let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
     host.set_main_hwnd(42);
-    assert!(!host.fusion_window_handles(false).contains(&42));
-    assert!(host.fusion_window_handles(true).contains(&42));
+    assert_eq!(host.fusion_window_handle(CaptureSource::Global), 0);
+    assert_eq!(host.fusion_window_handle(CaptureSource::Workspace), 42);
     host.set_main_hwnd(0);
-
-    for (visible, from_workspace) in [(true, false), (false, false), (true, true)] {
-        host.request_show();
-        host.inner.lock().ui.main_visible = visible;
-        host.inner.lock().ui.panel_visible = true;
-        while host.take_chrome_command().is_some() {}
-        host.prepare_fusion_capture(from_workspace).unwrap();
-
-        let commands = std::iter::from_fn(|| host.take_chrome_command()).collect::<Vec<_>>();
-        assert_eq!(
-            commands
-                .iter()
-                .any(|cmd| matches!(cmd, ChromeCommand::HideMain)),
-            from_workspace
-        );
-        assert_eq!(
-            host.inner.lock().ui.main_visible,
-            visible && !from_workspace
-        );
-        assert!(!host.inner.lock().ui.panel_visible);
-        assert!(!host.hide_snapshot().visible);
+    for pinned in [false, true] {
+        for source in [CaptureSource::Global, CaptureSource::Workspace, CaptureSource::Clipboard, CaptureSource::SuperMenu] {
+            host.request_show();
+            host.set_window_pinned(pinned);
+            {
+                let mut inner = host.inner.lock();
+                inner.ui.main_visible = true;
+                inner.ui.panel_visible = true;
+            }
+            while host.take_chrome_command().is_some() {}
+            host.prepare_capture_from(source).unwrap();
+            let commands = std::iter::from_fn(|| host.take_chrome_command()).collect::<Vec<_>>();
+            assert_eq!(commands.iter().any(|cmd| matches!(cmd, ChromeCommand::HideMain)), source == CaptureSource::Workspace);
+            assert_eq!(commands.iter().any(|cmd| matches!(cmd, ChromeCommand::Hide)), source == CaptureSource::Clipboard);
+            assert!(!commands.iter().any(|cmd| matches!(cmd, ChromeCommand::HidePanel)));
+            assert_eq!(host.inner.lock().ui.main_visible, source != CaptureSource::Workspace);
+            assert!(host.inner.lock().ui.panel_visible);
+            assert_eq!(host.hide_snapshot().visible, source != CaptureSource::Clipboard);
+            assert_eq!(host.hide_snapshot().is_pinned, pinned);
+        }
     }
+}
+
+#[cfg(feature = "fusion")]
+#[test]
+fn capture_selector_blur_and_clicks_do_not_dismiss_and_expiry_restores_real_clicks() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.set_window_runtime_ready(true);
+    host.set_clipboard_web_view_ready(true);
+    host.inner.lock().config.enable_no_focus_mode = true;
+    for startup_failed in [false, true] {
+        for pinned in [false, true] {
+            host.request_show();
+            host.set_window_pinned(pinned);
+            host.set_pointer_in_host(true);
+            while host.take_chrome_command().is_some() {}
+            host.prepare_fusion_capture(false).unwrap();
+            let stamp = host.inner.lock().capture_visibility.unwrap().started;
+            if !startup_failed {
+                host.reconcile_capture_visibility(stamp, stamp + Duration::from_millis(10), true, None);
+            }
+            host.notify_deactivated();
+            host.on_foreground_hwnd(123);
+            host.notify_outside_click_at(-10000,-10000);
+            host.set_pointer_in_host(false);
+            assert_eq!(host.poll_hide().reason, "capture-visible");
+            assert!(!host.dispatch_low_level_key(key(0x1B)), "selector must receive Escape");
+            assert!(host.hide_snapshot().visible);
+            assert_eq!(host.hide_snapshot().is_pinned,pinned);
+            if startup_failed {
+                host.reconcile_capture_visibility(stamp, stamp + Duration::from_secs(3), false, Some((10, 10)));
+            } else {
+                let end = stamp + Duration::from_millis(100);
+                host.reconcile_capture_visibility(stamp, end, false, Some((10, 10)));
+                host.reconcile_capture_visibility(stamp, end + Duration::from_millis(210), false, Some((10, 10)));
+            }
+            assert!(host.hide_snapshot().visible);
+            assert!(host.inner.lock().capture_visibility.unwrap().settled);
+            // A real outside click after selection/cancellation restores ordinary policy.
+            assert!(!host.try_dispatch_input_mouse(0x0201, -10000,-10000,0));
+            assert!(host.inner.lock().capture_visibility.is_none());
+            assert_eq!(host.hide_snapshot().visible,pinned);
+        }
+    }
+}
+
+#[cfg(feature = "fusion")]
+#[test]
+fn capture_cancellation_keeps_static_pointer_but_new_motion_restores_auto_hide() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.request_show();
+    host.prepare_fusion_capture(false).unwrap();
+    let stamp = host.inner.lock().capture_visibility.unwrap().started;
+    host.reconcile_capture_visibility(stamp, stamp + Duration::from_secs(3), false, Some((10, 10)));
+    let mut inner = host.inner.lock();
+    assert!(HostState::capture_preserves_pointer_locked(&mut inner, (10, 10)));
+    assert!(!HostState::capture_preserves_pointer_locked(&mut inner, (11, 10)));
+    assert!(inner.capture_visibility.is_none());
+}
+
+#[cfg(feature = "fusion")]
+#[test]
+fn capture_visibility_never_blocks_explicit_hide_or_reopens_retired_clipboard() {
+    crate::clipboard::force_headless(true);
+    let dir = tempdir().unwrap();
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    host.request_show();
+    host.set_window_pinned(true);
+    host.prepare_fusion_capture(false).unwrap();
+    let stamp = host.inner.lock().capture_visibility.unwrap().started;
+    host.window_hide();
+    assert!(!host.hide_snapshot().visible);
+    assert!(host.inner.lock().capture_visibility.is_none());
+    host.reconcile_capture_visibility(stamp, stamp + Duration::from_secs(5), false, None);
+    assert!(!host.hide_snapshot().visible);
+    host.request_show();
+    assert!(host.hide_snapshot().visible);
+    assert!(host.inner.lock().capture_visibility.is_none());
 }
 
 #[test]

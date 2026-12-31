@@ -151,7 +151,7 @@ impl HostState {
 impl HostState {
     /// Capture into a caller-owned PNG and save to the folder selected at launch.
     /// The screenshot worker never touches the clipboard or capture history.
-    pub fn capture_favorite_png(&self, parent: &str) -> Result<bool, String> {
+    pub fn capture_favorite_png(&self, parent: &str, source: crate::fusion::CaptureSource) -> Result<bool, String> {
         use std::{fs, os::windows::process::CommandExt, process::Command, time::{SystemTime, UNIX_EPOCH}};
         use crate::i18n::tr;
         static CAPTURE: Mutex<()> = Mutex::new(());
@@ -165,8 +165,8 @@ impl HostState {
         let dir = tempfile::Builder::new().prefix("eaclip-favorite-").tempdir().map_err(|e| e.to_string())?;
         let session = dir.path().join(format!("capture-{id}"));
         fs::create_dir(&session).map_err(|e| e.to_string())?;
-        // The super menu is a separate floating surface. Dismiss it before capture.
-        self.prepare_favorite_capture()?;
+        // Dismiss only the favorite button owner before capture.
+        self.prepare_capture_from(source)?;
         let deadline = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?
             .as_millis() + 30_000;
         let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)

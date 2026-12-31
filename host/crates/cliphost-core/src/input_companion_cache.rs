@@ -166,6 +166,9 @@ impl HostState {
         host: isize,
         other: isize,
     ) -> Option<bool> {
+        if let Some(surface) = super::input_routing::registered_surface_at(inner, other) {
+            return Some(surface == host);
+        }
         if super::input_routing::input_related(host, other) {
             return Some(true);
         }

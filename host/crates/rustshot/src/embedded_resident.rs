@@ -387,6 +387,15 @@ fn dispatch_with_message(action: &str, capture_message: u32) -> Result<(), Strin
     post(hwnd, capture_message, parameter)
 }
 
+/// The selector owns this named handle until its surface is retired.
+pub fn capture_in_progress() -> bool {
+    use windows::Win32::{Foundation::CloseHandle, System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS}};
+    match unsafe { OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x00100000), false, crate::brand::CAPTURE_MUTEX) } {
+        Ok(handle) => { unsafe { let _ = CloseHandle(handle); } true }
+        Err(_) => false,
+    }
+}
+
 pub fn register_pin(pid: u32) {
     let Some(s) = session() else { return };
     if pid == 0 || pid == std::process::id() {
