@@ -878,12 +878,8 @@ impl ParameterControl {
             })),
         );
         if self.rectangle_mode && !draft.linked {
-            for (corner, id, label) in [
-                (0, "rectangle-radius-tl", tr!("左上", "TL")),
-                (1, "rectangle-radius-tr", tr!("右上", "TR")),
-                (2, "rectangle-radius-br", tr!("右下", "BR")),
-                (3, "rectangle-radius-bl", tr!("左下", "BL")),
-            ] {
+            for (corner, id, zh, en) in crate::rectangle_corners::CONTROLS {
+                let label = crate::i18n::tr(zh, en);
                 row = row.child(
                     self.button(id, label)
                         .when(draft.active == corner, |b| b.bg(rgb(self.palette.selected)))
@@ -945,9 +941,13 @@ impl ParameterControl {
                 ("block32", "32", 32.),
             ],
             ToolbarPanel::Radius => &[
-                ("corner0", tr!("直角", "Square"), 0.),
-                ("corner8", "8", 8.),
-                ("corner20", "20", 20.),
+                (
+                    "corner0",
+                    tr!("直角", "Square"),
+                    crate::rectangle_corners::PRESETS[0],
+                ),
+                ("corner8", "8", crate::rectangle_corners::PRESETS[1]),
+                ("corner20", "20", crate::rectangle_corners::PRESETS[2]),
             ],
             ToolbarPanel::Opacity => &[
                 ("alpha35", "35%", 35.),

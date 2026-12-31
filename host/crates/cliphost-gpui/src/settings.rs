@@ -22,7 +22,7 @@ use cliphost_core::{
 use gpui::{
     div, point, prelude::*, px, relative, size, AnyElement, AnyWindowHandle, App, Bounds,
     Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Pixels, ScrollHandle,
-    SharedString, Subscription, Task, Timer, WeakEntity, Window, WindowBounds, WindowHandle,
+    SharedString, Subscription, Task, Timer, WeakEntity, Window, WindowHandle,
     WindowOptions,
 };
 use crate::crisp_svg::svg;
@@ -6047,25 +6047,19 @@ impl SettingsWindow {
         let (bounds, display_id) =
             fusion_default_bounds(SettingsGeometry::sidebar_width(s), s.height, min, cx);
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
-        let bounds = {
+        let (bounds, display_id) = {
             let (width, height) = settings_default_size(s.height, s.min_width, s.min_height);
-            Bounds::centered(None, size(px(width), px(height)), cx)
+            crate::platform::initial_popup_bounds(size(px(width), px(height)), min, cx)
         };
         let handle = cx
             .open_window(
                 WindowOptions {
-                    titlebar: None,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
-                    display_id,
                     // Native presentation handles focus after GPUI releases
                     // its borrow, without the framework's synthetic Alt key.
-                    focus: false,
                     show: !background_qa || (cfg!(all(target_os = "macos", debug_assertions, feature = "fusion"))
                         && std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref() == Ok("1")
                         && page.as_deref() == Some(HOME_PAGE)),
-                    window_min_size: Some(min),
-                    ..Default::default()
+                    ..crate::platform::hidden_tool_options(bounds, display_id, min, false)
                 },
                 move |window, cx| {
                     window.set_window_title("EaClip");

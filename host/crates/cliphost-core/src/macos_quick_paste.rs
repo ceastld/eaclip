@@ -284,6 +284,7 @@ mod native {
         cancelled: Arc<AtomicBool>,
         claimed: AtomicBool,
         version: i64,
+        queue_token: Option<u64>,
         deadline: Instant,
         fifo_generation: u64,
         cancel_generation: u64,
@@ -300,6 +301,9 @@ mod native {
         pub can_arm: bool,
         pub can_delete: bool,
         pub key_snapshot: u64,
+        /// One-based position of the head and total count at arm time.
+        /// This is display data, never authority for a queue operation.
+        pub queue_progress: Option<(u32, u32)>,
         ticket: Arc<Ticket>,
         order: Vec<FifoCandidate>,
         entries: Vec<macos_fifo::Entry>,
@@ -322,7 +326,7 @@ mod native {
     }
 
     impl Ticket {
-        fn current(&self, inner: &HostInner) -> bool {
+        fn live(&self, inner: &HostInner) -> bool {
             std::ptr::eq(inner.macos_quick.as_ptr(), self)
                 && !self.cancelled.load(Ordering::Acquire)
                 && Instant::now() < self.deadline
@@ -330,7 +334,21 @@ mod native {
                 && inner.qp.cancel_generation == self.cancel_generation
                 && inner.config.mask_sensitive_text == self.mask_sensitive
                 && inner.macos_mask_epoch == self.mask_epoch
-                && idle(inner)
+        }
+
+        fn current(&self, inner: &HostInner) -> bool {
+            self.live(inner) && match self.queue_token {
+                None => idle(inner),
+                Some(token) => inner.macos_fifo.quick_entries(inner, token, self.version).is_some(),
+            }
+        }
+
+        // A reserved delivery is busy, which deliberately invalidates all
+        // further preview requests. Its original privacy and gesture guards
+        // must still hold through the final accessibility press.
+        pub(in crate::host) fn queue_gesture_current(&self, inner: &HostInner, token: u64) -> bool {
+            self.queue_token == Some(token) && self.claimed.load(Ordering::Acquire)
+                && self.live(inner) && !inner.qp.overlay_visible && !inner.qp.commit_in_flight
         }
     }
 
@@ -409,8 +427,37 @@ mod native {
             self.quick_load(version, cancelled, deadline, pasteboard_version)
         }
 
+        /// Explicit held Option gesture only. Loading does not reserve or
+        /// advance anything, and the menu never receives these rows.
+        pub fn macos_quick_queue_start(
+            &self, token: u64, version: i64, cancelled: Arc<AtomicBool>,
+        ) -> Result<MacQuickSession, String> {
+            self.require_external_effects("preview Mac paste queue")?;
+            self.quick_load_for(Some(token), version, cancelled,
+                Instant::now() + Duration::from_secs(30), pasteboard_version)
+        }
+
         fn quick_load(
             &self,
+            version: i64,
+            cancelled: Arc<AtomicBool>,
+            deadline: Instant,
+            board: impl Fn() -> Option<i64>,
+        ) -> Result<MacQuickSession, String> {
+            self.quick_load_for(None, version, cancelled, deadline, board)
+        }
+
+        #[cfg(test)]
+        pub(in crate::host) fn test_queue_load(
+            &self, token: u64, version: i64, cancelled: Arc<AtomicBool>,
+        ) -> Result<MacQuickSession, String> {
+            self.quick_load_for(Some(token), version, cancelled,
+                Instant::now() + Duration::from_secs(30), || Some(version))
+        }
+
+        fn quick_load_for(
+            &self,
+            queue_token: Option<u64>,
             version: i64,
             cancelled: Arc<AtomicBool>,
             deadline: Instant,
@@ -419,22 +466,27 @@ mod native {
             if version < 0 || board() != Some(version) {
                 return Err(RETIRED.get().into());
             }
-            let (ticket, store, paths, hidden) = {
+            let (ticket, store, paths, hidden, queue) = {
                 let mut inner = self.inner.lock();
                 if cancelled.load(Ordering::Acquire) || deadline <= Instant::now() {
                     return Err(RETIRED.get().into());
                 }
-                if !idle(&inner) {
+                let queue = if let Some(token) = queue_token {
+                    let entries = inner.macos_fifo.quick_entries(&inner, token, version)
+                        .ok_or(RETIRED.get())?;
+                    Some((entries.to_vec(), inner.fifo_total as u32))
+                } else if !idle(&inner) {
                     return Err(tr(
                         "请先完成或取消连续粘贴。",
                         "Finish or cancel sequential paste first.",
                     )
                     .into());
-                }
+                } else { None };
                 let ticket = Arc::new(Ticket {
                     cancelled,
                     claimed: AtomicBool::new(false),
                     version,
+                    queue_token,
                     deadline,
                     fifo_generation: inner.fifo_generation,
                     cancel_generation: inner.qp.cancel_generation,
@@ -447,15 +499,42 @@ mod native {
                 if let Some(clear) = &inner.pending_clear {
                     hidden.extend(clear.ids.iter().cloned());
                 }
-                (ticket, inner.store.clone(), inner.paths.clone(), hidden)
+                (ticket, inner.store.clone(), inner.paths.clone(), hidden, queue)
             };
-            let list = candidates(
-                &store,
-                &hidden,
-                ticket.config.list_limit,
-                || ticket.current(&self.inner.lock()),
-                |item| eligible(&paths, item),
-            )?;
+            let queue_progress = queue.as_ref().map(|(entries, total)| {
+                (*total - entries.len() as u32 + 1, *total)
+            });
+            let list = if let Some((entries, _)) = queue {
+                // Preserve the exact remaining suffix. Filtering, sorting or
+                // falling back to recent history could paste the wrong field.
+                let mut rows = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if hidden.contains(&entry.id) || !ticket.current(&self.inner.lock()) {
+                        return Err(RETIRED.get().into());
+                    }
+                    let item = store.lock().get_clip(&entry.id).map_err(|_| CHANGED.get())?;
+                    entry.check(&item)?;
+                    let mut access = eligible(&paths, &item).ok_or(CHANGED.get())?;
+                    // Retain any file identity captured before arming. A
+                    // queue preview must not acquire new Finder permissions.
+                    access.file = None;
+                    let mut row = summary(&item).ok_or(CHANGED.get())?;
+                    row.number = rows.len() as i32 + 1;
+                    rows.push(Candidate {
+                        row, access, entry, order: fifo_candidate(&item),
+                        storage_revision: storage_revision(&item),
+                    });
+                }
+                rows
+            } else {
+                candidates(
+                    &store,
+                    &hidden,
+                    ticket.config.list_limit,
+                    || ticket.current(&self.inner.lock()),
+                    |item| eligible(&paths, item),
+                )?
+            };
             if board() != Some(version) {
                 return Err(RETIRED.get().into());
             }
@@ -472,19 +551,23 @@ mod native {
                     )
                     .into());
                 }
-                let (index, age) = inner
-                    .qp
-                    .remembered
-                    .map(|m| (m.next_index, m.at.elapsed().as_secs_f64()))
-                    .unwrap_or((i32::MIN, f64::MAX));
-                resolve_chord_selection_index(
-                    0,
-                    list.len() as i32,
-                    inner.qp_config.remember_selection,
-                    inner.qp_config.selection_memory_seconds,
-                    index,
-                    age,
-                )
+                if queue_progress.is_some() {
+                    0
+                } else {
+                    let (index, age) = inner
+                        .qp
+                        .remembered
+                        .map(|m| (m.next_index, m.at.elapsed().as_secs_f64()))
+                        .unwrap_or((i32::MIN, f64::MAX));
+                    resolve_chord_selection_index(
+                        0,
+                        list.len() as i32,
+                        inner.qp_config.remember_selection,
+                        inner.qp_config.selection_memory_seconds,
+                        index,
+                        age,
+                    )
+                }
             };
             let key_snapshot = key_snapshot(&ticket.config, ticket.cancel_generation);
             let [delete, fifo, _, _] = (key_snapshot as u32).to_le_bytes();
@@ -493,9 +576,10 @@ mod native {
                 selected,
                 deadline,
                 mask_sensitive: ticket.mask_sensitive,
-                can_arm: fifo != 0 && ticket.config.enable_fifo_shortcut,
-                can_delete: delete != 0 && ticket.config.enable_delete_shortcut,
+                can_arm: queue_progress.is_none() && fifo != 0 && ticket.config.enable_fifo_shortcut,
+                can_delete: queue_progress.is_none() && delete != 0 && ticket.config.enable_delete_shortcut,
                 key_snapshot,
+                queue_progress,
                 ticket,
                 order: Vec::with_capacity(list.len()),
                 entries: Vec::with_capacity(list.len()),
@@ -729,6 +813,22 @@ mod native {
     }
 
     impl MacQuickSession {
+        pub(in crate::host) fn queue_token(&self) -> Option<u64> {
+            self.ticket.queue_token
+        }
+
+        pub(in crate::host) fn claim_queue(
+            &self, inner: &HostInner, index: usize, entry: &macos_fifo::Entry, token: u64, board: i64,
+        ) -> Result<Arc<Ticket>, String> {
+            if self.queue_token() != Some(token) || self.ticket.version != board
+                || self.entries.get(index) != Some(entry) || !self.valid(inner, index)
+                || self.ticket.claimed.swap(true, Ordering::AcqRel)
+            {
+                return Err(RETIRED.get().into());
+            }
+            Ok(self.ticket.clone())
+        }
+
         pub fn can_preview_row(&self, index: usize) -> bool {
             !self.ticket.mask_sensitive && !self.mask_sensitive
                 && !self.ticket.claimed.load(Ordering::Acquire)
@@ -763,7 +863,7 @@ mod native {
         }
 
         fn remember(&self, inner: &mut HostInner, index: usize) {
-            if self.valid(inner, index)
+            if self.queue_token().is_none() && self.valid(inner, index)
                 && inner.qp_config.remember_selection
                 && inner.qp_config.selection_memory_seconds > 0
             {
@@ -777,7 +877,7 @@ mod native {
 
         fn claim(&self, host: &HostState, index: usize, remember: bool) -> Result<(), String> {
             let mut inner = host.inner.lock();
-            if !self.ticket.current(&inner)
+            if self.queue_token().is_some() || !self.ticket.current(&inner)
                 || index >= self.order.len()
                 || self.ticket.claimed.swap(true, Ordering::AcqRel)
                 || !visible(&inner, &self.order[index].id)
@@ -818,7 +918,7 @@ mod native {
             received: Instant,
             board: impl Fn() -> Option<i64>,
         ) -> Result<(), String> {
-            if !self.rows.get(index).is_some_and(|row| row.kind == "ImageClipItem")
+            if self.queue_token().is_some() || !self.rows.get(index).is_some_and(|row| row.kind == "ImageClipItem")
                 || board() != Some(self.ticket.version)
             {
                 return Err(RETIRED.get().into());
@@ -836,7 +936,7 @@ mod native {
 
         fn link_body(&self, index: usize, item: &ClipRecord) -> Result<&str, String> {
             let row = self.rows.get(index).ok_or(RETIRED.get())?;
-            if row.truncated
+            if self.queue_token().is_some() || row.truncated
                 || self.order.get(index).is_none_or(|entry| entry.id != item.id)
                 || self.storage_revisions.get(index) != Some(&storage_revision(item))
                 || !matches!(item.kind, ClipKind::TextClipItem | ClipKind::LinkClipItem)
@@ -888,7 +988,7 @@ mod native {
         }
 
         pub fn can_preview_file(&self, index: usize) -> bool {
-            !self.ticket.mask_sensitive
+            self.queue_token().is_none() && !self.ticket.mask_sensitive
                 && !self.mask_sensitive
                 && self.access.get(index).is_some_and(|a| a.file.is_some())
                 && self.rows.get(index).is_some_and(|row| {
@@ -1537,6 +1637,27 @@ mod native {
                     .publish(&host, 0, Instant::now(), prepared, &handles, None)
                     .is_err());
             }
+        }
+
+        #[test]
+        fn macos_quick_queue_keeps_bound_finder_stamp_without_new_preview_access() {
+            let (root, _data, host, item) = file_fixture();
+            let path = Path::new(&item.file_paths[0]);
+            let session = open(&host, VERSION);
+            assert!(session.request_file(&host, 0, || Some(VERSION)));
+            session.claim(&host, 0, false).unwrap();
+            session.arm(&host, 0, || Some(VERSION)).unwrap();
+            let token = host.inner.lock().macos_fifo.test_token();
+            let queue = host.test_queue_load(token, VERSION, Arc::new(AtomicBool::new(false))).unwrap();
+            assert_eq!(queue.queue_progress, Some((1, 1)));
+            assert!(!queue.can_preview_file(0));
+            assert!(!queue.request_file(&host, 0, || Some(VERSION)));
+            assert!(queue.claim(&host, 0, true).is_err());
+            let old = root.path().join("old.png");
+            std::fs::rename(path, &old).unwrap();
+            std::fs::copy(&old, path).unwrap();
+            assert!(queue.load_source(&host, 0).is_err());
+            assert!(host.test_queue_load(token, VERSION, Arc::new(AtomicBool::new(false))).is_err());
         }
 
         #[test]

@@ -29,7 +29,24 @@ static BOOL rsepInteger(id value) {
         !CFNumberIsFloatType((__bridge CFNumberRef)value) &&
         [value unsignedLongLongValue] <= 0xffffff;
 }
+// Integer-only presets. The five fields form one optional block. Older
+// rectangle styles without this block retain their square linked corners.
+static RSEBoxCorners rsepCorners(NSDictionary *s) {
+    return (RSEBoxCorners){{[s[@"cornerTL"] unsignedIntValue]/100000.f,
+                            [s[@"cornerTR"] unsignedIntValue]/100000.f,
+                            [s[@"cornerBR"] unsignedIntValue]/100000.f,
+                            [s[@"cornerBL"] unsignedIntValue]/100000.f},
+                            [s[@"separate"] unsignedIntValue]};
+}
+static NSDictionary *rsepCornerFields(RSEBoxCorners c) {
+    return @{@"cornerTL":@(lround(c.values[0]*100000.)),@"cornerTR":@(lround(c.values[1]*100000.)),
+             @"cornerBR":@(lround(c.values[2]*100000.)),@"cornerBL":@(lround(c.values[3]*100000.)),
+             @"separate":@(c.independent)};
+}
 static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
+    if (t == RSEBox && [key isEqual:@"separate"]) return n <= 1;
+    if (t == RSEBox && [@[@"cornerTL",@"cornerTR",@"cornerBR",@"cornerBL"] containsObject:key])
+        return n <= 5000000;
     if ([key isEqual:@"diameter"]) return t == RSEEraser ? n >= 12 && n <= 200 :
         (t == RSEPixelEraser || t == RSEFillBrush) && n >= 4 && n <= 80;
     if ([key isEqual:@"weight"]) return t != RSEHighlightBox && !rseEraser(t) && t != RSEFillBrush &&
@@ -60,6 +77,12 @@ static BOOL rsepValid(RSETool tool, NSDictionary *style) {
     for (NSString *field in style) {
         NSNumber *value = style[field];
         if (!rsepInteger(value) || !rsepValidField(tool,field,value.unsignedIntegerValue)) return NO;
+    }
+    if (tool == RSEBox) {
+        NSUInteger fields = 0;
+        for (NSString *key in @[@"cornerTL",@"cornerTR",@"cornerBR",@"cornerBL",@"separate"])
+            fields += style[key] != nil;
+        if (fields && (fields != 5 || !rseValidCorners(rsepCorners(style)))) return NO;
     }
     return !([style[@"arrow"] integerValue] == RSEADart && [style[@"dashed"] boolValue]);
 }

@@ -11,7 +11,7 @@ use std::{
 use cliphost_core::{i18n::tr, window_place::overlay_work_area_from_point};
 use gpui::{
     canvas, div, point, prelude::*, px, relative, AnimationExt, AnyElement, Context, Hsla,
-    MouseButton, PathBuilder, Task, Timer, WeakEntity, Window, WindowHandle, WindowOptions,
+    MouseButton, PathBuilder, Task, Timer, WeakEntity, Window, WindowHandle,
 };
 use gpui_rsx::rsx;
 use serde_json::{json, Value};
@@ -484,15 +484,7 @@ impl KeyboardPasteStatus {
                 let dark = self.dark;
                 let handle = cx
                     .open_window(
-                        WindowOptions {
-                            titlebar: None,
-                            focus: false,
-                            show: false,
-                            is_resizable: false,
-                            is_minimizable: false,
-                            window_background: gpui::WindowBackgroundAppearance::Transparent,
-                            ..Default::default()
-                        },
+                        crate::platform::popup::passive_options(),
                         move |window, cx| {
                             window.set_window_title(tr(
                                 "EaClip · 数字键提示",

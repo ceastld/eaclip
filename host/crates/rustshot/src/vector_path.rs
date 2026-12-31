@@ -2,25 +2,8 @@
 use crate::annotation::{distance_to_segment, Point};
 use std::fmt::Write;
 const FLATNESS: f32 = 0.03;
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Span {
-    Line {
-        start: Point,
-        end: Point,
-    },
-    Cubic {
-        start: Point,
-        control1: Point,
-        control2: Point,
-        end: Point,
-    },
-}
+pub use crate::rectangle_corners::Span;
 impl Span {
-    pub fn start(self) -> Point {
-        match self {
-            Self::Line { start, .. } | Self::Cubic { start, .. } => start,
-        }
-    }
     pub fn at(self, t: f32) -> Point {
         match self {
             Self::Line { start, end } => lerp(start, end, t),
@@ -35,11 +18,6 @@ impl Span {
                 let cd = lerp(control2, end, t);
                 lerp(lerp(ab, bc, t), lerp(bc, cd, t), t)
             }
-        }
-    }
-    pub fn end(self) -> Point {
-        match self {
-            Self::Line { end, .. } | Self::Cubic { end, .. } => end,
         }
     }
 }
@@ -186,162 +164,14 @@ impl VectorPath {
     }
     /// 基础图形保留贝塞尔几何，避免固定数量的短线段在放大后变成折边。
     pub fn rectangle(b: crate::annotation::Bounds, radius: f32) -> Self {
-        let r = radius.max(0.).min(b.width / 2.).min(b.height / 2.);
-        let (x, y, right, bottom) = (b.x, b.y, b.x + b.width, b.y + b.height);
-        if r <= 0. {
-            return Self::polyline(
-                &[
-                    Point { x, y },
-                    Point { x: right, y },
-                    Point {
-                        x: right,
-                        y: bottom,
-                    },
-                    Point { x, y: bottom },
-                ],
-                false,
-                true,
-            );
-        }
-        let mut path = Self::default();
-        let mut last = Point { x: x + r, y };
-        for (end, cx, cy, angle) in [
-            (
-                Point { x: right - r, y },
-                right - r,
-                y + r,
-                -std::f32::consts::FRAC_PI_2,
-            ),
-            (
-                Point {
-                    x: right,
-                    y: bottom - r,
-                },
-                right - r,
-                bottom - r,
-                0.,
-            ),
-            (
-                Point {
-                    x: x + r,
-                    y: bottom,
-                },
-                x + r,
-                bottom - r,
-                std::f32::consts::FRAC_PI_2,
-            ),
-            (Point { x, y: y + r }, x + r, y + r, std::f32::consts::PI),
-        ] {
-            path.spans.push(Span::Line { start: last, end });
-            let arc = Self::arc(
-                Point { x: cx, y: cy },
-                r,
-                r,
-                angle,
-                std::f32::consts::FRAC_PI_2,
-                2,
-            );
-            last = arc.spans.last().unwrap().end();
-            path.spans.extend(arc.spans);
-        }
-        // 消除三角函数舍入带来的闭合缝隙。
-        let first = path.spans[0].start();
-        if let Some(Span::Cubic { end, .. }) = path.spans.last_mut() {
-            *end = first;
-        }
-        path
+        Self::rectangle_corners(b, [radius; 4])
     }
-    /// 四角按局部 TL/TR/BR/BL 编号；有效等值复用旧联动圆角路径。
+    /// 四角按对象局部 TL/TR/BR/BL 编号。
     pub fn rectangle_corners(b: crate::annotation::Bounds, radii: [f32; 4]) -> Self {
-        let radii = radii.map(|r| r.max(0.).min(b.width / 2.).min(b.height / 2.));
-        if radii.iter().all(|&r| r == radii[0]) {
-            return Self::rectangle(b, radii[0]);
+        Self {
+            spans: crate::rectangle_corners::path(b, radii),
+            ..Self::default()
         }
-        let [tl, tr, br, bl] = radii;
-        let (x, y, right, bottom) = (b.x, b.y, b.x + b.width, b.y + b.height);
-        let first = Point { x: x + tl, y };
-        let mut last = first;
-        let mut path = Self::default();
-        for (end, center, radius, angle, next) in [
-            (
-                Point { x: right - tr, y },
-                Point {
-                    x: right - tr,
-                    y: y + tr,
-                },
-                tr,
-                -std::f32::consts::FRAC_PI_2,
-                Point {
-                    x: right,
-                    y: y + tr,
-                },
-            ),
-            (
-                Point {
-                    x: right,
-                    y: bottom - br,
-                },
-                Point {
-                    x: right - br,
-                    y: bottom - br,
-                },
-                br,
-                0.,
-                Point {
-                    x: right - br,
-                    y: bottom,
-                },
-            ),
-            (
-                Point {
-                    x: x + bl,
-                    y: bottom,
-                },
-                Point {
-                    x: x + bl,
-                    y: bottom - bl,
-                },
-                bl,
-                std::f32::consts::FRAC_PI_2,
-                Point { x, y: bottom - bl },
-            ),
-            (
-                Point { x, y: y + tl },
-                Point {
-                    x: x + tl,
-                    y: y + tl,
-                },
-                tl,
-                std::f32::consts::PI,
-                first,
-            ),
-        ] {
-            path.spans.push(Span::Line { start: last, end });
-            last = end;
-            if radius > 0. {
-                let mut arc = Self::arc(
-                    center,
-                    radius,
-                    radius,
-                    angle,
-                    std::f32::consts::FRAC_PI_2,
-                    2,
-                );
-                // 接点使用边缘精确坐标，避免三角函数舍入形成路径缝隙。
-                if let Some(Span::Cubic { start, .. }) = arc.spans.first_mut() {
-                    *start = end;
-                }
-                if let Some(Span::Cubic { end, .. }) = arc.spans.last_mut() {
-                    *end = next;
-                }
-                last = next;
-                path.spans.extend(arc.spans);
-            }
-        }
-        if let Some(Span::Line { end, .. } | Span::Cubic { end, .. }) = path.spans.last_mut() {
-            *end = first;
-        }
-        path
     }
     pub fn ellipse(b: crate::annotation::Bounds) -> Self {
         let mut path = Self::arc(
@@ -362,30 +192,8 @@ impl VectorPath {
         path
     }
     fn arc(center: Point, rx: f32, ry: f32, start: f32, sweep: f32, count: usize) -> Self {
-        let step = sweep / count as f32;
-        let handle = 4. / 3. * (step / 4.).tan();
         let mut spans = Vec::with_capacity(count);
-        for i in 0..count {
-            let a = start + i as f32 * step;
-            let b = a + step;
-            let p = |t: f32| Point {
-                x: center.x + rx * t.cos(),
-                y: center.y + ry * t.sin(),
-            };
-            let (start, end) = (p(a), p(b));
-            spans.push(Span::Cubic {
-                start,
-                control1: Point {
-                    x: start.x - rx * a.sin() * handle,
-                    y: start.y + ry * a.cos() * handle,
-                },
-                control2: Point {
-                    x: end.x + rx * b.sin() * handle,
-                    y: end.y - ry * b.cos() * handle,
-                },
-                end,
-            });
-        }
+        crate::rectangle_corners::append_arc(&mut spans, center, rx, ry, start, sweep, count);
         Self {
             spans,
             ..Default::default()

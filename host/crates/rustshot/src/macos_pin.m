@@ -776,7 +776,7 @@ static void pinAttachDocument(RSPinPanel *pin, RSEPinDocument *document, NSUInte
 }
 @end
 
-@class RSPinDirect, RSPinFind;
+@class RSPinDirect, RSPinFind, RSPinLoupe;
 @interface RSPinCanvas : NSView
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic, strong) RSPinFind *find;
@@ -785,7 +785,7 @@ static void pinAttachDocument(RSPinPanel *pin, RSEPinDocument *document, NSUInte
 @property(nonatomic) NSPoint anchor;
 @property(nonatomic) NSPoint pointer;
 @property(nonatomic) BOOL draggingCrop;
-@property(nonatomic, copy) NSString *sample;
+@property(nonatomic, strong) RSPinLoupe *loupe;
 @property(nonatomic, strong) VNRecognizeTextRequest *readingRequest;
 @property(nonatomic, strong) RSPinReading *reading;
 @property(nonatomic, strong) RSPinDirect *direct;
@@ -815,6 +815,7 @@ static int pinDuplicate(RSPinPanel *pin);
 #import "macos_pin_direct.h"
 #import "macos_pin_find.h"
 #import "macos_pin_scan.h"
+#import "macos_pin_loupe.h"
 
 // No reload or reconstruction. The editor attaches a document only for
 // ordinary, fully contained ink on an independent rectangular crop.
@@ -1020,6 +1021,9 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)selectTool:(RSPinOperation)tool {
     if (tool != RSNone && ((RSPinPanel *)self.window).comparison) return;
+    if (tool == RSPick && !pinCanPick((RSPinPanel *)self.window)) return;
+    [self.loupe clear];
+    self.loupe = nil;
     [((RSPinPanel *)self.window).scan cancel];
     BOOL leavingReview = self.reading.reviewing;
     self.selectionMenuToken = nil;
@@ -1030,7 +1034,12 @@ static NSDictionary *textStyle(CGFloat size) {
     self.reading = nil;
     self.tool = tool;
     self.draggingCrop = NO;
-    self.sample = nil;
+    if (tool == RSPick) {
+        self.loupe = [[RSPinLoupe alloc] initForCanvas:self];
+        [self.window makeKeyWindow];
+        [self.window makeFirstResponder:self];
+        [self.loupe refresh];
+    }
     self.window.acceptsMouseMovedEvents = tool == RSPick || tool == RSReadText;
     if (leavingReview) [shelf() refresh];
     [self.window invalidateCursorRectsForView:self];
@@ -1343,6 +1352,10 @@ static NSDictionary *textStyle(CGFloat size) {
     if ([pin isKeyWindow] && (flags & NSEventModifierFlagCommand) && !pin.finishingPin) {
         NSString *key = event.charactersIgnoringModifiers.lowercaseString;
         BOOL plain = flags == NSEventModifierFlagCommand;
+        if (self.tool == RSPick && plain && [key isEqual:@"c"]) {
+            if (!event.isARepeat) [self.loupe copyColor];
+            return YES;
+        }
         if (plain && pin.picture && [key isEqual:@"f"]) {
             if (!event.isARepeat) [self openFind:self];
             return YES;
@@ -1389,11 +1402,24 @@ static NSDictionary *textStyle(CGFloat size) {
     }
     return [super performKeyEquivalent:event];
 }
+- (void)flagsChanged:(NSEvent *)event {
+    if (self.tool == RSPick) [self.loupe observeShift:event.modifierFlags];
+    else [super flagsChanged:event];
+}
 - (void)keyDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (pin.input) { [super keyDown:event]; return; }
     NSEventModifierFlags keys = event.modifierFlags & (NSEventModifierFlagCommand |
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (self.tool == RSPick && pin.keyWindow && !(keys & ~NSEventModifierFlagShift)) {
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if (!event.isARepeat) {
+            if (event.keyCode == 53) [self selectTool:RSNone];
+            else if ([key isEqual:@"p"]) [self.loupe toggleCoordinates];
+            else if ([key isEqual:@"c"]) [self.loupe copyColor];
+        }
+        return;
+    }
     if (pin.keyWindow && !keys && !pin.finishingPin) {
         if (event.keyCode == 53) { if (!event.isARepeat) [self cancelOperation:self]; return; }
         if (pin.picture && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"h"]) {
@@ -1457,11 +1483,13 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)mouseEntered:(NSEvent *)event {
     self.hovering = YES;
+    if (self.tool == RSPick) [self.loupe refresh];
     self.needsDisplay = YES;
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (!self.direct && !self.tool && pin.picture && !pin.comparison) pinScheduleDirect();
 }
 - (void)mouseExited:(NSEvent *)event {
+    [self.loupe clear];
     if (!self.tool && self.direct.result && NSCursor.currentCursor == NSCursor.IBeamCursor)
         [NSCursor.arrowCursor set];
     self.hovering = NO;
@@ -1526,7 +1554,8 @@ static NSDictionary *textStyle(CGFloat size) {
                 hint = [NSString stringWithFormat:@"%.0f × %.0f", pixels.size.width, pixels.size.height];
             }
         } else if (self.tool == RSPick) {
-            hint = self.sample ?: label(@"点击复制色值 · 右键取消", @"Click to copy HEX · Right-click cancels");
+            if (self.loupe.card.tile) return;
+            hint = label(@"移到不透明像素上取色 · Esc 退出", @"Point at an opaque pixel · Esc exits");
         } else if (self.tool == RSReadText) {
             if (self.find.current) {
                 [self.find.hits drawInFrame:imageFrame(rect,pin.picture.size) current:self.find.index];
@@ -1601,19 +1630,7 @@ static NSDictionary *textStyle(CGFloat size) {
         if (moved) self.needsDisplay = YES;
         return;
     }
-    if (self.tool != RSPick) return;
-    NSImage *image = ((RSPinPanel *)self.window).picture;
-    NSRect frame = imageFrame(self.bounds, image.size);
-    self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
-    NSString *hex = nil;
-    if (NSPointInRect(self.pointer, frame)) {
-        size_t x = (self.pointer.x - NSMinX(frame)) * image.size.width / NSWidth(frame);
-        size_t y = (NSMaxY(frame) - self.pointer.y) * image.size.height / NSHeight(frame);
-        hex = pinHex([image CGImageForProposedRect:NULL context:nil hints:nil],
-                     MIN(x, (size_t)image.size.width - 1), MIN(y, (size_t)image.size.height - 1));
-    }
-    self.sample = hex;
-    self.needsDisplay = YES;
+    if (self.tool == RSPick) [self.loupe refresh];
 }
 - (void)mouseDragged:(NSEvent *)event {
     if (self.tool == RSReadText) {
@@ -1672,9 +1689,7 @@ static NSDictionary *textStyle(CGFloat size) {
         if (event.modifierFlags & NSEventModifierFlagControl) {
             [self selectTool:RSNone];
         } else if (self.tool == RSPick) {
-            [self mouseMoved:event];
-            if (self.sample) [pin copyHex:self.sample];
-            [self selectTool:RSNone];
+            if ([self.loupe copyColor]) [self selectTool:RSNone];
         } else if (NSPointInRect(p, imageFrame(self.bounds, pin.picture.size))) {
             self.draggingCrop = YES;
             self.anchor = p;
@@ -2273,6 +2288,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 - (void)resignKeyWindow {
     if (!self.scan.presenting) [self.scan cancel];
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    if ([canvas isKindOfClass:RSPinCanvas.class] && canvas.tool == RSPick) [canvas selectTool:RSNone];
     if ([canvas isKindOfClass:RSPinCanvas.class] && canvas.textTracking) {
         canvas.textTracking = NO;
         [canvas.reading endSelectionDrag];
@@ -2445,6 +2461,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (self.working) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     if (canvas.find) { [canvas.find focus]; return; }
+    if (canvas.tool == RSPick) { [canvas.loupe copyColor]; return; }
     if (canvas.tool == RSReadText) {
         if (canvas.temporaryReading && canvas.readyText != canvas.reading) { [canvas discardDirect]; return; }
         NSString *selection = canvas.reading.selectedText;
@@ -3019,6 +3036,8 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)operate:(NSMenuItem *)item {
     if (self.comparison || self.working || pinMarkOperation(item.tag)) return;
+    if (item.tag == RSPick && (![item.representedObject isEqual:@[@(shelf().generation),@(self.contentEpoch)]] ||
+        item.target != self || !item.enabled || ((RSPinCanvas *)self.contentView).tool || !pinCanPick(self))) return;
     if (pinImageOperation(item.tag) && ![item.representedObject isEqual:@(self.contentEpoch)]) return;
     if (item.tag == RSPick || item.tag == RSCrop)
         [(RSPinCanvas *)self.contentView selectTool:item.tag];
@@ -3118,9 +3137,12 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         NSMenuItem *crop = menuAction(menu, label(@"拖动裁剪…", @"Drag to Crop…"), self, @selector(operate:));
         crop.tag = RSCrop;
         crop.enabled = !self.working && !self.locked;
-        NSMenuItem *pick = menuAction(menu, label(@"取色并复制 HEX…", @"Pick and Copy HEX…"), self, @selector(operate:));
+        NSMenuItem *pick = menuAction(menu, label(@"拾取图像颜色…", @"Pick Image Color…"), self, @selector(operate:));
         pick.tag = RSPick;
-        pick.enabled = !self.working;
+        pick.representedObject = @[@(shelf().generation),@(self.contentEpoch)];
+        pick.enabled = pinCanPick(self);
+        pick.toolTip = label(@"Shift 切换 RGB 与 HEX，P 切换坐标，C 复制。单击复制并退出。",
+                             @"Shift switches RGB and HEX, P changes coordinates, C copies. Click to copy and exit.");
         NSMenuItem *transform = menuAction(menu, label(@"旋转与翻转", @"Rotate and Flip"), nil, NULL);
         NSMenu *tools = [[NSMenu alloc] initWithTitle:transform.title];
         tools.autoenablesItems = NO;
@@ -4855,6 +4877,147 @@ static BOOL pinComparisonPixels(RSPinCanvas *view, CGImageRef reference, NSStrin
     }
 }
 
+// No ordered windows or desktop capture. Test a 2× projection, then use the
+// real responder with a letterboxed synthetic raster and a private pasteboard.
+static int pinLoupeSmoke(void) {
+    uint8_t rgba[] = {
+        255,0,0,255, 0,255,0,255, 0,0,255,255,
+        0,255,255,255, 0,0,0,0, 255,255,0,255
+    };
+    CGContextRef ctx = pinBitmap(3,2,rgba);
+    if (!ctx) return 810;
+    __attribute__((objc_precise_lifetime)) id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    CGImageRef image = (__bridge CGImageRef)source;
+    if (!image) return 811;
+    NSPoint pixel;
+    NSRect retina = NSMakeRect(0,0,1.5,1);
+    if (!pinLoupePixel(image,retina,NSMakePoint(1.25,.75),&pixel) ||
+        !NSEqualPoints(pixel,NSMakePoint(2,0)) ||
+        pinLoupePixel(NULL,retina,NSZeroPoint,&pixel) ||
+        pinLoupePixel(image,retina,NSMakePoint(NAN,0),&pixel) ||
+        pinLoupePixel(image,NSZeroRect,NSZeroPoint,&pixel)) return 812;
+    NSRect work = NSMakeRect(-1280,20,1280,720);
+    for (int i=0; i<4; ++i) {
+        NSPoint cursor = NSMakePoint((i&1) ? -1 : -1279,(i&2) ? 21 : 739);
+        NSRect frame = pinLoupeFrame(work,cursor,NSMakeSize(204,238));
+        if (NSIsEmptyRect(frame) || !NSContainsRect(work,frame) ||
+            NSPointInRect(cursor,NSInsetRect(frame,-6,-6))) return 813;
+    }
+    RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,300,300)
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    pin.releasedWhenClosed = NO;
+    RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+    pin.contentView = view;
+    pin.simulatedVisible = YES;
+    pin.natural = NSMakeSize(3,2);
+    pin.zoom = 1;
+    pin.picture = [[NSImage alloc] initWithCGImage:image size:pin.natural];
+    pin.png = pngData(image);
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    if (!board) return 814;
+    [shelf().pins addObject:pin];
+    @try {
+        void (^key)(unsigned short,NSString *,NSEventModifierFlags,BOOL) =
+            ^(unsigned short code, NSString *s, NSEventModifierFlags flags, BOOL repeat) {
+                NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                    modifierFlags:flags timestamp:0 windowNumber:0 context:nil characters:s
+                    charactersIgnoringModifiers:s isARepeat:repeat keyCode:code];
+                if (flags & NSEventModifierFlagCommand) [view performKeyEquivalent:event];
+                else [view keyDown:event];
+            };
+        NSMenuItem *pick = [pin.pinMenu itemWithTag:RSPick];
+        if (!pick.enabled || pick.target != pin || pick.action != @selector(operate:)) return 815;
+        view.pointer = NSMakePoint(50.25,200.75);
+        [pin operate:pick];
+        RSPinLoupe *loupe = view.loupe;
+        loupe.fixtureBoard = board;
+        if (!loupe.card.tile || ![loupe.card.color isEqual:@"rgb(255, 0, 0)"] ||
+            ![loupe.card.coordinates isEqual:@"( -550 , 99 )"] || loupe.panel || loupe.timer) return 816;
+        key(35,@"p",0,NO);
+        key(35,@"p",0,YES);
+        if (![loupe.card.coordinates isEqual:@"( 0 , 0 )"]) return 817;
+        [loupe observeShift:NSEventModifierFlagShift];
+        [loupe observeShift:NSEventModifierFlagShift];
+        [loupe observeShift:0];
+        if (![loupe.card.color isEqual:@"#FF0000"]) return 818;
+        key(8,@"c",0,NO);
+        if (!loupe.card.copied || ![[board stringForType:NSPasteboardTypeString] isEqual:@"#FF0000"] ||
+            ![board.types containsObject:@"cc.alinko.eaclip.internal"]) return 819;
+        NSInteger old = board.changeCount;
+        [board clearContents];
+        if (![board setString:@"unchanged" forType:NSPasteboardTypeString] ||
+            [loupe copyTo:board expected:old]) return 820;
+        NSInteger unchanged = board.changeCount;
+        key(8,@"c",0,YES);
+        loupe.fixtureOccluded = YES;
+        key(8,@"c",NSEventModifierFlagCommand,NO);
+        if (pin.result || loupe.card.tile || loupe.card.color || board.changeCount != unchanged) return 821;
+        loupe.fixtureOccluded = NO;
+        view.pointer = NSMakePoint(50,280); // margin
+        if ([loupe copyColor]) return 822;
+        view.pointer = NSMakePoint(150,100); // transparent
+        if ([loupe copyColor] || loupe.card.tile || board.changeCount != unchanged) return 823;
+        view.pointer = NSMakePoint(250,200);
+        if (![loupe refresh] || ![loupe.card.color isEqual:@"#0000FF"]) return 824;
+        pin.redacting = YES;
+        if ([loupe copyColor] || loupe.card.tile || board.changeCount != unchanged) return 825;
+        pin.redacting = NO;
+        pin.history = pinProtectHistory(nil);
+        if ([loupe refresh] || [pin.pinMenu itemWithTag:RSPick].enabled) return 826;
+        pin.history = nil;
+        ++pin.contentEpoch;
+        if ([loupe copyColor]) return 827;
+        key(53,@"\e",0,NO);
+        [pin operate:pick]; // stale menu
+        if (view.tool || view.loupe || pin.result || board.changeCount != unchanged) return 828;
+        __attribute__((objc_precise_lifetime)) id rotated = CFBridgingRelease(transformPin(image,RSRight,CGRectZero));
+        CGImageRef right = (__bridge CGImageRef)rotated;
+        if (!right) return 829;
+        pin.natural = NSMakeSize(2,3);
+        pin.picture = [[NSImage alloc] initWithCGImage:right size:pin.natural];
+        pin.png = pngData(right);
+        view.pointer = NSMakePoint(200,250);
+        [view selectTool:RSPick];
+        loupe = view.loupe;
+        loupe.fixtureBoard = board;
+        if (![loupe.card.color isEqual:@"rgb(255, 0, 0)"] ||
+            !NSEqualPoints(loupe.card.pixel,NSMakePoint(1,0))) return 830;
+        __attribute__((objc_precise_lifetime)) id masked =
+            CFBridgingRelease(rsPinRedact(right,@[[NSValue valueWithRect:NSMakeRect(0,0,1,1)]]));
+        CGImageRef safe = (__bridge CGImageRef)masked;
+        if (!safe) return 831;
+        pin.picture = [[NSImage alloc] initWithCGImage:safe size:pin.natural];
+        pin.png = pngData(safe);
+        if ([loupe copyColor] || loupe.card.tile || board.changeCount != unchanged) return 832;
+        [view selectTool:RSPick];
+        view.loupe.fixtureBoard = board;
+        key(8,@"c",NSEventModifierFlagCommand,NO);
+        if (pin.result || ![[board stringForType:NSPasteboardTypeString] isEqual:@"rgb(0, 0, 0)"]) return 833;
+        RSELoupe *card = view.loupe.card;
+        if (![pinHex((__bridge CGImageRef)card.tile,card.center.x,card.center.y) isEqual:@"#000000"]) return 836;
+        [view mouseExited:nil];
+        if (view.loupe.card.tile || view.loupe.card.color) return 834;
+        [view cancelOperation:nil];
+        if (view.loupe || view.tool || pin.result) return 835;
+        [view selectTool:RSPick];
+        view.loupe.fixtureBoard = board;
+        [view.loupe observeShift:NSEventModifierFlagShift];
+        [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:view.pointer
+            modifierFlags:0 timestamp:0 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:1]];
+        if (view.loupe || view.tool || ![[board stringForType:NSPasteboardTypeString] isEqual:@"#000000"])
+            return 837;
+        puts("Pin loupe checked transformed pixels, privacy, RGB/HEX, coordinates and private copying.");
+        return 0;
+    } @finally {
+        [view selectTool:RSNone];
+        pin.simulatedVisible = NO;
+        [shelf().pins removeObjectIdenticalTo:pin];
+        [board releaseGlobally];
+    }
+}
+
 static int pinZoomSmoke(RSPinPanel *pin) {
     NSRect work = NSMakeRect(-1200,-300,1200,1000);
     NSRect old = NSMakeRect(-850,110,200,100);
@@ -6429,6 +6592,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (preview) return preview;
             int embedded = pinEmbeddedSmoke();
             if (embedded) return embedded;
+            int loupe = pinLoupeSmoke();
+            if (loupe) return loupe;
             int direct = pinDirectSelectionSmoke();
             if (direct) return direct;
             int resume = pinResumeSmoke();

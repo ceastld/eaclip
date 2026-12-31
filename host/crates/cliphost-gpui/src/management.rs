@@ -9,9 +9,9 @@ use std::{sync::Arc, time::Duration};
 
 use cliphost_core::{host::HostState, i18n::tr};
 use gpui::{
-    div, prelude::*, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Entity,
+    div, prelude::*, px, size, AnyElement, App, ClipboardItem, Context, Entity,
     FontWeight, Image, ImageFormat, MouseButton, SharedString, Subscription, Task, Timer, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    WindowHandle, WindowOptions,
 };
 use crate::crisp_svg::svg;
 use crate::smooth_wheel::SmoothWheelExt;
@@ -1031,8 +1031,8 @@ impl ManagementWindow {
         }
         let s = &tokens.settings;
         let is_lan = page_from_route(route) == "lan";
-        let bounds = Bounds::centered(None, if is_lan { size(px(900.), px(640.)) }
-            else { size(px(s.width), px(s.height)) }, cx);
+        let preferred = if is_lan { size(px(900.), px(640.)) }
+            else { size(px(s.width), px(s.height)) };
         let minimum = if is_lan { size(px(560.), px(420.)) }
             else { size(px(s.min_width), px(s.min_height)) };
         let route = route.to_string();
@@ -1040,12 +1040,8 @@ impl ManagementWindow {
         let handle = cx
             .open_window(
                 WindowOptions {
-                    titlebar: None,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: false,
                     show: true,
-                    window_min_size: Some(minimum),
-                    ..Default::default()
+                    ..crate::platform::tool_popup_options(preferred, minimum, false, cx)
                 },
                 move |window, cx| {
                     window.set_window_title(tr("EaClip 管理", "EaClip"));

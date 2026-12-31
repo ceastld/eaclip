@@ -9,7 +9,6 @@ use cliphost_core::{i18n::tr, window_place::overlay_work_area_from_point, HostSt
 use gpui::{
     canvas, div, prelude::*, px, relative, AnimationExt, AnyElement, App, Context, FocusHandle,
     KeyDownEvent, MouseButton, ScrollHandle, SharedString, Task, Timer, Window, WindowHandle,
-    WindowOptions,
 };
 use std::{
     cell::RefCell,
@@ -254,15 +253,7 @@ impl ContextMenuPopup {
         } else {
             let handle = cx
                 .open_window(
-                    WindowOptions {
-                        titlebar: None,
-                        focus: false,
-                        show: false,
-                        is_resizable: false,
-                        is_minimizable: false,
-                        window_background: gpui::WindowBackgroundAppearance::Transparent,
-                        ..Default::default()
-                    },
+                    crate::platform::popup::passive_options(),
                     |window, cx| {
                         window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
                         cx.new(|_| Self {

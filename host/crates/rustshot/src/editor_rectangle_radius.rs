@@ -29,12 +29,7 @@ impl RectangleCornerSelection {
     }
 }
 
-/// None 表示保留该角／模式，混合多选的空输入不会强行统一对象。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct RectangleCornerChange {
-    pub(crate) linked: Option<bool>,
-    pub(crate) values: [Option<f32>; 4],
-}
+pub(crate) use crate::rectangle_corners::RectangleCornerChange;
 
 pub(crate) struct RectangleCornerDraft {
     pub(crate) selection: RectangleCornerSelection,
@@ -107,16 +102,7 @@ fn changed_style(style: Style, change: RectangleCornerChange) -> Style {
         return style;
     }
     let mut after = style;
-    let mut corners = values(style);
-    for (corner, value) in corners.iter_mut().zip(change.values) {
-        if let Some(value) = value {
-            *corner = value;
-        }
-    }
-    // 独立页的逐角编辑把旧联动目标转为四值，未编辑的角保留原半径。
-    let linked = change.linked.unwrap_or_else(|| {
-        change.values.iter().all(Option::is_none) && style.rectangle_radii.is_none()
-    });
+    let (corners, linked) = change.apply(values(style), style.rectangle_radii.is_none());
     if linked {
         // 回到联动时以该对象的局部左上角为基准；显式统一输入会写四个相同值。
         after.radius = corners[0];

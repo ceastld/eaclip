@@ -58,6 +58,10 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     if (!(colour.alphaComponent > 0)) return nil;
     RSEMark *layer = [RSEMark new];
     layer.tool = m.tool;
+    if (m.tool == RSEBox) {
+        if (!rseValidCorners(m.corners)) return nil;
+        layer.corners = m.corners;
+    }
     layer.groupPath = m.groupPath;
     layer.weight = m.weight;
     layer.colour = [NSColor colorWithSRGBRed:colour.redComponent green:colour.greenComponent

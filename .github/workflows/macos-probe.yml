@@ -90,6 +90,7 @@ jobs:
             crates/cliphost-gpui/src/macos_drag_out.m -framework AppKit -o "$RUNNER_TEMP/drag-out"
           "$RUNNER_TEMP/drag-out" | tee "$RUNNER_TEMP/drag-out.txt"
           grep -F 'Outgoing drag verified copy-only items, deferred data and stale sessions offscreen.' "$RUNNER_TEMP/drag-out.txt"
+          grep -F 'Mixed file drags delivered image promises only after copy and rejected cancelled requests.' "$RUNNER_TEMP/drag-out.txt"
 
       - name: Check quick paste gestures and the nonactivating preview on synthetic inputs
         run: |
@@ -98,12 +99,14 @@ jobs:
           "$RUNNER_TEMP/quick-input" | tee "$RUNNER_TEMP/quick-input.txt"
           grep -F 'Quick file preview kept the original copy and Option-release paste targets.' "$RUNNER_TEMP/quick-input.txt"
           grep -F 'Quick Paste custom keys passed registration, rollback, navigation and stale gesture checks.' "$RUNNER_TEMP/quick-input.txt"
+          grep -F 'Quick Paste kept taps private, selected remaining queue rows and retired stale gestures.' "$RUNNER_TEMP/quick-input.txt"
           xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_PANEL_SMOKE \
             crates/cliphost-gpui/src/macos_quick_panel.m -framework AppKit -framework ImageIO \
             -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
           "$RUNNER_TEMP/quick-panel" | tee "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.' "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Paste custom key labels followed language changes without affecting Quick Copy.' "$RUNNER_TEMP/quick-panel.txt"
+          grep -F 'Quick Paste queue rendered remaining rows, protected masked choices and cancelled on press.' "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Copy and Paste painted visible managed thumbnails and rejected stale or masked rows.' "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Copy and Paste passed long text and color swatch checks.' "$RUNNER_TEMP/quick-panel.txt"
 
@@ -190,6 +193,9 @@ jobs:
           grep -F 'shared_image_toolbar_fit_area_matches_physical_rounding_and_small_windows ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_keeps_groups_labels_and_zoom_in_bounds ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'capture_loupe_tile_tracks_the_actual_pixel_at_all_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'rectangle_corners_close_local_curves_and_clamp_each_side ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'rectangle_corner_mixed_edits_keep_untouched_values_and_handle_identity ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_rectangle_corner_bridge_rejects_invalid_changes_without_partial_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'pin_pointer_projection_preserves_fractional_anchor_across_rounding ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_loupe_labels_and_zoom_reject_invalid_inputs ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_rejects_invalid_size_and_short_output ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -368,6 +374,8 @@ jobs:
           grep -F 'Shared toolbar loaded six drawing groups and GPUI icons at Retina scale and retained custom layouts.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Image editor shared header, zoom, crop reset, popup, drag and document replacement passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Capture loupe checked Retina sampling, color formats, guarded copying and dismissal.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Rectangle corners checked shared curves, linked and mixed edits, rotated handles, undo and layered pins.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Pin loupe checked transformed pixels, privacy, RGB/HEX, coordinates and private copying.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Pin zoom checked pointer, corner and center anchors without drift.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'The shared 620 x 48 capture bar, grouped flyouts, drag and wrapped layout passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Copy and Save completed a failed Save and Pin without repeating the save or overwriting a newer copy.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -427,7 +435,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -435,7 +443,7 @@ jobs:
           preview.mkdir()
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
           shutil.copyfile(folder / "editor-0114.png", preview / "editor-0114.png")
-          for prefix in ("save", "preview", "style", "flyout", "image", "loupe"):
+          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
           PY
@@ -745,6 +753,8 @@ jobs:
           grep -F 'macos_drag_out_preserves_text_rich_formats_order_and_mask_epoch ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_drag_out_checks_files_as_one_batch_and_retires_on_replacement ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_drag_out_binds_favorite_revision_history_page_and_image_bytes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_drag_out_mixed_promises_follow_selection_and_publish_exact_images_once ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_drag_out_mixed_promises_reject_cancel_mask_replacement_and_unsafe_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_native_exchange_roundtrip ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_scope_checks_full_archive_and_only_stages_selected_media ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_excluded_image_never_enters_the_export_reader ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -826,6 +836,10 @@ jobs:
           grep -F 'macos_quick_keys_host_validates_before_persisting_and_reloads_the_same_map ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_isolated_settings_keep_the_saved_wheel_trigger_inactive_on_reload ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_fifo_usage_counts_only_confirmed_heads_once_across_retry_and_replay ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_queue_selection_keeps_head_rebinds_usage_and_advances_only_on_head ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_queue_failure_cancel_mask_and_replacement_never_advance ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_queue_edited_or_hidden_item_never_falls_back_to_history ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_queue_keeps_bound_finder_stamp_without_new_preview_access ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_rows_require_live_unmasked_managed_images_and_the_same_file ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_rows_keep_file_count_separate_from_lines_and_paths ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_keys_change_retires_delete_and_queue_even_after_restore ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -1039,6 +1053,9 @@ jobs:
           grep -F 'macos_sidebar_image_source_rejects_moved_replaced_or_retired_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_sidebar_image_commands_share_full_page_and_respect_capture_policy ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_limit_work_to_visible_unmasked_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_queue_preview_encodes_only_remaining_progress_and_navigation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_queue_preview_rejects_bad_progress_and_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_tool_popup_menus_and_previews_start_hidden_without_focus ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_keep_small_static_rasters_and_gif_first_frames ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_paste_preserves_the_primary_slot_and_hidden_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -8,15 +8,29 @@ extern bool rustshot_loupe_labels(uint32_t,int32_t,int32_t,int32_t,int32_t,bool,
 @property NSPoint pixel, center;
 @property uint32_t rgb;
 @property BOOL hex, desktop;
+@property BOOL pin, copied;
 - (BOOL)sample:(CGImageRef)source pixel:(NSPoint)pixel desktopFrame:(NSRect)desktop;
+- (BOOL)sample:(CGImageRef)source pixel:(NSPoint)pixel desktopPoint:(NSPoint)point;
 @end
 
+// Compiled once in macos_editor.m. The pin uses the same tile, label formatter
+// and drawing code with a different coordinate projection and lifetime.
+#ifndef RUSTSHOT_LOUPE_DECLARATIONS_ONLY
 @implementation RSELoupe
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return nil; }
 - (BOOL)sample:(CGImageRef)source pixel:(NSPoint)pixel desktopFrame:(NSRect)desktop {
+    if (!source || !CGImageGetWidth(source) || !CGImageGetHeight(source)) return NO;
+    CGFloat w = CGImageGetWidth(source), h = CGImageGetHeight(source);
+    if (NSIsEmptyRect(desktop)) desktop = NSMakeRect(0,0,w,h);
+    NSPoint point = NSMakePoint(NSMinX(desktop) + (pixel.x+.5)*NSWidth(desktop)/w,
+                                NSMinY(desktop) + (pixel.y+.5)*NSHeight(desktop)/h);
+    return [self sample:source pixel:pixel desktopPoint:point];
+}
+- (BOOL)sample:(CGImageRef)source pixel:(NSPoint)pixel desktopPoint:(NSPoint)point {
     if (!source || !(pixel.x >= 0 && pixel.y >= 0 && pixel.x < CGImageGetWidth(source) &&
-        pixel.y < CGImageGetHeight(source))) return NO;
+        pixel.y < CGImageGetHeight(source)) || CGImageGetWidth(source) > INT32_MAX ||
+        CGImageGetHeight(source) > INT32_MAX) return NO;
     uint32_t w = (uint32_t)CGImageGetWidth(source), h = (uint32_t)CGImageGetHeight(source);
     uint32_t tile[6];
     if (!rustshot_loupe_tile(w,h,(uint32_t)pixel.x,(uint32_t)pixel.y,tile)) return NO;
@@ -45,9 +59,8 @@ extern bool rustshot_loupe_labels(uint32_t,int32_t,int32_t,int32_t,int32_t,bool,
     }
     // Quartz desktop points and Retina source pixels are different spaces.
     // Express the selected point relative to this display in the shared formatter.
-    if (NSIsEmptyRect(desktop)) desktop = NSMakeRect(0,0,w,h);
-    CGFloat dx = floor(NSMinX(desktop) + (pixel.x+.5)*NSWidth(desktop)/w) - pixel.x;
-    CGFloat dy = floor(NSMinY(desktop) + (pixel.y+.5)*NSHeight(desktop)/h) - pixel.y;
+    CGFloat dx = floor(point.x) - pixel.x;
+    CGFloat dy = floor(point.y) - pixel.y;
     if (!(dx >= INT32_MIN && dx <= INT32_MAX && dy >= INT32_MIN && dy <= INT32_MAX)) return NO;
     char text[64];
     if (!rustshot_loupe_labels(_rgb,(int32_t)pixel.x,(int32_t)pixel.y,(int32_t)dx,(int32_t)dy,
@@ -108,9 +121,12 @@ extern bool rustshot_loupe_labels(uint32_t,int32_t,int32_t,int32_t,int32_t,bool,
         drawAtPoint:NSMakePoint(12,175) withAttributes:values];
     NSDictionary *hint = @{NSFontAttributeName:[NSFont systemFontOfSize:11],
                             NSForegroundColorAttributeName:rseBarColour(self,RSEMuted)};
-    [rseBarText(@"C 复制颜色    ⇧ 切换 RGB / HEX",@"C Copy color    ⇧ RGB / HEX")
-        drawAtPoint:NSMakePoint(12,198) withAttributes:hint];
-    [rseBarText(@"P 切换坐标    I 隐藏放大镜",@"P Coordinates    I Hide loupe")
-        drawAtPoint:NSMakePoint(12,214) withAttributes:hint];
+    NSString *copyHint = _copied ? rseBarText(@"已复制颜色",@"Color copied") :
+        rseBarText(@"C 复制颜色    ⇧ 切换 RGB / HEX",@"C Copy color    ⇧ RGB / HEX");
+    NSString *positionHint = _pin ? rseBarText(@"P 切换坐标    Esc 退出取色",@"P Coordinates    Esc Exit") :
+        rseBarText(@"P 切换坐标    I 隐藏放大镜",@"P Coordinates    I Hide loupe");
+    [copyHint drawAtPoint:NSMakePoint(12,198) withAttributes:hint];
+    [positionHint drawAtPoint:NSMakePoint(12,214) withAttributes:hint];
 }
 @end
+#endif

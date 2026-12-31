@@ -9,10 +9,14 @@ pub mod brand;
 
 mod geometry;
 #[cfg(target_os = "macos")]
+mod macos_corners;
+#[cfg(target_os = "macos")]
 mod macos_pointer;
 mod pin_color_display;
 #[cfg(any(windows, target_os = "macos", test))]
 mod pointer_math;
+#[cfg(any(windows, target_os = "macos", test))]
+mod rectangle_corners;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod toolbar_defaults;

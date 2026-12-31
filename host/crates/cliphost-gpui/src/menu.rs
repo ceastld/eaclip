@@ -8,7 +8,7 @@ use crate::smooth_wheel::SmoothWheelExt;
 
 use cliphost_core::{HostState, i18n::tr, window_place::overlay_work_area_from_point};
 use gpui::{
-    App, Context, Hsla, SharedString, Window, WindowHandle, WindowOptions, div, prelude::*, px,
+    App, Context, Hsla, SharedString, Window, WindowHandle, div, prelude::*, px,
     relative,
 };
 use crate::crisp_svg::svg;
@@ -411,15 +411,7 @@ impl ContextMenuPopup {
             None => {
                 let handle = cx
                     .open_window(
-                        WindowOptions {
-                            titlebar: None,
-                            focus: false,
-                            show: false,
-                            is_resizable: false,
-                            is_minimizable: false,
-                            window_background: gpui::WindowBackgroundAppearance::Transparent,
-                            ..Default::default()
-                        },
+                        crate::platform::popup::passive_options(),
                         |window, cx| {
                             window.set_window_title(tr(
                                 "EaClip · 菜单",

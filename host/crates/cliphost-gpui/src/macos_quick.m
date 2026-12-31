@@ -30,6 +30,8 @@ static const UInt32 digits[] = {
 static EventHotKeyRef temporary[ECKeyLast+1];
 static const NSTimeInterval timeout = 30.;
 static const NSTimeInterval releaseGrace = .035;
+// A tap uses the existing single-step path, without reading the other rows.
+static const NSTimeInterval queueHold = .12;
 static const NSTimeInterval maxWaitAfterRelease = .35;
 
 @interface ECQuickGesture : NSObject
@@ -38,7 +40,7 @@ static const NSTimeInterval maxWaitAfterRelease = .35;
 @property int64_t version;
 @property int32_t pid;
 @property void *target;
-@property BOOL paste, ready, canArm, canDelete, armed, submitting, openingLink;
+@property BOOL paste, requested, ready, canArm, canDelete, armed, submitting, openingLink;
 @property uint32_t count, selected;
 @property NSInteger offset;
 @property NSTimeInterval began, lastTick, optionUpAt, checked;
@@ -160,35 +162,32 @@ static BOOL installTemporary(ECQuickGesture *g) {
     UInt32 commands[ECKeyLast + 1] = {
         [ECKeyUp] = kVK_UpArrow, [ECKeyDown] = kVK_DownArrow, [ECKeyEscape] = kVK_Escape
     };
-    if (!g.queue) {
-        g.keySnapshot = readQuickKeys();
-        if (g.keySnapshot == UINT64_MAX) return NO;
-        const UInt32 slots[] = {ECKeyDelete, ECKeyArm, ECKeyPreviousAlias, ECKeyNextAlias};
-        for (NSUInteger index = 0; index < 4; ++index) {
-            uint8_t vk = (uint8_t)(g.keySnapshot >> (8 * index));
-            if (!vk || (index == 2 && vk == 0x26) || (index == 3 && vk == 0x28)) {
-                commands[slots[index]] = UINT32_MAX;
-                continue;
-            }
-            UInt32 code = physicalKey(vk);
-            if (code == UINT32_MAX) return NO;
-            for (NSUInteger j = 0; j < index; ++j)
-                if (commands[slots[j]] == code) return NO;
-            commands[slots[index]] = code;
+    g.keySnapshot = readQuickKeys();
+    if (g.keySnapshot == UINT64_MAX) return NO;
+    const UInt32 slots[] = {ECKeyDelete, ECKeyArm, ECKeyPreviousAlias, ECKeyNextAlias};
+    for (NSUInteger index = 0; index < 4; ++index) {
+        uint8_t vk = (uint8_t)(g.keySnapshot >> (8 * index));
+        if (!vk || (index == 2 && vk == 0x26) || (index == 3 && vk == 0x28)) {
+            commands[slots[index]] = UINT32_MAX;
+            continue;
         }
-        // Disabled D/F still cancel the gesture instead of leaking a literal
-        // Option chord followed by a paste. Never shadow another assignment.
-        for (NSUInteger index = 0; index < 2; ++index) {
-            if (commands[slots[index]] != UINT32_MAX) continue;
-            UInt32 guard = index == 0 ? kVK_ANSI_D : kVK_ANSI_F;
-            BOOL taken = NO;
-            for (NSUInteger j = 0; j < 4; ++j) taken |= commands[slots[j]] == guard;
-            if (!taken) commands[slots[index]] = guard;
-        }
-        for (UInt32 i = ECKeyOne; i <= ECKeyLast; ++i) commands[i] = digits[i - ECKeyOne];
+        UInt32 code = physicalKey(vk);
+        if (code == UINT32_MAX) return NO;
+        for (NSUInteger j = 0; j < index; ++j)
+            if (commands[slots[j]] == code) return NO;
+        commands[slots[index]] = code;
     }
+    // Disabled D/F still cancel the gesture instead of leaking a literal
+    // Option chord followed by a paste. Never shadow another assignment.
+    for (NSUInteger index = 0; index < 2; ++index) {
+        if (commands[slots[index]] != UINT32_MAX) continue;
+        UInt32 guard = index == 0 ? kVK_ANSI_D : kVK_ANSI_F;
+        BOOL taken = NO;
+        for (NSUInteger j = 0; j < 4; ++j) taken |= commands[slots[j]] == guard;
+        if (!taken) commands[slots[index]] = guard;
+    }
+    for (UInt32 i = ECKeyOne; i <= ECKeyLast; ++i) commands[i] = digits[i - ECKeyOne];
     for (UInt32 i = ECKeyUp; i <= ECKeyLast; ++i) {
-        if (g.queue && i != ECKeyEscape) continue;
         if (commands[i] == UINT32_MAX) continue;
 #ifdef EACLIP_QUICK_INPUT_SMOKE
         if (commands[i] == mockConflict) { uninstallTemporary(); return NO; }
@@ -219,9 +218,10 @@ static void stop(ECQuickGesture *g, BOOL remember) {
     active = nil;
     uninstallTemporary();
     ec_quick_panel_close(g.session);
-    if (!g.queue && sendQuick) {
-        sendQuick(g.session, remember && g.ready && !g.submitting ? ECQuickRemember : ECQuickCancel,
-                  g.selected, g.version, NULL);
+    if (g.requested && sendQuick) {
+        BOOL rememberRow = remember && !g.queue && g.ready && !g.submitting;
+        sendQuick(g.session, rememberRow ? ECQuickRemember : ECQuickCancel,
+                  g.selected, g.version, g.queue, NULL);
     }
 }
 
@@ -242,7 +242,7 @@ static BOOL valid(ECQuickGesture *g, BOOL checkBoard) {
     if (checkBoard) {
         g.checked = now();
         if (eaclip_write_version(0) != g.version) return NO;
-        if (g.paste && !g.queue) {
+        if (g.paste) {
             uint64_t current = readQuickKeys();
             // A temporary lock owner must not spuriously cancel a gesture.
             // The worker compares the original generation before every write.
@@ -262,6 +262,7 @@ bool ec_quick_link_current(uint64_t session, uint32_t index, int64_t version) {
 static void submit(ECQuickGesture *g, uint32_t action) {
     if (!g || active != g || g.submitting || !g.ready) return;
     if (!valid(g, YES) || g.selected >= g.count ||
+        (g.queue && (action != ECQuickPaste || !g.target)) ||
         (action == ECQuickArm && (!g.canArm || !g.paste || g.queue)) ||
         (action == ECQuickDelete && (!g.canDelete || !g.paste || g.queue))) {
         stop(g, NO);
@@ -272,26 +273,19 @@ static void submit(ECQuickGesture *g, uint32_t action) {
     g.openingLink = action == ECQuickOpenLink;
     closePanel(g);
     if (active != g) return;
-    if (g.queue) {
-        void *target = g.target;
-        g.target = NULL;
-        stop(g, NO);
-        ec_quick_queue_action(g.queue, false, target);
-        return;
-    }
     void *target = NULL;
     if (action == ECQuickPaste) {
         target = g.target;
         g.target = NULL;
     }
-    if (!sendQuick(g.session, action, g.selected, g.version, target)) {
+    if (!sendQuick(g.session, action, g.selected, g.version, g.queue, target)) {
         stop(g, NO);
         report(label(@"操作已过期，请重试。",@"This selection expired. Try again."));
     }
 }
 
 static void preview(ECQuickGesture *g) {
-    if (!g.queue && !sendQuick(g.session, ECQuickPreview, g.selected, g.version, NULL)) {
+    if (!sendQuick(g.session, ECQuickPreview, g.selected, g.version, g.queue, NULL)) {
         stop(g, NO);
     }
 }
@@ -310,7 +304,7 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
             return;
         }
         uint32_t command = action == ECQuickPanelPreviewFile ? ECQuickPreviewFile : ECQuickHideFile;
-        if (!sendQuick(g.session, command, index, g.version, NULL)) stop(g, NO);
+        if (!sendQuick(g.session, command, index, g.version, 0, NULL)) stop(g, NO);
         return;
     }
     if (action == ECQuickPanelPin || action == ECQuickPanelOpenLink) {
@@ -328,7 +322,10 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
     // Pointer delivery can race the first modifier poll. Keep the displayed
     // and accepted row identical, even during the Escape grace period.
     if (g.paste && (g.optionUpAt || flags() != NSEventModifierFlagOption)) {
-        if (!ec_quick_panel_select(g.session, g.selected)) stop(g, NO);
+        // A queued click can arrive after Option-up. Never consume the head
+        // if the panel and the original candidate no longer agree.
+        if ((g.queue && index != g.selected) || !ec_quick_panel_select(g.session, g.selected))
+            stop(g, NO);
         else quickTick(g);
         return;
     }
@@ -341,6 +338,16 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
 static uint32_t stepIndex(uint32_t index, NSInteger delta, uint32_t count) {
     NSInteger n = count;
     return (uint32_t)(((NSInteger)index + delta % n + n) % n);
+}
+
+static void requestList(ECQuickGesture *g) {
+    if (g.requested || g.submitting || active != g) return;
+    if (!valid(g, YES)) { stop(g, NO); return; }
+    g.requested = YES;
+    if (!sendQuick(g.session, ECQuickStart, 0, g.version, g.queue, NULL)) {
+        stop(g, NO);
+        report(label(@"剪贴板已变化或操作正忙。请重新选择。", @"Clipboard changed or busy. Try again."));
+    }
 }
 
 static void quickTick(ECQuickGesture *g) {
@@ -360,6 +367,7 @@ static void quickTick(ECQuickGesture *g) {
     NSEventModifierFlags held = flags();
     if (held == NSEventModifierFlagOption && !g.optionUpAt) {
         g.lastTick = t;
+        if (g.queue && !g.requested && t-g.began >= queueHold) requestList(g);
         return;
     }
     if (held != 0) { stop(g, NO); return; }
@@ -368,14 +376,25 @@ static void quickTick(ECQuickGesture *g) {
     if (t-g.lastTick > maxWaitAfterRelease) { stop(g, NO); return; }
     if (!g.optionUpAt) g.optionUpAt = t;
     // Give an Escape queued immediately before key-up a chance to cancel.
-    if (g.ready && t-g.optionUpAt >= releaseGrace) submit(g, ECQuickPaste);
+    if (t-g.optionUpAt < releaseGrace) return;
+    if (g.queue && !g.requested) {
+        if (!g.target || !valid(g, YES)) { stop(g, NO); return; }
+        void *target = g.target;
+        g.target = NULL;
+        stop(g, NO);
+        ec_quick_queue_action(g.queue, false, target);
+    } else if (g.ready) {
+        submit(g, ECQuickPaste);
+    }
 }
 
 void ec_quick_ready(uint64_t session, const uint8_t *bytes, size_t length,
                     uint32_t count, uint32_t selected, bool canArm, bool canDelete, uint64_t keySnapshot) {
     ECQuickGesture *g = active;
-    if (!g || g.session != session || g.ready || g.submitting) return;
-    if (!valid(g, YES) || (g.paste && !g.queue && keySnapshot != g.keySnapshot) ||
+    if (!g || g.session != session || !g.requested || g.ready || g.submitting) return;
+    if (!valid(g, YES) || (g.paste && keySnapshot != g.keySnapshot) ||
+        (g.queue && (canArm || canDelete || selected || !queueNext || queueNext > queueTotal ||
+                     count != queueTotal - queueNext + 1)) ||
         !count || count > 256 || selected >= count ||
         !bytes || !length || length > 8*1024*1024) {
         stop(g, NO);
@@ -414,12 +433,15 @@ void ec_quick_finish(uint64_t session, const uint8_t *error, size_t length) {
 }
 
 void ec_quick_queue_sync(uint64_t token, uint32_t next, uint32_t total, bool busy) {
+    BOOL changed = queueToken != token || queueNext != next || queueTotal != total;
     queueToken = token;
     queueNext = next;
     queueTotal = total;
     queueBusy = busy;
     ECQuickGesture *g = active;
-    if (g && !g.armed && (g.queue != token || busy)) stop(g, NO);
+    // A queue paste itself sets busy and rotates the token. Its worker
+    // validates the original selection until the final AX acknowledgement.
+    if (g && !g.armed && !(g.queue && g.submitting) && (changed || busy)) stop(g, NO);
 }
 
 // Start on the actual trigger, before any background hop. Only the paste
@@ -427,6 +449,7 @@ void ec_quick_queue_sync(uint64_t token, uint32_t next, uint32_t total, bool bus
 static void beginGesture(BOOL paste) {
     if (!sendQuick || !NSThread.isMainThread || active || queueBusy) return;
     if (paste && flags() != NSEventModifierFlagOption) return;
+    if (queueToken && (!queueNext || queueNext > queueTotal || queueTotal > 50)) return;
     if (!paste && queueToken) {
         report(label(@"请先完成或取消连续粘贴。也可以选择“复制下一项”。",
                      @"Finish or cancel the paste queue first, or choose Copy Next."));
@@ -449,8 +472,10 @@ static void beginGesture(BOOL paste) {
     if (paste) {
         if (!installTemporary(g)) {
             stop(g, NO);
-            report(label(@"预览操作键已被占用，本次未粘贴。请使用便捷复制。",
-                         @"A preview shortcut is unavailable. Use Quick Copy instead."));
+            report(g.queue ? label(@"预览操作键已被占用，请从菜单栏选择“粘贴下一项”。",
+                                   @"A preview shortcut is in use. Choose Paste Next from the menu bar.") :
+                             label(@"预览操作键已被占用，本次未粘贴。请使用便捷复制。",
+                                   @"A preview shortcut is unavailable. Use Quick Copy instead."));
             return;
         }
         g.target = eaclip_queue_snapshot(pid);
@@ -465,16 +490,7 @@ static void beginGesture(BOOL paste) {
     }];
     [NSRunLoop.mainRunLoop addTimer:g.timer forMode:NSRunLoopCommonModes];
 #endif
-    if (g.queue) {
-        NSString *progress = [NSString stringWithFormat:@"%u/%u", queueNext, queueTotal];
-        NSDictionary *model = @{@"selected":@0, @"canArm":@NO, @"items":@[
-            @{@"kind":@"queue", @"pinned":@NO, @"title":progress, @"preview":@""}]};
-        NSData *data = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
-        ec_quick_ready(g.session, data.bytes, data.length, 1, 0, false, false, 0);
-    } else if (!sendQuick(g.session, ECQuickStart, 0, g.version, NULL)) {
-        stop(g, NO);
-        report(label(@"剪贴板已变化或操作正忙。请重新选择。", @"Clipboard changed or busy. Try again."));
-    }
+    if (!g.queue) requestList(g);
 }
 
 static void useCommand(UInt32 code) {
@@ -492,8 +508,10 @@ static void useCommand(UInt32 code) {
         stop(g, NO);
         return;
     }
-    if (g.queue) return;
     if (code == ECKeyArm || code == ECKeyDelete) {
+        // Reserve these keys in queue mode too. An unsupported command must
+        // not type into the receiver or lead to a paste on Option-up.
+        if (g.queue) { stop(g, NO); return; }
         if (g.ready) submit(g, code == ECKeyDelete ? ECQuickDelete : ECQuickArm);
         else stop(g, NO);
         return;
@@ -502,7 +520,18 @@ static void useCommand(UInt32 code) {
     if (code == ECKeyPreviousAlias) code = ECKeyUp;
     if (code == ECKeyNextAlias) code = ECKeyDown;
     if (!g.ready) {
-        if (code < ECKeyOne) g.offset += code == ECKeyUp ? -1 : 1;
+        if (g.queue) {
+            // Queue navigation is relative to the remaining list, even when
+            // the first keystroke arrives before its model is loaded.
+            uint32_t remaining = queueTotal - queueNext + 1;
+            if (code >= ECKeyOne) {
+                if (code - ECKeyOne >= remaining) { stop(g, NO); return; }
+                g.offset = code - ECKeyOne;
+            } else {
+                g.offset = stepIndex((uint32_t)g.offset, code == ECKeyUp ? -1 : 1, remaining);
+            }
+            requestList(g);
+        } else if (code < ECKeyOne) g.offset += code == ECKeyUp ? -1 : 1;
         else stop(g, NO);
         return;
     }
@@ -596,6 +625,8 @@ void ec_quick_install(ECQuickSend send, ECQuickKeys keys, bool en) {
 // No global hotkey, general pasteboard, AX request, or visible window.
 static unsigned starts, previews, copies, pastes, arms, deletes, remembers, cancels, steps, aborts;
 static unsigned pins, links, fileRequests, fileHides;
+static unsigned queueLists, queuePastes, queueStops;
+static uint64_t pastedToken;
 static unsigned allocations, releases, opens, closes;
 static uint64_t shown;
 static bool shownEnglish;
@@ -632,9 +663,21 @@ bool ec_quick_panel_select(uint64_t id, uint32_t index) {
     row = index;
     return true;
 }
-static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t version, void *target) {
+static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t version,
+                    uint64_t queue, void *target) {
     if (!!target != (action == ECQuickPaste)) abort();
     eaclip_queue_release(target);
+    if (queue) {
+        if (action == ECQuickCancel) { ++queueStops; return true; }
+        if (queue != queueToken || queueBusy || version != mockVersion) abort();
+        switch (action) {
+            case ECQuickStart: ++queueLists; break;
+            case ECQuickPreview: row = index; break;
+            case ECQuickPaste: ++queuePastes; row = index; pastedToken = queue; break;
+            default: abort();
+        }
+        return true;
+    }
     switch (action) {
         case ECQuickStart: ++starts; break;
         case ECQuickCancel: ++cancels; break;
@@ -661,6 +704,128 @@ static void releaseOption(void) {
     mockNow += .05;
     quickTick(active);
 }
+static void queueList(uint64_t id, uint32_t count) {
+    ec_quick_ready(id, (const uint8_t *)"{}", 2, count, 0, false, false, mockKeys);
+}
+static BOOL checkQueueSelection(void) {
+    // The status item and a tap know only progress. Navigation can request
+    // a list before the hold threshold, but never transfer the paste target.
+    mockFlags = NSEventModifierFlagOption;
+    mockKeys = 'D' | ('F' << 8) | ('J' << 16) | ('K' << 24);
+    mockPID = getpid()+1;
+    ec_quick_queue_sync(300,3,6,false);
+    unsigned fast = steps, sent = queuePastes, cancelled = aborts, lists = queueLists;
+    unsigned retired = queueStops, saved = remembers;
+    useCommand(ECKeyNext);
+    if (active.requested || shown || !active.target || !mockBound[ECKeyDelete] || !mockBound[ECKeyArm])
+        return NO;
+    releaseOption();
+    if (steps != fast+1 || active || shown || queueLists != lists) return NO;
+
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    if (!mockBound[ECKeyPreviousAlias] || !mockBound[ECKeyNextAlias] ||
+        mockCode[ECKeyNextAlias] != kVK_ANSI_K || !mockBound[ECKeyOne+3]) return NO;
+    useCommand(ECKeyPreviousAlias);
+    uint64_t session = active.session;
+    if (!session || queueLists != lists+1 || active.offset != 3 || !active.target) return NO;
+    queueList(session,4);
+    if (shown != session || active.canArm || active.canDelete || row != 3 || !active.target) return NO;
+    useCommand(ECKeyNextAlias);
+    if (row != 0) return NO;
+    useCommand(ECKeyOne+1);
+    if (active.selected != 1) return NO;
+    panelEvent(session,ECQuickPanelChanged,2);
+    if (active.selected != 2 || !active.target || queuePastes != sent) return NO;
+    releaseOption();
+    if (shown || !active.submitting || active.target || queuePastes != sent+1 ||
+        row != 2 || pastedToken != 300 || steps != fast+1) return NO;
+    ec_quick_queue_sync(300,3,6,true);
+    ec_quick_queue_sync(301,3,6,false);
+    releaseOption();
+    if (!active.submitting || queueStops != retired || queuePastes != sent+1) return NO;
+    ec_quick_finish(session,NULL,0);
+    if (active || queueStops != retired+1) return NO;
+
+    // Stale completions and a changed board cannot select the replacement.
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    useCommand(ECKeyOne+2);
+    uint64_t old = active.session;
+    ec_quick_queue_sync(302,3,6,false);
+    if (active || queueStops != retired+2 || aborts != cancelled) return NO;
+    useCommand(ECKeyNext);
+    mockNow += .16;
+    quickTick(active);
+    queueList(old,4);
+    if (shown || !active || !active.requested) return NO;
+    queueList(active.session,3);
+    if (active || shown || queueStops != retired+3) return NO;
+    useCommand(ECKeyNext);
+    useCommand(ECKeyOne+1);
+    queueList(active.session,4);
+    mockVersion++;
+    releaseOption();
+    if (active || shown || queuePastes != sent+1 || steps != fast+1) return NO;
+
+    // A digit before loading binds to the requested row. Failure or a late
+    // response may never fall back to the head.
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    useCommand(ECKeyOne+3);
+    old = active.session;
+    releaseOption();
+    mockNow += .5;
+    queueList(old,4);
+    if (active || shown || steps != fast+1 || queuePastes != sent+1) return NO;
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    useCommand(ECKeyOne+4);
+    if (active || shown) return NO;
+    useCommand(ECKeyNext);
+    useCommand(ECKeyNext);
+    queueList(active.session,4);
+    if (!shown || active.selected != 1) return NO;
+    useCommand(ECKeyEscape);
+    releaseOption();
+    if (active || shown || aborts != cancelled+1 || remembers != saved ||
+        queuePastes != sent+1 || steps != fast+1) return NO;
+    unsigned deleted = deletes, armed = arms;
+    for (UInt32 key = ECKeyArm; key <= ECKeyDelete; ++key) {
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        if (key == ECKeyArm) {
+            mockNow += .18;
+            quickTick(active);
+            queueList(active.session,4);
+        }
+        useCommand(key);
+        releaseOption();
+        if (active || shown || deletes != deleted || arms != armed || queuePastes != sent+1 ||
+            steps != fast+1 || aborts != cancelled+1) return NO;
+    }
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    mockNow += .16;
+    quickTick(active);
+    queueList(active.session,4);
+    if (!shown || active.selected) return NO;
+    mockFlags = 0;
+    panelEvent(active.session,ECQuickPanelChanged,2);
+    releaseOption();
+    if (active || shown || queuePastes != sent+1 || steps != fast+1 || aborts != cancelled+1) return NO;
+    // Even a malformed same-token update must retire the pending selection
+    // before navigation can try to wrap within an empty remaining list.
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    useCommand(ECKeyNext);
+    if (!active.requested) return NO;
+    ec_quick_queue_sync(302,7,6,false);
+    if (active || shown || queuePastes != sent+1 || aborts != cancelled+1) return NO;
+    ec_quick_queue_sync(0,0,0,false);
+    return YES;
+}
+
 static BOOL checkQuickKeys(void) {
     unsigned beforeDelete = deletes, beforeArm = arms, beforePaste = pastes, beforeCopy = copies;
     mockPID = getpid() + 1;
@@ -847,12 +1012,21 @@ int main(void) {
         ec_quick_queue_sync(101,1,3,false);
         ec_quick_finish(active.session,NULL,0);
         useCommand(ECKeyNext);
-        if (mockBound[ECKeyDelete]) return 25;
+        if (!mockBound[ECKeyDelete] || active.canDelete || shown || queueLists) return 25;
+        mockNow += .16;
+        quickTick(active);
+        if (!active.requested || queueLists != 1 || shown) return 46;
+        queueList(active.session,3);
         ec_quick_language(true);
         if (!shownEnglish || shown != active.session || active.queue != 101 || queueNext != 1 ||
             queueTotal != 3 || steps || aborts || languageChanges != 3) return 33;
         releaseOption();
-        if (steps != 1 || active || shown || pastes != 2) return 13;
+        if (queuePastes != 1 || pastedToken != 101 || row || !active.submitting || shown || pastes != 2) return 13;
+        ec_quick_finish(active.session,NULL,0);
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        releaseOption();
+        if (steps != 1 || active || shown || queueLists != 1 || pastes != 2) return 47;
         mockFlags = NSEventModifierFlagOption;
         useCommand(ECKeyNext);
         useCommand(ECKeyEscape);
@@ -962,6 +1136,8 @@ int main(void) {
         ec_quick_finish(active.session,NULL,0);
         if (!checkMaskInterrupt()) return 40;
         if (!checkQuickKeys()) return 45;
+        if (!checkQueueSelection()) return 48;
+        puts("Quick Paste kept taps private, selected remaining queue rows and retired stale gestures.");
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
         puts("Quick Paste custom keys passed registration, rollback, navigation and stale gesture checks.");
         puts("Mask changes retired pending and visible Quick Copy and Paste sessions.");

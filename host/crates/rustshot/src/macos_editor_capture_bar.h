@@ -68,6 +68,8 @@
     [bar dismiss];
     if (item.tag == RSEBarSize) {
         [self editSelectionSize:item];
+    } else if (item.tag == RSEBoxRadius) {
+        [self editCorners];
     } else if (item.tag == RSEToolbarMore) {
         [[self captureMoreMenu] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
     } else if (item.tag == RSEBarSwatch) {
@@ -118,6 +120,12 @@
         item.title = rseBarText(@"外观  ⌄",@"Style  ⌄");
         item.image = nil;
         item.selectedTool = rsfEnabled(self.finishStyle);
+    } else if (tag == RSEBoxRadius) {
+        item.enabled = self.canEditCorners;
+        item.image = nil;
+        item.title = rseBarText(@"圆角",@"Corners");
+        item.accessibilityLabel = item.toolTip = rseBarText(@"矩形圆角 · 四角联动或分离",
+                                                           @"Rectangle corners · Link or separate");
     } else if (tag == RSEColour) {
         item.swatch = source.contentTintColor;
         item.image = nil;
@@ -138,7 +146,8 @@
         RSEBarButton *item = [self stripButton:tag size:16];
         CGFloat width = tag == RSEBarSeparator ? 7 :
             tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
-            tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ? 54 : side;
+            tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
+            tag == RSEBoxRadius ? 54 : side;
         if (tag == RSEBarSwatch) {
             NSUInteger i = index-1;
             item.swatch = self.palette[i];
@@ -333,6 +342,7 @@
                 if ([self commandForTag:tag.integerValue].enabled) [properties addObject:tag];
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
+        if (self.hasCornerTarget) [properties addObject:@(RSEBoxRadius)];
         if (self.picks.count) [properties addObject:@(RSEObjects)];
     }
     // Reserve the real controls first. A mixed selection can show line,

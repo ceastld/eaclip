@@ -4,15 +4,23 @@
 use cliphost_core::HostState;
 use gpui::{DisplayId, Window, WindowOptions};
 
-pub(crate) fn options(display: Option<DisplayId>, rect: (i32, i32, i32, i32)) -> WindowOptions {
-    use gpui::{point, px, size, Bounds, WindowBackgroundAppearance, WindowBounds};
+/// Fixed-size GPUI menus and previews are prepared offscreen. The owner
+/// attaches the native window and decides when to show or focus it.
+pub(crate) fn passive_options() -> WindowOptions {
     WindowOptions {
         titlebar: None,
         focus: false,
         show: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn options(display: Option<DisplayId>, rect: (i32, i32, i32, i32)) -> WindowOptions {
+    use gpui::{point, px, size, Bounds, WindowBounds};
+    WindowOptions {
         display_id: display,
         window_bounds: display.map(|_| {
             WindowBounds::Windowed(Bounds::new(
@@ -22,7 +30,17 @@ pub(crate) fn options(display: Option<DisplayId>, rect: (i32, i32, i32, i32)) ->
         }),
         #[cfg(target_os = "macos")]
         kind: gpui::WindowKind::PopUp,
-        ..Default::default()
+        ..passive_options()
+    }
+}
+
+#[test]
+fn macos_tool_popup_menus_and_previews_start_hidden_without_focus() {
+    for popup in [passive_options(), options(None, (12, 34, 240, 480))] {
+        assert!(popup.titlebar.is_none());
+        assert!(!popup.show && !popup.focus && !popup.is_minimizable && !popup.is_resizable);
+        assert!(matches!(popup.window_background, gpui::WindowBackgroundAppearance::Transparent));
+        assert!(popup.display_id.is_none() && popup.window_bounds.is_none());
     }
 }
 
