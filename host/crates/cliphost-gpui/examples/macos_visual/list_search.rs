@@ -159,17 +159,98 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             exercise_placement(cx, target, &host).await;
             cx.update(|app| {
                 cliphost_gpui::editor::exercise_notice_editor(
-                    host,
-                    editor_tokens,
+                    host.clone(),
+                    editor_tokens.clone(),
                     &notice_ids,
                     app,
                 );
             })
             .unwrap();
+            exercise_direct_search(cx, host, editor_tokens).await;
             cx.update(|app| app.quit()).unwrap();
         })
         .detach();
     });
+}
+
+// The fixture has no production command pump. Dispatch only the typed
+// request and its GPUI presentation, using the actual search worker.
+async fn exercise_direct_search(
+    cx: &mut gpui::AsyncApp,
+    host: Arc<HostState>,
+    tokens: DesignTokens,
+) {
+    use cliphost_gpui::{ceabox::CeaBoxWindow, instance::macos_activation::Launch};
+    let mut existing = None;
+    let mut dispatch = |cx: &mut gpui::AsyncApp, args: &[&str]| {
+        let argv: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        let Launch::Search(request) = Launch::parse_command(&argv).unwrap() else {
+            panic!("Expected a search request");
+        };
+        cx.update(|app| {
+            assert!(request.present(&host));
+            if host.ceabox_native_snapshot().visible {
+                CeaBoxWindow::show(&mut existing, host.clone(), tokens.clone(), false, app)
+                    .expect("Show the real search window");
+            } else {
+                CeaBoxWindow::hide(existing.unwrap(), app);
+            }
+        })
+        .unwrap();
+        existing.unwrap()
+    };
+    let handle = dispatch(cx, &["verb", "--", "search", "clip"]);
+    let target = AnyWindowHandle::from(handle);
+    let report = |cx: &mut gpui::AsyncApp| {
+        handle
+            .update(cx, |view, window, app| {
+                (window.is_window_active(), view.report(window, app))
+            })
+            .unwrap()
+    };
+    let loaded = async |cx: &mut gpui::AsyncApp, source: &str, query: &str, count: usize| {
+        for _ in 0..100 {
+            Timer::after(Duration::from_millis(60)).await;
+            let (active, state) = report(cx);
+            if active
+                && state["source"] == source
+                && state["query"] == query
+                && state["resultsCurrent"] == true
+                && state["loading"] == false
+                && state["renderedItems"] == count
+                && state["error"].is_null()
+            {
+                if count != 0 && source != "全部" {
+                    assert!(state["selected"].as_str().unwrap().starts_with(source));
+                }
+                return;
+            }
+        }
+        panic!("Search did not settle in {source}: {:?}", report(cx));
+    };
+    loaded(cx, "剪贴板", "", 3).await;
+    assert!(dispatch(cx, &["search", "favor"]) == handle);
+    loaded(cx, "收藏", "", 2).await;
+    // Allow the AppKit text input client to observe the new focus first.
+    Timer::after(Duration::from_millis(180)).await;
+    target
+        .update(cx, |_, window, app| {
+            let mut stroke = Keystroke::parse("x").unwrap();
+            stroke.key_char = Some("展位说明".into());
+            window.dispatch_keystroke(stroke, app);
+        })
+        .unwrap();
+    loaded(cx, "收藏", "展位说明", 1).await;
+    assert!(dispatch(cx, &["search", "clip"]) == handle);
+    loaded(cx, "剪贴板", "展位说明", 0).await;
+    assert!(dispatch(cx, &["search-toggle"]) == handle);
+    assert!(!host.ceabox_native_snapshot().visible);
+    assert_eq!(report(cx).1["renderedItems"], 0);
+    assert!(dispatch(cx, &["search-toggle"]) == handle);
+    loaded(cx, "全部", "展位说明", 1).await;
+    assert!(dispatch(cx, &["search", "hide"]) == handle);
+    assert!(!host.ceabox_native_snapshot().visible);
+    println!("GPUI direct search switched sources, kept the query and toggled a single window.");
 }
 
 // The real GPUI window and an isolated store exercise AppKit's asynchronous

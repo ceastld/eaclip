@@ -244,6 +244,138 @@ fn macos_notice_expires_on_cancel_pause_reenable_expiry_and_hidden_rows() {
 }
 
 #[test]
+fn macos_notice_link_opens_the_selected_original_once_after_another_copy() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let mut first = ClipRecord::new_text("HTTPS://EXAMPLE.ORG:443/a", "fixture");
+    first.kind = ClipKind::LinkClipItem;
+    first.title = Some("https://example.org/unrelated-title".into());
+    save(&host, &first);
+    let card = rx.try_recv().unwrap();
+    save(
+        &host,
+        &ClipRecord::new_text("http://example.org/b", "fixture"),
+    );
+    let second = rx.try_recv().unwrap();
+    assert_eq!(card.summary, "HTTPS://EXAMPLE.ORG:443/a");
+    assert_eq!(card.link_address(), Some("https://example.org/a"));
+    assert_eq!(second.link_address(), Some("http://example.org/b"));
+    let store = host.store();
+    let mut opened = Vec::new();
+    card.dispatch_link(&host, Instant::now(), |address| {
+        assert!(host.inner.try_lock().is_some() && store.try_lock().is_some());
+        // Even a synchronous re-entry by the opener cannot dispatch twice.
+        assert!(card
+            .dispatch_link(&host, Instant::now(), |_| panic!("replay"))
+            .is_err());
+        opened.push(address.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(card
+        .dispatch_link(&host, Instant::now(), |_| panic!("replay"))
+        .is_err());
+    assert_eq!(opened, ["https://example.org/a"]);
+    assert!(host.macos_notice_current(&second));
+    assert_eq!(
+        host.macos_notice_text(&card).unwrap(),
+        first.body_text.unwrap()
+    );
+}
+
+#[test]
+fn macos_notice_link_rejects_rich_partial_and_masked_sources() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let url = "https://example.org/";
+    for text in [
+        format!("{url}{}", "x".repeat(120)),
+        format!("{url}{}", "中".repeat(20)), // too long after percent encoding
+        format!(" {url}"),
+        format!("{url}\n"),
+        format!("{url} {url}"),
+        format!("{url}?access_token=demo"),
+        "https://user@example.org/".into(),
+        "file:///tmp/example".into(),
+        "ordinary text".into(),
+    ] {
+        let mut item = ClipRecord::new_text(text, "fixture");
+        item.title = Some(url.into());
+        let (_, summary) = labels(&item, false);
+        assert!(notice_address(&item, &summary).is_none());
+    }
+    let mut rich = ClipRecord::new_text(url, "fixture");
+    rich.kind = ClipKind::HtmlClipItem;
+    rich.html_data = Some(format!(r#"<a href="{url}other">{url}</a>"#));
+    save(&host, &rich);
+    let card = rx.try_recv().unwrap();
+    assert!(card.link_address().is_none());
+    assert!(card
+        .dispatch_link(&host, Instant::now(), |_| panic!("rich"))
+        .is_err());
+    host.config_update(&json!({"maskSensitiveText":true}))
+        .unwrap();
+    save(&host, &ClipRecord::new_text(url, "fixture"));
+    let hidden = rx.try_recv().unwrap();
+    assert!(hidden.masked && hidden.address.is_none() && !hidden.summary.contains(url));
+    assert!(hidden
+        .dispatch_link(&host, Instant::now(), |_| panic!("masked"))
+        .is_err());
+}
+
+#[test]
+fn macos_notice_link_rechecks_expiry_revision_privacy_and_retry() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let item = save(
+        &host,
+        &ClipRecord::new_text("https://example.org/a", "fixture"),
+    );
+    let card = rx.try_recv().unwrap();
+    let never = |_: &str| -> Result<(), String> { panic!("invalid notice dispatched") };
+    assert!(card
+        .dispatch_link(&host, Instant::now() - Duration::from_secs(6), never)
+        .is_err());
+    let store = host.store();
+    {
+        let _busy = store.lock();
+        assert!(card.dispatch_link(&host, Instant::now(), never).is_err());
+    }
+    assert_eq!(
+        card.dispatch_link(&host, Instant::now(), |_| Err("mock failure".into())),
+        Err("mock failure".into())
+    );
+    card.dispatch_link(&host, Instant::now(), |_| Ok(()))
+        .unwrap();
+    let next = || send(&host, &item);
+    next();
+    let mut expired = rx.try_recv().unwrap();
+    expired.expires = Instant::now();
+    assert!(expired.dispatch_link(&host, Instant::now(), never).is_err());
+    next();
+    let cancelled = rx.try_recv().unwrap();
+    cancelled.cancel();
+    assert!(cancelled
+        .dispatch_link(&host, Instant::now(), never)
+        .is_err());
+    next();
+    let private = rx.try_recv().unwrap();
+    for masked in [true, false] {
+        host.config_update(&json!({"maskSensitiveText":masked}))
+            .unwrap();
+    }
+    assert!(private.dispatch_link(&host, Instant::now(), never).is_err());
+    next();
+    let stale = rx.try_recv().unwrap();
+    // Keep the original URL. Even a title-only edit invalidates its version.
+    let mut edited = store.lock().get_clip(&item.id).unwrap();
+    edited.title = Some("Changed".into());
+    store.lock().save_clip(&edited).unwrap();
+    assert!(stale.dispatch_link(&host, Instant::now(), never).is_err());
+    assert!(!host.macos_notice_current(&stale));
+}
+
+#[test]
 fn macos_notice_edit_opens_the_chosen_revision_after_another_copy() {
     let (_root, host, mut rx) = fixture();
     enable(&host);

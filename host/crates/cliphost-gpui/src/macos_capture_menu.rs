@@ -1,13 +1,15 @@
 //! Install only for an interactive, non-isolated session. Nothing captures or
 //! reads clipboard contents until a user action. Opt-in list paste captures
 //! only the pasteboard version and the original receiver on list invocation.
-use cliphost_core::{host::MacPasteTarget, i18n::tr, HostState};
+use cliphost_core::{ceabox::CeaBoxSource, host::MacPasteTarget, i18n::tr, HostState};
 use cliphost_gpui::{
+    instance::macos_activation::SearchRequest,
     macos_capture_feature as feature,
     macos_workspace::{
         AdjustImage, AnnotateClipboard, AnnotateFile, CaptureDesktop, CaptureRegion, ComposeImages,
         CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins, PinClipboard,
-        PinRegion, QuickCopy, QuickSaveRegion, SavePreferences, ShowGallery, StartRecording,
+        PinRegion, QuickCopy, QuickSaveRegion, SavePreferences, SearchHistoryAndFavorites,
+        ShowGallery, StartRecording,
     },
     view::ClipboardPreview,
 };
@@ -34,7 +36,8 @@ actions!(
     [
         ShowHistory,
         ShowFavorites,
-        SearchHistoryAndFavorites,
+        SearchHistoryOnly,
+        SearchFavoritesOnly,
         OpenWorkspace,
         OpenPreferences,
         QuickSaveFolder,
@@ -359,7 +362,7 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                         }
                         18 => editor::open_save_settings(),
                         17 => {
-                            cliphost_gpui::macos_return::show_search(&host, token, cx);
+                            cliphost_gpui::macos_return::show_search(handle, &host, token, cx);
                             return;
                         }
                         23 => return show_workspace(&host, cx),
@@ -389,9 +392,17 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
     .detach();
 }
 
-fn show_search(host: &HostState, cx: &mut App) {
-    host.ceabox_show(cliphost_core::ceabox::CeaBoxSource::All, None);
-    cx.activate(true);
+fn show_search(handle: MainWindow, host: &Arc<HostState>, source: CeaBoxSource, cx: &mut App) {
+    let host = host.clone();
+    // Menu commands can originate in the clipboard window itself.
+    cx.defer(move |cx| {
+        if handle
+            .read(cx)
+            .is_ok_and(|view| view.macos_accepts_search(cx))
+        {
+            SearchRequest::Show(source).present(&host);
+        }
+    });
 }
 
 fn show_workspace(host: &HostState, cx: &mut App) {
@@ -457,7 +468,17 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     feature::refresh_presentations();
     cx.on_action(|_: &QuickCopy, _| cliphost_gpui::macos_quick::open_copy());
     let search = host.clone();
-    cx.on_action(move |_: &SearchHistoryAndFavorites, cx| show_search(&search, cx));
+    cx.on_action(move |_: &SearchHistoryAndFavorites, cx| {
+        show_search(handle, &search, CeaBoxSource::All, cx)
+    });
+    let search = host.clone();
+    cx.on_action(move |_: &SearchHistoryOnly, cx| {
+        show_search(handle, &search, CeaBoxSource::Clipboard, cx)
+    });
+    let search = host.clone();
+    cx.on_action(move |_: &SearchFavoritesOnly, cx| {
+        show_search(handle, &search, CeaBoxSource::Favorite, cx)
+    });
     let workspace = host.clone();
     cx.on_action(move |_: &OpenWorkspace, cx| show_workspace(&workspace, cx));
     let clipboard = host.clone();
@@ -619,6 +640,11 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                 MenuItem::action(
                     tr("搜索历史与收藏…", "Search History and Favorites…"),
                     SearchHistoryAndFavorites,
+                ),
+                MenuItem::action(tr("仅搜索历史…", "Search History Only…"), SearchHistoryOnly),
+                MenuItem::action(
+                    tr("仅搜索收藏…", "Search Favorites Only…"),
+                    SearchFavoritesOnly,
                 ),
                 MenuItem::action(tr("便捷复制…", "Quick Copy…"), QuickCopy),
                 MenuItem::action(tr("设置…", "Settings…"), OpenPreferences),

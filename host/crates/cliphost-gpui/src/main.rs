@@ -143,8 +143,8 @@ impl Options {
         #[cfg(target_os = "macos")]
         let arguments = {
             let argv: Vec<_> = arguments.into_iter().collect();
-            if argv.first().is_some_and(|arg| Launch::text_command(arg)) {
-                options.launch = Launch::parse_text(&argv)?;
+            if argv.first().is_some_and(|arg| Launch::is_command(arg)) {
+                options.launch = Launch::parse_command(&argv)?;
                 return Ok(Some(options));
             }
             argv
@@ -156,7 +156,11 @@ impl Options {
                     #[cfg(feature = "fusion")]
                     println!("--workspace (open the EaClip workspace)");
                     #[cfg(target_os = "macos")]
-                    println!("collect text --data TEXT [--title TITLE] (open an unsaved favorite draft)");
+                    {
+                        println!("collect text --data TEXT [--title TITLE] (open an unsaved favorite draft)");
+                        println!("search [show|toggle] [all|clip|favor] (open or toggle local search)");
+                        println!("search-toggle | search hide (toggle all sources or hide the search window)");
+                    }
                     println!("EaClip — native clipboard host\n\nDefault: real history/capture/paste, selected product data root, single instance.\n--background (start at sign-in without showing the clipboard)\n--fixture (isolated design preview, no host or capture)\n--theme dark|light --language system|zh-CN|en --appearance standard|simple (fixture only) --query TEXT --type all|text|image|file|top\n--width DIP --height DIP --no-focus\n--stress --snapshot --inspect (fixture only)\n--data-root PATH --api-port PORT\n--test-instance (requires explicit isolated data root, no shared RPC/LAN)\n--script-test-instance (Debug native explicit-root profile; private target-validated RPC only)\n--headless (isolated core testing only)\n--exit-after-ms N --report PATH (explicit QA diagnostics)");
                     return Ok(None);
                 }
@@ -375,7 +379,7 @@ fn run() -> Result<(), String> {
     // Only startup options can carry internal restart markers. Command values
     // (including a literal --cliphost-restart-environment=...) are inert.
     #[cfg(target_os = "macos")]
-    let check_restart = !options.fixture && !matches!(&launch, Launch::Collect(_));
+    let check_restart = !options.fixture && !matches!(&launch, Launch::Collect(_) | Launch::Search(_));
     #[cfg(not(target_os = "macos"))]
     let check_restart = !options.fixture;
     if check_restart {
@@ -488,6 +492,8 @@ fn run() -> Result<(), String> {
         };
         match opened {
             Ok(service) => Some(service),
+            #[cfg(target_os = "macos")]
+            Err(error) if error == NativeHost::SEARCH_ALREADY_HIDDEN => return Ok(()),
             Err(error) if error.starts_with("EXISTING_INSTANCE:") => {
                 if options.core_copy_acceptance {
                     return Err(format!("CORE_ACCEPTANCE_ALREADY_RUNNING: {error}"));
@@ -619,6 +625,8 @@ fn run() -> Result<(), String> {
         // Only Windows has the deferred native Show message pump.
         let mac_foreground = cfg!(target_os = "macos") && running_service.is_some()
             && !options.background && !options.headless && !options.workspace;
+        #[cfg(target_os = "macos")]
+        let mac_foreground = mac_foreground && !matches!(launch, Launch::Search(_));
         let handle = cx
             .open_window(
                 WindowOptions {
@@ -740,15 +748,15 @@ fn run() -> Result<(), String> {
             #[cfg(not(windows))]
             let _ = card_tokens;
             #[cfg(target_os = "macos")]
-            service.listen_for_reopens(cx, move |cx| {
-                handle.update(cx, |view, _, cx| view.macos_accepts_collect_draft(cx)).unwrap_or(false)
+            service.listen_for_reopens(cx, move |request, cx| {
+                handle.read(cx).is_ok_and(|view| view.macos_accepts_launch(request, cx))
             });
             if !options.background {
                 #[cfg(target_os = "macos")]
                 if launch == Launch::Clipboard {
                     service.state().request_show();
                 } else {
-                    if options.workspace {
+                    if options.workspace || matches!(launch, Launch::Search(_)) {
                         service.state().window_hide();
                     }
                     if !service.activate_macos_launch(launch, cx) {
@@ -850,11 +858,11 @@ fn run() -> Result<(), String> {
 mod fusion_worker;
 
 fn main() -> std::process::ExitCode {
-    // A typed text launch owns the whole argument array. Even a literal
-    // "--apply-update" in the title is data, not an update helper invocation.
+    // Mac commands own the complete argument array. A literal update flag
+    // in a title or a malformed search cannot start the update helper.
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str)
-        .is_some_and(Launch::text_command)
+        .is_some_and(Launch::is_command)
     {
         clip_main();
         return std::process::ExitCode::SUCCESS;
@@ -926,6 +934,31 @@ mod tests {
         }
         #[cfg(feature = "fusion")]
         assert!(parse(&["--workspace"]).launch == Launch::Workspace);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_search_startup_cannot_enable_other_modes() {
+        for args in [
+            &["search-toggle"][..],
+            &["search", "hide"],
+            &["verb", "--", "search", "favor"],
+            &["search", "--source", "clipboard"],
+        ] {
+            let options = parse(args);
+            assert!(matches!(options.launch, Launch::Search(_)));
+            assert!(!options.workspace && !options.background && !options.fixture);
+            assert!(!options.test_instance && !options.headless && options.data_root.is_none());
+        }
+        for args in [
+            &["--background", "search-toggle"][..],
+            &["search", "--workspace"],
+            &["search", "favor", "--fixture"],
+            &["verb", "--", "search", "clip", "--apply-update"],
+            &["search-toggle", "--data-root", "other"],
+        ] {
+            assert!(Options::parse_from(args.iter().map(|arg| arg.to_string())).is_err());
+        }
     }
 
     #[cfg(feature = "fusion")]

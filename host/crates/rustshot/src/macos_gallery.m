@@ -19,7 +19,8 @@
 #include <unistd.h>
 
 typedef struct { const uint8_t *bytes; size_t len; } RSGImage;
-extern int rustshot_gallery_image_action(uint32_t action, const RSGImage *parts, size_t count);
+extern int rustshot_gallery_image_action(uint32_t action, const RSGImage *parts, size_t count,
+                                         const void *leaves);
 typedef NSDictionary<NSString *, id> *GalleryEntry;
 typedef struct { uint64_t device, inode; } RSGFileID;
 typedef NS_ENUM(NSInteger, GalleryChange) { GReload, GImport, GStar, GRemove, GClear };
@@ -544,8 +545,21 @@ static BOOL gAllowsImages(NSArray<GalleryEntry> *chosen, GalleryAction action) {
     return YES;
 }
 
+// Only the explicit batch naming option needs the original leaves. Paths
+// stay in the gallery, including when two selected names are identical.
+static NSArray<NSString *> *gBatchLeaves(NSArray<GalleryEntry> *chosen, GalleryAction action) {
+    if (action != GExport || chosen.count < 2) return nil;
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:chosen.count];
+    for (GalleryEntry row in chosen) {
+        NSString *leaf = [row[@"path"] lastPathComponent];
+        if (!leaf.length) return nil;
+        [names addObject:leaf];
+    }
+    return [names copy];
+}
+
 // Worker only. Reject the entire selection if one item is stale, unavailable,
-// animated, too large or mislabelled. Tools receive only owned byte snapshots.
+// animated, too large or mislabelled. Never reopen source files in the tools.
 static NSArray<NSData *> *gSnapshots(NSArray<GalleryEntry> *chosen, GalleryAction action) {
     if (!gAllowsImages(chosen,action)) return nil;
     NSMutableArray<NSData *> *images = [NSMutableArray arrayWithCapacity:chosen.count];
@@ -1156,7 +1170,9 @@ static NSTextField *gLabel(NSView *parent, NSRect frame, CGFloat size, BOOL prom
                         RSGImage parts[MaxGroup];
                         for (NSUInteger i=0; i<images.count; ++i)
                             parts[i] = (RSGImage){images[i].bytes,images[i].length};
-                        int status = rustshot_gallery_image_action((uint32_t)action,parts,images.count);
+                        __attribute__((objc_precise_lifetime)) NSArray *leaves = gBatchLeaves(chosen,action);
+                        int status = rustshot_gallery_image_action((uint32_t)action,parts,images.count,
+                            (__bridge const void *)leaves);
                         if (status) {
                             self.status.stringValue = gText(@"无法打开工具，请检查图片数量、大小或稍后重试。",
                                 @"Tool unavailable. Check the image count and size or try again later.");
@@ -1556,6 +1572,9 @@ int rustshot_gallery_test_selection(void) {
             if (![gSelection(rows,[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,3)],nil) isEqual:rows] ||
                 gSelection(rows,[NSIndexSet indexSetWithIndex:3],nil).count) return 6;
             if (![gSnapshots(chosen,GPin) isEqualToArray:@[last,first]] || !gAllCurrent(chosen)) return 7;
+            if (![gBatchLeaves(chosen,GExport) isEqualToArray:@[@"c.png",@"a.png"]] ||
+                gBatchLeaves(chosen,GPin) || gBatchLeaves(@[rows[0]],GExport) ||
+                gBatchLeaves(@[rows[0],@{}],GExport)) return 19;
             if (gAllowsImages(rows,GInspect) || gAllowsImages(chosen,GAdjust) ||
                 !gAllowsImages(chosen,GInspect) || !gAllowsImages(rows,GStitch)) return 8;
             NSMutableDictionary *movie = [rows[0] mutableCopy];

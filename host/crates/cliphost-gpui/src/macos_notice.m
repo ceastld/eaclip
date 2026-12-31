@@ -10,7 +10,7 @@
 #include <string.h>
 
 typedef void (*ECNoticeEvent)(uint64_t, uint32_t);
-enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem };
+enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem, ECOpenLink };
 typedef enum { ECTopRight, ECBottomRight, ECBottomCenter } ECPlacement;
 
 void ec_notice_close(uint64_t token);
@@ -71,6 +71,7 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
     if (![model isKindOfClass:NSDictionary.class]) return nil;
     for (NSString *key in @[@"english", @"copy", @"image", @"annotate", @"pinnable", @"masked"])
         if (!isFlag(model[key])) return nil;
+    if (model[@"link"] && !isFlag(model[@"link"])) return nil;
     NSNumber *duration = model[@"durationMs"];
     if (duration && (![duration isKindOfClass:NSNumber.class] || isFlag(duration) ||
                      !isfinite(duration.doubleValue))) return nil;
@@ -99,9 +100,48 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
 }
 @end
 
+// An actionable destination must fit completely in the existing summary
+// area. Draw measured ASCII lines directly so a field editor, tail ellipsis
+// or automatic link detector cannot change what the user is asked to open.
+static NSArray<NSAttributedString *> *addressLines(NSString *address, NSRect area) {
+    if (!address.length || address.length > 120 ||
+        ![address canBeConvertedToEncoding:NSASCIIStringEncoding] ||
+        [address rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
+        [address rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        !([address hasPrefix:@"https://"] || [address hasPrefix:@"http://"])) return nil;
+    NSURL *url = [NSURL URLWithString:address];
+    if (!url.host.length || url.user || url.password || ![url.absoluteString isEqual:address]) return nil;
+    NSDictionary *attributes = @{
+        NSFontAttributeName:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName:NSColor.labelColor, NSLigatureAttributeName:@0,
+    };
+    CGFloat advance = ceil([@"M" sizeWithAttributes:attributes].width);
+    if (advance <= 0 || NSWidth(area) <= advance + 2) return nil;
+    NSUInteger columns = (NSUInteger)floor((NSWidth(area)-2)/advance);
+    if (address.length > columns*2) return nil;
+    NSMutableArray *lines = [NSMutableArray array];
+    for (NSUInteger start = 0; start < address.length; start += columns) {
+        NSRange part = NSMakeRange(start,MIN(columns,address.length-start));
+        NSAttributedString *line = [[NSAttributedString alloc] initWithString:
+            [address substringWithRange:part] attributes:attributes];
+        if (ceil(line.size.width)+2 > NSWidth(area) || ceil(line.size.height) > NSHeight(area)/2) return nil;
+        [lines addObject:line];
+    }
+    return lines;
+}
+
 @interface ECNoticeSurface : NSView
+@property(nonatomic,copy) NSArray<NSAttributedString *> *lines;
+@property(nonatomic) NSRect addressFrame;
+@property(nonatomic) BOOL painted;
+- (NSString *)destination;
 @end
 @implementation ECNoticeSurface
+- (NSString *)destination {
+    NSMutableString *address = [NSMutableString string];
+    for (NSAttributedString *line in _lines) [address appendString:line.string];
+    return address;
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
@@ -118,6 +158,14 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
     [outline fill];
     [NSColor.separatorColor setStroke];
     [outline stroke];
+    if (_lines.count && NSContainsRect(self.bounds,_addressFrame)) {
+        CGFloat y = NSMinY(_addressFrame);
+        for (NSAttributedString *line in _lines) {
+            [line drawAtPoint:NSMakePoint(NSMinX(_addressFrame)+1,y)];
+            y += NSHeight(_addressFrame)/2;
+        }
+        if (NSContainsRect(dirty,_addressFrame)) _painted = YES;
+    }
 }
 @end
 
@@ -127,7 +175,7 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
 @property(nonatomic) ECPlacement placement;
 @property(nonatomic) NSRect work, position;
 @property(nonatomic) NSTimeInterval lastTick, remaining, deadline;
-@property(nonatomic) BOOL english, busy, succeeded, allowPreview;
+@property(nonatomic) BOOL english, busy, succeeded, allowPreview, opening;
 @property(nonatomic,strong) NSTextField *heading, *summary;
 @property(nonatomic,strong) NSImageView *icon;
 @property(nonatomic,strong) NSArray<ECNoticeButton *> *actions;
@@ -241,6 +289,12 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     if (!title.length) title = copyCard ? (en ? @"Copied" : @"已复制") : @"EaClip";
     NSString *detail = masked ? (en ? @"Content hidden" : @"内容已隐藏") :
         displayText(model[@"summary"],600);
+    ECNoticeSurface *body = (ECNoticeSurface *)self.contentView;
+    if (copyCard && !masked && !self.allowPreview && [model[@"link"] boolValue] &&
+        [detail isEqual:model[@"summary"]]) {
+        body.addressFrame = NSMakeRect(43,34,width-55,34);
+        body.lines = addressLines(detail,body.addressFrame);
+    }
     NSString *kind = model[@"kind"];
     BOOL warning = [kind isEqual:@"warning"], error = [kind isEqual:@"error"];
     NSString *glyph = masked ? @"lock.fill" : copyCard ? (self.allowPreview ? @"photo" : @"doc.on.doc") :
@@ -262,6 +316,12 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
         if (self.allowPreview && [model[@"annotate"] boolValue])
             [buttons addObject:[self button:ECAnnotate icon:@"pencil.tip" title:en ? @"Annotate" : @"标注"
                 help:en ? @"Annotate this image" : @"标注图片"]];
+        if (body.lines.count) {
+            ECNoticeButton *link = [self button:ECOpenLink icon:@"arrow.up.right" title:en ? @"Open" : @"打开"
+                help:en ? @"Open this web address" : @"打开这个网址"];
+            [link setAccessibilityHelp:detail];
+            [buttons addObject:link];
+        }
         [buttons addObject:[self button:ECHistory icon:@"clock.arrow.circlepath" title:en ? @"History" : @"历史"
             help:en ? @"Open clipboard history" : @"打开剪贴板历史"]];
     }
@@ -296,6 +356,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     CGFloat left = self.allowPreview ? 70 : 43;
     self.heading = label(NSMakeRect(left,10,width-left-38,19),title,YES);
     self.summary = label(NSMakeRect(left,31,width-left-12,34),detail,NO);
+    self.summary.hidden = body.lines.count > 0;
     [self.contentView addSubview:self.heading];
     [self.contentView addSubview:self.summary];
     ECNoticeButton *close = [self button:ECDismiss icon:@"xmark" title:@"" help:en ? @"Dismiss" : @"关闭"];
@@ -310,11 +371,17 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     NSInteger command = sender.tag;
     if (command == ECDismiss) { ec_notice_close(owner.token); return; }
     if (owner.busy || owner.succeeded || !sender.enabled || ![owner.actions containsObject:sender] ||
-        command < ECCopy || command > ECEditItem) return;
+        command < ECCopy || command > ECOpenLink) return;
+    ECNoticeSurface *body = (ECNoticeSurface *)owner.contentView;
+    if (command == ECOpenLink && (!body.painted || !body.lines.count)) return;
+    owner.opening = command == ECOpenLink;
     owner.busy = YES;
     for (NSButton *button in owner.actions) button.enabled = NO;
-    owner.summary.textColor = NSColor.secondaryLabelColor;
-    owner.summary.stringValue = owner.english ? @"Working…" : @"正在处理…";
+    // A failed command re-enables the actions. Never replace a destination
+    // with a result message while the Open button can still be used.
+    NSTextField *feedback = body.lines.count ? owner.heading : owner.summary;
+    feedback.textColor = NSColor.secondaryLabelColor;
+    feedback.stringValue = owner.english ? @"Working…" : @"正在处理…";
     owner.notify(owner.token,(uint32_t)command);
 }
 
@@ -323,6 +390,12 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     self.token = 0;
     self.heading.stringValue = @"";
     self.summary.stringValue = @"";
+    ECNoticeSurface *body = (ECNoticeSurface *)self.contentView;
+    if ([body isKindOfClass:ECNoticeSurface.class]) {
+        body.lines = nil;
+        body.painted = NO;
+    }
+    self.opening = NO;
     self.icon.image = nil;
     self.icon.layer.contents = nil;
     for (NSView *view in self.contentView.subviews) {
@@ -330,6 +403,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
             NSButton *button = (NSButton *)view;
             button.target = nil;
             button.action = NULL;
+            if (button.tag == ECOpenLink) [button setAccessibilityHelp:nil];
             button.enabled = NO;
         }
     }
@@ -504,12 +578,24 @@ void ec_notice_hide_capture(uint64_t token) {
     }
 }
 
+bool ec_notice_opening(uint64_t token, const uint8_t *address, size_t len) {
+    if (!NSThread.isMainThread || !address || !len || len > 120) return false;
+    @autoreleasepool {
+        ECNoticePanel *card = liveNotice(token);
+        if (!card.notify || !card.busy || !card.opening || card.succeeded) return false;
+        ECNoticeSurface *body = (ECNoticeSurface *)card.contentView;
+        NSString *value = [[NSString alloc] initWithBytes:address length:len encoding:NSASCIIStringEncoding];
+        return body.painted && body.lines.count && [body.destination isEqual:value];
+    }
+}
+
 void ec_notice_result(uint64_t token, bool success, const uint8_t *text, size_t len) {
     if (!NSThread.isMainThread) return;
     @autoreleasepool {
         ECNoticePanel *card = liveNotice(token);
         if (!card.busy) return;
         card.busy = NO;
+        card.opening = NO;
         card.succeeded = success;
         card.remaining = success ? 2. : 5.;
         for (NSButton *button in card.actions) button.enabled = !success;
@@ -518,8 +604,9 @@ void ec_notice_result(uint64_t token, bool success, const uint8_t *text, size_t 
         NSString *message = displayText(line,600);
         if (!message.length) message = success ? (card.english ? @"Done" : @"操作成功") :
             (card.english ? @"Try again" : @"操作失败，请重试");
-        card.summary.stringValue = message;
-        card.summary.textColor = success ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
+        NSTextField *feedback = card.summary.hidden ? card.heading : card.summary;
+        feedback.stringValue = message;
+        feedback.textColor = success ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
     }
 }
 
@@ -573,10 +660,10 @@ void ec_notice_preview(uint64_t token, const uint8_t *png, size_t len) {
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Notice check failed on line %d\n",__LINE__); return 1; } } while (0)
-static unsigned fired[32][ECEditItem+1];
+static unsigned fired[32][ECOpenLink+1];
 
 static void fixtureEvent(uint64_t token, uint32_t command) {
-    if (token >= 32 || command > ECEditItem) abort();
+    if (token >= 32 || command > ECOpenLink) abort();
     ++fired[token][command];
     if (command == ECDismiss) {
         if (findNotice(token) || fired[token][0] > 1) abort();
@@ -651,6 +738,80 @@ static BOOL fits(ECNoticePanel *card) {
     for (ECNoticePanel *other in stack)
         if (other != card && NSIntersectsRect(other.position,card.position)) return NO;
     return YES;
+}
+
+static BOOL fixtureAddress(uint64_t token, NSString *address, BOOL en, BOOL copy, BOOL masked, BOOL image) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{
+        @"title":en ? @"Text copied" : @"已复制文字", @"summary":address, @"link":@YES,
+        @"english":@(en), @"copy":@(copy), @"masked":@(masked), @"image":@(image),
+        @"annotate":@(image), @"pinnable":@YES, @"placement":@"bottom-right"
+    } options:0 error:NULL];
+    return ec_notice_present(token,data.bytes,data.length,fixtureEvent);
+}
+
+static int checkNoticeLinks(void) {
+    for (uint64_t token = 17; token <= 20; ++token) @autoreleasepool {
+        BOOL en = token % 2 == 0, small = token > 18;
+        fixtureScreen = small ? NSMakeRect(0,0,276,208) : NSMakeRect(-960,0,960,600);
+        NSString *address = small ? @"https://example.org/project/brief" :
+            @"https://example.org/project/schedule?day=friday&room=central&view=all";
+        NSData *bytes = [address dataUsingEncoding:NSASCIIStringEncoding];
+        CHECK(fixtureAddress(token,address,en,YES,NO,NO));
+        ECNoticePanel *card = findNotice(token);
+        ECNoticeSurface *body = (ECNoticeSurface *)card.contentView;
+        ECNoticeButton *link = control(card,ECOpenLink);
+        CHECK(!card.visible && fits(card) && card.actions.count == 6);
+        CHECK([link.title isEqual:(en ? @"Open" : @"打开")] && [link.accessibilityHelp isEqual:address]);
+        CHECK(control(card,ECEditItem) && control(card,ECPin) && !control(card,ECAnnotate));
+        CHECK(body.lines.count == 2 && [body.destination isEqual:address] && card.summary.hidden);
+        CHECK(NSContainsRect(body.bounds,body.addressFrame));
+        for (NSButton *button in card.actions) CHECK(!NSIntersectsRect(body.addressFrame,button.frame));
+        [card selectCommand:link];
+        CHECK(!body.painted && !card.busy && !fired[token][ECOpenLink]);
+        CHECK(paint(card,NSAppearanceNameAqua) && paint(card,NSAppearanceNameDarkAqua) && body.painted);
+        CHECK(!ec_notice_opening(token,bytes.bytes,bytes.length));
+        if (small) {
+            ec_notice_hide_capture(token);
+            CHECK(!control(card,ECPin) && control(card,ECEditItem) && fits(card));
+        }
+        CHECK(click(card,ECOpenLink) && fired[token][ECOpenLink] == 1);
+        CHECK(ec_notice_opening(token,bytes.bytes,bytes.length));
+        CHECK(!ec_notice_opening(token,bytes.bytes,bytes.length-1));
+        CHECK(!ec_notice_opening(token+1,bytes.bytes,bytes.length));
+        [card selectCommand:link];
+        CHECK(fired[token][ECOpenLink] == 1);
+        ec_notice_result(token,false,NULL,0);
+        CHECK(link.enabled && !ec_notice_opening(token,bytes.bytes,bytes.length));
+        CHECK([body.destination isEqual:address] && click(card,ECOpenLink));
+        CHECK(ec_notice_opening(token,bytes.bytes,bytes.length));
+        if (en) {
+            ec_notice_result(token,true,NULL,0);
+            CHECK(card.succeeded && !link.enabled);
+            ec_notice_close(token);
+        } else {
+            fixtureTime += 61;
+            CHECK(!ec_notice_opening(token,bytes.bytes,bytes.length));
+        }
+        CHECK(!findNotice(token) && !body.lines.count && !body.painted && !link.target);
+        CHECK(fired[token][ECDismiss] == 1 && fired[token][ECOpenLink] == 2);
+    }
+    NSString *url = @"https://example.org/";
+    NSString *longURL = [url stringByPaddingToLength:120 withString:@"a" startingAtIndex:0];
+    fixtureScreen = NSMakeRect(0,0,276,208);
+    for (uint64_t token = 21; token <= 26; ++token) {
+        NSString *address = token == 24 ? longURL : token == 25 ? @"file:///tmp/example" :
+            token == 26 ? @"https://user@example.org/" : url;
+        CHECK(fixtureAddress(token,address,YES,token != 21,token == 22,token == 23));
+        ECNoticePanel *card = findNotice(token);
+        ECNoticeSurface *body = (ECNoticeSurface *)card.contentView;
+        CHECK(fits(card) && paint(card,NSAppearanceNameAqua));
+        CHECK(!body.lines.count && !body.painted && !control(card,ECOpenLink));
+        CHECK(!click(card,ECOpenLink) && !fired[token][ECOpenLink]);
+        if (token == 22) CHECK(![card.summary.stringValue containsString:@"example.org"]);
+        if (token == 24) CHECK(control(card,ECEditItem) && control(card,ECPin) && !card.summary.hidden);
+        ec_notice_close(token);
+    }
+    return 0;
 }
 
 int main(void) {
@@ -771,7 +932,9 @@ int main(void) {
         ec_notice_close_all();
         ec_notice_close_all();
         for (unsigned i = 10; i <= 16; ++i) CHECK(fired[i][0] == 1);
+        CHECK(checkNoticeLinks() == 0);
         CHECK(!stack.count && !ticker && NSApp.keyWindow == key);
+        puts("Copy notices opened only a complete painted web address after an explicit click.");
         puts("Copy notices kept edit distinct from annotation and withheld edit for masked items.");
         puts("EaClip notice view and lifetime checks passed");
         return 0;

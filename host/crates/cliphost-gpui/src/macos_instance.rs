@@ -193,6 +193,12 @@ fn notify(path: &Path, launch: &Launch) -> io::Result<bool> {
     Ok(peer.read_exact(&mut ack).is_ok() && ack == [ACK])
 }
 
+fn is_replacement(launch: &Launch, host_parent: bool) -> bool {
+    // Explicit commands cannot carry a predecessor marker. A command
+    // started by the running app should still reach that app's window.
+    host_parent && !matches!(launch, Launch::Collect(_) | Launch::Search(_))
+}
+
 pub(crate) fn claim(
     paths: &AppPaths,
     interactive: bool,
@@ -204,7 +210,8 @@ pub(crate) fn claim(
     }
     // A direct child of this executable can be a restart even without the
     // Windows-specific predecessor argument. Never wake its exiting parent.
-    let replacement = interactive && unsafe { ec_instance_parent_is_host() };
+    let replacement =
+        interactive && is_replacement(launch, unsafe { ec_instance_parent_is_host() });
     let dir = interactive.then(user_dir).flatten();
     let (lock, server) = claim_in(paths, dir.as_deref(), background, replacement, launch)?;
     if interactive && server.is_none() {

@@ -182,10 +182,6 @@ impl HomeSettingsPage {
                 self.host.show_web_route(if id == "favor" { "/favorites" } else { "/clipboard" });
                 cx.activate(true);
             }
-            "search" => {
-                self.host.ceabox_show(cliphost_core::ceabox::CeaBoxSource::All, None);
-                cx.activate(true);
-            }
             "mac-keys" => self.change_session(mac_controls::Control::Customize, cx),
             _ => if let Err(error) = crate::macos_workspace::invoke(id, cx) {
                 self.message = Some((true, error.to_owned()));

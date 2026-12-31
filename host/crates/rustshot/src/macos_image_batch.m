@@ -40,11 +40,135 @@ static bool batchCancelled(void *job) {
     return atomic_load((atomic_int *)job) != 0;
 }
 
-static ToolSize batchSize(CGImageRef source, RSBatchOptions options) {
-    size_t w = CGImageGetWidth(source), h = CGImageGetHeight(source);
+static ToolSize batchOutputSize(size_t w, size_t h, RSBatchOptions options) {
     double scale = options.longest ? MIN(1., (double)options.longest / MAX(w,h)) : 1.;
     ToolSize scaled = {MAX(1,lround(w*scale)),MAX(1,lround(h*scale))};
     return rsOrientedSize(scaled,options.edits.turns);
+}
+
+static ToolSize batchSize(CGImageRef source, RSBatchOptions options) {
+    return batchOutputSize(CGImageGetWidth(source),CGImageGetHeight(source),options);
+}
+
+// Metadata only, once per batch on the serial worker. Match ImageIO's EXIF
+// transform before applying user rotation. Decoding still verifies each item.
+static int batchDimensions(NSArray<NSData *> *images, atomic_int *cancel, NSData *__strong *out) {
+    if (images.count < 2 || images.count > RSMaxPieces) return ToolInput;
+    uint64_t remaining = 256000000;
+    ToolSize sizes[RSMaxPieces];
+    size_t i = 0;
+    for (NSData *bytes in images) @autoreleasepool {
+        if (atomic_load(cancel)) return ToolCancel;
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)bytes,NULL);
+        if (!src) return ToolInput;
+        @try {
+            if (CGImageSourceGetCount(src) != 1) return ToolInput;
+            NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
+            uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+            uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+            if (!w || !h || w > 65535 || h > 65535 || w*h > 32000000 || w*h > remaining)
+                return ToolSizeError;
+            remaining -= w*h;
+            NSInteger exif = [props[(__bridge NSString *)kCGImagePropertyOrientation] integerValue];
+            sizes[i++] = rsOrientedSize((ToolSize){(uint32_t)w,(uint32_t)h},exif >= 5 && exif <= 8);
+        } @finally { CFRelease(src); }
+    }
+    *out = [NSData dataWithBytes:sizes length:i*sizeof(ToolSize)];
+    return ToolOK;
+}
+
+// Match save_options::SaveMoment. Freeze the local clock for the picker,
+// watermark sheet and every item in the final background export.
+typedef struct {
+    uint16_t year;
+    uint8_t month, day, hour, minute, second;
+    uint16_t millisecond;
+} RSBatchMoment;
+extern bool rustshot_batch_filename(const uint8_t *, size_t, const uint8_t *, size_t,
+    RSBatchMoment, bool, uint32_t, uint32_t, size_t, uint8_t *, size_t);
+
+static RSBatchMoment batchMoment(void) {
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    NSDateComponents *c = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth |
+        NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond |
+        NSCalendarUnitNanosecond fromDate:NSDate.date];
+    return (RSBatchMoment){c.year,c.month,c.day,c.hour,c.minute,c.second,c.nanosecond/1000000};
+}
+
+enum { BatchNumbers, BatchTemplate, BatchSource };
+@interface RSBatchNaming : NSObject
+@property(nonatomic) NSInteger mode;
+@property(nonatomic) RSBatchMoment moment;
+@property(nonatomic,copy) NSString *rule;
+@property(nonatomic,copy) NSArray<NSString *> *leaves, *preview;
+@end
+@implementation RSBatchNaming
+@end
+
+static BOOL batchSafeName(NSString *name) {
+    return name.length && ![name hasPrefix:@"."] && [name isEqualToString:name.lastPathComponent] &&
+        [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location == NSNotFound &&
+        gPathOK([@"/" stringByAppendingString:name]) && name.fileSystemRepresentation &&
+        strlen(name.fileSystemRepresentation) <= NAME_MAX;
+}
+
+static NSString *batchName(RSBatchNaming *rules, BOOL jpeg, ToolSize size, size_t index, NSString **failure) {
+    if (rules.mode == BatchNumbers)
+        return [NSString stringWithFormat:@"%03zu.%@",index+1,jpeg ? @"jpg" : @"png"];
+    if (failure) *failure = batchText(@"请检查命名规则和长度。",@"Check the naming rule and its length.");
+    if (rules.rule.length > 1024) return nil;
+    NSData *rule = [rules.rule dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *source = nil;
+    if (rules.mode == BatchSource) {
+        if (index >= rules.leaves.count) return nil;
+        source = [rules.leaves[index] dataUsingEncoding:NSUTF8StringEncoding];
+        if (!source.length) return nil;
+    } else if (rules.mode != BatchTemplate) return nil;
+    uint8_t output[1024] = {0};
+    if (!rule) return nil;
+    bool ok = rustshot_batch_filename(rule.bytes,rule.length,source.bytes,source.length,rules.moment,
+        jpeg,size.width,size.height,index+1,output,sizeof output);
+    NSString *result = [NSString stringWithUTF8String:(const char *)output];
+    if (!ok) {
+        if (failure && result.length) *failure = result;
+        return nil;
+    }
+    if (!batchSafeName(result)) {
+        if (failure) *failure = batchText(@"请使用较短的普通文件名，避开云盘名称。",
+            @"Use a shorter local file name and avoid cloud folder names.");
+        return nil;
+    }
+    return result;
+}
+
+// The UI replaces the whole plan on edits. No mutable controls are read by
+// the background writer. Names are recomputed against decoded output sizes.
+static RSBatchNaming *batchNames(NSData *sizes, RSBatchOptions options, NSInteger mode, NSString *rule,
+                                NSArray<NSString *> *leaves, RSBatchMoment moment, NSString **failure) {
+    size_t count = sizes.length / sizeof(ToolSize);
+    if (count < 2 || count > RSMaxPieces || sizes.length != count*sizeof(ToolSize) ||
+        (mode == BatchSource && leaves.count != count)) return nil;
+    RSBatchNaming *rules = [RSBatchNaming new];
+    rules.mode = mode;
+    rules.rule = rule;
+    rules.leaves = mode == BatchSource ? leaves : nil;
+    rules.moment = moment;
+    NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i=0; i<count; ++i) {
+        ToolSize source;
+        [sizes getBytes:&source range:NSMakeRange(i*sizeof(source),sizeof(source))];
+        if (!source.width || !source.height) return nil;
+        ToolSize output = batchOutputSize(source.width,source.height,options);
+        NSString *problem = nil;
+        NSString *name = batchName(rules,options.jpeg,output,i,&problem);
+        if (!name) {
+            if (failure && problem) *failure = [NSString stringWithFormat:@"%zu · %@",i+1,problem];
+            return nil;
+        }
+        [names addObject:name];
+    }
+    rules.preview = names;
+    return rules;
 }
 
 // The preview and final output both use a top-left origin and the final
@@ -202,7 +326,8 @@ static BOOL batchCountMatches(int work, size_t expected) {
 // validation of the last item, before the exclusive directory rename.
 static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *plan, RSBatchOptions options,
                          NSURL *destination, atomic_int *cancel, struct stat *publishedFolder,
-                         NSURL *__strong *recovery, RSWatermark *mark, const struct stat *expectedParent) {
+                         NSURL *__strong *recovery, RSWatermark *mark, const struct stat *expectedParent,
+                         RSBatchNaming *rules, void (^didWrite)(size_t)) {
     BOOL slicing = split != NULL;
     size_t count = slicing ? plan.length / sizeof(RSCell) : images.count;
     if (count < 2 || count > RSMaxPieces || (slicing && count*sizeof(RSCell) != plan.length) ||
@@ -210,6 +335,16 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
         !rsEditsValid(options.edits) || (slicing && batchHasEdits(options.edits)) ||
         !destination.isFileURL || !gPathOK(destination.path)) return ToolInput;
     if (atomic_load(cancel)) return ToolCancel;
+    if (rules) {
+        if (slicing || rules.preview.count != count) return ToolInput;
+        NSMutableSet<NSString *> *seen = [NSMutableSet setWithCapacity:count];
+        for (NSString *name in rules.preview) {
+            if (!batchSafeName(name)) return ToolInput;
+            NSString *key = name.precomposedStringWithCanonicalMapping.lowercaseString;
+            if ([seen containsObject:key]) return ToolExists;
+            [seen addObject:key];
+        }
+    }
     NSString *leaf = destination.lastPathComponent;
     NSURL *parent = destination.URLByDeletingLastPathComponent;
     NSString *stage = [@".eaclip-batch-" stringByAppendingString:NSUUID.UUID.UUIDString];
@@ -231,7 +366,6 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                 if (atomic_load(cancel)) return ToolCancel;
                 CGImageRef image = NULL;
                 @try {
-                    NSString *ext = options.jpeg ? @"jpg" : @"png";
                     NSString *name;
                     if (slicing) {
                         RSCell cell;
@@ -240,11 +374,13 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                             (uint64_t)cell.y+cell.height > CGImageGetHeight(split)) return ToolInput;
                         image = CGImageCreateWithImageInRect(split,CGRectMake(cell.x,cell.y,cell.width,cell.height));
                         if (!image) return ToolInput;
-                        name = [NSString stringWithFormat:@"%03zu-r%03u-c%03u.%@",i+1,cell.row,cell.column,ext];
+                        name = [NSString stringWithFormat:@"%03zu-r%03u-c%03u.%@",i+1,cell.row,cell.column,
+                            options.jpeg ? @"jpg" : @"png"];
                     } else {
                         int result = rustshot_decode_still(images[i],&remaining,&image);
                         if (result) return result;
-                        name = [NSString stringWithFormat:@"%03zu.%@",i+1,ext];
+                        name = batchName(rules,options.jpeg,batchSize(image,options),i,NULL);
+                        if (!name || (rules && ![name isEqualToString:rules.preview[i]])) return ToolInput;
                     }
                     if (atomic_load(cancel)) return ToolCancel;
                     NSData *encoded = nil;
@@ -255,6 +391,7 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                     [names addObject:name];
                     if (!batchFile(work,name,encoded,&records[i],cancel))
                         return atomic_load(cancel) ? ToolCancel : ToolSave;
+                    if (didWrite) didWrite(i+1);
                 } @finally { if (image) CGImageRelease(image); }
             }
         }
@@ -335,8 +472,10 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 @end
 
 @interface RSBatchPanel : NSObject <NSTextFieldDelegate,NSOpenSavePanelDelegate>
-- (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner;
+- (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner leaves:(NSArray<NSString *> *)leaves;
 - (void)updateSample;
+- (RSBatchOptions)options;
+- (NSView *)accessory:(id)raster;
 @end
 
 @implementation RSBatchPanel {
@@ -353,6 +492,14 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     NSTextField *_sampleStatus;
     RSBatchPreviewJob *_sampleJob;
     RSBatchOptions _submitted;
+    NSArray<NSString *> *_leaves;
+    NSData *_dimensions;
+    RSBatchMoment _moment;
+    RSBatchNaming *_naming;
+    NSPopUpButton *_nameMode, *_names;
+    NSTextField *_rule, *_nameHint;
+    NSString *_templateText, *_suffixText;
+    NSInteger _lastMode, _nameIndex;
     dispatch_queue_t _queue;
     NSSlider *_quality;
     NSButton *_includeMark;
@@ -399,13 +546,96 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
                 @"Choose images of up to 32 MP each and 256 MP in total.") :
             result == ToolOutputLimit ? batchText(@"导出结果合计不能超过 512 MiB。",@"Combined output is limited to 512 MiB.") :
             result == ToolInput ? batchText(@"请选择支持的本地静态图片。",@"Choose supported local still images.") :
-            result == ToolExists ? batchText(@"目标文件夹已存在，请重新选择。",@"That folder already exists. Choose another location.") :
+            result == ToolExists ? batchText(@"文件或文件夹重名，请更换名称或位置。",@"A file or folder already exists. Choose another name or location.") :
             batchText(@"导出失败，请检查可用空间和写入权限。",@"Check free space and write access to the selected folder.");
         [alert runModal];
     }
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification { [self refresh:nil]; }
+
+- (void)previewName:(id)sender {
+    _nameIndex = MAX(0,_names.indexOfSelectedItem);
+    _names.toolTip = _names.titleOfSelectedItem;
+}
+
+- (void)refreshNames {
+    NSInteger mode = _nameMode.indexOfSelectedItem;
+    NSString *rule = _rule.stringValue;
+    NSString *error = nil;
+    _naming = batchNames(_dimensions,self.options,mode,rule,_leaves,_moment,&error);
+    [_names removeAllItems];
+    _names.enabled = _naming != nil;
+    if (_naming) {
+        [_names addItemsWithTitles:_naming.preview];
+        [_names selectItemAtIndex:MIN(_nameIndex,(NSInteger)_naming.preview.count-1)];
+        [self previewName:nil];
+    } else {
+        [_names addItemWithTitle:batchText(@"无法预览文件名",@"File names unavailable")];
+        _names.toolTip = nil;
+    }
+    _nameHint.textColor = _naming ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
+    NSString *hint = mode == BatchTemplate ?
+        batchText(@"支持 {date} {time} {width} {height}，自动添加 _0001 和扩展名。",
+                  @"Use {date} {time} {width} {height}. Number _0001 and extension added.") :
+        mode == BatchSource ?
+        batchText(@"原文件名后添加上方后缀，再加 _0001 和扩展名。后缀可留空。",
+                  @"An optional suffix, _0001 and the extension follow each original name.") :
+        batchText(@"按选择顺序编号。展开预览可查看所有文件名。",
+                  @"Numbered in selection order. Open the preview to see all names.");
+    _nameHint.stringValue = _naming ? hint : (error ?: batchText(@"请更换命名规则。",@"Change the naming rule."));
+    _nameHint.toolTip = _nameHint.stringValue;
+}
+
+- (void)changeNaming:(id)sender {
+    if (_lastMode == BatchTemplate) _templateText = [_rule.stringValue copy];
+    if (_lastMode == BatchSource) _suffixText = [_rule.stringValue copy];
+    _lastMode = _nameMode.indexOfSelectedItem;
+    _rule.enabled = _lastMode != BatchNumbers;
+    _rule.placeholderString = _lastMode == BatchNumbers ?
+        batchText(@"按顺序编号 001、002…",@"Sequential numbers 001, 002…") :
+        _lastMode == BatchTemplate ? batchText(@"文件名模板",@"File name template") :
+        batchText(@"可选后缀",@"Optional suffix");
+    [_rule setAccessibilityLabel:_rule.placeholderString];
+    _rule.stringValue = _lastMode == BatchTemplate ? _templateText :
+        _lastMode == BatchSource ? _suffixText : @"";
+    [self refreshNames];
+}
+
+- (void)addNaming:(NSView *)view {
+    _templateText = batchText(@"图片_{date}_{width}x{height}",@"Image_{date}_{width}x{height}");
+    _suffixText = @"_processed";
+    _nameMode = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(13,352,154,28) pullsDown:NO];
+    [_nameMode addItemsWithTitles:@[batchText(@"序号",@"Numbers"),batchText(@"模板",@"Template")]];
+    if (_leaves.count && _leaves.count == _sources.count)
+        [_nameMode addItemWithTitle:batchText(@"原名 + 后缀",@"Name + suffix")];
+    [_nameMode selectItemAtIndex:BatchNumbers];
+    [_nameMode setAccessibilityLabel:batchText(@"文件命名",@"File naming")];
+    _nameMode.target = self;
+    _nameMode.action = @selector(changeNaming:);
+    [view addSubview:_nameMode];
+    _rule = [NSTextField textFieldWithString:@""];
+    _rule.frame = NSMakeRect(174,354,316,24);
+    _rule.delegate = self;
+    _rule.usesSingleLineMode = YES;
+    _rule.lineBreakMode = NSLineBreakByClipping;
+    [view addSubview:_rule];
+    NSTextField *label = [NSTextField labelWithString:batchText(@"文件名预览",@"File names")];
+    label.frame = NSMakeRect(16,325,90,20);
+    [view addSubview:label];
+    _names = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(106,320,388,28) pullsDown:NO];
+    [_names.cell setLineBreakMode:NSLineBreakByTruncatingMiddle];
+    [_names setAccessibilityLabel:batchText(@"整批文件名预览",@"Preview all file names")];
+    _names.target = self;
+    _names.action = @selector(previewName:);
+    [view addSubview:_names];
+    _nameHint = [NSTextField labelWithString:@""];
+    _nameHint.frame = NSMakeRect(16,298,474,19);
+    _nameHint.font = [NSFont systemFontOfSize:12];
+    _nameHint.lineBreakMode = NSLineBreakByTruncatingTail;
+    [view addSubview:_nameHint];
+    [self changeNaming:nil];
+}
 
 - (void)refresh:(id)sender {
     _quality.enabled = _format.indexOfSelectedItem == 1;
@@ -416,6 +646,7 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
             int value = i==2 && gray ? 0 : _tones[i].intValue;
             _readouts[i].stringValue = [NSString stringWithFormat:@"%d%%",value];
         }
+        [self refreshNames];
         if (sender) [self updateSample];
     }
     if (!_preview) return;
@@ -439,6 +670,11 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 
 - (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
     [self refresh:nil];
+    if (_sample && !_naming) {
+        if (error) *error = [NSError errorWithDomain:@"EaClip.BatchNaming" code:1
+            userInfo:@{NSLocalizedDescriptionKey:_nameHint.stringValue}];
+        return NO;
+    }
     if (_preview && !_preview.cells.length) {
         if (error) *error = [NSError errorWithDomain:@"EaClip.ImageSplit" code:1
             userInfo:@{NSLocalizedDescriptionKey:_status.stringValue}];
@@ -510,8 +746,13 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 
 - (void)export:(NSURL *)parent watermark:(RSWatermark *)mark {
     [self refresh:nil];
-    if ((_preview && !_preview.cells.length) || !parent.isFileURL) { [self finish:ToolInput at:nil]; return; }
+    if ((_preview ? !_preview.cells.length : !_naming) || !parent.isFileURL) {
+        [self finish:ToolInput at:nil];
+        return;
+    }
     RSBatchOptions options = _submitted;
+    RSBatchNaming *rules = _naming;
+    size_t count = _preview ? _preview.cells.length / sizeof(RSCell) : _sources.count;
     NSString *name = [NSString stringWithFormat:@"EaClip-%@-%@",_preview ? @"Split":@"Batch",
                       [NSUUID.UUID.UUIDString substringToIndex:8]];
     NSURL *target = [parent URLByAppendingPathComponent:name isDirectory:YES];
@@ -524,7 +765,13 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
             struct stat folder = {0};
             NSURL *recovery = nil;
             @try { result = batchExportTo(self->_sources,(__bridge CGImageRef)raster,plan,options,
-                target,&self->_cancel,&folder,&recovery,mark,mark ? &self->_watermarkParent : NULL); }
+                target,&self->_cancel,&folder,&recovery,mark,mark ? &self->_watermarkParent : NULL,rules,
+                ^(size_t done) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!atomic_load(&self->_cancel)) self->_progress.button.title =
+                            [NSString stringWithFormat:batchText(@"正在导出 %zu/%zu",@"Exporting %zu/%zu"),done,count];
+                    });
+                }); }
             @catch (NSException *error) { result = ToolSave; }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_recovery = recovery;
@@ -649,7 +896,25 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     _panel.canCreateDirectories = YES;
     _panel.resolvesAliases = NO;
     _panel.delegate = self;
-    NSView *view = [[NSView alloc] initWithFrame:raster ? NSMakeRect(0,0,478,253) : NSMakeRect(0,0,506,296)];
+    _panel.accessoryView = [self accessory:raster];
+    [_panel setAccessoryViewDisclosed:YES];
+    if (_sample) [self updateSample];
+    [_panel beginWithCompletionHandler:^(NSModalResponse response) {
+        NSURL *parent = self->_panel.URL;
+        self->_submitted = self.options;
+        [self clearSample];
+        self->_sample = nil;
+        self->_panel.delegate = nil;
+        self->_panel = nil;
+        if (response != NSModalResponseOK) [self finish:ToolCancel at:nil];
+        else if (!self->_preview && !self->_naming) [self finish:ToolInput at:nil];
+        else if (self->_includeMark.state == NSControlStateValueOn) [self prepareWatermark:parent];
+        else [self export:parent watermark:nil];
+    }];
+}
+
+- (NSView *)accessory:(id)raster {
+    NSView *view = [[NSView alloc] initWithFrame:raster ? NSMakeRect(0,0,478,253) : NSMakeRect(0,0,506,386)];
     void (^caption)(NSString *,CGFloat,CGFloat) = ^(NSString *text,CGFloat x,CGFloat y) {
         NSTextField *label = [NSTextField labelWithString:text];
         [label sizeToFit];
@@ -716,46 +981,93 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
             target:nil action:NULL];
         _includeMark.frame = NSMakeRect(238,41,139,26);
         [view addSubview:_includeMark];
+        [self addNaming:view];
     }
     [self refresh:nil];
-    _panel.accessoryView = view;
-    [_panel setAccessoryViewDisclosed:YES];
-    if (_sample) [self updateSample];
-    [_panel beginWithCompletionHandler:^(NSModalResponse response) {
-        NSURL *parent = self->_panel.URL;
-        self->_submitted = self.options;
-        [self clearSample];
-        self->_sample = nil;
-        self->_panel.delegate = nil;
-        self->_panel = nil;
-        if (response != NSModalResponseOK) [self finish:ToolCancel at:nil];
-        else if (self->_includeMark.state == NSControlStateValueOn) [self prepareWatermark:parent];
-        else [self export:parent watermark:nil];
-    }];
+    return view;
 }
 
-- (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner {
+#ifdef RUSTSHOT_SMOKE
+// Exercise the real accessory without creating a save panel, decoding any
+// user images, or submitting a write. The renderer runs in separate fixtures.
+- (int)checkNaming:(BOOL)gallery {
+    _sources = @[[NSData data],[NSData data]];
+    if (gallery) _leaves = @[@"封面 A.JPG",@"封面 A.JPG"];
+    ToolSize sizes[] = {{1600,900},{15,31}};
+    _dimensions = [NSData dataWithBytes:sizes length:sizeof(sizes)];
+    _moment = (RSBatchMoment){2026,2,3,4,5,6,7};
+    NSView *accessory = [self accessory:nil];
+    if (accessory.window || _panel || _nameMode.numberOfItems != (gallery ? 3 : 2) ||
+        _rule.enabled || ![_names.itemTitles isEqualToArray:@[@"001.png",@"002.png"]]) return 1;
+    if (![[_nameMode itemTitleAtIndex:BatchTemplate] isEqual:(rsUIIsChinese() ? @"模板" : @"Template")])
+        return 2;
+    BOOL (^choose)(NSPopUpButton *,NSInteger) = ^BOOL(NSPopUpButton *button, NSInteger index) {
+        [button selectItemAtIndex:index];
+        return [button sendAction:button.action to:button.target];
+    };
+    if (!choose(_nameMode,BatchTemplate) || !_rule.enabled || _rule.delegate != self) return 3;
+    NSNotification *changed = [NSNotification notificationWithName:NSControlTextDidChangeNotification
+                                                             object:_rule];
+    NSURL *folder = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+    NSString *text = @"青屿_{date}_{width}x{height}";
+    _rule.stringValue = text;
+    [_rule.delegate controlTextDidChange:changed];
+    if (![_names.titleOfSelectedItem isEqual:@"青屿_20260203_1600x900_0001.png"] ||
+        !choose(_names,1) || !choose(_rotation,1) || !choose(_size,1) || !choose(_format,1)) return 4;
+    NSArray *edited = @[@"青屿_20260203_360x640_0001.jpg",@"青屿_20260203_31x15_0002.jpg"];
+    if (![_names.itemTitles isEqualToArray:edited] || ![_naming.preview isEqualToArray:edited] ||
+        _names.indexOfSelectedItem != 1 || ![_names.toolTip isEqual:edited[1]]) return 5;
+    if (gallery) {
+        if (!choose(_nameMode,BatchSource) || ![_rule.stringValue isEqual:@"_processed"]) return 6;
+        _rule.stringValue = @"_完成";
+        [_rule.delegate controlTextDidChange:changed];
+        if (![_names.itemTitles isEqualToArray:@[@"封面 A_完成_0001.jpg",@"封面 A_完成_0002.jpg"]] ||
+            !choose(_nameMode,BatchTemplate) || ![_rule.stringValue isEqual:text]) return 7;
+    }
+    _rule.stringValue = @"../invalid";
+    [_rule.delegate controlTextDidChange:changed];
+    NSError *error = nil;
+    if (_naming || _names.enabled || [self panel:accessory validateURL:folder error:&error] ||
+        !error.localizedDescription.length) return 8;
+    if (!choose(_nameMode,BatchNumbers) || ![self panel:accessory validateURL:folder error:NULL] ||
+        !_names.enabled || _names.indexOfSelectedItem != 1 ||
+        ![_names.itemTitles isEqualToArray:@[@"001.jpg",@"002.jpg"]]) return 9;
+    return 0;
+}
+#endif
+
+- (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner leaves:(NSArray<NSString *> *)leaves {
     atomic_init(&_cancel,BatchWorking);
     _queue = dispatch_queue_create("cc.alinko.rustshot.batch",DISPATCH_QUEUE_SERIAL);
     _planner = planner;
     _sources = sources;
-    if (sources.count > 1) { [self choose:nil]; return; }
-    [self progress:batchText(@"正在准备分割预览…",@"Preparing split preview…")];
+    BOOL batch = sources.count > 1;
+    _leaves = [leaves copy];
+    [self progress:batch ? batchText(@"正在检查图片尺寸…",@"Checking image dimensions…") :
+        batchText(@"正在准备分割预览…",@"Preparing split preview…")];
     dispatch_async(_queue, ^{
         @autoreleasepool {
             uint64_t remaining = 32000000;
             CGImageRef image = NULL;
+            NSData *dimensions = nil;
             int result;
-            @try { result = rustshot_decode_still(sources.firstObject,&remaining,&image); }
+            @try {
+                result = batch ? batchDimensions(sources,&self->_cancel,&dimensions) :
+                    rustshot_decode_still(sources.firstObject,&remaining,&image);
+            }
             @catch (NSException *error) { result = ToolInput; }
             id raster = CFBridgingRelease(image);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self removeProgress];
-                self->_sources = nil;
+                if (!batch) self->_sources = nil;
                 if (atomic_load(&self->_cancel)) [self finish:ToolCancel at:nil];
-                else if (result || !raster) [self finish:result ?: ToolInput at:nil];
+                else if (result || (batch ? !dimensions : !raster)) [self finish:result ?: ToolInput at:nil];
                 else {
-                    @try { [self choose:raster]; }
+                    @try {
+                        self->_dimensions = dimensions;
+                        if (batch) self->_moment = batchMoment();
+                        [self choose:raster];
+                    }
                     @catch (NSException *error) { [self finish:ToolInput at:nil]; }
                 }
             });
@@ -764,7 +1076,21 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 }
 @end
 
-int rustshot_batch_open(const RSBatchPart *parts, size_t count, RSPlanner planner) {
+#ifdef RUSTSHOT_SMOKE
+int rustshot_batch_naming_controls_smoke(void) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !NSApp) return 20;
+        @try {
+            int result = [[RSBatchPanel new] checkNaming:NO];
+            if (result) return result;
+            result = [[RSBatchPanel new] checkNaming:YES];
+            return result ? 10+result : 0;
+        } @catch (NSException *error) { return 21; }
+    }
+}
+#endif
+
+int rustshot_batch_open(const RSBatchPart *parts, size_t count, RSPlanner planner, const void *names) {
     if (!NSThread.isMainThread) return 1;
     if (!count || count>RSMaxPieces || !parts || !planner) return 3;
     if (atomic_exchange(&batchBusy,true)) return 2;
@@ -781,7 +1107,21 @@ int rustshot_batch_open(const RSBatchPart *parts, size_t count, RSPlanner planne
                 remaining -= len;
                 [items addObject:[NSData dataWithBytes:parts[i].bytes length:len]];
             }
-            [[RSBatchPanel new] start:items planner:planner];
+            NSArray<NSString *> *leaves = (__bridge NSArray *)names;
+            if (leaves) {
+                if (![leaves isKindOfClass:NSArray.class] || leaves.count != count || count < 2) {
+                    atomic_store(&batchBusy,false);
+                    return 3;
+                }
+                for (NSString *leaf in leaves) {
+                    if (![leaf isKindOfClass:NSString.class] || !leaf.length || leaf.length > 1024 ||
+                        ![leaf isEqualToString:leaf.lastPathComponent]) {
+                        atomic_store(&batchBusy,false);
+                        return 3;
+                    }
+                }
+            }
+            [[RSBatchPanel new] start:items planner:planner leaves:leaves];
             return 0;
         } @catch (NSException *error) {
             atomic_store(&batchBusy,false);
@@ -1011,7 +1351,7 @@ int rustshot_batch_sharpen_test(void) {
 
 static int batchExport(NSArray<NSData *> *images, CGImageRef split, NSData *plan, RSBatchOptions options,
                        NSURL *destination, atomic_int *cancel) {
-    return batchExportTo(images,split,plan,options,destination,cancel,NULL,NULL,nil,NULL);
+    return batchExportTo(images,split,plan,options,destination,cancel,NULL,NULL,nil,NULL,nil,nil);
 }
 
 enum { BatchRed, BatchWhite, BatchClear, BatchCyan };
@@ -1032,6 +1372,109 @@ static BOOL batchSample(NSData *encoded, size_t width, size_t height, int expect
     } @finally {
         if (canvas) CGContextRelease(canvas);
         CGImageRelease(image);
+    }
+}
+
+// Exercise the same frozen plans, worker and exclusive rename as the picker,
+// using synthetic PNGs in a unique private folder. Never open UI or Finder.
+static NSData *batchNamingFixture(ToolSize size, BOOL white) {
+    CGContextRef ctx = newBitmap(size);
+    if (!ctx) return nil;
+    CGContextSetRGBFillColor(ctx,1,white,white,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,size.width,size.height));
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!image) return nil;
+    @try {
+        atomic_int cancel;
+        atomic_init(&cancel,BatchWorking);
+        NSData *bytes = nil;
+        int code = batchEncode(image,(RSBatchOptions){.quality=1},nil,&cancel,&bytes);
+        return code ? nil : bytes;
+    } @finally { CGImageRelease(image); }
+}
+
+int rustshot_batch_naming_test(void) {
+    @autoreleasepool {
+        NSData *red = batchNamingFixture((ToolSize){7,3},NO);
+        NSData *white = batchNamingFixture((ToolSize){4,9},YES);
+        if (!red || !white) return 1;
+        NSArray *images = @[red,white];
+        RSBatchMoment moment = {2026,2,3,4,5,6,7};
+        RSBatchOptions options = {.jpeg=YES,.quality=1,.longest=4,.edits={.turns=1}};
+        atomic_int state;
+        atomic_init(&state,BatchWorking);
+        NSData *sizes = nil;
+        if (batchDimensions(images,&state,&sizes)) return 2;
+        NSString *text = @"青屿_{date:yyyy-MM-dd}_{time}_{width}x{height}";
+        NSArray *expected = @[@"青屿_2026-02-03_040506007_2x4_0001.jpg",
+                              @"青屿_2026-02-03_040506007_4x2_0002.jpg"];
+        RSBatchNaming *rules = batchNames(sizes,options,BatchTemplate,text,nil,moment,NULL);
+        if (![rules.preview isEqualToArray:expected] ||
+            ![batchNames(sizes,options,BatchNumbers,@"",nil,moment,NULL).preview
+                isEqualToArray:@[@"001.jpg",@"002.jpg"]]) return 3;
+        NSArray *leaves = @[@"海报 A.v2.png",@"海报 A.v2.png"];
+        RSBatchOptions png = {.quality=1};
+        RSBatchNaming *source = batchNames(sizes,png,BatchSource,@"_成品",leaves,moment,NULL);
+        NSArray *originals = @[@"海报 A.v2_成品_0001.png",@"海报 A.v2_成品_0002.png"];
+        if (![source.preview isEqualToArray:originals] ||
+            ![batchNames(sizes,png,BatchSource,@"",leaves,moment,NULL).preview.firstObject
+                isEqual:@"海报 A.v2_0001.png"] ||
+            batchNames(sizes,png,BatchSource,@"",nil,moment,NULL) ||
+            batchNames(sizes,png,BatchSource,@"",@[@"one.png",@"../two.png"],moment,NULL)) return 4;
+        for (NSString *bad in @[@"../escape",@"\\server",@"a/b",@".hidden",@"{bad}",@"OneDrive"]) {
+            NSString *error = nil;
+            if (batchNames(sizes,png,BatchTemplate,bad,nil,moment,&error) || !error.length) return 5;
+        }
+        char root[] = "/private/tmp/eaclip-batch-names-XXXXXX";
+        if (!mkdtemp(root)) return 6;
+        NSURL *parent = [NSURL fileURLWithFileSystemRepresentation:root isDirectory:YES relativeToURL:nil];
+        NSURL *folder = [parent URLByAppendingPathComponent:@"named" isDirectory:YES];
+        NSURL *other = [parent URLByAppendingPathComponent:@"sources" isDirectory:YES];
+        NSURL *a = [folder URLByAppendingPathComponent:expected[0]];
+        NSURL *b = [folder URLByAppendingPathComponent:expected[1]];
+        NSURL *c = [other URLByAppendingPathComponent:originals[0]];
+        NSURL *d = [other URLByAppendingPathComponent:originals[1]];
+        @try {
+            NSURL *recovery = nil;
+            RSBatchNaming *bad = batchNames(sizes,options,BatchTemplate,text,nil,moment,NULL);
+            bad.preview = @[@"same.jpg",@"SAME.jpg"];
+            if (batchExportTo(images,NULL,nil,options,folder,&state,NULL,&recovery,nil,NULL,bad,nil)
+                != ToolExists) return 7;
+            bad.preview = @[expected[0],@"../unsafe.jpg"];
+            if (batchExportTo(images,NULL,nil,options,folder,&state,NULL,&recovery,nil,NULL,bad,nil)
+                != ToolInput) return 8;
+            // A stale second name must roll back the already written first file.
+            bad.preview = @[expected[0],@"wrong-size_0002.jpg"];
+            if (batchExportTo(images,NULL,nil,options,folder,&state,NULL,&recovery,nil,NULL,bad,nil)
+                != ToolInput || recovery) return 9;
+            atomic_int *job = &state;
+            __block BOOL stopped = NO;
+            int code = batchExportTo(images,NULL,nil,options,folder,job,NULL,&recovery,nil,NULL,rules,
+                ^(size_t done) { if (done == 1) stopped = batchClaim(job,BatchCancelled); });
+            NSArray *afterCancel = [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent.path error:NULL];
+            if (code != ToolCancel || !stopped || recovery || !afterCancel || afterCancel.count) return 10;
+            atomic_store(&state,BatchWorking);
+            if (batchExportTo(images,NULL,nil,options,folder,&state,NULL,&recovery,nil,NULL,rules,nil))
+                return 11;
+            NSData *first = [NSData dataWithContentsOfURL:a];
+            if (!batchSample(first,2,4,BatchRed) ||
+                !batchSample([NSData dataWithContentsOfURL:b],4,2,BatchWhite)) return 12;
+            atomic_store(&state,BatchWorking);
+            if (batchExportTo(images,NULL,nil,png,folder,&state,NULL,&recovery,nil,NULL,source,nil)
+                != ToolExists || recovery || ![[NSData dataWithContentsOfURL:a] isEqual:first]) return 13;
+            atomic_store(&state,BatchWorking);
+            if (batchExportTo(images,NULL,nil,png,other,&state,NULL,&recovery,nil,NULL,source,nil) ||
+                !batchSample([NSData dataWithContentsOfURL:c],7,3,BatchRed) ||
+                !batchSample([NSData dataWithContentsOfURL:d],4,9,BatchWhite)) return 14;
+            return [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent.path error:NULL].count == 2 ? 0 : 15;
+        } @catch (NSException *error) { return 16; }
+        @finally {
+            for (NSURL *file in @[a,b,c,d]) unlink(file.fileSystemRepresentation);
+            rmdir(folder.fileSystemRepresentation);
+            rmdir(other.fileSystemRepresentation);
+            rmdir(root);
+        }
     }
 }
 
@@ -1071,7 +1514,7 @@ int rustshot_batch_test(RSPlanner planner) {
             invalidSplit.edits.mirrorY = YES;
             if (batchExport(nil,image,plan,invalidSplit,folder,&cancel) != ToolInput ||
                 [NSFileManager.defaultManager fileExistsAtPath:folder.path]) return 21;
-            if (batchExportTo(nil,image,plan,png,folder,&cancel,&identity,NULL,nil,NULL) ||
+            if (batchExportTo(nil,image,plan,png,folder,&cancel,&identity,NULL,nil,NULL,nil,nil) ||
                 !currentToolPath(folder,YES,&identity)) return 6;
             if (batchClaim(&cancel,BatchCancelled) || atomic_load(&cancel) != BatchPublishing) return 16;
             NSData *red = [NSData dataWithContentsOfURL:one];

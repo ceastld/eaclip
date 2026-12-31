@@ -50,6 +50,10 @@ mod macos_item;
 #[path = "macos_star.rs"]
 mod macos_star;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_empty_history.rs"]
+mod macos_empty_history;
+
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_history_share.rs"]
 pub(crate) mod macos_history_share;
@@ -1453,8 +1457,34 @@ impl ClipboardPreview {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn macos_accepts_collect_draft(&self, cx: &gpui::App) -> bool {
-        !self.exit_pending && !self.favorite_navigation_busy(cx)
+    pub fn macos_accepts_launch(
+        &self,
+        request: &crate::instance::macos_activation::Launch,
+        cx: &gpui::App,
+    ) -> bool {
+        use crate::instance::macos_activation::Launch;
+        match request {
+            Launch::Collect(_) => !self.exit_pending && !self.favorite_navigation_busy(cx),
+            Launch::Search(_) => self.macos_accepts_search(cx),
+            _ => true,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_accepts_search(&self, cx: &gpui::App) -> bool {
+        !self.exit_pending
+            && !self.main_transition_pending
+            && !self.list_overlay_open()
+            && !self.favorite_navigation_busy(cx)
+            && !self.phrases.picking_source
+            && self.menu_lease.is_none()
+            && self.favorite_lease.is_none()
+            && !self.native_dragging
+            && !cx.has_active_drag()
+            && !self.search.read(cx).is_composing()
+            && !self.favorites.as_ref().is_some_and(|v| v.read(cx).is_composing(cx))
+            && !self.editor_window.is_some_and(|h| h.read(cx).is_ok_and(|v| v.blocks_search(cx)))
+            && !self.ceabox_window.is_some_and(|h| h.read(cx).is_ok_and(|v| v.blocks_search(cx)))
     }
 
     fn set_clipboard_route(&mut self, route: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4537,7 +4567,7 @@ impl ClipboardPreview {
                 .get(key)
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            // Only the interactive toolbar can opt into pasteboard reads. A
+            // Only explicit interactive controls can opt into pasteboard reads. A
             // restored preference or a remote host command cannot grant access.
             #[cfg(target_os = "macos")]
             if action == "setMonitorPaused" {
@@ -8308,13 +8338,15 @@ impl Render for ClipboardPreview {
                                     cx.listener(|this, _, _, cx| this.open_history_commands(cx)),
                                 )
                                 .when(self.page.rows.is_empty(), |element| {
-                                    element.child(
-                                        rsx! {
-                                            <div p_4 text_color={color(&t.text_muted)}>
-                                                {tr("暂无剪贴板记录", "No history")}
-                                            </div>
-                                        },
-                                    )
+                                    #[cfg(target_os = "macos")]
+                                    let hint = self.macos_history_prompt(t, cx);
+                                    #[cfg(not(target_os = "macos"))]
+                                    let hint = rsx! {
+                                        <div p_4 text_color={color(&t.text_muted)}>
+                                            {tr("暂无剪贴板记录", "No history")}
+                                        </div>
+                                    };
+                                    element.child(hint)
                                 })
                                 .child(list)
                                 .when(self.history_away_from_top, |element| {

@@ -579,6 +579,8 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic) BOOL working;
 @property(nonatomic) BOOL redacting;
 @property(nonatomic,strong) RSPinHistory *history;
+// Non-owning, display-only. Never substitute this for picture or png.
+@property(nonatomic,weak) RSEPinDocument *comparison;
 @property(nonatomic,weak) RSEPinAccess *editingAccess;
 @property(nonatomic,readonly) RSPinPrivacy privacy;
 @property(nonatomic) BOOL finishingPin;
@@ -602,6 +604,8 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)saveTextImage:(id)sender;
 - (void)quickTextImage:(id)sender;
 - (void)editImage:(id)sender;
+- (void)toggleComparison:(id)sender;
+- (void)endComparison;
 - (RSEDocumentApply)editorCallback;
 - (void)editText:(id)sender;
 - (void)beginTextAt:(NSEvent *)event;
@@ -646,7 +650,7 @@ static void pinAttachDocument(RSPinPanel *pin, RSEPinDocument *document, NSUInte
 - (BOOL)matchesPin:(RSPinPanel *)pin {
     return pin && _image && pin.picture == _image && _png && pin.png == _png &&
         _epoch == pin.contentEpoch && _generation == shelf().generation &&
-        !pin.privacy.current && !pin.redacting && !pin.finishingPin && !pin.locked &&
+        !pin.comparison && !pin.privacy.current && !pin.redacting && !pin.finishingPin && !pin.locked &&
         !pin.input && !pin.scan && !pin.attachedSheet && pin.visible && !pin.ignoresMouseEvents &&
         !shelf().confirming && !shelf().recent.terminating && [shelf().pins containsObject:pin];
 }
@@ -690,6 +694,29 @@ static NSMenuItem *menuAction(NSMenu *, NSString *, id, SEL);
 #import "macos_pin_find.h"
 #import "macos_pin_scan.h"
 
+// No reload or reconstruction. The editor attaches a document only for
+// ordinary, fully contained ink on an independent rectangular crop.
+static CGImageRef pinComparisonBase(RSPinPanel *pin) {
+    RSEPinDocument *doc = pin.history.document;
+    if (!pin.picture || !pin.png || pin.text || pin.input || pin.privacy.current || pin.redacting ||
+        pin.locked || pin.compact || pin.ignoresMouseEvents || pin.finishingPin || !pin.visible ||
+        ![doc isMemberOfClass:RSEPinDocument.class] || !pinDocumentFits(doc,pin.history.documentBytes) ||
+        (pin.comparison && pin.comparison != doc)) return NULL;
+    CGImageRef image = (__bridge CGImageRef)doc.basePixels;
+    if (!image || CGImageGetWidth(image) != pin.picture.size.width ||
+        CGImageGetHeight(image) != pin.picture.size.height) return NULL;
+    return image;
+}
+
+static BOOL pinCanCompare(RSPinPanel *pin) {
+    RSPinCanvas *view = (RSPinCanvas *)pin.contentView;
+    return pinComparisonBase(pin) && !pin.working && !pin.editingAccess && !pin.attachedSheet &&
+        !pin.scan && !view.find && !view.readingRequest && !view.textTracking && !view.reading.reviewing &&
+        (view.tool == RSNone || (view.tool == RSReadText && view.temporaryReading)) &&
+        !shelf().confirming && !shelf().recent.terminating && !shelf().recent.restoring &&
+        [shelf().pins containsObject:pin];
+}
+
 static void pinDispatchEdit(dispatch_queue_t queue, dispatch_block_t block) {
 #ifdef RUSTSHOT_SMOKE
     // Run the same decode/commit path in the main-thread responder fixture.
@@ -732,7 +759,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)openFind:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
-    if (!pin.picture || !pin.png || pin.input || pin.working || pin.finishingPin || pin.redacting ||
+    if (!pin.picture || !pin.png || pin.comparison || pin.input || pin.working || pin.finishingPin || pin.redacting ||
         pin.privacy.current || !pin.visible || pin.ignoresMouseEvents || pin.attachedSheet ||
         self.reading.reviewing || self.textTracking || (self.tool && self.tool != RSReadText) ||
         shelf().confirming || shelf().recent.terminating || ![shelf().pins containsObject:pin]) return;
@@ -798,6 +825,7 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (void)toggleDirect:(id)sender {
+    if (((RSPinPanel *)self.window).comparison) return;
 #ifdef RUSTSHOT_SMOKE
     if (pinDirectFixture) return;
 #endif
@@ -865,6 +893,7 @@ static NSDictionary *textStyle(CGFloat size) {
     return pin.picture && [self.readyText hasTextAt:p frame:imageFrame(self.bounds,pin.picture.size)];
 }
 - (void)selectTool:(RSPinOperation)tool {
+    if (tool != RSNone && ((RSPinPanel *)self.window).comparison) return;
     [((RSPinPanel *)self.window).scan cancel];
     BOOL leavingReview = self.reading.reviewing;
     self.selectionMenuToken = nil;
@@ -883,7 +912,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)readText:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
-    if (!pin.picture || pin.working || !pin.visible || pin.ignoresMouseEvents ||
+    if (!pin.picture || pin.comparison || pin.working || !pin.visible || pin.ignoresMouseEvents ||
         (self.tool && !self.temporaryReading) || shelf().confirming || ![shelf().pins containsObject:pin]) return;
     RSPinReading *ready = self.readyText;
     if (ready) {
@@ -1005,6 +1034,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)cancelOperation:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.comparison) { [pin endComparison]; return; }
     if (pin.scan) { [pin.scan cancel]; return; }
     if (pin.input) { [pin cancelText:sender]; return; }
     if (self.tool == RSReadText) [self exitReading:sender];
@@ -1218,7 +1248,7 @@ static NSDictionary *textStyle(CGFloat size) {
         }
         BOOL shifted = flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift);
         if ((plain || shifted) && [key isEqual:@"z"]) {
-            if (!event.isARepeat && !pin.locked) [pin moveHistory:shifted ? RSRedo : RSUndo];
+            if (!event.isARepeat && !pin.locked && !pin.comparison) [pin moveHistory:shifted ? RSRedo : RSUndo];
             return YES;
         }
         if (plain && [key isEqual:@"0"]) { [pin resetZoom:self]; return YES; }
@@ -1236,9 +1266,13 @@ static NSDictionary *textStyle(CGFloat size) {
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     if (pin.keyWindow && !keys && !pin.finishingPin) {
         if (event.keyCode == 53) { if (!event.isARepeat) [self cancelOperation:self]; return; }
+        if (pin.picture && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"h"]) {
+            if (!event.isARepeat) [pin toggleComparison:self];
+            return;
+        }
         RSPinOperation imageKey = pinImageKey(event.charactersIgnoringModifiers);
         if (imageKey && pin.picture) {
-            if (!event.isARepeat && pin.png && !self.tool && !self.find && !self.readingRequest &&
+            if (!event.isARepeat && !pin.comparison && pin.png && !self.tool && !self.find && !self.readingRequest &&
                 !pin.locked && !pin.working && !pin.redacting && !pin.scan && !pin.attachedSheet &&
                 pin.visible && !pin.ignoresMouseEvents && !shelf().confirming &&
                 !shelf().recent.terminating && !shelf().recent.restoring &&
@@ -1253,7 +1287,7 @@ static NSDictionary *textStyle(CGFloat size) {
                 return;
             }
             if (event.keyCode == 49) {
-                if (!event.isARepeat && !pin.locked) {
+                if (!event.isARepeat && !pin.locked && !pin.comparison) {
                     if (pin.picture) [pin editImage:self];
                     else [pin editText:self];
                 }
@@ -1294,7 +1328,8 @@ static NSDictionary *textStyle(CGFloat size) {
 - (void)mouseEntered:(NSEvent *)event {
     self.hovering = YES;
     self.needsDisplay = YES;
-    if (!self.direct && !self.tool && ((RSPinPanel *)self.window).picture) pinScheduleDirect();
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (!self.direct && !self.tool && pin.picture && !pin.comparison) pinScheduleDirect();
 }
 - (void)mouseExited:(NSEvent *)event {
     if (!self.tool && self.direct.result && NSCursor.currentCursor == NSCursor.IBeamCursor)
@@ -1313,6 +1348,7 @@ static NSDictionary *textStyle(CGFloat size) {
     RSPinPanel *pin = (RSPinPanel *)self.window;
     if (!pin) return;
     NSRect rect = self.bounds;
+    CGImageRef base = pin.comparison ? pinComparisonBase(pin) : NULL;
     NSBezierPath *edge = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect, 0.5, 0.5)
                                                          xRadius:5 yRadius:5];
     [edge addClip];
@@ -1328,8 +1364,10 @@ static NSDictionary *textStyle(CGFloat size) {
         [NSColor.blackColor setFill];
         [edge fill];
     } else if (pin.picture) {
-        [pin.picture drawInRect:imageFrame(rect, pin.picture.size)];
-        if (!self.direct && !self.tool && !pin.working && !pin.compact) pinScheduleDirect();
+        NSRect frame = imageFrame(rect,pin.picture.size);
+        if (base) CGContextDrawImage(NSGraphicsContext.currentContext.CGContext,frame,base);
+        else [pin.picture drawInRect:frame];
+        if (!pin.comparison && !self.direct && !self.tool && !pin.working && !pin.compact) pinScheduleDirect();
     } else {
         CGFloat scale = MIN(rect.size.width / pin.natural.width, rect.size.height / pin.natural.height);
         [pin.preview drawWithRect:NSInsetRect(rect, 14 * scale, 12 * scale)
@@ -1386,6 +1424,22 @@ static NSDictionary *textStyle(CGFloat size) {
         [[NSBezierPath bezierPathWithRoundedRect:tag xRadius:5 yRadius:5] fill];
         [hint drawInRect:NSInsetRect(tag, 6, 3) withAttributes:style];
         return;
+    }
+    if (base) {
+        NSDictionary *style = @{NSForegroundColorAttributeName:NSColor.whiteColor,
+            NSFontAttributeName:[NSFont systemFontOfSize:11 weight:NSFontWeightMedium]};
+        NSString *hint = label(@"原图预览 · H 显示标注 · 复制和保存含标注",
+                              @"Original preview · H shows annotations · Copies and saves include annotations");
+        CGFloat width = NSWidth(rect)-12;
+        if ([hint sizeWithAttributes:style].width+12 > width)
+            hint = label(@"原图 · H 显示标注",@"Original · H to show annotations");
+        if ([hint sizeWithAttributes:style].width+12 > width) hint = label(@"原图 · H",@"Original · H");
+        if ([hint sizeWithAttributes:style].width+12 > width) hint = @"H";
+        CGFloat w = ceil([hint sizeWithAttributes:style].width)+12;
+        NSRect tag = NSMakeRect(floor((NSWidth(rect)-w)/2),4,w,20);
+        [[NSColor colorWithWhite:.08 alpha:.88] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:tag xRadius:5 yRadius:5] fill];
+        [hint drawAtPoint:NSMakePoint(tag.origin.x+6,tag.origin.y+3) withAttributes:style];
     }
     if (self.hovering && !pin.ignoresMouseEvents) {
         NSArray *icons = @[@"xmark", @"ellipsis", pin.locked ? @"lock.fill" : @"lock.open"];
@@ -1776,6 +1830,7 @@ static NSString *pinPrivateEditorHint(void) {
 
 static NSString *pinCheckTarget(RSPinPanel *pin, NSImage *expected) {
     if (pin.privacy.current) return pinPrivateEditorHint();
+    if (pin.comparison) return label(@"请按 H 显示标注后再编辑。",@"Press H to show annotations before editing.");
     RSPinShelf *owner = shelf();
     RSPinCanvas *canvas = (RSPinCanvas *)pin.contentView;
     return pinApplyProblem(owner.pins,pin,expected,pin.picture,
@@ -2096,7 +2151,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)orderFrontRegardless {
     [super orderFrontRegardless];
-    if (self.picture && !self.finishingPin) pinScheduleDirect();
+    if (self.picture && !self.finishingPin && !self.comparison) pinScheduleDirect();
 }
 - (void)concealManagerPreview {
     // Clear the live controls immediately. The next renderList is coalesced
@@ -2105,6 +2160,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     self.managerTitle.stringValue = @"•••";
 }
 - (void)orderOut:(id)sender {
+    [self endComparison];
     ++self.contentEpoch;
     [self.scan cancel];
     [self concealManagerPreview];
@@ -2137,6 +2193,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 - (void)resetZoom:(id)sender { [self zoomBy:1 / self.zoom]; }
 - (void)toggleCompact:(id)sender {
     if (self.locked || self.working || self.finishingPin || ((RSPinCanvas *)self.contentView).tool) return;
+    [self endComparison];
     [(RSPinCanvas *)self.contentView discardDirect];
     self.compact = !self.compact;
     [self invalidateCursorRectsForView:self.contentView];
@@ -2144,6 +2201,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     self.contentView.needsDisplay = YES;
 }
 - (void)recover:(id)sender {
+    [self endComparison];
     if (self.input) {
         [self makeKeyAndOrderFront:nil];
         [self makeFirstResponder:self.input];
@@ -2164,6 +2222,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)toggleLock:(id)sender {
     if (self.input) return;
+    [self endComparison];
     [self.scan cancel];
     if (self.picture) {
         [(RSPinCanvas *)self.contentView discardDirect];
@@ -2179,6 +2238,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)setPinThrough:(BOOL)through revealManager:(BOOL)reveal {
     if (self.input) return;
+    [self endComparison];
     ++self.contentEpoch;
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
     self.ignoresMouseEvents = through;
@@ -2271,6 +2331,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         self.editingAccess.revoked = YES;
     CGFloat scale = self.natural.width/self.picture.size.width;
     if (change.privacy.current) [self concealManagerPreview];
+    [self endComparison];
     [self.scan cancel];
     [(RSPinCanvas *)self.contentView discardDirect];
     ++self.contentEpoch;
@@ -2312,6 +2373,23 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
             [shelf() refresh];
         }
     };
+}
+- (void)endComparison {
+    if (!self.comparison) return;
+    self.comparison = nil;
+    ++self.contentEpoch;
+    self.contentView.needsDisplay = YES;
+}
+- (void)toggleComparison:(id)sender {
+    if ([sender isKindOfClass:NSMenuItem.class] &&
+        ![[(NSMenuItem *)sender representedObject] isEqual:@(self.contentEpoch)]) return;
+    if (self.comparison) { [self endComparison]; return; }
+    if (!pinCanCompare(self)) return;
+    self.comparison = self.history.document;
+    ++self.contentEpoch;
+    // Retire speculative OCR and pending selection actions before the first
+    // comparison paint. H does not edit the document or either undo stack.
+    [(RSPinCanvas *)self.contentView selectTool:RSNone];
 }
 - (void)editImage:(id)sender {
     NSString *problem = pinCheckTarget(self,self.picture);
@@ -2659,7 +2737,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     return YES;
 }
 - (void)moveHistory:(RSPinOperation)op {
-    if (self.locked || self.working || self.finishingPin || !self.visible || self.ignoresMouseEvents ||
+    if (self.comparison || self.locked || self.working || self.finishingPin || !self.visible || self.ignoresMouseEvents ||
         shelf().confirming || ![shelf().pins containsObject:self] ||
         ((RSPinCanvas *)self.contentView).tool != RSNone) return;
     RSPinStep *step = pinHistoryTarget(self.history,op);
@@ -2667,7 +2745,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     else if (self.picture && step.png) [self transform:op crop:CGRectZero];
 }
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop {
-    if (self.working || shelf().confirming || !self.picture) return;
+    if (self.comparison || self.working || shelf().confirming || !self.picture) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     BOOL marking = pinMarkOperation(op);
     BOOL adjustment = pinImageOperation(op) || op == RSHighlightHits || marking;
@@ -2759,7 +2837,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     });
 }
 - (void)operate:(NSMenuItem *)item {
-    if (self.working || pinMarkOperation(item.tag)) return;
+    if (self.comparison || self.working || pinMarkOperation(item.tag)) return;
     if (pinImageOperation(item.tag) && ![item.representedObject isEqual:@(self.contentEpoch)]) return;
     if (item.tag == RSPick || item.tag == RSCrop)
         [(RSPinCanvas *)self.contentView selectTool:item.tag];
@@ -2794,7 +2872,20 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         if (input.hasMarkedText) for (NSMenuItem *item in menu.itemArray) item.enabled = NO;
         return menu;
     }
-    menuAction(menu, label(@"复制", @"Copy"), self, @selector(copyContent:)).enabled = !self.working;
+    if (self.png) {
+        NSMenuItem *compare = menuAction(menu,self.comparison ?
+            label(@"显示标注  H",@"Show Annotations  H") :
+            label(@"对照原图  H",@"Compare with Original  H"),self,@selector(toggleComparison:));
+        compare.representedObject = @(self.contentEpoch);
+        compare.enabled = self.comparison || pinCanCompare(self);
+        compare.toolTip = compare.enabled ?
+            label(@"仅切换贴图预览。复制、保存和快照始终包含标注。按 H 或 Esc 返回。",
+                  @"Preview only. Copies, saves and snapshots include annotations. Press H or Esc to return.") :
+            label(@"仅适用于展开且未锁定、带可编辑标注的贴图。隐私保护或工具使用期间不可用。",
+                  @"Requires an expanded, unlocked pin with editable annotations. Unavailable during privacy review or editing.");
+    }
+    menuAction(menu,self.comparison ? label(@"复制带标注图片",@"Copy Annotated Image") :
+        label(@"复制", @"Copy"),self,@selector(copyContent:)).enabled = !self.working;
     menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
         menuAction(menu, rsqQuickTitle(rsqCurrent(),NO), self, @selector(quickSave:)).enabled = !self.working;
@@ -2808,7 +2899,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
                    self, @selector(quickTextImage:)).enabled = !self.working;
         [menu addItem:NSMenuItem.separatorItem];
     }
-    if (self.png) {
+    if (self.png && !self.comparison) {
         menuAction(menu, label(@"连续选字与打码…  E", @"Select Text and Redact…  E"), canvas,
                    @selector(readText:)).enabled = !self.working;
         [canvas addFindToMenu:menu];
@@ -2861,10 +2952,10 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         adjust.submenu = colors;
         transform.enabled = adjust.enabled = !self.working && !self.locked && !self.redacting &&
             !self.scan && !canvas.find && canvas.tool == RSNone;
-    } else {
+    } else if (!self.png) {
         menuAction(menu, label(@"编辑文字…  空格", @"Edit Text…  Space"), self, @selector(editText:)).enabled = !self.working && !self.locked;
     }
-    if (self.history.past.count || self.history.future.count) {
+    if (!self.comparison && (self.history.past.count || self.history.future.count)) {
         for (NSNumber *operation in @[@(RSUndo),@(RSRedo)]) {
             RSPinOperation op = operation.integerValue;
             NSString *title = op == RSUndo ? label(@"撤销修改  ⌘Z",@"Undo Change  ⌘Z") :
@@ -4250,6 +4341,151 @@ static RSEPinDocument *pinDocumentProbe(NSUInteger bytes) {
 }
 @end
 
+static BOOL pinComparisonPixels(RSPinCanvas *view, CGImageRef reference, NSString *center) {
+    CGContextRef ctx = pinBitmap(180,120,NULL);
+    if (!ctx) return NO;
+    [NSGraphicsContext saveGraphicsState];
+    @try {
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        [view drawRect:view.bounds];
+        CGContextFlush(ctx);
+        __attribute__((objc_precise_lifetime)) id drawn = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGImageRef image = (__bridge CGImageRef)drawn;
+        // The asymmetric stripe detects a vertical flip. Sample away from
+        // the rounded edge, the center annotation and the preview badge.
+        return [pinHex(image,90,60) isEqual:center] &&
+               [pinHex(image,20,12) isEqual:pinHex(reference,20,12)] &&
+               [pinHex(image,3,108) isEqual:pinHex(reference,3,108)];
+    } @finally {
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(ctx);
+    }
+}
+
+// Real panel responder and rendered pixels, with the existing fixture
+// intercepting the final copy/save operations. No live OCR or user windows.
+static int pinComparisonSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinShelf *owner = [RSPinShelf new];
+    pinShelf = owner;
+    RSPinKeyFixture *pin = nil;
+    @try {
+        NSRect bounds = NSMakeRect(0,0,180,120);
+        CGContextRef ctx = pinBitmap(180,120,NULL);
+        if (!ctx) return 560;
+        CGContextSetRGBFillColor(ctx,1,0,0,1);
+        CGContextFillRect(ctx,bounds);
+        CGContextSetRGBFillColor(ctx,0,0,1,1);
+        CGContextFillRect(ctx,CGRectMake(0,96,180,24));
+        id base = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGContextSetRGBFillColor(ctx,0,1,0,1);
+        CGContextFillRect(ctx,CGRectMake(36,42,108,36));
+        __attribute__((objc_precise_lifetime)) id flattened = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGContextRelease(ctx);
+        if (!base || !flattened) return 561;
+        CGImageRef image = (__bridge CGImageRef)flattened;
+        NSData *png = pngData(image);
+        pin = [[RSPinKeyFixture alloc] initWithContentRect:bounds
+            styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        pin.releasedWhenClosed = NO;
+        RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:bounds];
+        pin.contentView = view;
+        pin.simulatedVisible = YES;
+        pin.zoom = 1;
+        pin.natural = bounds.size;
+        NSImage *picture = [[NSImage alloc] initWithCGImage:image size:bounds.size];
+        pin.picture = picture;
+        pin.png = png;
+        pin.cost = pinReplacementCost(image,png.length);
+        [owner.pins addObject:pin];
+        void (^key)(unsigned short,NSString *,NSEventModifierFlags,BOOL) =
+            ^(unsigned short code, NSString *text, NSEventModifierFlags flags, BOOL repeated) {
+                NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                    modifierFlags:flags timestamp:0 windowNumber:0 context:nil characters:text
+                    charactersIgnoringModifiers:text isARepeat:repeated keyCode:code];
+                if (flags) [view performKeyEquivalent:event]; else [view keyDown:event];
+            };
+        NSMenuItem *(^comparisonItem)(void) = ^NSMenuItem *{
+            NSMenu *menu = pin.pinMenu;
+            NSInteger i = [menu indexOfItemWithTarget:pin andAction:@selector(toggleComparison:)];
+            return i < 0 ? nil : [menu itemAtIndex:i];
+        };
+        key(4,@"h",0,NO);
+        if (!png || pin.comparison || comparisonItem().enabled || !pinComparisonPixels(view,image,@"#00FF00")) return 562;
+        // Fill the same private backing fields as the editor, without
+        // granting production pin code a setter for the immutable document.
+        RSEPinDocument *doc = [RSEPinDocument new];
+        [doc setValue:base forKey:@"basePixels"];
+        [doc setValue:@(180*120*4+4096) forKey:@"cost"];
+        pinAttachDocument(pin,doc,MaxResident);
+        RSPinHistory *history = pin.history;
+        NSUInteger cost = pin.cost;
+        NSMenuItem *toggle = comparisonItem();
+        if (!toggle.enabled || ![toggle.title containsString:@"H"]) return 563;
+        pin.locked = YES;
+        key(4,@"h",0,NO);
+        pin.locked = NO;
+        pin.compact = YES;
+        key(4,@"h",0,NO);
+        pin.compact = NO;
+        key(4,@"h",0,YES);
+        if (pin.comparison) return 564;
+        RSPinDirect *ticket = pinDirectTicket(pin);
+        view.direct = ticket;
+        view.reading = ticket.result = rsDirectReadingFixture();
+        view.temporaryReading = YES;
+        view.tool = RSReadText;
+        if (!pinDirectCurrent(view,ticket)) return 565;
+        key(4,@"h",0,NO);
+        if (pin.comparison != doc || !ticket.cancelled || view.direct || pinDirectAllowed(pin) ||
+            !pinComparisonPixels(view,image,@"#FF0000")) return 566;
+        [pin toggleComparison:toggle]; // Menu built before H is stale.
+        pinDirectFinish(view,ticket,rsDirectReadingFixture());
+        [view readText:nil];
+        [view openFind:nil];
+        [view selectTool:RSPick];
+        key(49,@" ",0,NO);
+        key(18,@"1",0,NO);
+        key(6,@"z",NSEventModifierFlagCommand,NO);
+        if (view.tool || view.readyText || view.reading || view.find || pin.lastTransform || pin.result ||
+            pin.comparison != doc || !pinCheckTarget(pin,picture)) return 567;
+        NSMenu *hidden = pin.pinMenu;
+        if ([hidden indexOfItemWithTarget:view andAction:@selector(readText:)] >= 0 ||
+            [hidden indexOfItemWithTarget:pin andAction:@selector(editImage:)] >= 0) return 568;
+        key(8,@"c",NSEventModifierFlagCommand,NO);
+        if (pin.result != 1) return 569;
+        key(1,@"s",NSEventModifierFlagCommand,NO);
+        if (pin.result != 4) return 570;
+        key(1,@"s",NSEventModifierFlagCommand|NSEventModifierFlagControl,NO);
+        RSSessionPin *snapshot = sessionCaptureOne(pin);
+        if (pin.result != 5 || pin.png != png || pin.picture != picture || pin.history != history ||
+            pin.cost != cost || ![pinHex((__bridge CGImageRef)snapshot.pixels,90,60) isEqual:@"#00FF00"]) return 571;
+        key(53,@"\e",0,NO);
+        if (pin.comparison || pin.result == 6 || !pinDirectAllowed(pin) ||
+            !pinComparisonPixels(view,image,@"#00FF00")) return 572;
+        [pin toggleComparison:comparisonItem()];
+        if (pin.comparison != doc) return 573;
+        key(4,@"h",0,NO);
+        if (pin.comparison) return 576;
+        key(4,@"h",0,NO);
+        if (pin.comparison != doc) return 577;
+        [pin orderOut:nil];
+        if (pin.comparison) return 574;
+        pin.history = pinProtectHistory(pin.history);
+        key(4,@"h",0,NO);
+        if (pin.comparison || pin.history.document || comparisonItem().enabled ||
+            !pinComparisonPixels(view,image,@"#00FF00")) return 575;
+        puts("Layered pin comparison, output isolation and OCR guards passed.");
+        return 0;
+    } @finally {
+        [owner.pins removeAllObjects];
+        pin.simulatedVisible = NO;
+        [pin close];
+        pinShelf = previous;
+    }
+}
+
 static int pinLayerSmoke(void) {
     RSPinShelf *previous = pinShelf;
     RSPinDeliveryProbe *owner = [RSPinDeliveryProbe new];
@@ -5028,7 +5264,11 @@ static int pinDirectSelectionSmoke(void) {
                     characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
                 if (flags) [view performKeyEquivalent:event]; else [view keyDown:event];
             };
-        [view mouseEntered:nil];
+        NSEvent *entered = [NSEvent enterExitEventWithType:NSEventTypeMouseEntered location:a
+            modifierFlags:0 timestamp:stamp windowNumber:0 context:nil eventNumber:1
+            trackingNumber:0 userData:NULL];
+        if (!entered) return 48;
+        [view mouseEntered:entered];
         click(a,1);
         if (view.tool || view.reading || !view.readyText || pin.moves) return 48;
         mouse(NSEventTypeLeftMouseDown,a,1,0);
@@ -5143,6 +5383,8 @@ int rustshot_pin_shortcuts_smoke(void) {
         @try {
             int layers = pinLayerSmoke();
             if (layers) return layers;
+            int comparison = pinComparisonSmoke();
+            if (comparison) return comparison;
             int direct = pinDirectSelectionSmoke();
             if (direct) return direct;
             int resume = pinResumeSmoke();

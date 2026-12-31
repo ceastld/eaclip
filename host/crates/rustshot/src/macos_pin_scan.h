@@ -116,7 +116,7 @@ static void pinScanMenu(RSPinPanel *pin, NSMenu *menu) {
     RSPinCanvas *view = self.canvas;
     return pin && view && pin.contentView == view && pin.picture && pin.picture == self.picture &&
         pin.png.length && pin.png == self.png && !pin.text && !pin.input && !pin.finishingPin &&
-        pin.visible && !pin.ignoresMouseEvents && !pin.redacting && !pin.privacy.current &&
+        pin.visible && !pin.comparison && !pin.ignoresMouseEvents && !pin.redacting && !pin.privacy.current &&
         pin.contentEpoch == self.epoch && shelf().generation == self.generation &&
         [shelf().pins containsObject:pin] && !shelf().confirming && !shelf().recent.terminating &&
         !view.find && !view.textTracking && !view.readingRequest && !view.reading.reviewing &&

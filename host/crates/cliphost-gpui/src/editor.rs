@@ -704,11 +704,12 @@ pub fn exercise_notice_editor(
         .unwrap();
     assert!(open(&mut existing, 1, cx).is_err());
     handle
-        .update(cx, |view, _, _| {
+        .update(cx, |view, _, cx| {
             assert_eq!(view.target.id(), ids[0]);
             assert_eq!(view.draft.title, "未保存的标题");
+            assert!(view.blocks_search(cx));
             view.draft.title = title;
-            assert!(!view.dirty());
+            assert!(!view.dirty() && !view.blocks_search(cx));
         })
         .unwrap();
     open(&mut existing, 1, cx).unwrap();
@@ -1495,6 +1496,11 @@ impl EditorWindow {
         for waiter in self.exit_waiters.drain(..) {
             let _ = waiter.send(result.clone());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn blocks_search(&self, cx: &App) -> bool {
+        !self.released && (self.close_state(cx).blocked_by().is_some() || self.error.is_some())
     }
 
     #[cfg(target_os = "macos")]

@@ -18,6 +18,7 @@ struct Display {
     annotate: bool,
     pinnable: bool,
     masked: bool,
+    link: bool,
 }
 
 fn label(raw: &str, max: usize) -> String {
@@ -75,6 +76,7 @@ impl Display {
             annotate: false,
             pinnable: false,
             masked: false,
+            link: false,
         })
     }
 
@@ -107,7 +109,26 @@ impl Display {
             annotate: !masked && image && tools,
             pinnable: !masked && pinnable && tools,
             masked,
+            link: false,
         }
+    }
+
+    fn with_address(mut self, address: Option<&str>) -> Self {
+        if let Some(address) = address {
+            if self.copy
+                && !self.masked
+                && !self.image
+                && address.len() <= 120
+                && cliphost_core::macos_link::validated_url(&self.summary).as_deref()
+                    == Some(address)
+                && !crate::sensitive_text::contains_sensitive_text(&self.summary)
+                && !crate::sensitive_text::contains_sensitive_text(address)
+            {
+                self.summary = address.into();
+                self.link = true;
+            }
+        }
+        self
     }
 }
 
@@ -120,6 +141,7 @@ enum Action {
     Annotate,
     History,
     Edit,
+    OpenLink,
 }
 
 impl Action {
@@ -135,6 +157,7 @@ impl Action {
             Self::Annotate => tr("已打开标注", "Opened editor"),
             Self::History => tr("已打开历史", "Opened history"),
             Self::Edit => tr("已打开记录编辑器", "Opened item editor"),
+            Self::OpenLink => tr("已打开网址", "Opened web address"),
         }
     }
 }
@@ -149,6 +172,7 @@ enum State {
 struct Controls {
     state: State,
     edit: bool,
+    link: bool,
     image: bool,
     annotate: bool,
     pin: bool,
@@ -159,6 +183,7 @@ impl Controls {
         display.copy.then_some(Self {
             state: State::Ready,
             edit: !display.masked,
+            link: display.link && !display.masked && !display.image,
             image: display.image,
             annotate: display.annotate,
             pin: display.pinnable,
@@ -177,6 +202,7 @@ impl Controls {
             4 if self.annotate => Action::Annotate,
             5 => Action::History,
             6 if self.edit => Action::Edit,
+            7 if self.link => Action::OpenLink,
             _ => return None,
         };
         self.state = State::Busy(action);
@@ -205,7 +231,12 @@ mod native {
     use crate::{editor::NoticeEdit, view::ClipboardPreview};
     use cliphost_core::{host::MacCopyNotice, HostState};
     use gpui::{App, AsyncApp, Timer, WindowHandle};
-    use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
+    use std::{
+        cell::RefCell,
+        collections::HashMap,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
     use tokio::sync::mpsc;
 
     unsafe extern "C" {
@@ -216,6 +247,7 @@ mod native {
             event: extern "C" fn(u64, u32),
         ) -> bool;
         fn ec_notice_preview(token: u64, bytes: *const u8, len: usize);
+        fn ec_notice_opening(token: u64, address: *const u8, len: usize) -> bool;
         #[cfg(feature = "fusion")]
         fn ec_notice_hide_capture(token: u64);
         fn ec_notice_result(token: u64, success: bool, bytes: *const u8, len: usize);
@@ -231,6 +263,7 @@ mod native {
     struct Request {
         token: u64,
         action: Action,
+        received: Instant,
         version: Option<i64>,
         capture_epoch: u64,
     }
@@ -333,6 +366,7 @@ mod native {
                 .try_send(Request {
                     token,
                     action,
+                    received: Instant::now(),
                     version,
                     capture_epoch,
                 })
@@ -426,7 +460,8 @@ mod native {
             notice.pinnable,
             notice.masked,
             capture_current(capture_epoch),
-        );
+        )
+        .with_address(notice.link_address());
         let Some(controls) = Controls::for_display(&display) else {
             return;
         };
@@ -488,7 +523,10 @@ mod native {
             Action::PinText | Action::PinImage | Action::Annotate => {
                 return Err(tr("图片工具不可用", "Image tools unavailable").into())
             }
-            Action::History => {}
+            // UI-only commands are handled by run before queuing worker work.
+            Action::History | Action::OpenLink => {
+                return Err(tr("操作已过期。", "Action expired.").into())
+            }
         }
         Ok(Output::Done)
     }
@@ -537,6 +575,7 @@ mod native {
         let Request {
             token,
             action,
+            received,
             version,
             capture_epoch,
         } = request;
@@ -547,6 +586,18 @@ mod native {
             close(token);
             host.show_web_route("/clipboard");
             let _ = cx.update(|cx| cx.activate(true));
+            return;
+        }
+        if action == Action::OpenLink {
+            // Never recover a target from the current clipboard or a generic
+            // toast. Check the actual painted card again on the main thread.
+            if !notice.link_address().is_some_and(|address| unsafe {
+                ec_notice_opening(token, address.as_ptr(), address.len())
+            }) {
+                close(token);
+                return;
+            }
+            finish(token, action, notice.open_link(host, received));
             return;
         }
         let worker = host.clone();
@@ -567,6 +618,10 @@ mod native {
             return;
         }
         let result = result.and_then(|out| display_result(owner, &notice, action, out, cx));
+        finish(token, action, result);
+    }
+
+    fn finish(token: u64, action: Action, result: Result<(), String>) {
         let success = result.is_ok();
         if with_stack(|s| {
             s.cards
@@ -708,6 +763,65 @@ mod tests {
         assert_eq!(status.summary, "错误 请检查。");
         assert!(Controls::for_display(&status).is_none());
         assert!(!serde_json::to_string(&status).unwrap().contains(sensitive));
+    }
+
+    #[test]
+    fn macos_notice_link_shows_only_the_checked_destination_and_keeps_edit_and_pin() {
+        let raw = "HTTPS://EXAMPLE.ORG:443/a";
+        let address = "https://example.org/a";
+        for tools in [false, true] {
+            let display = Display::saved("Copied", raw, "top-right", false, true, false, tools)
+                .with_address(Some(address));
+            let model = serde_json::to_value(&display).unwrap();
+            assert_eq!(model["link"], true);
+            assert_eq!(model["summary"], address);
+            let mut controls = Controls::for_display(&display).unwrap();
+            assert_eq!(controls.begin(6), Some(Action::Edit));
+            assert!(controls.finish(Action::Edit, false));
+            assert_eq!(controls.begin(3), tools.then_some(Action::PinText));
+            if tools {
+                assert!(controls.finish(Action::PinText, false));
+            }
+            assert_eq!(controls.begin(7), Some(Action::OpenLink));
+            assert!(!Action::OpenLink.needs_capture());
+            assert_eq!(controls.begin(7), None);
+            assert!(controls.finish(Action::OpenLink, false));
+            assert_eq!(controls.begin(7), Some(Action::OpenLink));
+            assert!(controls.finish(Action::OpenLink, true));
+            assert_eq!(controls.begin(7), None);
+        }
+    }
+
+    #[test]
+    fn macos_notice_link_never_uses_a_title_masked_status_or_mismatched_target() {
+        let url = "https://example.org/a";
+        for (body, image, masked, offer) in [
+            ("description", false, false, Some(url)),
+            (url, true, false, Some(url)),
+            (url, false, true, Some(url)),
+            (url, false, false, None),
+            (url, false, false, Some("https://example.org/b")),
+            (
+                "https://example.org/?password=demo",
+                false,
+                false,
+                Some("https://example.org/?password=demo"),
+            ),
+        ] {
+            let display = Display::saved(url, body, "top-right", image, true, masked, true)
+                .with_address(offer);
+            assert!(!display.link);
+            assert_eq!(Controls::for_display(&display).unwrap().begin(7), None);
+            if masked {
+                assert!(!serde_json::to_string(&display)
+                    .unwrap()
+                    .contains("example.org"));
+            }
+        }
+        let status = Display::status(&json!({"message":url,"link":true}))
+            .unwrap()
+            .with_address(Some(url));
+        assert!(!status.link && Controls::for_display(&status).is_none());
     }
 
     #[test]

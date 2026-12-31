@@ -301,9 +301,20 @@ mod native {
 
     // The status callback runs before CeaBox exists. Defer activation until
     // bind_search can bind exactly that command's actual GPUI window.
-    pub fn show_search(host: &Arc<HostState>, token: u64, cx: &mut App) {
+    pub fn show_search(
+        handle: WindowHandle<ClipboardPreview>,
+        host: &Arc<HostState>,
+        token: u64,
+        cx: &mut App,
+    ) {
+        use crate::instance::macos_activation::SearchRequest;
         let generation = host.ceabox_native_snapshot().generation.wrapping_add(1);
-        host.ceabox_show(cliphost_core::ceabox::CeaBoxSource::All, None);
+        if !handle.read(cx).is_ok_and(|view| view.macos_accepts_search(cx))
+            || !SearchRequest::Show(cliphost_core::ceabox::CeaBoxSource::All).present(host)
+        {
+            unsafe { ec_return_end(token) };
+            return;
+        }
         PENDING_SEARCH.with(|slot| {
             slot.replace((token != 0).then(|| (Arc::downgrade(host), generation, token)))
         });

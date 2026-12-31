@@ -28,6 +28,7 @@ workspace_actions! {
     "shot-tools" => ComposeImages,
     "shot-capture" => SavePreferences,
     "quick-copy" => QuickCopy,
+    "search" => SearchHistoryAndFavorites,
     "copy-region" => CopyRegion,
     "pin-region" => PinRegion,
     "quick-save" => QuickSaveRegion,
@@ -43,7 +44,8 @@ workspace_actions! {
 pub fn invoke(id: &str, cx: &mut App) -> Result<(), &'static str> {
     let action = resolve(id).ok_or_else(|| tr("不支持此操作。", "Unsupported action."))?;
     let generation = crate::macos_capture_feature::epoch();
-    let needs_capture = !action.partial_eq(&QuickCopy);
+    let needs_capture =
+        !action.partial_eq(&QuickCopy) && !action.partial_eq(&SearchHistoryAndFavorites);
     if !cx.is_action_available(action)
         || (needs_capture && !crate::macos_capture_feature::current(generation))
     {
@@ -80,6 +82,7 @@ mod tests {
             ("shot-tools", &ComposeImages),
             ("shot-capture", &SavePreferences),
             ("quick-copy", &QuickCopy),
+            ("search", &SearchHistoryAndFavorites),
             ("copy-region", &CopyRegion),
             ("pin-region", &PinRegion),
             ("quick-save", &QuickSaveRegion),
