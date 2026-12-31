@@ -2336,7 +2336,15 @@ mod overlay_region_tests {
     }
 }
 
-#[cfg(not(windows))]
+#[path = "popup.rs"]
+pub(crate) mod popup;
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub fn overlay_set_regions(window: &gpui::Window, rects: Vec<(f32, f32, f32, f32)>) -> Result<(), String> {
+    popup::regions(window, rects)
+}
+
+#[cfg(not(any(windows, all(target_os = "macos", feature = "fusion"))))]
 pub fn overlay_set_regions(_: &gpui::Window, _: Vec<(f32, f32, f32, f32)>) -> Result<(), String> {
     Ok(())
 }

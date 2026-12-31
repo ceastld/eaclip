@@ -10,6 +10,23 @@ impl ClipboardPreview {
         request: NativeClipboardActionRequest,
         cx: &mut Context<Self>,
     ) {
+        self.recognize_image_from(
+            id, favorite, request,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            None,
+            cx,
+        );
+    }
+
+    pub(super) fn recognize_image_from(
+        &mut self,
+        id: String,
+        favorite: bool,
+        request: NativeClipboardActionRequest,
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        sidebar: Option<crate::favorites::SidebarImage>,
+        cx: &mut Context<Self>,
+    ) {
         if self.image_ocr_pending.is_some() || self.exit_pending || self.list_overlay_open() {
             return;
         }
@@ -17,7 +34,7 @@ impl ClipboardPreview {
             return;
         };
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let Some(selection) = self.macos_ocr_selection(&id, favorite, cx) else {
+        let Some(selection) = self.macos_ocr_selection(&id, favorite, sidebar.as_ref(), cx) else {
             return;
         };
         let session = self.native_session;
@@ -28,16 +45,24 @@ impl ClipboardPreview {
         self.cancel_native_hover();
         cx.notify();
         cx.spawn(async move |this, cx| {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let source = sidebar.clone();
             let (host, id, request, result) = cx
                 .background_executor()
                 .spawn(async move {
                     #[cfg(all(target_os = "macos", feature = "fusion"))]
-                    let result = host.macos_recognize_image_native(
-                        &id,
-                        favorite,
-                        &request,
-                        rustshot::macos_editor::recognize_text,
-                    );
+                    let result = (|| {
+                        if let Some(source) = &source {
+                            source.verify_revision(&host)?;
+                        }
+                        host.macos_recognize_image_native(&id, favorite, &request, |bytes| {
+                            let text = rustshot::macos_editor::recognize_text(bytes)?;
+                            if let Some(source) = &source {
+                                source.verify_image(&host, &request, bytes)?;
+                            }
+                            Ok(text)
+                        })
+                    })();
                     #[cfg(not(all(target_os = "macos", feature = "fusion")))]
                     let result = host.recognize_raishot_image_native(&id, favorite, &request);
                     (host, id, request, result)
@@ -61,7 +86,8 @@ impl ClipboardPreview {
                         return;
                     }
                     #[cfg(all(target_os = "macos", feature = "fusion"))]
-                    if this.macos_ocr_selection(&id, favorite, cx).as_ref() != Some(&selection)
+                    if (sidebar.is_some() && !window.is_window_active())
+                        || this.macos_ocr_selection(&id, favorite, sidebar.as_ref(), cx).as_ref() != Some(&selection)
                         || result
                             .as_ref()
                             .is_ok_and(|(folder, _)| folder != &selection.1)

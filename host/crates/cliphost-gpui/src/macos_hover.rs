@@ -492,7 +492,17 @@ pub(crate) fn quick_thumbnail(bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn thumbnail_png(bytes: Vec<u8>, edge: u32, limit: usize) -> Option<Vec<u8>> {
-    if edge == 0 || limit == 0 {
+    if limit == 0 {
+        return None;
+    }
+    let image = image::DynamicImage::ImageRgba8(thumbnail_rgba(bytes, edge)?);
+    let mut output = Cursor::new(Vec::new());
+    image.write_to(&mut output, image::ImageFormat::Png).ok()?;
+    (output.get_ref().len() <= limit).then(|| output.into_inner())
+}
+
+pub(crate) fn thumbnail_rgba(bytes: Vec<u8>, edge: u32) -> Option<image::RgbaImage> {
+    if edge == 0 {
         return None;
     }
     let Preview::Image(mut frames, ..) = decode_preview(bytes, true, true)? else {
@@ -508,9 +518,7 @@ pub(crate) fn thumbnail_png(bytes: Vec<u8>, edge: u32, limit: usize) -> Option<V
     } else {
         image
     };
-    let mut output = Cursor::new(Vec::new());
-    image.write_to(&mut output, image::ImageFormat::Png).ok()?;
-    (output.get_ref().len() <= limit).then(|| output.into_inner())
+    Some(image.into_rgba8())
 }
 
 fn oriented(

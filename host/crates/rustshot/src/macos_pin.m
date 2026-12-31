@@ -218,6 +218,58 @@ static NSRect imageFrame(NSRect bounds, NSSize pixels) {
                       NSMidY(bounds) - pixels.height * k / 2, pixels.width * k, pixels.height * k);
 }
 
+// Same source-point projection as pin_zoom::PointerAnchor. AppKit supplies
+// bottom-left, window-local points for both the mouse and pinch gestures.
+extern bool rustshot_pin_anchor(const double geometry[10], bool reuse, double state[6]);
+typedef NS_ENUM(NSInteger, RSPinAnchorMode) {
+    RSPinPointer, RSPinTopLeft, RSPinCenter
+};
+typedef struct {
+    NSRect expected, work;
+    NSSize pixels;
+    RSPinAnchorMode mode;
+    CGFloat scale;
+    NSUInteger epoch;
+    double sample[6]; // fixed screen point, source point, projected window origin
+} RSPinAnchor;
+
+static NSRect pinProjectedFrame(NSRect old, NSRect next, NSSize pixels, NSPoint point,
+        NSRect work, CGFloat scale, NSUInteger epoch, RSPinAnchorMode mode, RSPinAnchor *anchor) {
+    NSRect before = imageFrame((NSRect){NSZeroPoint,old.size},pixels);
+    NSRect after = imageFrame((NSRect){NSZeroPoint,next.size},pixels);
+    BOOL reuse = NSEqualRects(old,anchor->expected) && NSEqualRects(work,anchor->work) &&
+        NSEqualSizes(pixels,anchor->pixels) && anchor->mode == mode &&
+        anchor->scale == scale && anchor->epoch == epoch;
+    if (mode == RSPinTopLeft) point = NSMakePoint(NSMinX(before),NSMaxY(before));
+    else if (mode == RSPinCenter) point = NSMakePoint(NSMidX(before),NSMidY(before));
+    else {
+        // The minimum panel size can add letterboxing around narrow images.
+        point.x = clampValue(point.x,NSMinX(before),NSMaxX(before));
+        point.y = clampValue(point.y,NSMinY(before),NSMaxY(before));
+    }
+    if (reuse && mode != RSPinPointer) {
+        point = NSMakePoint(anchor->sample[0]-NSMinX(old),anchor->sample[1]-NSMinY(old));
+    }
+    double geometry[] = {NSMinX(old),NSMinY(old),point.x,point.y,
+        NSMinX(before),NSMinY(before),NSWidth(before)/pixels.width,
+        NSMinX(after),NSMinY(after),NSWidth(after)/pixels.width};
+    if (!rustshot_pin_anchor(geometry,reuse,anchor->sample)) {
+        *anchor = (RSPinAnchor){0};
+        return next;
+    }
+    scale = MAX(1,scale);
+    CGFloat x = round(anchor->sample[4]*scale)/scale, y = round(anchor->sample[5]*scale)/scale;
+    next.origin.x = clampValue(x,NSMinX(work),NSMaxX(work)-NSWidth(next));
+    next.origin.y = clampValue(y,NSMinY(work),NSMaxY(work)-NSHeight(next));
+    anchor->expected = next;
+    anchor->work = work;
+    anchor->scale = scale;
+    anchor->pixels = pixels;
+    anchor->mode = mode;
+    anchor->epoch = epoch;
+    return next;
+}
+
 static BOOL pinValidPreviewRect(NSRect r) {
     return fabs(r.origin.x) <= 1000000 && fabs(r.origin.y) <= 1000000 &&
            r.size.width > 0 && r.size.width <= 1000000 && r.size.height > 0 && r.size.height <= 1000000;
@@ -631,6 +683,8 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic) NSUInteger cost;
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
+@property(nonatomic) RSPinAnchorMode zoomMode;
+@property(nonatomic) RSPinAnchor zoomAnchor;
 @property(nonatomic) BOOL compact;
 @property(nonatomic) BOOL locked;
 @property(nonatomic) NSInteger pinGroup;
@@ -654,7 +708,9 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)refit;
 - (void)copyHex:(NSString *)hex;
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom;
+- (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom anchor:(const NSPoint *)point;
 - (void)zoomBy:(CGFloat)ratio;
+- (void)zoomBy:(CGFloat)ratio at:(NSPoint)point;
 - (void)toggleCompact:(id)sender;
 - (void)toggleLock:(id)sender;
 - (void)setPinThrough:(BOOL)through revealManager:(BOOL)reveal;
@@ -1657,7 +1713,7 @@ static NSDictionary *textStyle(CGFloat size) {
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         pin.alphaValue = clampValue(pin.alphaValue + delta,.20,1);
         [shelf() refresh];
-    } else [pin zoomBy:exp(delta)];
+    } else [pin zoomBy:exp(delta) at:[self convertPoint:event.locationInWindow fromView:nil]];
 }
 - (void)otherMouseDown:(NSEvent *)event {
     if (event.buttonNumber != 2) { [super otherMouseDown:event]; return; }
@@ -1665,8 +1721,9 @@ static NSDictionary *textStyle(CGFloat size) {
     if (!self.tool && !pin.working && !pin.finishingPin) [pin resetZoom:self];
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
-    if (self.tool) return;
-    [(RSPinPanel *)self.window zoomBy:1 + clampValue(event.magnification, -.5, .5)];
+    if (self.tool || !isfinite(event.magnification)) return;
+    [(RSPinPanel *)self.window zoomBy:1 + clampValue(event.magnification, -.5, .5)
+        at:[self convertPoint:event.locationInWindow fromView:nil]];
 }
 @end
 
@@ -2244,16 +2301,40 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     [super orderOut:sender];
 }
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom {
+    [self placeAt:center screen:screen zoom:zoom anchor:NULL];
+}
+- (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom anchor:(const NSPoint *)pointer {
     if (!screen) return;
     NSRect work = screen.visibleFrame;
     CGFloat maxScale = MIN(5, MIN(work.size.width / self.natural.width,
                                   work.size.height / self.natural.height));
     self.zoom = MIN(maxScale, MAX(0.05, zoom));
     NSRect frame = pinFrame(self.natural, self.zoom, center, work, self.compact);
+    if (pointer && self.picture && !self.input && !self.compact) {
+        RSPinAnchor anchor = self.zoomAnchor;
+        frame = pinProjectedFrame(self.frame,frame,self.picture.size,*pointer,work,
+            screen.backingScaleFactor,self.contentEpoch,self.zoomMode,&anchor);
+        self.zoomAnchor = anchor;
+    } else self.zoomAnchor = (RSPinAnchor){0};
     if (self.input) frame = pinEditorFrame(frame,work);
     [self setFrame:frame display:YES];
     [self invalidateShadow];
     [shelf() refresh];
+}
+- (void)zoomBy:(CGFloat)ratio at:(NSPoint)point {
+    if (self.locked || self.working || self.finishingPin || !isfinite(ratio) || ratio <= 0 ||
+        !isfinite(point.x) || !isfinite(point.y) || ratio == 1) return;
+    if (!self.picture || self.input) { [self zoomBy:ratio]; return; }
+    self.compact = NO;
+    NSRect frame = self.frame;
+    [self placeAt:NSMakePoint(NSMidX(frame), NSMidY(frame)) screen:self.screen ?: pointerScreen()
+        zoom:self.zoom * ratio anchor:&point];
+}
+- (void)chooseZoomAnchor:(NSMenuItem *)item {
+    if (!self.picture || self.finishingPin || self.working || self.locked ||
+        item.tag < RSPinPointer || item.tag > RSPinCenter) return;
+    self.zoomMode = (RSPinAnchorMode)item.tag;
+    self.zoomAnchor = (RSPinAnchor){0};
 }
 - (void)zoomBy:(CGFloat)ratio {
     if (self.locked || self.working || !isfinite(ratio) || ratio <= 0) return;
@@ -3085,6 +3166,20 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         label(@"原始大小（当前 %.0f%%）", @"Actual Size (now %.0f%%)"),
                                                 self.zoom * 100];
     menuAction(menu, scale, self, @selector(resetZoom:)).enabled = !self.locked;
+    if (self.picture) {
+        NSMenuItem *anchor = menuAction(menu,label(@"滚轮与捏合缩放中心",@"Scroll and Pinch Anchor"),nil,NULL);
+        NSMenu *options = [[NSMenu alloc] initWithTitle:anchor.title];
+        options.autoenablesItems = NO;
+        NSArray *titles = @[label(@"指针位置",@"Pointer"),label(@"图片左上角",@"Image Top Left"),
+                            label(@"图片中心",@"Image Center")];
+        for (NSInteger i=RSPinPointer; i<=RSPinCenter; ++i) {
+            NSMenuItem *item = menuAction(options,titles[i],self,@selector(chooseZoomAnchor:));
+            item.tag = i;
+            item.enabled = !self.locked && !self.working;
+            item.state = i == self.zoomMode ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        anchor.submenu = options;
+    }
     NSMenuItem *opacity = menuAction(menu, label(@"不透明度  ⌘滚轮", @"Opacity  ⌘Scroll"), nil, NULL);
     NSMenu *levels = [[NSMenu alloc] initWithTitle:opacity.title];
     for (NSInteger i = 100; i >= 20; i -= 20) {
@@ -4760,6 +4855,51 @@ static BOOL pinComparisonPixels(RSPinCanvas *view, CGImageRef reference, NSStrin
     }
 }
 
+static int pinZoomSmoke(RSPinPanel *pin) {
+    NSRect work = NSMakeRect(-1200,-300,1200,1000);
+    NSRect old = NSMakeRect(-850,110,200,100);
+    NSRect next = NSMakeRect(0,0,400,200);
+    NSSize pixels = NSMakeSize(1000,500);
+    NSPoint local = NSMakePoint(50,30);
+    NSPoint expected[] = {{-900,80},{-850,10},{-950,60}};
+    RSPinAnchor anchor = {0};
+    if (pin.zoomMode != RSPinPointer) return 780;
+    NSMenu *options = nil;
+    for (NSMenuItem *item in pin.pinMenu.itemArray) {
+        if (item.submenu && [item.submenu indexOfItemWithTarget:pin andAction:@selector(chooseZoomAnchor:)] >= 0)
+            options = item.submenu;
+    }
+    if (options.numberOfItems != 3 || [options itemAtIndex:0].state != NSControlStateValueOn) return 781;
+    for (NSInteger i=0; i<3; ++i) {
+        [pin chooseZoomAnchor:[options itemAtIndex:i]];
+        NSRect rect = pinProjectedFrame(old,next,pixels,local,work,2,1,pin.zoomMode,&anchor);
+        if (pin.zoomMode != i || !NSEqualPoints(rect.origin,expected[i])) return 782+(int)i;
+    }
+    pin.locked = YES;
+    [pin chooseZoomAnchor:[options itemAtIndex:0]];
+    [pin zoomBy:1.5 at:local];
+    pin.locked = NO;
+    if (pin.zoomMode != RSPinCenter || pin.zoom != 1) return 785;
+    [pin chooseZoomAnchor:[options itemAtIndex:0]];
+    // Fractional Retina pointer, non-integral scale, letterbox and negative
+    // desktop. A fresh inverse projection on each step would accumulate drift.
+    pixels = NSMakeSize(640,160);
+    old.size = NSMakeSize(203,107);
+    NSPoint fixed = NSMakePoint(-798.25,153.5);
+    NSRect rect = old;
+    for (int i=0; i<100; ++i) {
+        NSRect target = (i&1) ? old : NSMakeRect(0,0,331,137);
+        NSPoint pointer = NSMakePoint(fixed.x-NSMinX(rect),fixed.y-NSMinY(rect));
+        rect = pinProjectedFrame(rect,target,pixels,pointer,work,2,2,RSPinPointer,&anchor);
+        if ((i&1) && !NSEqualRects(rect,old)) return 786;
+    }
+    NSRect edge = NSMakeRect(-1199,-299,200,100);
+    rect = pinProjectedFrame(edge,next,pixels,local,work,2,3,RSPinPointer,&anchor);
+    if (!NSContainsRect(work,rect) || !NSEqualPoints(rect.origin,work.origin)) return 787;
+    puts("Pin zoom checked pointer, corner and center anchors without drift.");
+    return 0;
+}
+
 // Real panel responder and rendered pixels, with the existing fixture
 // intercepting the final copy/save operations. No live OCR or user windows.
 static int pinComparisonSmoke(void) {
@@ -4797,6 +4937,8 @@ static int pinComparisonSmoke(void) {
         pin.png = png;
         pin.cost = pinReplacementCost(image,png.length);
         [owner.pins addObject:pin];
+        int anchorTest = pinZoomSmoke(pin);
+        if (anchorTest) return anchorTest;
         void (^key)(unsigned short,NSString *,NSEventModifierFlags,BOOL) =
             ^(unsigned short code, NSString *text, NSEventModifierFlags flags, BOOL repeated) {
                 NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint

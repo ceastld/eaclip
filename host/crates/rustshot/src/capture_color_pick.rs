@@ -54,20 +54,12 @@ pub(crate) fn sample(source: &SourcePixels<'_>, pointer: (i32, i32)) -> Option<S
     let canvas = source.canvas;
     let px = u32::try_from(pointer.0).ok()?;
     let py = u32::try_from(pointer.1).ok()?;
-    if canvas.x != 0 || canvas.y != 0 || px >= canvas.width || py >= canvas.height {
+    if canvas.x != 0 || canvas.y != 0 {
         return None;
     }
-    let width = 24.min(canvas.width);
-    let height = 24.min(canvas.height);
-    let x = px.saturating_sub(12).min(canvas.width - width);
-    let y = py.saturating_sub(12).min(canvas.height - height);
-    let center = (px - x, py - y);
-    let pixels = source.read(Rect {
-        x,
-        y,
-        width,
-        height,
-    });
+    let (tile, center) = crate::pointer_math::sample_tile(canvas.width, canvas.height, px, py)?;
+    let (width, height) = (tile.width, tile.height);
+    let pixels = source.read(tile);
     let expected = usize::try_from(width)
         .ok()?
         .checked_mul(usize::try_from(height).ok()?)?

@@ -1,6 +1,9 @@
 //! The search sheet returns a flat index into a particular tree revision.
 //! Folders with multiple parents retain the precise path the user saw.
 use super::model::{Choices, Folder};
+#[path = "macos_favorite_popup.rs"]
+mod cascade;
+pub(crate) use cascade::{Loaded, Pending};
 use cliphost_core::{
     host::FavoriteSaveSource,
     i18n::{is_english, tr},
@@ -95,10 +98,6 @@ impl Picker {
 
     pub(crate) fn close(lease: u64) {
         unsafe { eaclip_destination_close(lease) }
-    }
-
-    pub(crate) fn load(host: &HostState) -> Result<Self, String> {
-        Choices::parse(&host.favorite_save_choices()?).map(Self::from_choices)
     }
 
     fn from_choices(choices: Choices) -> Self {

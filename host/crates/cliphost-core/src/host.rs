@@ -4635,10 +4635,15 @@ impl HostState {
 
     /// A successful paste consumes only the matching head of the same armed queue.
     fn fifo_mark_pasted(&self, id: &str, generation: u64) -> bool {
+        self.fifo_mark_pasted_if(id, generation, |_| true)
+    }
+
+    fn fifo_mark_pasted_if(&self, id: &str, generation: u64, current: impl FnOnce(&HostInner) -> bool) -> bool {
         let remaining = {
             let mut inner = self.inner.lock();
             if inner.fifo_generation != generation
                 || inner.fifo.as_ref().and_then(|ids| ids.first()).map(String::as_str) != Some(id)
+                || !current(&inner)
             {
                 return false;
             }

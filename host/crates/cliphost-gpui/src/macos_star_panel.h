@@ -1,6 +1,7 @@
 // Included by macos_destination.m. A hover owns no history data. The same
 // picker and lease carry an explicit selection or cancellation back to Rust.
 #pragma once
+#import "macos_popup.h"
 
 static NSRect starLocalRect(NSRect bounds, BOOL flipped, NSRect anchor) {
     if (!isfinite(NSMinX(anchor)) || !isfinite(NSMinY(anchor)) ||
@@ -80,6 +81,7 @@ static BOOL starDeparture(NSPoint mouse, NSRect anchor, NSRect panel, NSTimeInte
 @property(nonatomic) BOOL chinese, limited, closed;
 @property(nonatomic,strong) ECFavoriteDestination *picker;
 @property(nonatomic,strong) ECStarPanel *panel;
+@property(nonatomic,strong) ECAttachedPopup *popup;
 @property(nonatomic,strong) ECStarTable *table;
 @property(nonatomic,strong) NSTimer *timer;
 @property(nonatomic,strong) id monitor;
@@ -114,6 +116,61 @@ bool eaclip_destination_hover(uint64_t lease, void *nsView, double x, double y,
     }
 }
 
+// Supply one consistent point coordinate system to the shared GPUI layout.
+// Keep the existing native table for VoiceOver and compact work areas.
+bool eaclip_destination_anchor(uint64_t lease, ECPopupAnchor *out) {
+    if (!NSThread.isMainThread || !out || !lease || lease != destinationLease ||
+        !destinationHover || destinationHover.closed || destinationQueued ||
+        NSWorkspace.sharedWorkspace.isVoiceOverEnabled) return false;
+    NSRect anchor = destinationHover.screenAnchor;
+    NSScreen *screen = ecPopupDisplay(anchor);
+    if (!screen || !NSContainsRect(screen.visibleFrame,anchor)) return false;
+    *out = (ECPopupAnchor){
+        ecPopupLocal(screen.frame,screen.visibleFrame),ecPopupLocal(screen.frame,anchor),
+        [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]
+    };
+    return out->display && out->trigger.width > 0 && out->trigger.height > 0;
+}
+
+bool eaclip_destination_attach(uint64_t lease, void *raw, uint32_t display, ECPopupRect frame) {
+    ECPopupAnchor snapshot;
+    if (!raw || !eaclip_destination_anchor(lease,&snapshot) || snapshot.display != display ||
+        frame.width <= 0 || frame.height <= 0 || NSEvent.pressedMouseButtons) return false;
+    ECStarHover *hover = destinationHover;
+    NSWindow *owner = destinationOwner;
+    NSView *view = (__bridge NSView *)raw;
+    NSPanel *panel = (NSPanel *)view.window;
+    if (![panel isKindOfClass:NSPanel.class] || panel.visible || panel.parentWindow ||
+        !(panel.styleMask & NSWindowStyleMaskNonactivatingPanel) ||
+        hover.view.window != owner || !NSEqualRects(owner.frame,hover.ownerFrame) ||
+        !NSEqualRects(starScreenRect(hover.view,hover.anchor),hover.screenAnchor) ||
+        !starHit(hover.view,hover.screenAnchor,NSEvent.mouseLocation)) return false;
+    NSScreen *screen = ecPopupDisplay(hover.screenAnchor);
+    NSRect global = ecPopupScreen(screen.frame,frame);
+    if (!screen || !NSContainsRect(screen.visibleFrame,global)) return false;
+    ECAttachedPopup *popup = [ECAttachedPopup new];
+    popup.view = view;
+    popup.triggerView = hover.view;
+    popup.owner = owner;
+    popup.panel = panel;
+    popup.ownerFrame = hover.ownerFrame;
+    popup.anchor = hover.screenAnchor;
+    popup.work = screen.visibleFrame;
+    popup.frame = global;
+    hover.popup = popup;
+    destinationQueued = true;
+    objc_setAssociatedObject(panel,&ecPopupAssociation,popup,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_async(dispatch_get_main_queue(),^{
+        if (hover.closed || destinationHover != hover || lease != destinationLease ||
+            !starHit(hover.view,hover.screenAnchor,NSEvent.mouseLocation)) {
+            [popup dismiss];
+            return;
+        }
+        @try { [popup present]; } @catch (NSException *error) { [popup dismiss]; }
+    });
+    return true;
+}
+
 @implementation ECStarHover
 - (BOOL)current {
     NSView *view = self.view;
@@ -124,6 +181,8 @@ bool eaclip_destination_hover(uint64_t lease, void *nsView, double x, double y,
 }
 - (void)dismiss {
     self.closed = YES;
+    [self.popup dismiss];
+    self.popup = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self.timer invalidate];
     self.timer = nil;

@@ -219,8 +219,59 @@ pub(super) struct Layout {
     pub columns: usize,
 }
 
+#[cfg(test)]
+#[test]
+fn macos_favorite_popup_uses_shared_cascade_and_fits_each_display() {
+    for (work, trigger, dir) in [
+        ((48, 27, 1392, 820), (50, 32, 22, 20), 1.),
+        ((0, 25, 1440, 750), (1300, 734, 22, 20), -1.),
+        ((-1440, -200, 1420, 800), (-50, 510, 22, 20), -1.),
+    ] {
+        let layout = Layout::for_popup(work, trigger).unwrap();
+        let (x, y, w, h) = layout.rect;
+        assert_eq!(layout.columns, 3);
+        assert_eq!(layout.direction, dir);
+        assert!(x >= work.0 && y >= work.1 && x + w <= work.0 + work.2 && y + h <= work.1 + work.3);
+        let card = layout.initial_regions()[0];
+        assert!(card.0 >= 0. && card.0 + card.2 <= w as f32);
+        assert!(y + 2 >= trigger.1 + trigger.3 || y + h - 2 <= trigger.1);
+        for column in 1..layout.columns {
+            let offset = layout.column_x(column);
+            assert!(offset >= 0. && offset + 210. <= w as f32);
+        }
+    }
+    let narrow = Layout::for_popup((0, 0, 316, 540), (20, 140, 24, 22)).unwrap();
+    assert_eq!(narrow.columns, 1);
+    for invalid in [(10, 1, 0, 1), (i32::MAX, 0, 8, 18), (2, 501, 20, 20)] {
+        assert!(Layout::for_popup((0, 0, 480, 510), invalid).is_none());
+    }
+    assert!(Layout::for_popup((0, 0, 450, 230), (44, 100, 20, 20)).is_none());
+}
+
 impl Layout {
-    /// Reserve one shaped HWND for at most three cards. Transparent reserved
+    pub fn initial_regions(&self) -> Vec<(f32, f32, f32, f32)> {
+        vec![(self.root_x - 6., 2., self.root_width + 12., self.height + 12.)]
+    }
+
+    /// GPUI receives screen-local points on Mac. Never multiply by the
+    /// display backing scale, including when a menu crosses a Retina panel.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn for_popup(
+        work: (i32, i32, i32, i32),
+        button: (i32, i32, i32, i32),
+    ) -> Option<Self> {
+        let (x, y, w, h) = button;
+        let point = (x.checked_add(w)?, y.checked_add(h)?);
+        if w <= 0 || h <= 0 || work.2 < 276 || work.3 < 200 || x < work.0 || y < work.1
+            || point.0 > work.0.checked_add(work.2)? || point.1 > work.1.checked_add(work.3)?
+        {
+            return None;
+        }
+        let layout = Self::place_for_trigger(point, work, 1., Some(button));
+        (layout.height >= 172.).then_some(layout)
+    }
+
+    /// Reserve one popup for at most three cards. Transparent reserved
     /// space is excluded by the actual card regions after painting.
     pub fn place(point: (i32, i32), work: (i32, i32, i32, i32), scale: f64) -> Self {
         Self::place_for_trigger(point, work, scale, None)

@@ -104,13 +104,15 @@ jobs:
           "$RUNNER_TEMP/quick-panel" | tee "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.' "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Paste custom key labels followed language changes without affecting Quick Copy.' "$RUNNER_TEMP/quick-panel.txt"
+          grep -F 'Quick Copy and Paste painted visible managed thumbnails and rejected stale or masked rows.' "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Copy and Paste passed long text and color swatch checks.' "$RUNNER_TEMP/quick-panel.txt"
 
       - name: Check favorite star placement, search and dismissal offscreen
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_DESTINATION_SMOKE \
             crates/cliphost-gpui/src/macos_destination.m -framework AppKit -o "$RUNNER_TEMP/star-panel"
-          "$RUNNER_TEMP/star-panel"
+          "$RUNNER_TEMP/star-panel" | tee "$RUNNER_TEMP/star-panel.txt"
+          grep -F 'Mac GPUI popup tracked only painted cards and ignored stale input on a secondary screen.' "$RUNNER_TEMP/star-panel.txt"
 
       - name: Check notification privacy, layout, actions and dismissal offscreen
         run: |
@@ -187,6 +189,9 @@ jobs:
           grep -F 'shared_image_toolbar_rejects_overflow_and_does_not_fill_short_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_toolbar_fit_area_matches_physical_rounding_and_small_windows ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_keeps_groups_labels_and_zoom_in_bounds ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'capture_loupe_tile_tracks_the_actual_pixel_at_all_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'pin_pointer_projection_preserves_fractional_anchor_across_rounding ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_loupe_labels_and_zoom_reject_invalid_inputs ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_rejects_invalid_size_and_short_output ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_capture_primary_wraps_custom_tools_and_keeps_editor_controls ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_capture_primary_rejects_unsafe_sizes_and_preserves_short_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -362,6 +367,8 @@ jobs:
           grep -F 'Workspace profile reload rejected changed or linked files and recovered equivalent replacements.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Shared toolbar loaded six drawing groups and GPUI icons at Retina scale and retained custom layouts.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Image editor shared header, zoom, crop reset, popup, drag and document replacement passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Capture loupe checked Retina sampling, color formats, guarded copying and dismissal.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Pin zoom checked pointer, corner and center anchors without drift.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'The shared 620 x 48 capture bar, grouped flyouts, drag and wrapped layout passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Copy and Save completed a failed Save and Pin without repeating the save or overwriting a newer copy.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Stitched and scrolling captures retired replay regions and rejected stale displays without affecting file edits.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -420,7 +427,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -428,7 +435,7 @@ jobs:
           preview.mkdir()
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
           shutil.copyfile(folder / "editor-0114.png", preview / "editor-0114.png")
-          for prefix in ("save", "preview", "style", "flyout", "image"):
+          for prefix in ("save", "preview", "style", "flyout", "image", "loupe"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
           PY
@@ -537,6 +544,7 @@ jobs:
           grep -F 'GPUI direct search switched sources, kept the query and toggled a single window.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI copy notice editing selected the requested item and protected an unsaved draft.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'AppKit list hit testing folded on leave, respected manual folding and restored on hover.' "$RUNNER_TEMP/list-search.txt"
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
@@ -817,6 +825,9 @@ jobs:
           grep -F 'macos_quick_keys_reject_reserved_and_duplicate_assignments_atomically ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_keys_host_validates_before_persisting_and_reloads_the_same_map ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_isolated_settings_keep_the_saved_wheel_trigger_inactive_on_reload ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_fifo_usage_counts_only_confirmed_heads_once_across_retry_and_replay ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_rows_require_live_unmasked_managed_images_and_the_same_file ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_rows_keep_file_count_separate_from_lines_and_paths ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_keys_change_retires_delete_and_queue_even_after_restore ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_foreground_filter_follows_external_apps_without_exposing_identity ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_foreground_filter_updates_browsing_and_cached_search_without_copying ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -955,7 +966,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -1024,6 +1035,11 @@ jobs:
           grep -F 'macos_tool_area_uses_visible_points_without_retina_scaling ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_tool_popup_uses_the_shared_center_and_respects_visible_edges ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_tool_popup_preserves_focus_policy_and_minimum_on_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_popup_uses_shared_cascade_and_fits_each_display ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_sidebar_image_source_rejects_moved_replaced_or_retired_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_sidebar_image_commands_share_full_page_and_respect_capture_policy ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_rows_limit_work_to_visible_unmasked_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_rows_keep_small_static_rasters_and_gif_first_frames ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_resolves_only_explicit_menu_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_paste_preserves_the_primary_slot_and_hidden_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_paste_requires_a_single_unmodified_press_and_a_stationary_release ... ok' "$RUNNER_TEMP/mac-actions.txt"

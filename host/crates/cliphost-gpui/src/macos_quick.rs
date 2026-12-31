@@ -7,6 +7,39 @@ use serde::Serialize;
 const MAX_ROWS: usize = 256;
 const MAX_JSON: usize = 8 * 1024 * 1024;
 
+// AppKit displays up to nine rows. Masks refer to positions in this
+// viewport, never indices in a new or differently scrolled session.
+fn row_slots(first: u32, visible: u16, loaded: u16, total: usize) -> Vec<(usize, bool)> {
+    if total > MAX_ROWS || first as usize >= total || visible >> 9 != 0 || loaded & !visible != 0 {
+        return Vec::new();
+    }
+    (0..9)
+        .filter_map(|slot| {
+            let index = first as usize + slot;
+            let bit = 1_u16 << slot;
+            (index < total && visible & bit != 0).then_some((index, loaded & bit != 0))
+        })
+        .collect()
+}
+
+fn row_thumbnail(bytes: Vec<u8>) -> Option<image::RgbaImage> {
+    if bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let format = image::guess_format(&bytes).ok()?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 12_000_000 {
+        return None;
+    }
+    // Reuse the selected preview's EXIF orientation and bounded GIF first
+    // frame. Pass only a small static raster across the native boundary.
+    crate::view::macos_hover::thumbnail_rgba(bytes, 64)
+}
+
 fn gif_delay_ms(delay: image::Delay) -> u32 {
     // GIF encodes hundredths of a second. Don't spin on zero or 10 ms
     // delays, and preserve the original timing of slower frames.
@@ -31,6 +64,10 @@ struct DisplayRow<'a> {
     can_open: bool,
     #[serde(rename = "canPreviewFile")]
     can_preview_file: bool,
+    #[serde(rename = "rowImage")]
+    row_image: bool,
+    #[serde(rename = "fileCount", skip_serializing_if = "Option::is_none")]
+    file_count: Option<u8>,
     #[serde(rename = "previewTruncated")]
     preview_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +118,8 @@ fn display_row<'a>(
             pinned,
             can_open: false,
             can_preview_file: false,
+            row_image: false,
+            file_count: None,
             preview_truncated: false,
             swatch: None,
         }
@@ -92,6 +131,8 @@ fn display_row<'a>(
             kind,
             pinned,
             can_preview_file: false,
+            row_image: !mask && kind == "image",
+            file_count: None,
             preview_truncated,
             swatch: swatch(kind, preview, truncated),
             // Only the entire visible body can authorize a click. Neither
@@ -200,6 +241,11 @@ mod native {
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_panel_rows(session: u64, first: *mut u32, visible: *mut u16, loaded: *mut u16) -> u64;
+        fn ec_quick_panel_row(
+            session: u64, revision: u64, index: u32, width: u32, height: u32,
+            rgba: *const u8, len: usize,
+        ) -> bool;
         fn ec_quick_panel_file(
             session: u64,
             index: u32,
@@ -536,6 +582,10 @@ mod native {
             session.mask_sensitive,
         )?;
         visible.can_preview_file = visible.kind == "file" && session.can_preview_file(index);
+        visible.row_image &= session.can_preview_row(index);
+        if visible.kind == "file" && (1..=50).contains(&row.file_count) {
+            visible.file_count = Some(row.file_count);
+        }
         Some(visible)
     }
 
@@ -762,9 +812,111 @@ mod native {
         Ok(())
     }
 
+    enum RowUpdate {
+        Keep,
+        Paint(image::RgbaImage, Instant),
+    }
+
+    fn row_update(
+        host: &HostState, request: &PreviewRequest, index: usize, loaded: bool,
+    ) -> Option<RowUpdate> {
+        let gesture = &request.gesture;
+        let current = || gesture.request_current(request.index, request.revision);
+        let data = gesture.data.get()?;
+        if !current() || !data.can_preview_row(index) || !host.macos_quick_row_unchanged(data, index) {
+            return None;
+        }
+        if loaded {
+            // Recheck visible receipts and metadata, never reread image bytes
+            // while the cached pixels still match the same file.
+            return Some(RowUpdate::Keep);
+        }
+        let bytes = host.macos_quick_image(data, index)?;
+        if !current() {
+            return None;
+        }
+        let pixels = row_thumbnail(bytes)?;
+        if !current() || !host.macos_quick_row_unchanged(data, index) {
+            return None;
+        }
+        Some(RowUpdate::Paint(pixels, Instant::now()))
+    }
+
+    fn install_rows(
+        host: Arc<HostState>, mut rows: watch::Receiver<Option<PreviewRequest>>, cx: &mut gpui::App,
+    ) {
+        use std::time::Duration;
+        // A separate, serial worker keeps list work off the selected image's
+        // critical path. The watch channel retains only the latest viewport.
+        cx.spawn(async move |cx| {
+            let mut monitoring = false;
+            loop {
+                let changed = if monitoring {
+                    tokio::select! {
+                        change = rows.changed() => {
+                            if change.is_err() { break; }
+                            true
+                        }
+                        _ = cx.background_executor().timer(Duration::from_millis(400)) => false,
+                    }
+                } else {
+                    if rows.changed().await.is_err() { break; }
+                    true
+                };
+                monitoring = false;
+                if changed {
+                    // Coalesce a wheel burst before any file access. Fast
+                    // key-up pastes need no list thumbnails.
+                    cx.background_executor().timer(Duration::from_millis(75)).await;
+                }
+                // If a selection change races the monitor timer, leave the
+                // notification pending for a full pass over the new viewport.
+                let request = if changed {
+                    rows.borrow_and_update().clone()
+                } else {
+                    rows.borrow().clone()
+                };
+                let Some(request) = request else { continue };
+                let g = &request.gesture;
+                let current = || g.request_current(request.index, request.revision);
+                let Some(data) = g.data.get() else { continue };
+                if !current() || data.mask_sensitive { continue; }
+                let (mut first, mut visible, mut loaded) = (0, 0, 0);
+                let revision = unsafe { ec_quick_panel_rows(g.id, &mut first, &mut visible, &mut loaded) };
+                if revision == 0 { continue; }
+                for (index, cached) in row_slots(first, visible, loaded, data.rows.len()) {
+                    if !current() { break; }
+                    if !cached && !changed { continue; }
+                    let owner = host.clone();
+                    let batch = request.clone();
+                    let update = cx.background_executor()
+                        .spawn(async move { row_update(&owner, &batch, index, cached) }).await;
+                    if !current() { break; }
+                    match update {
+                        Some(RowUpdate::Keep) => monitoring = true,
+                        Some(RowUpdate::Paint(pixels, verified))
+                            if verified.elapsed() <= Duration::from_millis(150)
+                                && host.macos_quick_row_current(data, index) && current() =>
+                        {
+                            monitoring |= unsafe {
+                                ec_quick_panel_row(g.id, revision, index as u32, pixels.width(),
+                                    pixels.height(), pixels.as_ptr(), pixels.len())
+                            };
+                        }
+                        _ if cached => unsafe {
+                            ec_quick_panel_row(g.id, revision, index as u32, 0, 0, std::ptr::null(), 0);
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }).detach();
+    }
+
     pub fn install(host: Arc<HostState>, cx: &mut gpui::App) {
         let (work, mut jobs) = mpsc::channel::<Work>(4);
         let (preview, mut frames) = watch::channel::<Option<PreviewRequest>>(None);
+        install_rows(host.clone(), frames.clone(), cx);
         BRIDGE.with(|slot| {
             slot.replace(Some(Bridge {
                 host: host.clone(),
@@ -1246,6 +1398,54 @@ mod tests {
         assert_eq!(checks.get(), 4);
         assert!(quick_gif(&bytes[..bytes.len() - 1], || true).is_none());
         assert!(quick_gif(b"GIF89a", || true).is_none());
+    }
+
+    #[test]
+    fn macos_quick_rows_limit_work_to_visible_unmasked_managed_images() {
+        assert_eq!(row_slots(4, 0b100000101, 0b100, 15), [(4, false), (6, true), (12, false)]);
+        assert_eq!(row_slots(253, 0x1ff, 0, 256), [(253, false), (254, false), (255, false)]);
+        assert!(row_slots(0, 1, 0, 0).is_empty());
+        assert!(row_slots(u32::MAX, 1, 0, 3).is_empty());
+        assert!(row_slots(0, 0x200, 0, 11).is_empty());
+        assert!(row_slots(1, 1, 2, 10).is_empty());
+        for (kind, mask, allowed) in [
+            ("ImageClipItem", false, true), ("ImageClipItem", true, false),
+            ("FileClipItem", false, false), ("TextClipItem", false, false),
+            ("HtmlClipItem", false, false),
+        ] {
+            let row = display_row(["", "", ""], kind, false, false, false, mask).unwrap();
+            assert_eq!(row.row_image, allowed);
+        }
+        let mut file = display_row(["a", "a\nb", ""], "FileClipItem", false, false, false, false).unwrap();
+        file.file_count = Some(2);
+        let masked = display_row(["", "", "password=demo"], "ImageClipItem", false, false, false, true).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&encode(&[file, masked], 0, false, false, false).unwrap()).unwrap();
+        assert_eq!(wire["items"][0]["fileCount"], 2);
+        assert_eq!(wire["items"][1]["kind"], "masked");
+        assert_eq!(wire["items"][1]["rowImage"], false);
+        assert!(wire["items"][1].get("fileCount").is_none());
+    }
+
+    #[test]
+    fn macos_quick_rows_keep_small_static_rasters_and_gif_first_frames() {
+        use image::{codecs::gif::GifEncoder, DynamicImage, Frame, ImageFormat, Rgba, RgbaImage};
+        let source = RgbaImage::from_pixel(240, 120, Rgba([18, 230, 48, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(source.clone()).write_to(&mut png, ImageFormat::Png).unwrap();
+        let still = row_thumbnail(png.into_inner()).unwrap();
+        assert_eq!(still.dimensions(), (64, 32));
+        assert_eq!(still.get_pixel(12, 12).0, [18, 230, 48, 255]);
+        let mut bytes = Vec::new();
+        {
+            let mut gif = GifEncoder::new(&mut bytes);
+            gif.encode_frame(Frame::new(source)).unwrap();
+            gif.encode_frame(Frame::new(RgbaImage::from_pixel(240, 120, Rgba([240, 4, 15, 255])))).unwrap();
+        }
+        let first = row_thumbnail(bytes).unwrap();
+        assert_eq!(first.dimensions(), (64, 32));
+        assert!(first.get_pixel(12, 12).0[1] > 200);
+        assert!(row_thumbnail(Vec::new()).is_none());
+        assert!(row_thumbnail(vec![0; 8 * 1024 * 1024 + 1]).is_none());
     }
 
     #[test]

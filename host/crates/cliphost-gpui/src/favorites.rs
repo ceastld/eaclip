@@ -30,6 +30,9 @@ pub(crate) mod phrase_snapshot;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_favorites.rs"]
 pub(crate) mod macos_favorites;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[doc(hidden)]
+pub use macos_favorites::SidebarImage;
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_favorite_drop.rs"]
@@ -126,6 +129,13 @@ pub enum FavoritesEvent {
     Edit(String),
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     MacImageOrPin(rustshot::macos_pin::ItemAction, u64),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    MacSidebarImage {
+        source: SidebarImage,
+        action: rustshot::macos_pin::ItemAction,
+        epoch: u64,
+        ticket: cliphost_core::host::NativeClipboardActionRequest,
+    },
     RecognizeImage(String, cliphost_core::host::NativeClipboardActionRequest),
     /// Empty means the existing home panel; a folder id navigates that panel.
     OpenPanel(String),
@@ -2591,8 +2601,18 @@ impl NativeFavoritesView {
         false
     }
 
-    pub(crate) fn sidebar_menu(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn sidebar_menu(
+        &mut self,
+        id: String,
+        #[cfg(all(target_os = "macos", feature = "fusion"))] image: Option<SidebarImage>,
+        cx: &mut Context<Self>,
+    ) {
         if self.sidebar.is_some() && self.presented_item(&id).is_some() && !self.busy {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if !self.active {
+                self.open_macos_favorites_menu(id, image, cx);
+            }
+            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
             self.row_menu(id, cx);
         }
     }
@@ -3205,7 +3225,7 @@ impl NativeFavoritesView {
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.actions_presented() {
-            self.open_macos_favorites_menu(id, cx);
+            self.open_macos_favorites_menu(id, None, cx);
             return;
         }
         let mut entries = Vec::new();
@@ -3253,7 +3273,7 @@ impl NativeFavoritesView {
     fn add_menu(&mut self, cx: &mut Context<Self>) {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.active {
-            self.open_macos_favorites_menu(String::new(), cx);
+            self.open_macos_favorites_menu(String::new(), None, cx);
             return;
         }
         let mut entries =

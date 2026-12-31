@@ -1,0 +1,345 @@
+//! The Mac hover path uses the same GPUI popup as Windows. It returns a
+//! folder, not a write request. Only the original history task can commit
+//! after checking its session, selection, source revision and menu lease.
+use super::super::{
+    model::{Choices, Folder, Layout},
+    FavoriteSavePopup,
+};
+use super::{unavailable, Destination, Picker};
+use crate::{
+    platform::{self, popup},
+    preview::DesignTokens,
+};
+use cliphost_core::HostState;
+use gpui::{prelude::*, App, AppContext, Context, DisplayId, Window, WindowHandle};
+use std::{ffi::c_void, rc::Rc};
+use tokio::sync::oneshot;
+
+unsafe extern "C" {
+    fn eaclip_destination_anchor(lease: u64, out: *mut popup::Anchor) -> bool;
+    fn eaclip_destination_attach(
+        lease: u64,
+        view: *mut c_void,
+        display: u32,
+        frame: popup::Rect,
+    ) -> bool;
+}
+
+pub(crate) struct Placement {
+    layout: Layout,
+    display: DisplayId,
+}
+
+pub(crate) enum Loaded {
+    Native(Picker),
+    Cascade(Cascade),
+}
+
+pub(crate) struct Cascade {
+    placement: Placement,
+    choices: Choices,
+}
+
+pub(crate) enum Pending {
+    Native(Picker),
+    Popup(oneshot::Receiver<Option<Destination>>),
+}
+
+impl Pending {
+    pub(crate) async fn choose(self, lease: u64) -> Result<Option<Destination>, String> {
+        match self {
+            Self::Native(picker) => picker.choose(lease).await,
+            Self::Popup(response) => Ok(response.await.unwrap_or(None)),
+        }
+    }
+}
+
+impl Picker {
+    pub(crate) fn placement(lease: u64, cx: &App) -> Option<Placement> {
+        let mut anchor = popup::Anchor::default();
+        if !unsafe { eaclip_destination_anchor(lease, &mut anchor) } {
+            return None;
+        }
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|screen| u32::from(screen.id()) == anchor.display)?
+            .id();
+        let layout = Layout::for_popup(anchor.work.tuple(), anchor.trigger.tuple())?;
+        Some(Placement { display, layout })
+    }
+
+    pub(crate) fn load(host: &HostState, placement: Option<Placement>) -> Result<Loaded, String> {
+        let choices = Choices::parse(&host.favorite_save_choices()?)?;
+        Ok(match placement {
+            // Search can match every path. The native table virtualizes
+            // unusually large trees and reports a truncated traversal.
+            Some(placement) if !choices.truncated && choices.folders.len() <= 1024 => {
+                Loaded::Cascade(Cascade { placement, choices })
+            }
+            _ => Loaded::Native(Self::from_choices(choices)),
+        })
+    }
+}
+
+impl Cascade {
+    pub(crate) fn show(
+        self,
+        host: &HostState,
+        lease: u64,
+        ids: &[String],
+        tokens: &DesignTokens,
+        dark: bool,
+        cx: &mut App,
+    ) -> Result<(Option<WindowHandle<FavoriteSavePopup>>, Pending), String> {
+        if ids.is_empty() || !host.native_context_menu_is_current(lease) {
+            return Err(unavailable());
+        }
+        let Placement { layout, display } = self.placement;
+        let handle = FavoriteSavePopup::create(
+            host,
+            tokens,
+            dark,
+            layout,
+            Some(display),
+            Rc::new(|_, _, _| {}),
+            cx,
+        )?;
+        let (tx, rx) = oneshot::channel();
+        let ok = handle
+            .update(cx, |view, window, cx| {
+                view.begin_pick(lease, ids, self.choices, tx, window, cx);
+                let (x, y, w, h) = layout.rect;
+                if !popup::with_view(window, |v| unsafe {
+                    eaclip_destination_attach(lease, v, u32::from(display), popup::Rect(x, y, w, h))
+                })
+                .unwrap_or(false)
+                {
+                    return false;
+                }
+                if platform::overlay_set_regions(window, layout.initial_regions()).is_err() {
+                    return false;
+                }
+                view.watch(window, cx);
+                cx.notify();
+                true
+            })
+            .unwrap_or(false);
+        if !ok {
+            // Leaving the star while its tree loads is an ordinary dismissal.
+            // Closing the view resolves this request with no selection.
+            FavoriteSavePopup::hide(handle, cx);
+        }
+        Ok((ok.then_some(handle), Pending::Popup(rx)))
+    }
+}
+
+impl FavoriteSavePopup {
+    fn begin_pick(
+        &mut self,
+        lease: u64,
+        ids: &[String],
+        choices: Choices,
+        tx: oneshot::Sender<Option<Destination>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lease = lease;
+        self.ids = ids.to_vec();
+        self.reset(window, cx);
+        self.choices = choices;
+        self.pick = Some(tx);
+        self.loading = false;
+    }
+
+    pub(in crate::favorite_save) fn cancel_pick(&mut self) -> bool {
+        if let Some(reply) = self.pick.take() {
+            let _ = reply.send(None);
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::favorite_save) fn commit_pick(
+        &mut self,
+        folder: Option<Folder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pick.is_none()
+            || !self.current()
+            || self.saving
+            || self.loading
+            || self.search.read(cx).is_composing()
+        {
+            return;
+        }
+        if !cliphost_core::is_headless() && popup::pointer(window, &self.host, self.lease).is_none()
+        {
+            self.cancel(cx);
+            return;
+        }
+        if let Some(ref selected) = folder {
+            if self.choices.destination(&selected.path).as_ref() != Some(selected) {
+                return;
+            }
+        }
+        self.finished = true;
+        self.branch_task = None;
+        self.branch_from = None;
+        if let Some(reply) = self.pick.take() {
+            let _ = reply.send(Some(Destination {
+                revision: self.choices.revision.clone(),
+                folder,
+            }));
+        }
+    }
+}
+
+// The Metal fixture uses live GPUI layout, pointer dispatch, keyboard
+// navigation and the ordinary lease gate. Never show or save the fixture.
+#[cfg(debug_assertions)]
+impl FavoriteSavePopup {
+    #[doc(hidden)]
+    pub fn exercise_mac_popup(host: &HostState, tokens: &DesignTokens, app: &mut App) {
+        use super::super::model::ChoiceMode;
+        use gpui::{
+            point, px, AnyWindowHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            PlatformInput,
+        };
+        assert!(cliphost_core::is_headless());
+        assert_eq!(
+            std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(),
+            Ok("1")
+        );
+        let data = serde_json::json!({
+            "dragRevision":"tree-7",
+            "orderedRootItems":["a","b"],
+            "items":{"a":{"title":"工作","isFolder":true},"b":{"title":"生活","isFolder":true},
+                 "notes":{"title":"笔记","isFolder":true}},
+            "childrenById":{"a":["notes"],"b":["notes"]},
+            "recentFolders":[{"id":"notes","path":["b","notes"]}]
+        });
+        let layout = Layout::for_popup((0, 0, 1160, 720), (70, 50, 20, 20)).unwrap();
+        let display = app.primary_display().unwrap().id();
+        host.request_show();
+        let lease = crate::menu::next_lease();
+        assert!(host.try_acquire_history_star(lease));
+        let handle = Self::create(
+            host,
+            tokens,
+            false,
+            layout,
+            Some(display),
+            Rc::new(|_, _, _| {}),
+            app,
+        )
+        .unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        handle
+            .update(app, |view, window, cx| {
+                view.begin_pick(
+                    lease,
+                    &["entry".into()],
+                    Choices::parse(&data).unwrap(),
+                    tx,
+                    window,
+                    cx,
+                );
+                assert_eq!(view.column_choices(0)[0].folder.path, ["b", "notes"]);
+                view.query = "生活 / 笔".to_owned();
+                let matches = view.column_choices(0);
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0].folder.path, ["b", "notes"]);
+                view.query.clear();
+                assert!(view.current());
+                cx.notify();
+            })
+            .unwrap();
+        let draw = |app: &mut App| {
+            AnyWindowHandle::from(handle)
+                .update(app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap()
+        };
+        draw(app);
+        handle
+            .update(app, |view, window, cx| {
+                let folder = view.choices.members(&[])[0].clone();
+                view.open_column(folder, 0, true, window, cx);
+                assert_eq!(view.columns.len(), 2);
+                view.back(1, window, cx);
+                assert_eq!(view.columns.len(), 1);
+                let folder = view.choices.members(&[])[0].clone();
+                view.open_column(folder, 0, true, window, cx);
+            })
+            .unwrap();
+        draw(app);
+        let position = handle
+            .update(app, |view, _, _| {
+                let cards = view.card_regions.borrow();
+                assert_eq!(cards.len(), 2);
+                let rows = view.row_bounds.borrow();
+                let rect = rows[&(1, ChoiceMode::Browse, vec!["a".into(), "notes".into()])];
+                assert!(rect.0 > cards[&0].0 + 220.);
+                point(px(rect.0 + 24.), px(rect.1 + 14.))
+            })
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        AnyWindowHandle::from(handle)
+            .update(app, |_, window, cx| {
+                for event in [
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    }),
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                ] {
+                    window.dispatch_input(event, cx);
+                    window.refresh();
+                    window.draw(cx).clear();
+                }
+            })
+            .unwrap();
+        let answer = rx.try_recv().unwrap().unwrap();
+        assert_eq!(answer.revision, "tree-7");
+        assert_eq!(answer.folder.unwrap().path, ["a", "notes"]);
+        assert!(host.release_native_context_menu(lease));
+
+        let original = crate::menu::next_lease();
+        assert!(host.try_acquire_history_star(original));
+        let (tx, mut rx) = oneshot::channel();
+        handle
+            .update(app, |view, window, cx| {
+                view.begin_pick(
+                    original,
+                    &["entry".into()],
+                    Choices::parse(&data).unwrap(),
+                    tx,
+                    window,
+                    cx,
+                );
+                assert!(host.release_native_context_menu(original));
+                view.commit_pick(None, window, cx);
+                assert!(rx.try_recv().is_err());
+                view.cancel(cx);
+            })
+            .unwrap();
+        assert!(rx.try_recv().unwrap().is_none());
+        Self::hide(handle, app);
+        println!("Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.");
+    }
+}

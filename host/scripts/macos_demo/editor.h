@@ -120,6 +120,10 @@ int rustshot_editor_demo(void) {
         [v layoutSubtreeIfNeeded];
         if (!NSEqualRects(v.frameForImage,v.bounds)) return 3;
         __block NSPoint pointer = NSMakePoint(366,245);
+        NSPoint sunset = NSMakePoint(812,215);
+        if (![v showLoupeAt:sunset] || !v.loupe.tile) return 31;
+        ecDemoFrame(v,@"loupe",0,sunset,NO);
+        [v hideLoupe];
         __block int frame = 0;
         void (^take)(BOOL) = ^(BOOL down) {
             @autoreleasepool {

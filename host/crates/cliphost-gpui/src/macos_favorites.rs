@@ -82,6 +82,90 @@ fn popup_with_version(
 type Choice = (&'static str, &'static str);
 const SEPARATOR: Choice = ("", "");
 
+/// A right-click in the phrase column owns a favorite, never the selected
+/// history item. The column retires its token even on an A → B → A switch.
+#[derive(Clone, Debug)]
+pub struct SidebarImage {
+    pub(crate) id: String,
+    pub(crate) folder: String,
+    pub(crate) index: usize,
+    pub(crate) generation: u64,
+    pub(crate) session: u64,
+    revision: String,
+    preview: String,
+    column: std::sync::Weak<()>,
+}
+
+impl SidebarImage {
+    pub(crate) fn new(
+        item: &super::FavorItemDto,
+        revision: &str,
+        column: std::sync::Weak<()>,
+        index: usize,
+        generation: u64,
+        session: u64,
+    ) -> Option<Self> {
+        (super::raishot_image(item) && !revision.is_empty()).then(|| Self {
+            id: item.id.clone(),
+            folder: item.parent_id.clone(),
+            index,
+            generation,
+            session,
+            revision: revision.into(),
+            preview: super::preview_key(item),
+            column,
+        })
+    }
+
+    pub(crate) fn same_column(&self, live: &std::sync::Weak<()>) -> bool {
+        self.column.strong_count() > 0 && self.column.ptr_eq(live)
+    }
+
+    pub(crate) fn matches(&self, item: &super::FavorItemDto, revision: &str) -> bool {
+        self.column.strong_count() > 0
+            && self.revision == revision
+            && self.id == item.id
+            && self.folder == item.parent_id
+            && super::raishot_image(item)
+            && self.preview == super::preview_key(item)
+    }
+
+    pub(crate) fn current(&self, view: &NativeFavoritesView, cx: &gpui::App) -> bool {
+        !view.active
+            && !macos_menu_url::masked(cx)
+            && view.accepts_image_draft(&self.id, cx)
+            && view.sidebar.as_ref().is_some_and(|(snapshot, rows)| {
+                rows.get(self.index) == Some(&self.id)
+                    && snapshot.item(&self.id).is_some_and(|item| self.matches(item, &snapshot.revision))
+            })
+    }
+
+    // Worker only. Check the store on both sides of the file/recognition
+    // operation, including when the GPUI snapshot has not been refreshed yet.
+    pub(crate) fn verify_revision(&self, host: &HostState) -> Result<(), String> {
+        if self.column.strong_count() == 0
+            || !host.favorite_drag_revision().is_ok_and(|current| current == self.revision)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_image(
+        &self,
+        host: &HostState,
+        ticket: &NativeClipboardActionRequest,
+        original: &[u8],
+    ) -> Result<(), String> {
+        if self.column.strong_count() == 0
+            || host.macos_rustshot_item(&self.id, true, true, ticket)? != original
+        {
+            return Err(changed());
+        }
+        self.verify_revision(host)
+    }
+}
+
 fn image_command(key: &str) -> Option<ItemAction> {
     Some(match key {
         "pin" => ItemAction::Pin,
@@ -93,13 +177,17 @@ fn image_command(key: &str) -> Option<ItemAction> {
         "table" => ItemAction::Table,
         "split" => ItemAction::SplitImage,
         "pdf" => ItemAction::ExportPdf,
+        "ocr" => ItemAction::Recognize,
         _ => return None,
     })
 }
 
 fn filter_capture_tools(items: &mut Vec<Choice>, enabled: bool) {
     if !enabled {
-        items.retain(|(key, _)| matches!(image_command(key), None | Some(ItemAction::Inspect)));
+        items.retain(|(key, _)| matches!(
+            image_command(key),
+            None | Some(ItemAction::Inspect | ItemAction::Recognize)
+        ));
     }
 }
 
@@ -142,7 +230,7 @@ fn choices(
             if image {
                 entries.push(("copy-as-gif", tr("复制为 GIF", "Copy as GIF")));
             }
-            if full_page && (image || text) {
+            if image || (full_page && text) {
                 entries.push(("pin", tr("贴到屏幕", "Pin to Screen")));
                 if image {
                     entries.push(("annotate", tr("标注图片…", "Annotate Image…")));
@@ -762,7 +850,12 @@ impl NativeFavoritesView {
         })
     }
 
-    pub(super) fn open_macos_favorites_menu(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn open_macos_favorites_menu(
+        &mut self,
+        id: String,
+        sidebar: Option<SidebarImage>,
+        cx: &mut Context<Self>,
+    ) {
         if !interactive() {
             return;
         }
@@ -784,6 +877,11 @@ impl NativeFavoritesView {
             self.has_drag_undo(),
             scope.file_preview.as_ref().map(|source| source.offer),
         );
+        if !scope.full_page && !sidebar.as_ref().is_some_and(|source| {
+            source.id == id && source.current(self, cx)
+        }) {
+            items.retain(|(key, _)| image_command(key).is_none());
+        }
         let capture_epoch = crate::macos_capture_feature::epoch();
         filter_capture_tools(
             &mut items,
@@ -1015,9 +1113,21 @@ impl NativeFavoritesView {
                     return;
                 }
                 if let Some(action) = image_command(key) {
-                    if action == ItemAction::Inspect
-                        || crate::macos_capture_feature::current(capture_epoch)
+                    if !matches!(action, ItemAction::Inspect | ItemAction::Recognize)
+                        && !crate::macos_capture_feature::current(capture_epoch)
                     {
+                        return;
+                    }
+                    if !scope.full_page {
+                        let Some(source) = sidebar.filter(|s| s.id == id && s.current(this, cx)) else {
+                            return;
+                        };
+                        cx.emit(FavoritesEvent::MacSidebarImage {
+                            source, action, epoch: capture_epoch, ticket,
+                        });
+                    } else if action == ItemAction::Recognize {
+                        cx.emit(FavoritesEvent::RecognizeImage(id, ticket));
+                    } else {
                         cx.emit(FavoritesEvent::MacImageOrPin(action, capture_epoch));
                     }
                     return;
@@ -1085,7 +1195,6 @@ impl NativeFavoritesView {
                         Some(Err(message)) => this.error = Some(message.into()),
                         None => {}
                     },
-                    "ocr" => cx.emit(FavoritesEvent::RecognizeImage(id, ticket)),
                     "copy-as-gif" => this.run(false, cx, move |host| {
                         host.copy_macos_gif_native(&id, true, &ticket)
                     }),
@@ -1163,6 +1272,64 @@ mod tests {
         offer_url(&mut items);
         assert_eq!(clipboard_indices(&items, "", true), before);
         assert!(!items.iter().any(|item| item.0 == "open-url"));
+    }
+
+    #[test]
+    fn macos_sidebar_image_source_rejects_moved_replaced_or_retired_rows() {
+        use std::sync::Arc;
+        let column = Arc::new(());
+        let mut row: super::super::FavorItemDto = serde_json::from_value(json!({
+            "id":"same-id", "parentId":"original", "title":"photo", "summary":"",
+            "kind":"Image", "isFolder":false, "childrenCount":0,
+            "createTime":"2026-10-12T00:00:00Z", "updateTime":"2026-10-12T00:00:00Z",
+            "sourceProcessName":"", "fileCount":0, "filePaths":[], "textLength":null,
+            "imRichOrigin":null, "imRichSegments":[]
+        })).unwrap();
+        let bind = |row: &super::super::FavorItemDto, revision: &str| {
+            SidebarImage::new(row, revision, Arc::downgrade(&column), 3, 11, 27)
+        };
+        assert!(bind(&row, "").is_none());
+        let source = bind(&row, "v1").unwrap();
+        assert!(source.matches(&row, "v1"));
+        assert_eq!(source.folder, "original");
+        assert!(source.same_column(&Arc::downgrade(&column)));
+        assert!(!source.same_column(&Arc::downgrade(&Arc::new(()))));
+        assert!(!source.matches(&row, "v2"));
+        row.is_folder = true;
+        assert!(bind(&row, "v1").is_none());
+        row.is_folder = false;
+        row.kind = "Text".into();
+        assert!(bind(&row, "v1").is_none());
+        row.kind = "Image".into();
+        row.parent_id.clear();
+        assert!(!source.matches(&row, "v1"));
+        row.parent_id = "original".into();
+        row.title = "different".into();
+        assert!(!source.matches(&row, "v1"));
+        row.title = "photo".into();
+        assert!(source.matches(&row, "v1"));
+        drop(column);
+        assert!(!source.matches(&row, "v1"));
+    }
+
+    #[test]
+    fn macos_sidebar_image_commands_share_full_page_and_respect_capture_policy() {
+        use ItemAction::*;
+        let row = Some(("Image", false));
+        let mut sidebar = choices(row, false, false, None);
+        assert_eq!(sidebar, choices(row, true, false, None));
+        let commands = |items: &[Choice]| {
+            items.iter().filter_map(|(key, _)| image_command(key)).collect::<Vec<_>>()
+        };
+        assert_eq!(commands(&sidebar), [
+            Pin, Annotate, Adjust, Inspect, Measure, Barcode, Table, SplitImage, ExportPdf, Recognize,
+        ]);
+        filter_capture_tools(&mut sidebar, false);
+        assert_eq!(commands(&sidebar), [Inspect, Recognize]);
+        assert_eq!(clipboard_indices(&sidebar, "photo", false), [-1, -1]);
+        for row in [Some(("Text", false)), Some(("Image", true)), None] {
+            assert!(commands(&choices(row, false, false, None)).is_empty());
+        }
     }
 
     #[test]
@@ -1454,9 +1621,7 @@ mod tests {
             ]
         );
         assert_eq!(&image[13..], &portable);
-        assert!(!keys(Some(("Image", false)), false).contains(&"table"));
-        assert!(!keys(Some(("Image", false)), false).contains(&"barcode"));
-        assert!(!keys(Some(("Image", false)), false).contains(&"ocr"));
+        assert_eq!(keys(Some(("Image", false)), false), image);
     }
 
     #[test]

@@ -1433,6 +1433,12 @@ impl ClipboardPreview {
                         this.macos_open_selected_at(*action, *epoch, cx);
                     }
                 }
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                FavoritesEvent::MacSidebarImage { source, action, epoch, ticket } => {
+                    if window.is_window_active() && this.history_active() {
+                        this.macos_sidebar_image(source.clone(), *action, *epoch, ticket.clone(), cx);
+                    }
+                }
                 FavoritesEvent::RecognizeImage(id, request) => this.recognize_image(id.clone(), true, request.clone(), cx),
                 FavoritesEvent::Edit(id) => this.open_editor(id.clone(), true, cx),
                 FavoritesEvent::OpenSettings => this.open_settings_route(SETTINGS_ROUTE, cx),
@@ -4144,7 +4150,11 @@ impl ClipboardPreview {
             crate::favorite_save::macos_destination::Picker::close(lease);
             if let Some(host) = self.model.host() { host.release_native_context_menu(lease); }
         }
-        if let Some(popup) = self.favorite_popup {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let popup = self.favorite_popup.take();
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let popup = self.favorite_popup;
+        if let Some(popup) = popup {
             crate::favorite_save::FavoriteSavePopup::hide(popup, cx);
         }
         self.menu_anchor = None;

@@ -36,6 +36,7 @@ fn main() {
             println!("cargo:rerun-if-changed=src/macos_shortcuts.h");
             println!("cargo:rerun-if-changed=src/macos_capture_flows.h");
             println!("cargo:rerun-if-changed=src/macos_star_panel.h");
+        println!("cargo:rerun-if-changed=src/macos_popup.h");
         }
         let mut build = cc::Build::new();
         for source in sources {

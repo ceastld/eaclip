@@ -4,9 +4,11 @@ use super::macos_history_share as share;
 use super::macos_return_ui::{Mode, Selection};
 use super::macos_star::Star;
 use super::{json, tr, ActionNotice, ClipboardPreview, Context, HashSet, UiModel};
+use crate::favorites::SidebarImage;
 use crate::macos_file_preview::Candidate;
 use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
+use cliphost_core::host::NativeClipboardActionRequest;
 use gpui::prelude::*;
 use rustshot::{
     macos_editor,
@@ -515,7 +517,7 @@ impl ClipboardPreview {
         hover: Option<(Star, &gpui::Window, (i32, i32, i32, i32))>,
         cx: &mut Context<Self>,
     ) {
-        use crate::favorite_save::macos_destination::Picker;
+        use crate::favorite_save::macos_destination::{Loaded, Pending, Picker};
         if self.favorite_root_saving {
             return;
         }
@@ -563,6 +565,7 @@ impl ClipboardPreview {
         self.favorite_lease = Some(lease);
         self.favorite_trigger_id = star.as_ref().map(|s| s.trigger.clone());
         self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
+        let placement = star.as_ref().and_then(|_| Picker::placement(lease, cx));
         let scope = self.action_reply_sequence;
         let count = ids.len();
         cx.spawn(async move |this, cx| {
@@ -580,7 +583,7 @@ impl ClipboardPreview {
                     .background_executor()
                     .spawn(async move {
                         let source = worker.capture_favorite_save_source(&ids, &snapshot_ticket, lease)?;
-                        Ok::<_, String>((Picker::load(&worker)?, source, ids))
+                        Ok::<_, String>((Picker::load(&worker, placement)?, source, ids))
                     })
                     .await?;
                 let valid = |view: &ClipboardPreview, app: &gpui::App| {
@@ -594,12 +597,22 @@ impl ClipboardPreview {
                         && host.native_context_menu_is_current(lease)
                         && host.is_native_clipboard_action_current(&ticket)
                 };
-                if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
-                    return Err(stale());
-                }
-                // Retire a stale hover panel even if it is still under the
-                // pointer. AppKit only sees labels, never a history item.
-                let pending = picker.choose(lease);
+                let choice = this.update(cx, |view, cx| {
+                    if !valid(view, cx) { return Err(stale()); }
+                    match picker {
+                        Loaded::Native(picker) => Ok(Pending::Native(picker)),
+                        Loaded::Cascade(menu) => {
+                            let (handle, answer) = menu.show(
+                                &host, lease, &ids, &view.tokens, view.dark, cx,
+                            )?;
+                            view.favorite_popup = handle;
+                            Ok(answer)
+                        }
+                    }
+                }).map_err(|_| stale())??;
+                // The same session guard applies to the GPUI menu and the
+                // system sheet, including a list change while the mouse rests.
+                let pending = choice.choose(lease);
                 tokio::pin!(pending);
                 let chosen = loop {
                     tokio::select! {
@@ -636,6 +649,9 @@ impl ClipboardPreview {
                 if this.favorite_lease == Some(lease) {
                     this.favorite_lease = None;
                     this.favorite_trigger_id = None;
+                    if let Some(handle) = this.favorite_popup.take() {
+                        crate::favorite_save::FavoriteSavePopup::hide(handle, cx);
+                    }
                     cx.notify();
                 }
                 if this.exit_pending || this.action_reply_sequence != scope {
@@ -793,13 +809,56 @@ impl ClipboardPreview {
         })
     }
 
+    // Only a bound sidebar command enters this branch. Keep global menu and
+    // keyboard selection tied to their existing primary page.
+    fn macos_image_selection(
+        &self,
+        sidebar: Option<&SidebarImage>,
+        cx: &gpui::App,
+    ) -> Option<Selected> {
+        let Some(source) = sidebar else {
+            return self.macos_selection(cx);
+        };
+        if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
+            || !self.history_active()
+            || !self.phrase_enabled()
+            || self.native_session != source.session
+            || self.phrases.content_generation != source.generation
+            || self.phrases.rows.get(source.index) != Some(&source.id)
+            || !source.same_column(&self.phrases.image_session(&source.id)?)
+            || !source.current(self.favorites.as_ref()?.read(cx), cx)
+            || self.snapshot
+            || self.loading
+            || self.page_generation != self.generation
+            || self.main_transition_pending
+            || self.list_hover_blocked(cx)
+            || self.search.read(cx).is_composing()
+        {
+            return None;
+        }
+        let rows = [("Image", false)];
+        Some(Selected {
+            id: source.id.clone(),
+            ids: vec![source.id.clone()],
+            summary: menu_summary(&rows),
+            favorite: true,
+            folder: source.folder.clone(),
+            actions: menu_actions(&rows, true),
+            return_mode: None,
+            file_preview: None,
+            generation: source.generation,
+            session: source.session,
+        })
+    }
+
     pub(super) fn macos_ocr_selection(
         &self,
         id: &str,
         favorite: bool,
+        sidebar: Option<&SidebarImage>,
         cx: &gpui::App,
     ) -> Option<(u64, String)> {
-        let item = self.macos_selection(cx)?;
+        let item = self.macos_image_selection(sidebar, cx)?;
         if item.favorite != favorite
             || item.id != id
             || !item.actions.contains(&ItemAction::Recognize)
@@ -1335,6 +1394,36 @@ impl ClipboardPreview {
         capture_epoch: u64,
         cx: &mut Context<Self>,
     ) {
+        self.macos_open_image_action(action, capture_epoch, None, cx);
+    }
+
+    pub(super) fn macos_sidebar_image(
+        &mut self,
+        source: SidebarImage,
+        action: ItemAction,
+        capture_epoch: u64,
+        ticket: NativeClipboardActionRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.model.host().is_some_and(|host| host.is_native_clipboard_action_current(&ticket))
+            || self.macos_image_selection(Some(&source), cx).is_none()
+        {
+            return;
+        }
+        if action == ItemAction::Recognize {
+            self.recognize_image_from(source.id.clone(), true, ticket, Some(source), cx);
+        } else {
+            self.macos_open_image_action(action, capture_epoch, Some((source, ticket)), cx);
+        }
+    }
+
+    fn macos_open_image_action(
+        &mut self,
+        action: ItemAction,
+        capture_epoch: u64,
+        bound: Option<(SidebarImage, NativeClipboardActionRequest)>,
+        cx: &mut Context<Self>,
+    ) {
         let permitted = move || {
             action == ItemAction::Inspect
                 || (needs_capture(action) && crate::macos_capture_feature::current(capture_epoch))
@@ -1345,7 +1434,8 @@ impl ClipboardPreview {
         let pin = matches!(action, ItemAction::Pin | ItemAction::PinImages);
         let compose = action == ItemAction::Compose;
         let pdf = action == ItemAction::ExportPdf;
-        let Some(item) = self.macos_selection(cx).filter(|item| {
+        let (sidebar, original) = bound.unzip();
+        let Some(item) = self.macos_image_selection(sidebar.as_ref(), cx).filter(|item| {
             item.actions.contains(&action) || (pin && item.actions.contains(&ItemAction::PinImages))
         }) else {
             self.show_notice(
@@ -1375,7 +1465,7 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
-        let request = match host.capture_native_clipboard_action(None) {
+        let request = match original.map_or_else(|| host.capture_native_clipboard_action(None), Ok) {
             Ok(request) => request,
             Err(error) => {
                 self.show_notice(error, cx);
@@ -1390,6 +1480,8 @@ impl ClipboardPreview {
         let favorite = item.favorite;
         let batch = pin && ids.len() > 1;
         let image = item.summary.images == item.ids.len();
+        let source = sidebar.clone();
+        let owner = self.window;
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
@@ -1400,6 +1492,9 @@ impl ClipboardPreview {
                         })
                     };
                     check()?;
+                    if let Some(source) = &source {
+                        source.verify_revision(&worker)?;
+                    }
                     if compose && !(2..=4096).contains(&ids.len()) {
                         return Err(tr(
                             "请选择 2 至 4096 张静态图片。",
@@ -1429,7 +1524,9 @@ impl ClipboardPreview {
                         // Vision can take longer than a list revision. Verify both
                         // the original bytes and the owner before showing results.
                         check()?;
-                        if worker.macos_rustshot_item(id, favorite, true, &ticket)? != original {
+                        if let Some(source) = &source {
+                            source.verify_image(&worker, &ticket, &original)?;
+                        } else if worker.macos_rustshot_item(id, favorite, true, &ticket)? != original {
                             return Err(tr(
                                 "原图已更改，请重新选择。",
                                 "The image changed. Select it again.",
@@ -1443,6 +1540,10 @@ impl ClipboardPreview {
                     for id in ids {
                         check()?;
                         let bytes = worker.macos_rustshot_item(&id, favorite, image, &ticket)?;
+                        if let Some(source) = &source {
+                            check()?;
+                            source.verify_image(&worker, &ticket, &bytes)?;
+                        }
                         remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
                             tr(
                                 "所选图片总大小不能超过 64 MiB。",
@@ -1455,10 +1556,13 @@ impl ClipboardPreview {
                     Ok(ImageReply::Content(parts))
                 })
                 .await;
+            if sidebar.is_some() && !owner.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false) {
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 if !permitted()
                     || this.action_reply_sequence != sequence
-                    || this.macos_selection(cx).as_ref() != Some(&item)
+                    || this.macos_image_selection(sidebar.as_ref(), cx).as_ref() != Some(&item)
                     || !host.is_native_clipboard_action_current(&request)
                 {
                     return;

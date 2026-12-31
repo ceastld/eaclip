@@ -248,41 +248,29 @@ impl PointerAnchor {
             f64::from(old.x) + f64::from(local.0),
             f64::from(old.y) + f64::from(local.1),
         );
-        let (screen, image) = previous
-            .filter(|anchor| {
-                // 物理坐标经过 DIP 往返后可能差几个 f32 ULP；容差远小于一个鼠标像素。
-                anchor.expected == old
-                    && anchor.viewport == before
-                    && (anchor.screen.0 - screen.0).abs() <= 0.01
-                    && (anchor.screen.1 - screen.1).abs() <= 0.01
-            })
-            .map_or_else(
-                || {
-                    (
-                        screen,
-                        (
-                            (f64::from(local.0) - f64::from(before.offset.x))
-                                / f64::from(before.zoom),
-                            (f64::from(local.1) - f64::from(before.offset.y))
-                                / f64::from(before.zoom),
-                        ),
-                    )
-                },
-                // 屏幕锚点和原图点一起复用，不能把本次的微小误差带入下一档。
-                |anchor| (anchor.screen, anchor.image),
-            );
+        let previous = previous
+            .filter(|anchor| anchor.expected == old && anchor.viewport == before)
+            .map(|anchor| (anchor.screen, anchor.image));
+        let (screen, image) = crate::pointer_math::anchor_point(
+            previous,
+            screen,
+            (f64::from(local.0), f64::from(local.1)),
+            (f64::from(before.offset.x), f64::from(before.offset.y)),
+            f64::from(before.zoom),
+        );
         let next = (next.0.max(1), next.1.max(1));
         let placement = if next == (old.width, old.height) && before == after {
             old
         } else {
-            let shifted = |screen: f64, image: f64, offset: f32| {
-                (screen - f64::from(offset) - image * f64::from(after.zoom))
-                    .round()
-                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
-            };
+            let (x, y) = crate::pointer_math::zoom_origin(
+                screen,
+                image,
+                (f64::from(after.offset.x), f64::from(after.offset.y)),
+                f64::from(after.zoom),
+            );
             Placement {
-                x: shifted(screen.0, image.0, after.offset.x),
-                y: shifted(screen.1, image.1, after.offset.y),
+                x: x.round() as i32,
+                y: y.round() as i32,
                 width: next.0,
                 height: next.1,
             }
