@@ -32,6 +32,14 @@ enum { ToolOK, ToolCount, ToolInput, ToolSizeError, ToolExists, ToolSave, ToolCa
 int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *out);
 int rsToolLoadStill(id input, ToolLimits limits, uint64_t *remaining, CGImageRef *out);
 void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished);
+// A comparison is owned by its adjustment window. Both oriented CGImages
+// are already decoded; no file URL or global inspector ownership is involved.
+NSWindow *rsAdjustmentComparison(id original, id encoded, BOOL jpeg, NSRect visible);
+void rsRetireAdjustmentComparison(NSWindow *window);
+#ifdef RUSTSHOT_SMOKE
+int rsAdjustmentComparisonSmoke(void);
+int rsCheckAdjustmentComparison(NSWindow *window, id source, BOOL jpeg, ToolSize expected);
+#endif
 NSString *rsImageToolError(int status);
 typedef bool (*RSImageCancelled)(void *);
 // Render into a new, untransformed bitmap. Discard the entire surface on any

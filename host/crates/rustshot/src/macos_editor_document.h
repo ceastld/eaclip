@@ -43,7 +43,10 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         default: return nil;
     }
     if (m.path || m.mosaic || m.fillRuns || m.cut || m.filled || !m.colour ||
-        !rseMarkOpacity(m) || !(m.weight > 0) || !isfinite(m.weight)) return nil;
+        !rseMarkOpacity(m) || !(m.weight > 0) || !isfinite(m.weight) ||
+        m.rotation < -180 || m.rotation > 180 || m.rotation % 15 ||
+        (m.rotation && !m.rotationCount) || m.rotationCount > 256 ||
+        (m.rotationCount && (!isfinite(m.rotationPivot.x) || !isfinite(m.rotationPivot.y)))) return nil;
     // A text background can obscure the original. Never retain it underneath
     // a removable object, even if the current opacity is less than 100%.
     if (m.tool == RSEText && (!m.label.length || m.label.length > RSETextLimit ||
@@ -62,6 +65,12 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     layer.opacity = @(rseMarkOpacity(m));
     layer.start = CGPointMake(m.start.x + m.offset.x - crop.origin.x,
                               m.start.y + m.offset.y - crop.origin.y);
+    if (m.rotationCount) {
+        layer.rotation = m.rotation;
+        layer.rotationCount = m.rotationCount;
+        layer.rotationPivot = CGPointMake(m.rotationPivot.x + m.offset.x - crop.origin.x,
+                                         m.rotationPivot.y + m.offset.y - crop.origin.y);
+    }
     if (m.tool == RSEText) {
         layer.end = layer.start;
         // Detach text storage too. A substring may share its original buffer.

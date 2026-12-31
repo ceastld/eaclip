@@ -279,6 +279,8 @@ jobs:
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
             -- "$RUSTSHOT_LONG_FIXTURE" | tee "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Annotation rotation, reset, protected areas and layered pins passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Layered pin comparison, output isolation and OCR guards passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Batch output names followed format, dimensions and naming controls.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Movie playback speed, volume, mute and loop checks passed.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -420,6 +422,7 @@ jobs:
           cargo build --locked -p cliphost-gpui --example macos_workspace_visual --config 'profile.dev.package.gpui.opt-level=0'
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
+          grep -F 'GPUI hovered links followed wrapped text and scrolling without opening a browser.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI direct search switched sources, kept the query and toggled a single window.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI copy notice editing selected the requested item and protected an unsaved draft.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
@@ -495,6 +498,18 @@ jobs:
             ceabox::tests:: ceabox_matcher::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_preserves_excel_cells_and_inline_precedence_in_html_and_rtf ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_ignores_active_markup_external_styles_and_unselected_data ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_falls_back_to_the_selection_only_at_limits_or_with_attachments ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_honors_utf8_fragment_offsets_and_ignores_fake_styles ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_numeric_ascii_selection_accepts_both_bom_conventions ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_html_only_fallback_excludes_hidden_rows_and_entire_tables ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_private_pasteboard_writes_selected_html_and_rtf_only ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_table_css_private_pasteboard_hidden_cells_never_supply_missing_body ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_document_binds_pages_and_chosen_link_to_history_and_favorites ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_document_stops_on_route_mask_hidden_or_rich_substitution ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_inline_addresses_preserve_unicode_ranges_and_normalized_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_hover_inline_addresses_reject_cut_tokens_commands_and_secrets ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_link_opens_the_selected_original_once_after_another_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_link_rejects_rich_partial_and_masked_sources ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_link_rechecks_expiry_revision_privacy_and_retry ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -802,6 +817,9 @@ jobs:
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_pages_preserve_graphemes_line_breaks_and_exact_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_pages_mask_complete_boundary_lines_and_bound_multibyte_work ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_hover_pages_offer_only_whole_plain_addresses_on_the_active_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_empty_history_offers_recording_only_on_the_unfiltered_live_list ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_search_strict_sources_and_fixed_frames ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_search_rejects_bad_scopes_and_extra_arguments ... ok' "$RUNNER_TEMP/mac-actions.txt"

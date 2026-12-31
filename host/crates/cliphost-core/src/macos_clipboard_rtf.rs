@@ -106,6 +106,9 @@ impl Reader {
                     u16::try_from(n?).ok().filter(|v| (2..=1024).contains(v))
             }
             "cf" => self.state.style.color = self.colors.get(n? as usize).copied().flatten(),
+            "highlight" | "cb" => {
+                self.state.style.background = self.colors.get(n? as usize).copied().flatten()
+            }
             "uc" => self.state.fallback = u8::try_from(n?).ok()? as usize,
             "u" => {
                 let unit = n.filter(|n| (-32768..=65535).contains(n))?;
@@ -238,7 +241,7 @@ pub(super) fn read(input: &[u8]) -> Option<Runs> {
 pub(super) fn write(runs: &Runs) -> Option<Vec<u8>> {
     let mut colors = Vec::new();
     for (_, s) in &runs.starts {
-        if let Some(color) = s.color {
+        for color in [s.color, s.background].into_iter().flatten() {
             if colors.len() < 255 && !colors.contains(&color) {
                 colors.push(color);
             }
@@ -263,6 +266,9 @@ pub(super) fn write(runs: &Runs) -> Option<Vec<u8>> {
         }
         if let Some(index) = colors.iter().position(|c| Some(*c) == s.color) {
             write!(rtf, r"\cf{}", index + 1).ok()?;
+        }
+        if let Some(index) = colors.iter().position(|c| Some(*c) == s.background) {
+            write!(rtf, r"\highlight{}", index + 1).ok()?;
         }
         if let Some(size) = s.half_points {
             write!(rtf, r"\fs{size}").ok()?;

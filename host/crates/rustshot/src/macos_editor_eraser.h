@@ -36,9 +36,7 @@ static NSUInteger rseCutCost(NSArray<RSEMark *> *marks) {
 
 static CGAffineTransform rseCutWorld(RSEMark *m) {
     CGAffineTransform t = m.cut ? m.cutTransform : CGAffineTransformIdentity;
-    t.tx += m.offset.x;
-    t.ty += m.offset.y;
-    return t;
+    return CGAffineTransformConcat(t,rsePlacement(m));
 }
 
 // Resizing a label can shift its start a second time to pin the opposite

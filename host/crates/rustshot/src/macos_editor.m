@@ -54,7 +54,9 @@ typedef NS_ENUM(NSInteger, RSETool) {
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectCopy, RSEObjectPaste, RSEObjectDuplicate, RSEObjectRaise, RSEObjectLower,
     RSEObjectFront, RSEObjectBack, RSEObjectDelete,
-    RSEObjectGroup, RSEObjectUngroup, RSEObjectEnter, RSEObjectExit, RSEObjectRoot
+    RSEObjectGroup, RSEObjectUngroup, RSEObjectEnter, RSEObjectExit, RSEObjectRoot,
+    RSEObjectLeft15, RSEObjectRight15, RSEObjectLeft90, RSEObjectRight90,
+    RSEObjectHalfTurn, RSEObjectResetAngle
 };
 #import "macos_editor_toolbar.h"
 #import "macos_editor_finish.h"
@@ -199,6 +201,11 @@ typedef struct {
 @property RSETool tool;
 @property(copy) NSArray<NSNumber *> *groupPath; // Outer to inner, no references to other marks.
 @property CGPoint start, end, offset;
+// The pivot is in the same local pixel space as start and end. Translation
+// is applied last, so moving a group also moves its axis of rotation.
+@property NSInteger rotation;
+@property CGPoint rotationPivot;
+@property NSUInteger rotationCount;
 @property CGFloat weight;
 @property RSEArrowKind arrowKind;
 @property BOOL dashed;
@@ -235,6 +242,9 @@ typedef struct {
     m.start = self.start;
     m.end = self.end;
     m.offset = self.offset;
+    m.rotation = self.rotation;
+    m.rotationPivot = self.rotationPivot;
+    m.rotationCount = self.rotationCount;
     m.weight = self.weight;
     m.arrowKind = self.arrowKind;
     m.dashed = self.dashed;
@@ -479,9 +489,26 @@ static RSEArrowKind rseKind(RSEMark *m) {
 static RSEArrowPaths rseArrowPaths(RSEMark *m) {
     return rseaPaths((RSEAxis){m.start,m.end,m.bend},rseKind(m),m.weight);
 }
+// The canvas and exports both use top-left coordinates. Positive angles
+// turn clockwise. Use exact coefficients at right angles so an edge on a
+// crop boundary never gains an extra pixel when CGRectIntegral is applied.
+static CGAffineTransform rsePlacement(RSEMark *m) {
+    if (!m.rotation || rseProtected(m) || rseLayer(m) != 2)
+        return CGAffineTransformMakeTranslation(m.offset.x,m.offset.y);
+    CGFloat angle = m.rotation*M_PI/180;
+    CGFloat c = cos(angle), s = sin(angle);
+    if (!(m.rotation % 90)) { c = round(c); s = round(s); }
+    CGPoint p = m.rotationPivot;
+    return CGAffineTransformMake(c,s,-s,c,m.offset.x+p.x-c*p.x+s*p.y,
+                                          m.offset.y+p.y-s*p.x-c*p.y);
+}
+static CGPoint rseLocalPoint(RSEMark *m, CGPoint p) {
+    if (!m.rotation) return rseaAdd(p,m.offset,-1);
+    return CGPointApplyAffineTransform(p,CGAffineTransformInvert(rsePlacement(m)));
+}
 static CGPoint rseArrowHandle(RSEMark *m) {
     CGPoint mid = rseaAt((RSEAxis){m.start,m.end,m.bend},.5);
-    return rseaAdd(mid,m.offset,1);
+    return CGPointApplyAffineTransform(mid,rsePlacement(m));
 }
 
 // A polyline stores its first vertex in start and all other fixed vertices
@@ -495,7 +522,7 @@ static CGPoint rseLastVertex(RSEMark *m) {
 }
 static CGPoint rseVertex(RSEMark *m, NSUInteger i) {
     CGPoint p = i ? CGPointApplyAffineTransform(m.path[i-1].pointValue,rseTrace(m)) : m.start;
-    return CGPointMake(p.x+m.offset.x,p.y+m.offset.y);
+    return CGPointApplyAffineTransform(p,rsePlacement(m));
 }
 static BOOL rseFillable(RSEMark *m) {
     return rseFigure(m.tool) && m.tool != RSEHighlightBox && (m.tool != RSEPolyline || m.path.count >= 2);
@@ -566,7 +593,7 @@ static CGRect rseInkBounds(RSEMark *m) {
         CGFloat pad = rseInkWidth(m)/2;
         box = CGRectInset(box,-pad,-pad);
     }
-    return CGRectOffset(box,m.offset.x,m.offset.y);
+    return m.rotation ? CGRectApplyAffineTransform(box,rsePlacement(m)) : CGRectOffset(box,m.offset.x,m.offset.y);
 }
 
 static BOOL rseNearSegment(CGPoint p, CGPoint a, CGPoint b, CGFloat radius) {
@@ -581,12 +608,11 @@ static BOOL rseNearSegment(CGPoint p, CGPoint a, CGPoint b, CGFloat radius) {
 // Points are in image coordinates. The extra pick tolerance is in view points.
 static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
     if (m.cut && rseCutAt(m,p)) return NO;
+    p = rseLocalPoint(m,p);
     if (m.tool == RSENumber) {
-        CGRect badge = rseInkBounds(m);
+        CGRect badge = rseBadge(m.start,[m.label sizeWithAttributes:rseLabelStyle(m)]);
         return hypot(p.x-CGRectGetMidX(badge),p.y-CGRectGetMidY(badge)) <= badge.size.width/2+tolerance;
     }
-    p.x -= m.offset.x;
-    p.y -= m.offset.y;
     if (m.tool == RSEText) {
         CGPoint local = CGPointMake(p.x-m.start.x,p.y-m.start.y);
         RSETextDecoration style = rseDecoration(m);
@@ -877,7 +903,7 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
         CGContextBeginTransparencyLayerWithRect(c,clip,NULL);
     }
     CGContextSaveGState(c);
-    CGContextTranslateCTM(c, m.offset.x, m.offset.y);
+    CGContextConcatCTM(c,rsePlacement(m));
     // A mask cannot inherit alpha even from a malformed or old style.
     NSColor *colour = m.colour ?: NSColor.blackColor;
     if (rseProtected(m)) colour = [colour colorWithAlphaComponent:1];
@@ -1703,7 +1729,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     self.applyButton.enabled = outlineOK && backgroundOK && rseValidDecoration(d) &&
         [self.draft.label stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
-    self.extent = self.applyButton.enabled ? rseTextBounds(self.draft).size : CGSizeZero;
+    self.extent = self.applyButton.enabled ? rseInkBounds(self.draft).size : CGSizeZero;
     self.info.stringValue = !outlineOK || !backgroundOK ?
         rseBarText(@"请输入 #RGB 或 #RRGGBB 颜色，或选择常用色。",@"Enter #RGB or #RRGGBB, or choose a preset.") : tooLong ?
         rseBarText(@"单个标注最多 2048 个字符，请缩短后再确认",@"Shorten this annotation to 2,048 characters or fewer.") :
@@ -1981,6 +2007,70 @@ static BOOL rseCopyString(NSString *text) {
 #import "macos_editor_find.h"
 #import "macos_editor_groups.h"
 #import "macos_editor_document.h"
+
+// Use the same conservative coverage test as grouping, before AND after a
+// turn. A clipped member, a covered label or a sampling effect locks the
+// whole selection. An operation never moves just part of a closed group.
+static BOOL rseCanTurn(RSECanvas *v) {
+    return rseGroupSafe(v,v.picks) && rseGroupSelection(v,v.picks).count == v.picks.count;
+}
+
+static CGPoint rseInkCenter(CGRect box) {
+    return CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box));
+}
+
+static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction action) {
+    NSInteger delta;
+    switch (action) {
+        case RSEObjectLeft15: delta = -15; break;
+        case RSEObjectRight15: delta = 15; break;
+        case RSEObjectLeft90: delta = -90; break;
+        case RSEObjectRight90: delta = 90; break;
+        case RSEObjectHalfTurn: delta = 180; break;
+        case RSEObjectResetAngle: delta = 0; break;
+        default: return nil;
+    }
+    // The bounding box of an asymmetric group can change its center on
+    // every step. Reuse a common axis while its members still share one.
+    RSEMark *first = picks.firstObject;
+    CGPoint shared = rseaAdd(first.rotationPivot,first.offset,1);
+    BOOL sameAxis = YES, sameAngle = YES, changed = delta != 0;
+    CGRect bounds = CGRectNull;
+    for (RSEMark *m in picks) {
+        if (m.rotationCount != picks.count ||
+            rseaDist(shared,rseaAdd(m.rotationPivot,m.offset,1)) > .00001) sameAxis = NO;
+        if (m.rotation != first.rotation) sameAngle = NO;
+        if (m.rotation) changed = YES;
+        bounds = CGRectUnion(bounds,rseInkBounds(m));
+    }
+    if (!changed || CGRectIsEmpty(bounds)) return nil;
+    // Resizing a label or moving an endpoint may have changed its center.
+    if (picks.count == 1 && rseaDist(shared,rseInkCenter(bounds)) > .00001) sameAxis = NO;
+    CGPoint center = sameAxis ? shared : rseInkCenter(bounds);
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:picks.count];
+    for (RSEMark *m in picks) {
+        RSEMark *copy = [m copy];
+        // Reset a rigid group around its shared axis. For independently
+        // angled members, straighten each one in place, as on Windows.
+        BOOL individual = !delta && !(sameAxis && sameAngle);
+        CGPoint pivot = individual ? rseInkCenter(rseInkBounds(m)) : center;
+        if (!sameAxis || individual) {
+            // Decompose the existing placement about the new pivot. The
+            // pivot stays fixed even after regrouping or editing one member.
+            CGPoint local = rseLocalPoint(m,pivot);
+            copy.rotationPivot = local;
+            if (m.rotation) copy.offset = rseaAdd(pivot,local,-1);
+        }
+        NSInteger next = delta ? m.rotation + delta : 0;
+        copy.rotation = next > 180 ? next-360 : next <= -180 ? next+360 : next;
+        // A member of a mixed-angle group can pass through 0° while the
+        // others keep turning. It must retain their axis for the next step.
+        copy.rotationCount = (copy.rotation || (delta && !sameAngle)) ? picks.count : 0;
+        if (!copy.rotationCount) copy.rotationPivot = CGPointZero;
+        [result addObject:copy];
+    }
+    return result;
+}
 
 @implementation RSECanvas
 - (RSEMark *)picked { return self.picks.lastObject; }
@@ -2350,8 +2440,8 @@ static BOOL rseCopyString(NSString *text) {
         @[rseBarText(@"",@"checkmark.circle"), rseBarText(@"应用",@"Apply"),
           rseBarText(@"应用选区和标注到原贴图 ⌘↩",@"Apply the selection and annotations to the original pin ⌘↩")],
         @[@"square.3.layers.3d", rseBarText(@"对象",@"Objects"),
-          rseBarText(@"对象 · 组合 ⌘G，拆分 ⇧⌘G，双击进入组内，复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序",
-              @"Group ⌘G, ungroup ⇧⌘G, double-click to enter, duplicate ⌘D, copy/paste ⇧⌘C / ⇧⌘V or reorder")],
+          rseBarText(@"对象 · 旋转 ⌥[ / ⌥]，复位 ⌥0，组合 ⌘G，拆分 ⇧⌘G，双击进入组内，复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序",
+              @"Rotate ⌥[ / ⌥], reset ⌥0, group ⌘G, ungroup ⇧⌘G, double-click to enter, duplicate ⌘D, copy/paste ⇧⌘C / ⇧⌘V or reorder")],
         @[rseBarText(@"",@"seal"), rseBarText(@"水印",@"Watermark"),
           rseBarText(@"添加、编辑或移除选区内的文字和图片水印",@"Add, edit or remove a text or image watermark")],
         @[@"scope", rseBarText(@"聚光",@"Spotlight"),
@@ -2722,8 +2812,8 @@ static BOOL rseCopyString(NSString *text) {
             @"Leave a 2 px border for local fill. Use Solid cover for private content.    Esc Cancel");
     else if (valid && self.tool == RSEEdit) {
         self.hint.stringValue = self.picked ?
-            [NSString stringWithFormat:rseBarText(@"已选 %lu 项    ⇧ 点选增减    方向键微调    ⌘D 复制一份    ⌘[ / ] 调层    Delete 删除    Esc 取消选择",
-                @"%lu selected    ⇧-click to toggle    Arrows to move    ⌘D Duplicate    ⌘[ / ] Reorder    Delete Remove    Esc Deselect"),
+            [NSString stringWithFormat:rseBarText(@"已选 %lu 项    ⇧ 点选增减    方向键微调    ⌥[ / ⌥] 旋转    ⌘D 复制一份    ⌘[ / ] 调层    Delete 删除",
+                @"%lu selected    ⇧-click to toggle    Arrows to move    ⌥[ / ⌥] Rotate    ⌘D Duplicate    ⌘[ / ] Reorder    Delete Remove"),
              (unsigned long)self.picks.count] :
             rseBarText(@"点选标注，⇧ 点选多个，双击改文字    ·    遮盖、打码、模糊和局部填充已锁定",
                 @"⇧-click to select more. Double-click to edit text. Covers, mosaics, blurs and fills are locked.");
@@ -4154,7 +4244,7 @@ static BOOL rseCopyString(NSString *text) {
         if (![self containsSelectedPoint:p2] || (i && rseaDist(p2,rseVertex(m,i-1)) < 1) ||
             (i < m.path.count && rseaDist(p2,rseVertex(m,i+1)) < 1)) return;
         RSEMark *copy = [m copy];
-        CGPoint local = CGPointMake(p2.x-m.offset.x,p2.y-m.offset.y);
+        CGPoint local = rseLocalPoint(m,p2);
         // History and canvas-clipboard copies share the committed vertices.
         if (i) {
             copy.path = [m.path mutableCopy];
@@ -4170,7 +4260,8 @@ static BOOL rseCopyString(NSString *text) {
         NSPoint next = NSMakePoint(MAX(NSMinX(crop),MIN(NSMaxX(crop)-.5,mid.x+round(dx))),
                                    MAX(NSMinY(crop),MIN(NSMaxY(crop)-.5,mid.y+round(dy))));
         RSEMark *copy = [mark copy];
-        copy.bend = CGPointMake(mark.bend.x+next.x-mid.x,mark.bend.y+next.y-mid.y);
+        CGPoint local = rseLocalPoint(mark,next), old = rseLocalPoint(mark,mid);
+        copy.bend = CGPointMake(mark.bend.x+local.x-old.x,mark.bend.y+local.y-old.y);
         self.preview = CGPointEqualToPoint(mark.bend,copy.bend) ? nil : @[copy];
     } else self.preview = rseMoved(self.picks,self.selection,round(dx),round(dy));
     if (!rseGroupedPositions(self,self.preview)) self.preview = nil;
@@ -5346,6 +5437,22 @@ static BOOL rseCopyString(NSString *text) {
 }
 - (void)editObjects:(RSEObjectAction)action {
     if (![self canEditObjects]) return;
+    if (action >= RSEObjectLeft15) {
+        if (!rseCanTurn(self)) {
+            self.hint.stringValue = rseBarText(@"请选择选区内未被遮挡的普通标注，不能旋转放大框或聚光灯",
+                @"Select uncovered annotations inside the selection. Magnifiers and spotlights cannot rotate.");
+            return;
+        }
+        NSArray *next = rseTurned(self.picks,action);
+        if (!next) return;
+        if (!rseGroupSafe(self,next)) {
+            self.hint.stringValue = rseBarText(@"旋转会超出选区或触及保护区域，请先移动或缩小标注",
+                @"Rotation would cross a boundary or protected area. Move or shrink the selection first.");
+            return;
+        }
+        [self replacePicks:next];
+        return;
+    }
     if (action >= RSEObjectGroup) { rseEditGroup(self,action); return; }
     if (action == RSEObjectDelete) { [self replacePicks:nil]; return; }
     if (action >= RSEObjectRaise && action <= RSEObjectBack) {
@@ -5437,17 +5544,33 @@ static BOOL rseCopyString(NSString *text) {
         rseBarText(@"拆分组合    ⇧⌘G",@"Ungroup    ⇧⌘G"),
         rseBarText(@"进入组内编辑    双击",@"Enter Group    Double-click"),
         rseBarText(@"返回上层    Esc",@"Exit Group    Esc"),
-        rseBarText(@"退出所有组合    ⇧Esc",@"Exit All Groups    ⇧Esc")
+        rseBarText(@"退出所有组合    ⇧Esc",@"Exit All Groups    ⇧Esc"),
+        rseBarText(@"左转 15°    ⌥[",@"Rotate Left 15°    ⌥["),
+        rseBarText(@"右转 15°    ⌥]",@"Rotate Right 15°    ⌥]"),
+        rseBarText(@"左转 90°",@"Rotate Left 90°"),
+        rseBarText(@"右转 90°",@"Rotate Right 90°"),
+        rseBarText(@"旋转 180°",@"Rotate 180°"),
+        rseBarText(@"旋转复位    ⌥0",@"Reset Rotation    ⌥0")
     ];
+    BOOL canTurn = rseCanTurn(self), turned = NO, sameAngle = YES;
+    for (RSEMark *m in self.picks) {
+        if (m.rotation) turned = YES;
+        if (m.rotation != self.picked.rotation) sameAngle = NO;
+    }
     NSArray *snapshot = @[@(self.editRevision),self.groupScope ?: @[],self.picks ?: @[],self.copiedMarks ?: @[]];
     for (NSInteger i=0; i<(NSInteger)titles.count; ++i) {
-        if (i == RSEObjectRaise || i == RSEObjectDelete || i == RSEObjectGroup) [menu addItem:NSMenuItem.separatorItem];
+        if (i == RSEObjectRaise || i == RSEObjectDelete || i == RSEObjectGroup || i == RSEObjectLeft15)
+            [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *item = [menu addItemWithTitle:titles[i] action:@selector(chooseObjectAction:) keyEquivalent:@""];
         item.target = self;
         item.tag = i;
         item.representedObject = snapshot;
         item.enabled = i == RSEObjectPaste ? self.copiedMarks.count > 0 : self.picks.count > 0;
-        if (i >= RSEObjectGroup) item.enabled = rseGroupAllows(self,(RSEObjectAction)i);
+        if (i >= RSEObjectLeft15) item.enabled = canTurn && (i != RSEObjectResetAngle || turned);
+        else if (i >= RSEObjectGroup) item.enabled = rseGroupAllows(self,(RSEObjectAction)i);
+        if (i == RSEObjectResetAngle && item.enabled && sameAngle)
+            item.title = [NSString stringWithFormat:rseBarText(@"旋转复位（当前 %ld°）    ⌥0",
+                @"Reset Rotation (now %ld°)    ⌥0"),(long)self.picked.rotation];
         if (i >= RSEObjectRaise && i <= RSEObjectBack)
             item.enabled = rseOrdered(self.marks,self.picks,(RSEObjectAction)i) != nil;
     }
@@ -5651,6 +5774,16 @@ static BOOL rseCopyString(NSString *text) {
     if (self.eraseJob) {
         if (event.keyCode == 53 && !event.isARepeat) [self finishErase:NO];
         return;
+    }
+    NSEventModifierFlags flags = event.modifierFlags &
+        (NSEventModifierFlagShift|NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption);
+    if (flags == NSEventModifierFlagOption && self.canEditObjects) {
+        NSString *key = event.charactersIgnoringModifiers;
+        if ([key isEqual:@"["] || [key isEqual:@"]"] || [key isEqual:@"0"]) {
+            if (!event.isARepeat) [self editObjects:[key isEqual:@"0"] ? RSEObjectResetAngle :
+                [key isEqual:@"["] ? RSEObjectLeft15 : RSEObjectRight15];
+            return;
+        }
     }
     if (self.eraseTracking &&
         !(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
@@ -9127,6 +9260,199 @@ static int rseSmokeStitch(id source) {
     }
 }
 
+static void rseSmokeTurnKey(RSECanvas *v, NSString *key, unsigned short code) {
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:0 context:nil
+        characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:code];
+    [v keyDown:event];
+}
+
+static int rseSmokeRotationAxis(id source) {
+    RSEMark *a = rseEffectFixture(RSEBox,CGPointMake(130,100),CGPointMake(206,134));
+    RSEMark *b = rseEffectFixture(RSEBox,CGPointMake(260,180),CGPointMake(284,202));
+    a = rseTurned(@[a],RSEObjectLeft15).firstObject;
+    a.groupPath = b.groupPath = @[@1];
+    NSArray<RSEMark *> *pair = @[a,b];
+    CGPoint axis = rseInkCenter(CGRectUnion(rseInkBounds(a),rseInkBounds(b)));
+    NSArray<RSEMark *> *once = rseTurned(pair,RSEObjectRight15);
+    if (once.count != 2 || once[0].rotation || once[1].rotation != 15 ||
+        once[0].rotationCount != 2) return 944;
+    NSArray<RSEMark *> *twice = rseTurned(once,RSEObjectRight15);
+    NSArray<RSEMark *> *back = rseTurned(rseTurned(twice,RSEObjectLeft15),RSEObjectLeft15);
+    CGRect crop = CGRectMake(50,30,360,300);
+    RSEPinDocument *doc = rseBuildPinDocument((__bridge CGImageRef)source,crop,once,RSEPinDocumentLimit);
+    NSArray<RSEMark *> *reopened = rseTurned(doc.marks,RSEObjectRight15);
+    if (twice.count != 2 || back.count != 2 || reopened.count != 2) return 945;
+    for (NSUInteger i=0; i<2; ++i) {
+        CGPoint start = CGPointApplyAffineTransform(pair[i].start,rsePlacement(pair[i]));
+        CGPoint d = rseaAdd(start,axis,-1);
+        CGPoint expected = CGPointMake(axis.x+d.x*cos(M_PI/6)-d.y*.5,axis.y+d.x*.5+d.y*cos(M_PI/6));
+        if (rseaDist(CGPointApplyAffineTransform(twice[i].start,rsePlacement(twice[i])),expected) > .0001 ||
+            rseaDist(CGPointApplyAffineTransform(back[i].start,rsePlacement(back[i])),start) > .0001 ||
+            back[i].rotation != pair[i].rotation) return 946;
+        CGPoint pinned = CGPointApplyAffineTransform(reopened[i].start,rsePlacement(reopened[i]));
+        if (rseaDist(rseaAdd(pinned,crop.origin,1),expected) > .0001) return 947;
+        RSEMark *larger = rseScaledMark(once[i],CGPointZero,1.1,1.1,YES,YES);
+        if (rseaDist(larger.rotationPivot,rseaAdd(CGPointZero,axis,1.1)) > .0001) return 948;
+    }
+    // The font rounds 15.4 to 15 px. Its remeasured ink still shares
+    // the rectangle's axis, and resetting restores both scaled centers.
+    RSEMark *label = rseEffectFixture(RSEText,CGPointMake(125,126),CGPointMake(125,126));
+    label.label = @"Group";
+    label.fontSize = 14;
+    label.groupPath = b.groupPath;
+    pair = @[b,label];
+    NSArray<RSEMark *> *upright = rseTurned(pair,RSEObjectRight90);
+    NSArray<RSEMark *> *scaled = @[rseScaledMark(upright[0],CGPointZero,1.1,1.1,YES,YES),
+                                   rseScaledMark(upright[1],CGPointZero,1.1,1.1,YES,YES)];
+    if (rseaDist(scaled[0].rotationPivot,scaled[1].rotationPivot) > .0001) return 949;
+    back = rseTurned(scaled,RSEObjectResetAngle);
+    if (back.count != 2) return 950;
+    for (NSUInteger i=0; i<2; ++i) {
+        CGPoint center = rseaAdd(CGPointZero,rseInkCenter(rseInkBounds(pair[i])),1.1);
+        if (back[i].rotationCount || back[i].rotation ||
+            rseaDist(rseInkCenter(rseInkBounds(back[i])),center) > .0001) return 951;
+    }
+    return 0;
+}
+
+static int rseSmokeRotation(id source) {
+    int axis = rseSmokeRotationAxis(source);
+    if (axis) return axis;
+    RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    v.source = source;
+    [v configure];
+    CGRect crop = CGRectMake(20,10,128,96);
+    v.selection = crop;
+    RSEMark *box = rseEffectFixture(RSEBox,CGPointMake(44,42),CGPointMake(108,66));
+    box.weight = 4;
+    box.offset = CGPointMake(8,4);
+    box.colour = [NSColor colorWithSRGBRed:1 green:0 blue:0 alpha:1];
+    [v commit:box];
+    [v invoke:RSEEdit];
+    [v pickAt:CGPointMake(60,46) doubleClick:NO];
+    [v finishDrag:YES];
+    NSMenuItem *old = [v.objectMenu itemWithTag:RSEObjectRight90];
+    if (!old.enabled || [v.objectMenu itemWithTag:RSEObjectResetAngle].enabled) return 920;
+    rseSmokeTurnKey(v,@"]",30);
+    [v chooseObjectAction:old]; // the menu predates the turn
+    if (v.picked.rotation != 15 || v.history.count != 2 || box.rotation) return 921;
+    rseSmokeTurnKey(v,@"[",33);
+    if (v.picked.rotation || v.history.count != 3) return 922;
+    [v chooseObjectAction:[v.objectMenu itemWithTag:RSEObjectRight90]];
+    RSEMark *turned = v.picked;
+    NSData *red = rseWatermarkPixels(source,crop,v.marks,nil);
+    if (turned.rotation != 90 || !rseGripLayout(v.picks).uniform ||
+        !CGRectEqualToRect(rseInkBounds(turned),CGRectMake(70,24,28,68)) ||
+        !rseEffectPixel(red,52,29,255,0,0) || !rseEffectPixel(red,40,36,255,255,255) ||
+        rsePick(v.marks,CGPointMake(72,39),0) != turned || rsePick(v.marks,CGPointMake(60,46),0)) return 923;
+    [v invoke:RSEUndo];
+    if (v.picked.rotation || !rseHit(v.picked,CGPointMake(60,46),0)) return 924;
+    [v invoke:RSERedo];
+    if (v.picked != turned || ![red isEqual:rseWatermarkPixels(source,crop,v.marks,nil)]) return 925;
+    rseSmokeTurnKey(v,@"0",29);
+    if (v.picked.rotation || !rseEffectPixel(rseWatermarkPixels(source,crop,v.marks,nil),40,36,255,0,0))
+        return 926;
+
+    // Clear a part of the stroke before and after the turn. Both holes
+    // follow the geometry through Reset, without changing the original.
+    RSEEraseJob *cut = [[RSEEraseJob alloc] initWithMarks:@[box] crop:crop shape:nil diameter:8 local:YES];
+    [cut extend:CGPointMake(64,46)];
+    NSArray<RSEMark *> *spin = rseTurned(cut.preview,RSEObjectRight90);
+    if (!spin.firstObject.cut || rseHit(spin.firstObject,CGPointMake(96,38),0) ||
+        !rseEffectPixel(rseWatermarkPixels(source,crop,spin,nil),76,28,255,255,255)) return 927;
+    cut = [[RSEEraseJob alloc] initWithMarks:spin crop:crop shape:nil diameter:8 local:YES];
+    [cut extend:CGPointMake(72,42)];
+    NSArray<RSEMark *> *reset = rseTurned(cut.preview,RSEObjectResetAngle);
+    if (reset.firstObject.cut.depth != 2 || rseHit(reset.firstObject,CGPointMake(68,70),0) ||
+        rseHit(reset.firstObject,CGPointMake(64,46),0) || !rseHit(reset.firstObject,CGPointMake(82,46),0) ||
+        !rseHit(box,CGPointMake(64,46),0)) return 928;
+
+    RSEMark *text = rseEffectFixture(RSEText,CGPointMake(65,49),CGPointMake(65,49));
+    text.fontSize = 14;
+    text.label = @"AO";
+    [v commit:text];
+    v.picks = v.marks;
+    [v editObjects:RSEObjectGroup];
+    if (!v.picked.groupPath.count || v.picks.count != 2) return 929;
+    NSArray *original = v.marks;
+    NSUInteger steps = v.history.count;
+    [v editObjects:RSEObjectRight90];
+    if (v.picks.count != 2 || v.history.count != steps+1 || v.marks[0].rotation != 90 ||
+        v.marks[1].rotation != 90 || !rseHit(v.marks[1],rseInkCenter(rseInkBounds(v.marks[1])),0)) return 930;
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:original] || v.picks.count != 2) return 931;
+    [v invoke:RSERedo];
+    CGImageRef input = (__bridge CGImageRef)source;
+    RSEPinDocument *doc = nil;
+    id flat = rsePinPixels(input,crop,v.marks,nil,nil,(RSFStyle){0},RSEPin,NO,RSEPinDocumentLimit,&doc);
+    if (!flat || doc.marks.count != 2 || doc.marks[1].rotation != 90 ||
+        ![rseFinishPixels(flat) isEqual:rseFinishPixels(rseRender(input,crop,v.marks))]) return 932;
+    RSESaveProbe *pin = [[RSESaveProbe alloc] initWithFrame:v.frame];
+    pin.source = flat;
+    pin.applyToPin = ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *doc, BOOL sensitive) { return nil; };
+    [pin configure];
+    if (!rseResumePin(pin,doc)) return 933;
+    [pin pickAt:CGPointMake(52,29) doubleClick:NO];
+    [pin finishDrag:YES];
+    if (pin.picks.count != 2 || ![pin.objectMenu itemWithTag:RSEObjectResetAngle].enabled) return 934;
+    [pin editObjects:RSEObjectResetAngle];
+    if (pin.marks[0].rotation || pin.marks[1].rotation ||
+        ![rseFinishPixels(rseRender((__bridge CGImageRef)pin.source,pin.full,pin.marks))
+          isEqual:rseFinishPixels(rseRender(input,crop,original))]) return 935;
+
+    // Rotated endpoints and polyline vertices are edited in source axes.
+    RSEMark *line = rseEffectFixture(RSELine,CGPointMake(54,58),CGPointMake(114,58));
+    RSEMark *vertical = rseTurned(@[line],RSEObjectRight90).firstObject;
+    RSEGripLayout layout = rseGripLayout(@[vertical]);
+    RSEMark *longer = rseChangeEndpoint(vertical,NO,CGPointMake(84,96));
+    if (!layout.endpoints || rseaDist(layout.start,CGPointMake(84,28)) > .01 ||
+        !longer || rseaDist(rseGripLayout(@[longer]).end,CGPointMake(84,96)) > .01) return 936;
+    RSEMark *poly = rseEffectFixture(RSEPolyline,CGPointMake(54,38),CGPointMake(114,78));
+    poly.path = [@[[NSValue valueWithPoint:CGPointMake(114,38)],[NSValue valueWithPoint:poly.end]] mutableCopy];
+    RSEMark *corner = rseTurned(@[poly],RSEObjectLeft90).firstObject;
+    if (rseaDist(rseVertex(corner,1),CGPointMake(64,28)) > .01 ||
+        !rseHit(corner,CGPointMake(64,52),1)) return 937;
+
+    [v invoke:RSEUndo]; // group is horizontal again
+    [v invoke:RSEUndo]; // ungroup
+    [v invoke:RSEUndo]; // remove the label
+    if (v.marks.count != 1 || v.marks.firstObject.rotation) return 938;
+    RSEMark *plain = v.marks.firstObject;
+    for (NSNumber *kind in @[@(RSECover),@(RSEMosaic),@(RSEBlur)]) {
+        RSEMark *guard = rseEffectFixture(kind.integerValue,CGPointMake(69,29),CGPointMake(76,40));
+        [v commit:guard];
+        v.picks = @[plain];
+        steps = v.history.count;
+        [v editObjects:RSEObjectRight90]; // destination would touch the guard
+        if (v.history.count != steps || v.marks[0] != plain || v.marks[1] != guard ||
+            !rseEffectPixel(rseWatermarkPixels(source,crop,v.marks,nil),52,24,0,0,0)) return 939;
+        v.picks = @[guard];
+        [v editObjects:RSEObjectRight15];
+        if (v.history.count != steps || guard.rotation) return 940;
+        [v invoke:RSEUndo];
+    }
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(56,40),CGPointMake(65,50));
+    [v commit:cover];
+    v.picks = @[plain]; // a stale selection cannot turn ink out from under a cover
+    steps = v.history.count;
+    [v editObjects:RSEObjectRight90];
+    if ([v.objectMenu itemWithTag:RSEObjectRight90].enabled || v.history.count != steps ||
+        v.marks[0] != plain || !rseEffectPixel(rseWatermarkPixels(source,crop,v.marks,nil),40,36,0,0,0))
+        return 943;
+    [v invoke:RSEUndo];
+    [v invoke:RSERegions]; // starts with the explicit non-full crop
+    [v stepShape:RSRemoveArea value:NSMakeRect(69,29,7,11)];
+    if (![v finishShape]) return 941;
+    [v invoke:RSEEdit];
+    v.picks = @[plain];
+    steps = v.history.count;
+    [v editObjects:RSEObjectRight90];
+    if (!rseCanTurn(v) || v.history.count != steps || v.marks.firstObject != plain) return 942;
+    puts("Annotation rotation, reset, protected areas and layered pins passed.");
+    return 0;
+}
+
 // Drive the production V-tool, object menu and pin reconstruction on a real
 // offscreen canvas. The two lines cross an unrelated layer in the paint stack.
 static int rseSmokeGroups(id source) {
@@ -9466,6 +9792,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (pinDocument) return pinDocument;
             int groups = rseSmokeGroups(source);
             if (groups) return groups;
+            int rotation = rseSmokeRotation(source);
+            if (rotation) return rotation;
             int directRegions = rseSmokeDirectRegions(source);
             if (directRegions) return directRegions;
             int lasso = rseSmokeLasso(source);

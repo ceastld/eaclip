@@ -167,6 +167,7 @@ pub(super) fn exercise(tokens: DesignTokens, host: Arc<HostState>, notice_ids: V
             })
             .unwrap();
             exercise_direct_search(cx, host, editor_tokens).await;
+            cx.update(ClipboardPreview::exercise_hover_addresses).unwrap();
             cx.update(|app| app.quit()).unwrap();
         })
         .detach();

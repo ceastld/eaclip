@@ -2,7 +2,7 @@
 //! thread, and no pasteboard contents are read to publish a copy.
 use super::{clipboard, require_output_projection, ClipKind, ClipRecord, PreparedClipboard};
 use crate::i18n::tr;
-use crate::{cf_html, clipboard_sync, storage_core::resources};
+use crate::{clipboard_sync, storage_core::resources};
 use std::{
     collections::HashSet,
     ffi::{c_char, c_void, CStr},
@@ -327,17 +327,6 @@ fn gif_snapshot_items(input: Vec<u8>) -> Result<Vec<Item>, String> {
     Ok(vec![vec![(GIF, bytes)]])
 }
 
-fn fragment(raw: &str) -> Option<String> {
-    let raw = raw.trim_end_matches('\0');
-    if cf_html::looks_like_complete_format(raw) {
-        // Do not copy the CF_HTML header, SourceURL or unselected surroundings.
-        cf_html::try_extract_fragment_and_source_url(raw).map(|(html, _)| html)
-    } else {
-        Some(raw.to_owned())
-    }
-    .filter(|html| !html.is_empty())
-}
-
 fn text_item(parts: Vec<(String, Option<String>)>) -> Item {
     let mut item = Vec::new();
     if parts.iter().any(|(_, html)| html.is_some()) {
@@ -449,7 +438,7 @@ fn record_items(
                 let html = if plain_only || inline_images {
                     None
                 } else {
-                    record.html_data.as_deref().and_then(fragment)
+                    record.html_data.as_deref().and_then(clipboard::macos_rich::output_fragment)
                 };
                 text_index.get_or_insert(items.len());
                 texts.push((text, html));
@@ -603,6 +592,7 @@ pub(crate) fn private_search_record(item: &ClipRecord) -> Result<(PreparedClipbo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cf_html;
 
     include!("macos_clipboard_mixed_tests.rs");
 
@@ -795,6 +785,66 @@ mod tests {
                 if plain { b"" } else { fragment.as_bytes() },
             );
         }
+    }
+
+    #[test]
+    fn macos_table_css_private_pasteboard_writes_selected_html_and_rtf_only() {
+        let mut row = record(ClipKind::HtmlClipItem, "甲\t123");
+        row.html_data = Some(cf_html::build_clipboard_html(
+            concat!(
+                "<html><head><style>.xl1{color:red;background:#fed;font-weight:bold;",
+                "background-image:url(https://resource.invalid/a)}</style></head>",
+                "<body>secret<!--StartFragment--><table><tr><td class=xl1>甲</td>",
+                "<td class=xl1 style='font-weight:normal'>123</td></tr></table>",
+                "<!--EndFragment-->private</body></html>"
+            ),
+            Some("https://source.invalid/private"),
+        ));
+        let selected = concat!(
+            "<table><tr><td style=\"background-color:#ffeedd;color:#ff0000;font-weight:bold;\">甲</td>",
+            "<td style=\"background-color:#ffeedd;color:#ff0000;font-weight:normal;\">123</td></tr></table>"
+        );
+        let rtf = clipboard::macos_rich::to_rtf(selected).unwrap();
+        let (body, styles) = clipboard::macos_rich::from_rtf(&rtf).unwrap();
+        assert_eq!(body, "甲\t123");
+        assert!(styles.contains("<b>甲</b>") && styles.contains("background-color:#ffeedd"));
+        for plain in [false,true] {
+            let prepared = isolated(records(std::slice::from_ref(&row),plain,false,false).unwrap());
+            prepared.write_queue(prepared.version, || Ok(())).unwrap();
+            expect(&prepared,0,TEXT,body.as_bytes());
+            expect(&prepared,0,HTML,if plain { &[] } else { selected.as_bytes() });
+            expect(&prepared,0,RTF,if plain { &[] } else { rtf.as_slice() });
+        }
+    }
+
+    #[test]
+    fn macos_table_css_private_pasteboard_hidden_cells_never_supply_missing_body() {
+        let mut row = record(ClipKind::HtmlClipItem, "");
+        row.body_text = None;
+        let document = |class: &str| cf_html::build_clipboard_html(
+            &format!("<html><head><style>.off{{display:none}}</style></head><body>\
+                <table class='{class}'><tr><td>visible</td><td class=off>secret</td></tr></table>\
+                </body></html>"),None);
+        row.html_data = Some(document(""));
+        for plain in [true,false] {
+            let prepared = isolated(records(std::slice::from_ref(&row),plain,false,false).unwrap());
+            prepared.write_queue(prepared.version, || Ok(())).unwrap();
+            expect(&prepared,0,TEXT,b"visible");
+            let table = "<table><tr><td>visible</td></tr></table>";
+            let rtf = clipboard::macos_rich::to_rtf(table).unwrap();
+            expect(&prepared,0,HTML,if plain { &[] } else { table.as_bytes() });
+            expect(&prepared,0,RTF,if plain { &[] } else { rtf.as_slice() });
+        }
+        row.html_data = Some(document("off"));
+        for plain in [true,false] {
+            assert!(records(std::slice::from_ref(&row),plain,false,false).is_err());
+        }
+        row.body_text = Some("explicit".into());
+        let prepared = isolated(records(&[row],false,false,false).unwrap());
+        prepared.write_queue(prepared.version, || Ok(())).unwrap();
+        expect(&prepared,0,TEXT,b"explicit");
+        expect(&prepared,0,HTML,b"");
+        expect(&prepared,0,RTF,b"");
     }
 
     #[test]
