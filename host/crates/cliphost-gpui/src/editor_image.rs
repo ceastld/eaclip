@@ -423,9 +423,6 @@ impl EditorWindow {
     }
 
     pub(super) fn image_content_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(path) = self.image.clone() else {
-            return unavailable();
-        };
         let theme = self.tokens.theme(self.dark);
         let mut content = div()
             .flex()
@@ -457,7 +454,7 @@ impl EditorWindow {
                     .text_color(color(&theme.text_muted))
                     .child(hint),
             );
-        } else {
+        } else if let Some(path) = self.image.clone() {
             content = content.child(
                 img(path)
                     .flex_1()
@@ -466,6 +463,8 @@ impl EditorWindow {
                     .object_fit(gpui::ObjectFit::Contain)
                     .with_fallback(unavailable),
             );
+        } else {
+            return unavailable();
         }
         if self.can_annotate {
             let pending = self.pending_tool.is_pending();

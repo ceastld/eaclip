@@ -101,13 +101,14 @@ typedef struct {
 typedef struct {
     MovieRegion region;
     int fps, shortSide, startDelay;
+    uint32_t gifColors;
     bool systemAudio, microphone, cursor, annotate, gif;
     CGWindowID inkWindow;
     CGSize expectedPixels;
 } MovieOptions;
 
 static MovieOptions movieDefaults(void) {
-    return (MovieOptions){ .fps = 30, .shortSide = 2160, .cursor = true };
+    return (MovieOptions){ .fps = 30, .shortSide = 2160, .gifColors = 256, .cursor = true };
 }
 
 static NSString *movieText(NSString *zh, NSString *en) {
@@ -877,7 +878,7 @@ static int saveParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat *
 // GIF sessions own all their intermediate movies. Unlike MP4 recovery,
 // conversion failure or cancellation also retires every sealed segment.
 static int saveGifParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct stat folder,
-                        RSGifJob *job, struct stat *published, NSString **failure,
+                        uint32_t colors, RSGifJob *job, struct stat *published, NSString **failure,
                         void (^progress)(uint32_t, uint32_t)) {
     NSURL *joined = nil;
     RSMoviePart *source = parts.firstObject;
@@ -891,7 +892,7 @@ static int saveGifParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct sta
             }
             if (source.unchanged && !job.cancelled) {
                 NSString *error = rsgExportRecordingGIF(job,source.url,source.identity,
-                                                       target,folder,published,progress);
+                                                       target,folder,colors,published,progress);
                 if (!error) status = MovieOK;
                 else if (failure) *failure = error;
             }
@@ -947,9 +948,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 
 @implementation EaClipRecordMenu {
     NSSavePanel *_panel;
-    NSPopUpButton *_format, *_rate, *_resolution;
+    NSPopUpButton *_format, *_rate, *_resolution, *_gifColors;
     NSButton *_audio, *_mic;
-    NSTextField *_quality, *_gifHint;
+    NSTextField *_quality, *_gifHint, *_gifColorLabel;
     BOOL _savedAudio, _savedMic;
     RSGifJob *_gifJob;
     NSFileHandle *_gifDirectory;
@@ -1115,6 +1116,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSURL *target = _target;
     BOOL cancel = _cancelled;
     BOOL gif = _options.gif;
+    uint32_t colors = _options.gifColors;
     RSGifJob *job = _gifJob = gif && !cancel ? [RSGifJob new] : nil;
     struct stat folder = _gifFolder;
     if (job) {
@@ -1132,12 +1134,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 if (!discardParts(parts) || unconfirmed) status = MovieCleanup;
             } else {
                 if (gif) {
-                    status = saveGifParts(parts,target,folder,job,&output,&failure,
+                    status = saveGifParts(parts,target,folder,colors,job,&output,&failure,
                         ^(uint32_t completed, uint32_t total) {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 if (activeMenu != self || self->_gifJob != job || job.cancelled) return;
                                 self->_indicator.button.title = [NSString stringWithFormat:
-                                    @"GIF · %u/%u",completed,total];
+                                    @"GIF · %u%%",completed*100/total];
                             });
                         });
                 } else {
@@ -1494,7 +1496,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     if (activeMenu != self || !_panel || sender != _format) return;
     BOOL gif = sender.indexOfSelectedItem == 1;
     _gifDirectory = nil;
-    _gifHint.hidden = !gif;
+    _gifHint.hidden = _gifColorLabel.hidden = _gifColors.hidden = !gif;
     _quality.hidden = _resolution.hidden = _rate.hidden = gif;
     if (gif && _audio.enabled) {
         _savedAudio = _audio.state == NSControlStateValueOn;
@@ -1566,13 +1568,19 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [options addSubview:delayLabel];
     [options addSubview:delay];
     _gifHint = [NSTextField wrappingLabelWithString:[NSString stringWithFormat:movieText(
-        @"静音，录满 %d 秒自动停止（暂停不计时）。%d 帧/秒，最长边不超过 %d 像素，按时长自动缩放。仅保存 GIF，最大 64 MiB。",
-        @"Silent. Stops at %d s, excluding pauses. %d fps, auto-scaled to a long edge of at most %d px. Saves only a GIF, up to 64 MiB."),
+        @"静音，录满 %d 秒自动停止（不含暂停）。%d 帧/秒，最长边自动缩放至 %d 像素内。仅保存 GIF，最大 64 MiB。",
+        @"Silent GIF only. Stops at %d s excluding pauses. %d fps, auto-scaled up to %d px. Max 64 MiB."),
         RSGRecordSeconds,RSGRecordFPS,RSGRecordSide]];
-    _gifHint.frame = NSMakeRect(1,33,458,47);
+    _gifHint.frame = NSMakeRect(164,33,296,47);
     _gifHint.font = [NSFont systemFontOfSize:12];
     _gifHint.hidden = YES;
     [options addSubview:_gifHint];
+    _gifColorLabel = [NSTextField labelWithString:movieText(@"颜色上限",@"Color limit")];
+    _gifColorLabel.frame = NSMakeRect(0,49,74,22);
+    _gifColors = rsgGIFColorPicker(NSMakeRect(72,45,84,28),_gifColorLabel.stringValue);
+    _gifColorLabel.hidden = _gifColors.hidden = YES;
+    [options addSubview:_gifColorLabel];
+    [options addSubview:_gifColors];
     NSTextField *quality = [NSTextField labelWithString:movieText(@"上限",@"Limit")];
     [quality sizeToFit];
     [quality setFrameOrigin:NSMakePoint(0, 51)];
@@ -1633,6 +1641,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 self->_gifFolder = current;
             }
             MovieOptions settings = movieDefaults();
+            if (gif) settings.gifColors = self->_gifColors.titleOfSelectedItem.intValue;
             settings.region = region;
             settings.startDelay = movieDelay(delay.indexOfSelectedItem);
             if (settings.startDelay < 0) {
@@ -1654,6 +1663,13 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 #ifdef RUSTSHOT_SMOKE
 + (int)checkCountdown {
     if (!NSThread.isMainThread || activeMenu) return 1;
+    NSPopUpButton *colors = rsgGIFColorPicker(NSMakeRect(72,45,84,28),@"Colors");
+    if (colors.numberOfItems != 3 || colors.titleOfSelectedItem.intValue != 256 ||
+        movieFormat(movieDefaults(),YES).gifColors != 256) return 21;
+    MovieOptions limited = movieDefaults();
+    [colors selectItemAtIndex:0];
+    limited.gifColors = colors.titleOfSelectedItem.intValue;
+    if (movieFormat(limited,YES).gifColors != 64) return 22;
     NSPopUpButton *picker = movieDelayPicker(@"Test");
     if (picker.numberOfItems != 6 || picker.indexOfSelectedItem != 0) return 2;
     for (NSInteger i = 0; i < picker.numberOfItems; ++i) {
@@ -1996,6 +2012,12 @@ static int writeSyntheticMovie(NSURL *url, BOOL silentTrack) {
     return writer.status == AVAssetWriterStatusCompleted ? MovieOK : MovieFailed;
 }
 
+#ifdef RUSTSHOT_SMOKE
+// The offscreen player test needs an actual AAC track, without using a
+// microphone, the screen, or audible samples.
+int rustshot_movie_silent_fixture(NSURL *url) { return writeSyntheticMovie(url,YES); }
+#endif
+
 static BOOL continuousSamples(AVURLAsset *asset, AVMediaType type) {
     NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:type];
     if (tracks.count != 1) return NO;
@@ -2172,9 +2194,9 @@ int rustshot_movie_gif_test(void) {
                 RSGifJob *job = [RSGifJob new];
                 __block uint32_t count = 0;
                 NSString *failure = nil;
-                int status = saveGifParts(parts,target,bound,job,&published,&failure,
+                int status = saveGifParts(parts,target,bound,64,job,&published,&failure,
                     ^(uint32_t done, uint32_t total) {
-                        if (done <= total) count = done;
+                        if (done <= total) count = done > total/2 ? done-total/2 : done;
                         // Race the final rename, after the initial existence check.
                         if (mode == 1 && done == 1)
                             [existing writeToURL:target options:NSDataWritingWithoutOverwriting error:NULL];
@@ -2191,7 +2213,7 @@ int rustshot_movie_gif_test(void) {
                         return 11;
                     }
                     NSData *bytes = [NSData dataWithContentsOfURL:target];
-                    if (!bytes.length) return 12;
+                    if (bytes.length < 13 || (((const uint8_t *)bytes.bytes)[10] & 0x87) != 0x85) return 12;
                     CGImageSourceRef gif = CGImageSourceCreateWithData((__bridge CFDataRef)bytes,NULL);
                     if (!gif) return 12;
                     BOOL valid = CGImageSourceGetCount(gif) == count && CGImageSourceGetType(gif) &&

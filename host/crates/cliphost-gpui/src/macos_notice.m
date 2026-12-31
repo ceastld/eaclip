@@ -10,7 +10,7 @@
 #include <string.h>
 
 typedef void (*ECNoticeEvent)(uint64_t, uint32_t);
-enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory };
+enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem };
 typedef enum { ECTopRight, ECBottomRight, ECBottomCenter } ECPlacement;
 
 void ec_notice_close(uint64_t token);
@@ -253,30 +253,35 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
             help:en ? @"Copy this item again" : @"再次复制此条内容"]];
         [buttons addObject:[self button:ECFavorite icon:@"star" title:en ? @"Favorite" : @"收藏"
             help:en ? @"Save to the root of Favorites" : @"收藏到总目录"]];
+        if (!masked)
+            [buttons addObject:[self button:ECEditItem icon:@"square.and.pencil" title:en ? @"Edit" : @"编辑"
+                help:en ? @"Edit this history item" : @"编辑这条历史记录"]];
         if (!masked && [model[@"pinnable"] boolValue])
             [buttons addObject:[self button:ECPin icon:@"pin" title:en ? @"Pin" : @"贴图"
                 help:en ? @"Pin to the desktop" : @"贴到桌面"]];
         if (self.allowPreview && [model[@"annotate"] boolValue])
-            [buttons addObject:[self button:ECAnnotate icon:@"pencil.tip" title:en ? @"Edit" : @"标注"
+            [buttons addObject:[self button:ECAnnotate icon:@"pencil.tip" title:en ? @"Annotate" : @"标注"
                 help:en ? @"Annotate this image" : @"标注图片"]];
         [buttons addObject:[self button:ECHistory icon:@"clock.arrow.circlepath" title:en ? @"History" : @"历史"
             help:en ? @"Open clipboard history" : @"打开剪贴板历史"]];
     }
     self.actions = buttons;
-    CGFloat totalWidth = 0;
+    CGFloat widest = 55;
     for (ECNoticeButton *button in buttons) {
         CGFloat textWidth = [button.title sizeWithAttributes:@{NSFontAttributeName:button.font}].width;
-        CGFloat w = MIN(width-22, MAX(55,ceil(textWidth)+34));
-        button.frame = NSMakeRect(0,0,w,26);
-        totalWidth += w+6;
+        widest = MAX(widest,ceil(textWidth)+32);
     }
-    CGFloat extra = buttons.count ? MAX(0,floor((width-16-totalWidth)/buttons.count)) : 0;
-    CGFloat x = 11, y = 70;
-    for (ECNoticeButton *button in buttons) {
-        CGFloat w = NSWidth(button.frame)+extra;
-        if (x+w > width-11) { x = 11; y += 31; }
-        button.frame = NSMakeRect(x,y,w,26);
-        x += w+6;
+    // Balance wrapped actions, including the English six-button image card.
+    NSUInteger capacity = MAX(1,(NSUInteger)floor((width-16)/(widest+6)));
+    NSUInteger rows = MAX(1,(buttons.count+capacity-1)/capacity);
+    NSUInteger columns = MAX(1,(buttons.count+rows-1)/rows);
+    CGFloat y = 70;
+    for (NSUInteger i=0; i<buttons.count; ++i) {
+        NSUInteger column = i%columns;
+        NSUInteger count = MIN(columns,buttons.count-i+column);
+        CGFloat w = floor((width-16)/count)-6;
+        y = 70+(i/columns)*31;
+        buttons[i].frame = NSMakeRect(11+column*(w+6),y,w,26);
     }
     CGFloat height = copyCard ? y+37 : 70;
     [self setContentSize:NSMakeSize(width,height)];
@@ -305,7 +310,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     NSInteger command = sender.tag;
     if (command == ECDismiss) { ec_notice_close(owner.token); return; }
     if (owner.busy || owner.succeeded || !sender.enabled || ![owner.actions containsObject:sender] ||
-        command < ECCopy || command > ECHistory) return;
+        command < ECCopy || command > ECEditItem) return;
     owner.busy = YES;
     for (NSButton *button in owner.actions) button.enabled = NO;
     owner.summary.textColor = NSColor.secondaryLabelColor;
@@ -447,7 +452,7 @@ bool ec_notice_present(uint64_t token, const uint8_t *json, size_t len, ECNotice
             if (!model) return false;
             NSRect work = NSInsetRect(screenBounds(),12,12);
             if (NSWidth(work) < 220 || NSHeight(work) < 70) return false;
-            CGFloat width = MIN(floor(NSWidth(work)),[model[@"copy"] boolValue] ? 388 : 342);
+            CGFloat width = MIN(floor(NSWidth(work)),[model[@"copy"] boolValue] ? 404 : 342);
             card = [[ECNoticePanel alloc] initWithContentRect:NSMakeRect(0,0,width,70)
                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];
@@ -568,10 +573,10 @@ void ec_notice_preview(uint64_t token, const uint8_t *png, size_t len) {
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Notice check failed on line %d\n",__LINE__); return 1; } } while (0)
-static unsigned fired[32][6];
+static unsigned fired[32][ECEditItem+1];
 
 static void fixtureEvent(uint64_t token, uint32_t command) {
-    if (token >= 32 || command > ECHistory) abort();
+    if (token >= 32 || command > ECEditItem) abort();
     ++fired[token][command];
     if (command == ECDismiss) {
         if (findNotice(token) || fired[token][0] > 1) abort();
@@ -660,7 +665,9 @@ int main(void) {
         CHECK(fixture(1,@"top-right",YES,NO,YES));
         CHECK(!fixture(1,@"bottom-right",YES,NO,NO));
         ECNoticePanel *card = findNotice(1);
-        CHECK(card.actions.count == 5 && fits(card) && !card.visible);
+        CHECK(card.actions.count == 6 && fits(card) && !card.visible);
+        CHECK([control(card,ECEditItem).title isEqual:@"Edit"] &&
+              [control(card,ECAnnotate).title isEqual:@"Annotate"]);
         CHECK(!card.canBecomeKeyWindow && !card.canBecomeMainWindow && !card.hidesOnDeactivate);
         CHECK((card.styleMask & NSWindowStyleMaskNonactivatingPanel) && !card.restorable);
         CHECK(NSMaxY(card.position) == NSMaxY(card.work) && NSMaxX(card.position) == NSMaxX(card.work));
@@ -676,11 +683,11 @@ int main(void) {
         CHECK(card.icon.image && card.icon.image != symbolOnly);
         ec_notice_result(1,true,NULL,0);
         CHECK(!card.succeeded);
-        for (NSInteger command = ECCopy; command <= ECHistory; command++) {
+        for (NSInteger command = ECCopy; command <= ECEditItem; command++) {
             CHECK(click(card,command) && card.busy && fired[1][command] == 1);
             [card selectCommand:control(card,command)];
             CHECK(fired[1][command] == 1 && !click(card,ECCopy) && control(card,0).enabled);
-            ec_notice_result(1,command == ECHistory,NULL,0);
+            ec_notice_result(1,command == ECEditItem,NULL,0);
             CHECK(!card.busy);
         }
         CHECK(card.succeeded && !click(card,ECFavorite));
@@ -695,6 +702,7 @@ int main(void) {
         card = findNotice(2);
         CHECK([card.heading.stringValue isEqual:@"已复制"] && [card.summary.stringValue isEqual:@"内容已隐藏"]);
         CHECK(card.actions.count == 3 && !control(card,ECPin) && !control(card,ECAnnotate));
+        CHECK(!control(card,ECEditItem) && !click(card,ECEditItem));
         CHECK(NSMidX(card.position) == NSMidX(card.work) && NSMinY(card.position) == NSMinY(card.work));
         symbolOnly = card.icon.image;
         ec_notice_preview(2,png.bytes,png.length);
@@ -741,8 +749,9 @@ int main(void) {
         CHECK(fixtureWithTools(8,@"top-right",YES,NO,YES,NO));
         for (uint64_t token = 7; token <= 8; ++token) {
             card = findNotice(token);
-            CHECK(card.allowPreview && card.actions.count == 3 && fits(card));
+            CHECK(card.allowPreview && card.actions.count == 4 && fits(card));
             CHECK(!control(card,ECPin) && !control(card,ECAnnotate));
+        CHECK([control(card,ECEditItem).title isEqual:(token == 7 ? @"编辑" : @"Edit")]);
             symbolOnly = card.icon.image;
             ec_notice_preview(token,png.bytes,png.length);
             CHECK(card.icon.image && card.icon.image != symbolOnly && click(card,ECCopy));
@@ -763,6 +772,7 @@ int main(void) {
         ec_notice_close_all();
         for (unsigned i = 10; i <= 16; ++i) CHECK(fired[i][0] == 1);
         CHECK(!stack.count && !ticker && NSApp.keyWindow == key);
+        puts("Copy notices kept edit distinct from annotation and withheld edit for masked items.");
         puts("EaClip notice view and lifetime checks passed");
         return 0;
     }

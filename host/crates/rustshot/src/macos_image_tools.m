@@ -4,6 +4,8 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_image_adjust.h"
+#import "macos_gallery_gif.h"
+#import "macos_language.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -19,7 +21,7 @@ extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 typedef struct { uint32_t x, y, width, height; } ToolPlacement;
 typedef bool (*Planner)(const ToolSize *, size_t, uint32_t, uint32_t, uint32_t,
                         ToolPlacement *, ToolSize *);
-typedef struct { uint32_t mode, columns, gap; double seconds; } ToolOptions;
+typedef struct { uint32_t mode, columns, gap; double seconds; uint32_t colors; } ToolOptions;
 enum { RSVertical, RSHorizontal, RSGrid, RSLongImage, RSAnimation, RSPdf };
 
 NSString *rsImageToolError(int status) {
@@ -144,43 +146,51 @@ int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *out) {
     return rsToolLoadStill(source,(ToolLimits){1,32000000,65535},remaining,out);
 }
 
-static int encodeImages(NSArray *images, ToolOptions options, ToolSize canvas,
-                        const ToolPlacement *positions, NSURL *file, atomic_bool *cancel) {
-    BOOL gif = options.mode == RSAnimation;
+static int encodeImageGIF(NSArray *images, ToolOptions options, ToolSize canvas,
+                          const ToolPlacement *positions, int directory, const char *leaf,
+                          atomic_bool *cancel, struct stat *sealed) {
+    if (!isfinite(options.seconds) || options.seconds < .1 || options.seconds > 2) return ToolInput;
+    RSGifSpec spec = {canvas.width,canvas.height,(uint32_t)images.count,options.colors,
+                      (uint32_t)llround(options.seconds*60000),0};
+    int fd = openat(directory,leaf,O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC|O_WRONLY,0600);
+    if (fd < 0) return ToolSave;
+    @try {
+        if (fstat(fd,sealed)) return ToolSave;
+        bool ok = rsgWriteGIF(fd,spec,^bool(uint32_t i, uint8_t *rgba) {
+            if (atomic_load(cancel) || i >= images.count) return false;
+            ToolPlacement p = positions[i];
+            CGRect rect = CGRectMake(p.x,canvas.height-p.y-p.height,p.width,p.height);
+            return rsgDrawGIF(spec,rgba,(__bridge CGImageRef)images[i],rect);
+        },^bool(uint32_t completed) { return !atomic_load(cancel); });
+        if (atomic_load(cancel)) return ToolCancel;
+        return ok && !fsync(fd) && !fstat(fd,sealed) ? ToolOK : ToolSave;
+    } @finally { close(fd); }
+}
+
+static int encodeImages(NSArray *images, ToolSize canvas, const ToolPlacement *positions,
+                        NSURL *file, atomic_bool *cancel) {
     CGContextRef context = newBitmap(canvas);
     if (!context) return ToolSizeError;
     CGImageDestinationRef destination = CGImageDestinationCreateWithURL((__bridge CFURLRef)file,
-        gif ? CFSTR("com.compuserve.gif") : CFSTR("public.png"), gif ? images.count : 1, NULL);
+        CFSTR("public.png"), 1, NULL);
     if (!destination) {
         CGContextRelease(context);
         return ToolSave;
     }
     @try {
-        NSDictionary *timing = nil;
-        if (gif) {
-            NSDictionary *loop = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
-                @{(__bridge NSString *)kCGImagePropertyGIFLoopCount: @0}};
-            CGImageDestinationSetProperties(destination, (__bridge CFDictionaryRef)loop);
-            timing = @{(__bridge NSString *)kCGImagePropertyGIFDictionary:
-                @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(options.seconds)}};
-        }
         CGRect bounds = CGRectMake(0, 0, canvas.width, canvas.height);
         CGContextClearRect(context, bounds);
         CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
         for (NSUInteger i = 0; i < images.count; i++) {
             if (atomic_load(cancel)) return ToolCancel;
-            if (gif) {
-                CGContextSetRGBFillColor(context, 1, 1, 1, 1);
-                CGContextFillRect(context, bounds);
-            }
             ToolPlacement p = positions[i];
             // The layout uses top-left pixel coordinates. Quartz starts at the bottom.
             CGRect rect = CGRectMake(p.x, canvas.height - p.y - p.height, p.width, p.height);
             CGContextDrawImage(context, rect, (__bridge CGImageRef)images[i]);
-            if (gif || i + 1 == images.count) {
+            if (i + 1 == images.count) {
                 CGImageRef frame = CGBitmapContextCreateImage(context);
                 if (!frame) return ToolSave;
-                CGImageDestinationAddImage(destination, frame, (__bridge CFDictionaryRef)timing);
+                CGImageDestinationAddImage(destination, frame, NULL);
                 CGImageRelease(frame);
             }
         }
@@ -246,6 +256,21 @@ static int encodePdf(NSArray *sources, NSURL *file, ToolLimits limits,
     return complete ? ToolOK : ToolSave;
 }
 
+// One session exports once. Before the final rename, true means cancellation.
+// After publication claims the same flag, the worker never polls it again
+// and a late menu click must not announce cancellation.
+static bool retireImageExport(atomic_bool *retired) {
+    return !atomic_exchange(retired,true);
+}
+
+static int publishImageFile(int staging, const char *name, int directory, const char *leaf,
+                            atomic_bool *retired) {
+    if (!retireImageExport(retired)) return ToolCancel;
+    if (renameatx_np(staging,name,directory,leaf,RENAME_EXCL))
+        return errno == EEXIST ? ToolExists : ToolSave;
+    return ToolOK;
+}
+
 static int exportImagesTo(NSArray *urls, NSURL *target, ToolOptions options,
                           Planner planner, ToolLimits limits, atomic_bool *cancel, struct stat *published) {
     BOOL pdf = options.mode == RSPdf;
@@ -287,27 +312,35 @@ static int exportImagesTo(NSArray *urls, NSURL *target, ToolOptions options,
     int staging = -1;
     const char *leaf = filename.fileSystemRepresentation;
     const char *stage = name.fileSystemRepresentation;
+    struct stat sealed = {0};
     @try {
         if (fstat(dir,&st) || st.st_dev != destination.st_dev || st.st_ino != destination.st_ino ||
             mkdirat(dir,stage,0700)) return ToolSave;
         staging = gChild(dir,stage,YES);
         if (staging < 0 || fstat(staging,&st) || !currentToolPath(folder,YES,&st)) return ToolSave;
-        int status = pdf ? encodePdf(urls, file, limits, options.columns, options.gap, cancel)
-                         : encodeImages(images, options, canvas, cells.bytes, file, cancel);
+        int status = pdf ? encodePdf(urls,file,limits,options.columns,options.gap,cancel)
+            : options.mode == RSAnimation ? encodeImageGIF(images,options,canvas,cells.bytes,staging,leaf,cancel,&sealed)
+            : encodeImages(images,canvas,cells.bytes,file,cancel);
         if (status) return status;
         if (atomic_load(cancel)) return ToolCancel;
         // Also protect an existing destination created while encoding.
         if (!currentToolPath(parent,YES,&destination) || !currentToolPath(folder,YES,&st) ||
             fstatat(staging,leaf,&st,AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
             st.st_nlink != 1 || !st.st_size) return ToolSave;
-        if (renameatx_np(staging,leaf,dir,leaf,RENAME_EXCL))
-            return errno == EEXIST ? ToolExists : ToolSave;
+        if (options.mode == RSAnimation && (st.st_ino != sealed.st_ino ||
+            st.st_dev != sealed.st_dev || st.st_size != sealed.st_size)) return ToolSave;
+        status = publishImageFile(staging,leaf,dir,leaf,cancel);
+        if (status) return status;
         if (!currentToolPath(target,NO,&st)) return ToolSave;
         if (published) *published = st;
         return ToolOK;
     } @finally {
         if (staging >= 0) {
-            unlinkat(staging,leaf,0);
+            struct stat remaining;
+            if (options.mode != RSAnimation ||
+                (!fstatat(staging,leaf,&remaining,AT_SYMLINK_NOFOLLOW) &&
+                remaining.st_dev == sealed.st_dev && remaining.st_ino == sealed.st_ino))
+                unlinkat(staging,leaf,0);
             close(staging);
             unlinkat(dir,stage,AT_REMOVEDIR);
         }
@@ -360,7 +393,8 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     BOOL _history;
     NSSavePanel *_save;
     NSTableView *_table;
-    NSPopUpButton *_mode, *_columns, *_gap, *_speed;
+    NSPopUpButton *_mode, *_columns, *_gap, *_speed, *_colors;
+    NSTextField *_gapTitle;
     NSStatusItem *_progress;
     atomic_bool _cancel;
 }
@@ -419,7 +453,9 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     }
     BOOL gif = _mode.indexOfSelectedItem == RSAnimation;
     _columns.enabled = _mode.indexOfSelectedItem == RSGrid;
-    _gap.enabled = !gif;
+    _gap.hidden = gif;
+    _colors.hidden = !gif;
+    _gapTitle.stringValue = gif ? _colors.accessibilityLabel : (rsUIIsChinese() ? @"间距" : @"Gap");
     _speed.enabled = gif;
     NSString *name = _save.nameFieldStringValue.stringByDeletingPathExtension;
     _save.allowedContentTypes = gif ? @[UTTypeGIF] : @[UTTypePNG];
@@ -455,7 +491,9 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     [box addSubview:scroll];
     [_table reloadData];
     [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-    NSArray *labels = @[@"上移", _history ? @"恢复选择顺序" : @"按文件名排序", @"下移"];
+    BOOL zh = rsUIIsChinese();
+    NSArray *labels = zh ? @[@"上移", _history ? @"恢复选择顺序" : @"按文件名排序", @"下移"] :
+        @[@"Move Up", _history ? @"Restore Order" : @"Sort by Name", @"Move Down"];
     for (NSInteger i = 0; i < 3; ++i) {
         NSButton *button = [NSButton buttonWithTitle:labels[i] target:self action:@selector(order:)];
         button.tag = i - 1;
@@ -472,16 +510,26 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         [box addSubview:tip];
         return box;
     }
-    _mode = [self picker:@[@"纵向拼接", @"横向拼接", @"网格拼图", @"等宽长图", @"GIF 动图"]
-        title:@"布局" frame:NSMakeRect(52, 39, 162, 28) view:box];
+    _mode = [self picker:zh ? @[@"纵向拼接", @"横向拼接", @"网格拼图", @"等宽长图", @"GIF 动图"] :
+            @[@"Vertical",@"Horizontal",@"Grid",@"Equal Width",@"Animated GIF"]
+        title:zh ? @"布局" : @"Layout" frame:NSMakeRect(52, 39, 162, 28) view:box];
     _mode.target = self;
     _mode.action = @selector(modeChanged:);
     _columns = [self picker:@[@"2", @"3", @"4", @"5", @"6", @"7", @"8"]
-        title:@"列数" frame:NSMakeRect(281, 39, 156, 28) view:box];
-    _gap = [self picker:@[@"0 px", @"4 px", @"8 px", @"16 px", @"32 px"]
-        title:@"间距" frame:NSMakeRect(52, 5, 162, 28) view:box];
-    _speed = [self picker:@[@"0.1 秒", @"0.25 秒", @"0.5 秒", @"1 秒", @"2 秒"]
-        title:@"每帧" frame:NSMakeRect(281, 5, 156, 28) view:box];
+        title:zh ? @"列数" : @"Cols" frame:NSMakeRect(281, 39, 156, 28) view:box];
+    NSRect lower = NSMakeRect(77,5,137,28);
+    _gapTitle = [NSTextField labelWithString:@""];
+    _gapTitle.frame = NSMakeRect(0,10,76,21);
+    _gap = [[NSPopUpButton alloc] initWithFrame:lower pullsDown:NO];
+    [_gap addItemsWithTitles:@[@"0 px", @"4 px", @"8 px", @"16 px", @"32 px"]];
+    _gap.accessibilityLabel = zh ? @"间距" : @"Gap";
+    _colors = rsgGIFColorPicker(lower,zh ? @"颜色上限" : @"Color limit");
+    [box addSubview:_gapTitle];
+    [box addSubview:_gap];
+    [box addSubview:_colors];
+    _speed = [self picker:zh ? @[@"0.1 秒", @"0.25 秒", @"0.5 秒", @"1 秒", @"2 秒"] :
+            @[@"0.1 s", @"0.25 s", @"0.5 s", @"1 s", @"2 s"]
+        title:zh ? @"每帧" : @"Frame" frame:NSMakeRect(281, 5, 156, 28) view:box];
     [_speed selectItemAtIndex:2];
     return box;
 }
@@ -501,15 +549,15 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 }
 
 - (void)cancel:(id)sender {
-    atomic_store(&_cancel, true);
-    _progress.button.title = @"正在取消…";
+    if (!retireImageExport(&_cancel)) return;
+    _progress.button.title = rsUIIsChinese() ? @"正在取消…" : @"Cancelling…";
 }
 
 - (void)progress:(NSString *)title {
     _progress = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _progress.button.title = title;
     NSMenu *menu = [NSMenu new];
-    [menu addItemWithTitle:@"取消" action:@selector(cancel:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:rsUIIsChinese() ? @"取消" : @"Cancel" action:@selector(cancel:) keyEquivalent:@""].target = self;
     _progress.menu = menu;
 }
 
@@ -524,6 +572,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
         options.mode = (uint32_t)_mode.indexOfSelectedItem;
         options.columns = (uint32_t)_columns.titleOfSelectedItem.intValue;
         options.seconds = _speed.titleOfSelectedItem.doubleValue;
+        options.colors = _colors.titleOfSelectedItem.intValue;
     }
     [self progress:_pdf ? @"正在导出 PDF…" : @"正在合成图片…"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -553,8 +602,9 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 
 - (void)chooseOutput {
     _save = [NSSavePanel savePanel];
-    _save.title = _pdf ? @"将图片转为 PDF" : @"拼接图片与制作 GIF";
-    _save.prompt = @"导出";
+    _save.title = _pdf ? @"将图片转为 PDF" :
+        (rsUIIsChinese() ? @"拼接图片与制作 GIF" : @"Combine Images or Make GIF");
+    _save.prompt = rsUIIsChinese() ? @"导出" : @"Export";
     _save.delegate = self;
     _save.canCreateDirectories = YES;
     _save.nameFieldStringValue = @"EaClip";
@@ -717,8 +767,10 @@ static bool expectedPixel(CGImageSourceRef source, size_t index, size_t x, size_
 static int exportImages(NSArray *urls, NSURL *target, ToolOptions options,
                         Planner planner, ToolLimits limits, atomic_bool *cancel) {
     struct stat output = {0};
-    int status = exportImagesTo(urls,target,options,planner,limits,cancel,&output);
-    if (!status && !currentToolPath(target,NO,&output)) return ToolSave;
+    // Each synthetic export owns the same one-shot gate as a fresh session.
+    atomic_bool retired = atomic_load(cancel);
+    int status = exportImagesTo(urls,target,options,planner,limits,&retired,&output);
+    if (!status && (retireImageExport(&retired) || !currentToolPath(target,NO,&output))) return ToolSave;
     return status;
 }
 
@@ -749,6 +801,20 @@ static BOOL pdfMatches(NSURL *url, size_t count, BOOL firstRed, BOOL originalSiz
     return valid;
 }
 
+static BOOL gifFixtureOptions(NSURL *url, CGImageSourceRef source, NSUInteger colors, double seconds) {
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (data.length < 13 || CGImageSourceGetCount(source) != 2) return NO;
+    uint8_t packed = ((const uint8_t *)data.bytes)[10];
+    if (!(packed & 0x80) || (2u << (packed & 7)) != colors) return NO;
+    for (size_t i=0; i<2; ++i) {
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,i,NULL));
+        NSDictionary *gif = props[(__bridge NSString *)kCGImagePropertyGIFDictionary];
+        double value = [gif[(__bridge NSString *)kCGImagePropertyGIFDelayTime] doubleValue];
+        if (!isfinite(value) || fabs(value-seconds) > .011) return NO;
+    }
+    return YES;
+}
+
 int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
     @autoreleasepool {
         char root[PATH_MAX];
@@ -766,13 +832,24 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
         atomic_bool cancel = false;
         @try {
             if (!colourSource(first, YES) || !colourSource(second, NO)) return ToolInput;
-            ToolOptions pages = {RSPdf,0,0,0};
+            // Cancel exactly at the publication boundary, after the source
+            // exists. No timing dependency or interaction with the status bar.
+            int parent = gLocal(dir.path,YES);
+            if (parent < 0) return 97;
+            atomic_bool retired = false;
+            bool stopped = retireImageExport(&retired) &&
+                publishImageFile(parent,first.lastPathComponent.fileSystemRepresentation,
+                    parent,png.lastPathComponent.fileSystemRepresentation,&retired) == ToolCancel;
+            close(parent);
+            if (!stopped || ![NSFileManager.defaultManager fileExistsAtPath:first.path] ||
+                [NSFileManager.defaultManager fileExistsAtPath:png.path]) return 98;
+            ToolOptions pages = {RSPdf,0,0,0,0};
             if (exportImages(@[first],pdf,pages,planner,limits,&cancel) ||
                 !pdfMatches(pdf,1,YES,YES)) return 91;
             if (exportImages(sources,pdf,pages,planner,limits,&cancel) != ToolExists ||
                 !pdfMatches(pdf,1,YES,YES) || unlink(pdf.fileSystemRepresentation)) return 92;
             for (uint32_t mode = RSVertical; mode <= RSAnimation; ++mode) {
-                ToolOptions options = {mode, 2, 0, .25};
+                ToolOptions options = {mode, 2, 0, .25,256};
                 NSURL *target = mode == RSAnimation ? gif : png;
                 int result = exportImages(sources, target, options, planner, limits, &cancel);
                 if (result) return 10 * (mode + 1) + result;
@@ -783,6 +860,7 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
                 bool horizontal = mode == RSHorizontal || mode == RSGrid;
                 bool animated = mode == RSAnimation;
                 bool ok = CGImageSourceGetCount(source) == (animated ? 2 : 1) &&
+                    (!animated || gifFixtureOptions(target,source,options.colors,options.seconds)) &&
                     expectedPixel(source, 0, 1, 1, true) &&
                     expectedPixel(source, animated ? 1 : 0, horizontal ? 9 : 1,
                                   horizontal || animated ? 1 : 9, false);
@@ -805,14 +883,18 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
                 !pdfMatches(pdf,2,NO,NO) || unlink(pdf.fileSystemRepresentation)) return 93;
             for (int n=0; n<2; ++n) {
                 NSURL *target = n ? gif : png;
-                ToolOptions layout = {n ? RSAnimation : RSHorizontal,2,0,.25};
+                ToolOptions layout = {n ? RSAnimation : RSHorizontal,2,0,.25,64};
                 if (exportImages(history,target,layout,planner,limits,&cancel)) return 84;
                 CGImageSourceRef out = CGImageSourceCreateWithURL((__bridge CFURLRef)target,NULL);
                 if (!out) return 85;
-                bool match = expectedPixel(out,0,1,1,false) && expectedPixel(out,n,n ? 1 : 9,1,true);
+                bool match = (!n || gifFixtureOptions(target,out,layout.colors,layout.seconds)) &&
+                    expectedPixel(out,0,1,1,false) && expectedPixel(out,n,n ? 1 : 9,1,true);
                 CFRelease(out);
                 if (!match || unlink(target.fileSystemRepresentation)) return 86;
             }
+            ToolOptions invalid = {RSAnimation,2,0,.25,96};
+            if (exportImages(history,gif,invalid,planner,limits,&cancel) != ToolSave ||
+                [NSFileManager.defaultManager fileExistsAtPath:gif.path]) return 96;
             history[1].data = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
             if (exportImages(history,pdf,pages,planner,limits,&cancel) != ToolInput ||
                 [NSFileManager.defaultManager fileExistsAtPath:pdf.path]) return 94;
@@ -821,7 +903,7 @@ int rustshot_image_tools_fixture(Planner planner, ToolLimits limits) {
             if (prepareHistory(history,limits,&cancel) != ToolCancel) return 88;
             if (exportImages(history,pdf,pages,planner,limits,&cancel) != ToolCancel ||
                 [NSFileManager.defaultManager fileExistsAtPath:pdf.path]) return 95;
-            ToolOptions options = {RSVertical, 1, 0, .25};
+            ToolOptions options = {RSVertical, 1, 0, .25,0};
             if (exportImages(sources, png, options, planner, limits, &cancel) != ToolCancel ||
                 [NSFileManager.defaultManager fileExistsAtPath:png.path]) return 80;
             return ToolOK;

@@ -302,7 +302,27 @@ pub(crate) mod decode {
         path: &std::path::Path,
         edge: u32,
     ) -> Option<Vec<u8>> {
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        let raster = still_pixels(bytes, path, edge)?;
+        let mut output = Png::default();
+        image::codecs::png::PngEncoder::new(&mut output)
+            .write_image(
+                raster.as_raw(),
+                raster.width(),
+                raster.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        Some(output.0)
+    }
+
+    /// The quick chooser already consumes RGBA. Avoid a second codec job
+    /// between the last identity check and display of a local file.
+    pub(crate) fn still_pixels(
+        bytes: Vec<u8>,
+        path: &std::path::Path,
+        edge: u32,
+    ) -> Option<image::RgbaImage> {
+        if edge == 0 || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return None;
         }
         let format = ImageFormat::from_extension(path.extension()?)?;
@@ -370,16 +390,7 @@ pub(crate) mod decode {
         } else {
             raster
         };
-        let mut output = Png::default();
-        image::codecs::png::PngEncoder::new(&mut output)
-            .write_image(
-                raster.as_raw(),
-                raster.width(),
-                raster.height(),
-                image::ExtendedColorType::Rgba8,
-            )
-            .ok()?;
-        Some(output.0)
+        Some(raster)
     }
 }
 

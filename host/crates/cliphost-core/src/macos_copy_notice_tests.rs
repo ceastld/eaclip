@@ -244,6 +244,81 @@ fn macos_notice_expires_on_cancel_pause_reenable_expiry_and_hidden_rows() {
 }
 
 #[test]
+fn macos_notice_edit_opens_the_chosen_revision_after_another_copy() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let mut rich = ClipRecord::new_text("甲", "fixture");
+    rich.kind = ClipKind::HtmlClipItem;
+    rich.html_data = Some("<b>甲</b>".into());
+    let original = save(&host, &rich);
+    let first = rx.try_recv().unwrap();
+    let next = save(&host, &ClipRecord::new_text("乙", "fixture"));
+    let second = rx.try_recv().unwrap();
+    let snapshot = host.macos_notice_edit_detail(&first).unwrap();
+    assert_eq!(snapshot["id"], original.id);
+    assert_eq!(snapshot["htmlData"], "<b>甲</b>");
+    assert_eq!(snapshot, host.detail(&json!({"id":original.id})).unwrap());
+    assert_eq!(
+        host.macos_notice_edit_detail(&second).unwrap()["id"],
+        next.id
+    );
+    assert!(!snapshot["revision"].as_str().unwrap().is_empty());
+    host.patch_item(&json!({
+        "id":original.id, "title":"标题", "expectedRevision":snapshot["revision"]
+    }))
+    .unwrap();
+    assert!(!host.macos_notice_current(&first));
+    assert!(host.macos_notice_edit_detail(&first).is_err());
+    assert_eq!(
+        host.detail(&json!({"id":original.id})).unwrap()["htmlData"],
+        "<b>甲</b>"
+    );
+    assert_eq!(
+        host.macos_notice_edit_detail(&second).unwrap()["bodyText"],
+        "乙"
+    );
+    assert!(host
+        .patch_item(&json!({
+            "id":original.id, "title":"过期修改", "expectedRevision":snapshot["revision"]
+        }))
+        .is_err());
+}
+
+#[test]
+fn macos_notice_edit_rejects_masked_stale_and_retired_cards() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let mut row = save(&host, &ClipRecord::new_text("private body", "fixture"));
+    let old = rx.try_recv().unwrap();
+    row.title = Some("changed".into());
+    host.store().lock().save_clip(&row).unwrap();
+    assert!(host.macos_notice_edit_detail(&old).is_err());
+    send(&host, &row);
+    let mut expired = rx.try_recv().unwrap();
+    expired.expires = Instant::now();
+    assert!(host.macos_notice_edit_detail(&expired).is_err());
+    send(&host, &row);
+    let visible = rx.try_recv().unwrap();
+    let prepared = host.macos_notice_edit_detail(&visible).unwrap();
+    assert_eq!(prepared["title"], "changed");
+    host.config_update(&json!({"maskSensitiveText":true}))
+        .unwrap();
+    assert!(!host.macos_notice_current(&visible));
+    send(&host, &row);
+    let mut masked = rx.try_recv().unwrap();
+    masked.masked = false; // The immutable observation policy is authoritative.
+    let error = host.macos_notice_edit_detail(&masked).unwrap_err();
+    assert!(!error.contains("private body"));
+    host.config_update(&json!({"maskSensitiveText":false}))
+        .unwrap();
+    assert!(host.macos_notice_edit_detail(&masked).is_err());
+    send(&host, &row);
+    let removed = rx.try_recv().unwrap();
+    host.inner.lock().deferred_hidden.lock().insert(row.id);
+    assert!(host.macos_notice_edit_detail(&removed).is_err());
+}
+
+#[test]
 fn macos_notice_deduplication_binds_real_saved_row_and_full_rich_revision() {
     let (_root, host, mut rx) = fixture();
     enable(&host);

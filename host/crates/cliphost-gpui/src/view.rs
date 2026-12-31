@@ -1769,6 +1769,52 @@ impl ClipboardPreview {
         }).detach();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_notice_editor(
+        &mut self,
+        notice: &cliphost_core::host::MacCopyNotice,
+        edit: crate::editor::NoticeEdit,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(host) = self.model.host().filter(|h| h.macos_notice_current(notice)) else {
+            return Err(tr("复制提示已失效。", "Copy notice expired.").into());
+        };
+        if self.exit_pending
+            || self.main_transition_pending
+            || self.list_overlay_open()
+            || self.lan_companion_is_open(cx)
+            || self.menu_lease.is_some()
+            || self.favorite_lease.is_some()
+            || self.phrases.picking_source
+            || self.native_dragging
+            || cx.has_active_drag()
+            || self.search.read(cx).is_composing()
+            || self.favorites.as_ref().is_some_and(|v| {
+                v.read(cx).is_composing(cx) || v.read(cx).blocks_external_navigation()
+            })
+        {
+            return Err(tr(
+                "请先完成剪贴板中的操作。",
+                "Finish the current clipboard action first.",
+            )
+            .into());
+        }
+        EditorWindow::show_notice(
+            &mut self.editor_window,
+            host,
+            self.tokens.clone(),
+            self.dark,
+            edit,
+            cx,
+        )?;
+        // A pasteboard change can reorder the list while this editor is open.
+        // Only an explicit edit from the list should attach it again.
+        self.editor_followed_selection = None;
+        self.refresh_independent_surfaces(cx);
+        cx.notify();
+        Ok(())
+    }
+
     fn open_editor(&mut self, id: String, favorite: bool, cx: &mut Context<Self>) {
         let Some(host) = self.model.host() else {
             return;
@@ -1816,6 +1862,19 @@ impl ClipboardPreview {
         self.editor_window.is_some_and(|handle| {
             handle.read(cx).is_ok_and(|editor| !editor.is_closed())
         })
+    }
+
+    fn editor_owns_history_clicks(&self, cx: &gpui::App) -> bool {
+        if self.editor_followed_selection.is_some() {
+            return self.editor_is_open(cx);
+        }
+        // A copy-card edit stays on the requested record. While editing,
+        // single clicks still select rows without copying or sending them.
+        #[cfg(target_os = "macos")]
+        if let Some(editor) = self.editor_window.and_then(|handle| handle.read(cx).ok()) {
+            return editor.editing_history();
+        }
+        false
     }
 
     fn lan_companion_is_open(&self, cx: &gpui::App) -> bool {
@@ -1911,6 +1970,7 @@ impl ClipboardPreview {
             let current = view.read_with(cx, |this, _| {
                 !this.exit_pending && !this.favorites_active
                     && this.editor_window == Some(handle) && this.selected_id == id
+                    && this.editor_followed_selection.as_ref() == Some(&id)
             }).unwrap_or(false);
             let delivered = current && handle.update(cx, |editor, window, cx| {
                     editor.follow_selection(EditorTarget::History(id.clone()), window, cx);
@@ -6919,7 +6979,7 @@ impl ClipboardPreview {
                 let multi_select = crate::history_keyboard::shortcut_modifier(&modifiers);
                 this.click_select(index, multi_select, modifiers.shift);
                 this.focus.focus(window);
-                if this.editor_followed_selection.is_some() && this.editor_is_open(cx) {
+                if this.editor_owns_history_clicks(cx) {
                     this.sync_editor_selection(cx);
                     // The separate editor protects global hook routing. Give
                     // this explicitly clicked list real focus for arrow keys.

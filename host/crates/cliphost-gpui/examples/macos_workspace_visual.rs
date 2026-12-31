@@ -84,10 +84,13 @@ fn main() -> anyhow::Result<()> {
         paths.configs.join("GlobalConfig.json"),
         serde_json::to_vec(&config)?,
     )?;
+    let mut notice_ids = Vec::new();
     {
         let store = AppStore::open(&paths.db)?;
         for text in ["青屿设计周", "海岸艺术中心", "开幕导览 10:00"] {
-            store.insert_clip(&ClipRecord::new_text(text, "EaClip 演示"), true)?;
+            let item = ClipRecord::new_text(text, "EaClip 演示");
+            notice_ids.push(item.id.clone());
+            store.insert_clip(&item, true)?;
         }
         ensure!(store.counts()? == (3, 0), "Invalid workspace fixture data");
         if args[0] == "--list-fixture" {
@@ -112,7 +115,7 @@ fn main() -> anyhow::Result<()> {
     );
     let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(anyhow::Error::msg)?;
     if args[0] == "--list-fixture" {
-        list_search::exercise(tokens, host);
+        list_search::exercise(tokens, host, notice_ids);
         return Ok(());
     }
     Application::new().with_assets(DesignAssets).run(move |cx| {

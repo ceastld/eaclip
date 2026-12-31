@@ -29,6 +29,8 @@ struct DisplayRow<'a> {
     pinned: bool,
     #[serde(rename = "canOpen")]
     can_open: bool,
+    #[serde(rename = "canPreviewFile")]
+    can_preview_file: bool,
     #[serde(rename = "previewTruncated")]
     preview_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +80,7 @@ fn display_row<'a>(
             kind: "masked",
             pinned,
             can_open: false,
+            can_preview_file: false,
             preview_truncated: false,
             swatch: None,
         }
@@ -88,6 +91,7 @@ fn display_row<'a>(
             preview,
             kind,
             pinned,
+            can_preview_file: false,
             preview_truncated,
             swatch: swatch(kind, preview, truncated),
             // Only the entire visible body can authorize a click. Neither
@@ -166,6 +170,8 @@ mod native {
     const DELETE: u32 = 8;
     const PIN: u32 = 9;
     const OPEN_LINK: u32 = 10;
+    const PREVIEW_FILE: u32 = 11;
+    const HIDE_FILE: u32 = 12;
 
     unsafe extern "C" {
         fn ec_quick_install(
@@ -185,6 +191,14 @@ mod native {
         );
         fn ec_quick_finish(session: u64, error: *const u8, len: usize);
         fn ec_quick_panel_image(session: u64, index: u32, bytes: *const u8, len: usize);
+        fn ec_quick_panel_file(
+            session: u64,
+            index: u32,
+            width: u32,
+            height: u32,
+            rgba: *const u8,
+            len: usize,
+        );
         fn ec_quick_panel_disable_pin(session: u64);
         fn ec_quick_panel_gif(
             session: u64,
@@ -277,6 +291,25 @@ mod native {
         index: usize,
         revision: usize,
         page: usize,
+        file: bool,
+    }
+
+    impl PreviewRequest {
+        fn new(gesture: Arc<Gesture>, index: usize, page: usize, file: bool) -> Self {
+            // A → B → A, paging and collapsing a file all retire prior work.
+            let revision = gesture
+                .revision
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            gesture.image.store(index, Ordering::Release);
+            Self {
+                gesture,
+                index,
+                revision,
+                page,
+                file,
+            }
+        }
     }
 
     struct Bridge {
@@ -291,11 +324,9 @@ mod native {
     }
 
     impl Bridge {
-        fn request_preview(&self, gesture: Arc<Gesture>, index: usize, page: usize) {
-            // Both row A → B → A and a later page of A retire prior work.
-            let revision = gesture.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            gesture.image.store(index, Ordering::Release);
-            self.preview.send_replace(Some(PreviewRequest { gesture, index, revision, page }));
+        fn request_preview(&self, gesture: Arc<Gesture>, index: usize, page: usize, file: bool) {
+            self.preview
+                .send_replace(Some(PreviewRequest::new(gesture, index, page, file)));
         }
 
         fn accept(
@@ -348,17 +379,34 @@ mod native {
             if action != START && !gesture.data.get().is_some_and(|s| index < s.rows.len()) {
                 return false;
             }
+            if matches!(action, PREVIEW_FILE | HIDE_FILE) {
+                let Some(data) = gesture.data.get() else {
+                    return false;
+                };
+                if target.is_some()
+                    || version != gesture.version
+                    || !gesture.preview_current(index)
+                    || !data.can_preview_file(index)
+                    || (action == PREVIEW_FILE && !self.host.macos_quick_request_file(data, index))
+                {
+                    return false;
+                }
+                // A local preview has no authority to consume the paste
+                // target. Hiding it retires even an unfinished decoder.
+                self.request_preview(gesture, index, 0, action == PREVIEW_FILE);
+                return true;
+            }
             if action == PREVIEW {
                 // The gesture may re-confirm the same row while a page is
                 // loading. Do not replace that request with page zero.
                 if self.preview.borrow().as_ref().is_some_and(|old| {
                     old.index == index && Arc::ptr_eq(&gesture, &old.gesture)
-                        && gesture.data.get().and_then(|data| data.rows.get(index))
-                            .is_some_and(|row| row.preview_truncated)
+                        && (old.file || gesture.data.get().and_then(|data| data.rows.get(index))
+                            .is_some_and(|row| row.preview_truncated))
                 }) {
                     return true;
                 }
-                self.request_preview(gesture, index, 0);
+                self.request_preview(gesture, index, 0, false);
                 return true;
             }
             let command = match (action, target) {
@@ -423,7 +471,7 @@ mod native {
             {
                 return None;
             }
-            bridge.request_preview(gesture.clone(), index, page);
+            bridge.request_preview(gesture.clone(), index, page, false);
             Some(())
         }).ok().flatten().is_some()
     }
@@ -469,14 +517,16 @@ mod native {
 
     fn visible_row(session: &MacQuickSession, index: usize) -> Option<DisplayRow<'_>> {
         let row = session.rows.get(index)?;
-        display_row(
+        let mut visible = display_row(
             [&row.title, &row.preview, &row.source],
             &row.kind,
             row.pinned,
             row.truncated,
             row.preview_truncated,
             session.mask_sensitive,
-        )
+        )?;
+        visible.can_preview_file = visible.kind == "file" && session.can_preview_file(index);
+        Some(visible)
     }
 
     fn visible_kind(session: &MacQuickSession, index: usize) -> Option<&'static str> {
@@ -495,7 +545,12 @@ mod native {
         Text(Option<(String, usize)>),
         Rich(Vec<u8>),
         Image(Vec<u8>),
+        File(u32, u32, Vec<u8>, Instant),
         Animation(GifPreview),
+    }
+
+    fn retire_file(session: u64, index: usize) {
+        unsafe { ec_quick_panel_file(session, index as u32, 0, 0, std::ptr::null(), 0) }
     }
 
     #[repr(C)]
@@ -698,7 +753,7 @@ mod native {
         // enqueue a separate large allocation per row.
         cx.spawn(async move |cx| {
             while frames.changed().await.is_ok() {
-                let Some(PreviewRequest { gesture: g, index, revision, page }) =
+                let Some(PreviewRequest { gesture: g, index, revision, page, file }) =
                     frames.borrow_and_update().clone()
                 else {
                     continue;
@@ -716,6 +771,13 @@ mod native {
                             return None;
                         }
                         match visible_kind(data, index)? {
+                            "file" if file => {
+                                let (width, height, pixels) =
+                                    owner.macos_quick_file_pixels(data, index, || {
+                                        active.request_current(index, revision)
+                                    })?;
+                                Some(Frame::File(width, height, pixels, Instant::now()))
+                            }
                             "text" | "link" | "html" if data.rows[index].preview_truncated => {
                                 Some(Frame::Text(owner.macos_quick_text_page(data, index, page)))
                             }
@@ -782,7 +844,63 @@ mod native {
                         Some(Frame::Image(bytes)) => unsafe {
                             ec_quick_panel_image(g.id, index as u32, bytes.as_ptr(), bytes.len())
                         },
+                        Some(Frame::File(w, h, pixels, verified)) => {
+                            let valid = g
+                                .data
+                                .get()
+                                .is_some_and(|data| host.macos_quick_file_current(data, index));
+                            if !g.request_current(index, revision) {
+                                continue;
+                            }
+                            if !valid || verified.elapsed() > std::time::Duration::from_millis(150)
+                            {
+                                retire_file(g.id, index);
+                                continue;
+                            }
+                            unsafe {
+                                ec_quick_panel_file(
+                                    g.id,
+                                    index as u32,
+                                    w,
+                                    h,
+                                    pixels.as_ptr(),
+                                    pixels.len(),
+                                );
+                            }
+                            // Revalidate metadata while this one thumbnail is
+                            // on screen. No persistent file handle or cache.
+                            let checker = host.clone();
+                            cx.spawn(async move |cx| {
+                                while g.request_current(index, revision) {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(150))
+                                        .await;
+                                    if !g.request_current(index, revision) {
+                                        break;
+                                    }
+                                    let owner = checker.clone();
+                                    let active = g.clone();
+                                    let valid = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            active.request_current(index, revision)
+                                                && active.data.get().is_some_and(|data| {
+                                                    owner.macos_quick_file_unchanged(data, index)
+                                                })
+                                        })
+                                        .await;
+                                    if !valid {
+                                        if g.request_current(index, revision) {
+                                            retire_file(g.id, index);
+                                        }
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
                         Some(Frame::Animation(gif)) => present_gif(g.id, index as u32, gif),
+                        None if file => retire_file(g.id, index),
                         // Only image rows react to a missing thumbnail.
                         None => unsafe {
                             ec_quick_panel_image(g.id, index as u32, std::ptr::null(), 0)
@@ -809,6 +927,34 @@ mod native {
     pub(crate) fn capture_feature_changed() {
         // Keep previews, links and the original clipboard destination live.
         unsafe { ec_quick_panel_disable_pin(0) }
+    }
+
+    #[test]
+    fn macos_quick_file_thumbnail_expires_on_hide_switch_and_commit() {
+        let gesture = Arc::new(Gesture {
+            id: 12,
+            version: 4,
+            capture_epoch: crate::macos_capture_feature::epoch(),
+            data: OnceLock::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            image: AtomicUsize::new(usize::MAX),
+            revision: AtomicUsize::new(0),
+            committing: AtomicBool::new(false),
+        });
+        let request = |index, file| PreviewRequest::new(gesture.clone(), index, 0, file);
+        let current = |r: &PreviewRequest| r.file && gesture.request_current(r.index, r.revision);
+        assert!(!current(&request(1, false)));
+        let first = request(1, true);
+        assert!(current(&first));
+        assert!(!current(&request(1, false)) && !current(&first));
+        let reopened = request(1, true);
+        assert!(current(&reopened));
+        request(2, false);
+        let returned = request(1, false);
+        assert!(!current(&reopened) && !current(&returned));
+        let last = request(1, true);
+        gesture.committing.store(true, Ordering::Release);
+        assert!(!current(&last));
     }
 
     #[test]

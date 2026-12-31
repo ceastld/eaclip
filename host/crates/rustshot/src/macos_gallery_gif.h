@@ -19,6 +19,14 @@ void rsgPauseMovie(void);
 BOOL rsgMovieBusy(void);
 BOOL rsgOpenGIF(NSDictionary *entry);
 BOOL rsgGIFBusy(void);
+// One full opaque sRGB canvas at a time. All callbacks are synchronous on
+// the exporting worker. A zero progress value is a cancellation check.
+typedef struct { uint32_t width, height, frames, colors, step, duration; } RSGifSpec;
+typedef bool (^RSGifReader)(uint32_t index, uint8_t *rgba);
+typedef bool (^RSGifCheck)(uint32_t completed);
+bool rsgWriteGIF(int fd, RSGifSpec spec, RSGifReader readFrame, RSGifCheck check);
+bool rsgDrawGIF(RSGifSpec spec, uint8_t *rgba, CGImageRef frame, CGRect rect);
+NSPopUpButton *rsgGIFColorPicker(NSRect frame, NSString *label);
 // The recorder owns a separate, cancellable export. No gallery browser,
 // playback window or catalog entry is needed for its private input.
 enum { RSGRecordSeconds = 30, RSGRecordFPS = 10, RSGRecordSide = 960 };
@@ -27,7 +35,7 @@ enum { RSGRecordSeconds = 30, RSGRecordFPS = 10, RSGRecordSide = 960 };
 - (void)cancel;
 @end
 NSString *rsgExportRecordingGIF(RSGifJob *job, NSURL *source, struct stat expected,
-                                NSURL *target, struct stat folder, struct stat *published,
+                                NSURL *target, struct stat folder, uint32_t colors, struct stat *published,
                                 void (^progress)(uint32_t, uint32_t));
 typedef NS_ENUM(NSInteger, GalleryCopyResult) { GCopyDone, GCopyChanged, GCopyFailed };
 GalleryCopyResult rsgCopyData(NSPasteboard *board, NSData *bytes, NSString *type, int64_t expected);

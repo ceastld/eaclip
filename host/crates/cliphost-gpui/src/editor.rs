@@ -615,6 +615,117 @@ struct Loaded {
     folder_children: Vec<Value>,
 }
 
+/// An open request from a copy card carries the checked record, never a
+/// second lookup of the selected row or the current pasteboard contents.
+pub(crate) struct NoticeEdit {
+    id: String,
+    detail: Value,
+    raster: Option<Arc<image_preview::Preview>>,
+}
+
+impl NoticeEdit {
+    #[cfg(any(target_os = "macos", test))]
+    fn checked(detail: Value, raster: Option<Arc<image_preview::Preview>>) -> Result<Self, String> {
+        let id = text(&detail, "id");
+        if id.trim().is_empty()
+            || text(&detail, "revision").is_empty()
+            || (detail["kind"] == "ImageClipItem") != raster.is_some()
+        {
+            return Err(tr("记录已变化，请重新选择。", "Item changed. Select it again.").into());
+        }
+        Ok(Self { id, detail, raster })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare(
+        host: &HostState,
+        notice: &cliphost_core::host::MacCopyNotice,
+    ) -> Result<Self, String> {
+        let raster = if notice.image {
+            let bytes = host.macos_notice_preview(notice)?;
+            Some(Arc::new(
+                image_preview::Preview::from_notice(&bytes).ok_or_else(|| {
+                    tr(
+                        "图片无法预览，请在历史中检查原图。",
+                        "Cannot preview this image. Check it in History.",
+                    )
+                    .to_owned()
+                })?,
+            ))
+        } else {
+            None
+        };
+        // Recheck the record and capture policy after worker-side decoding.
+        Self::checked(host.macos_notice_edit_detail(notice)?, raster)
+    }
+}
+
+/// Use records in the visual probe's isolated store. No notice watcher,
+/// foreground keyboard event or system clipboard access is needed.
+#[cfg(all(target_os = "macos", debug_assertions, feature = "fusion"))]
+#[doc(hidden)]
+pub fn exercise_notice_editor(
+    host: Arc<HostState>,
+    tokens: DesignTokens,
+    ids: &[String],
+    cx: &mut App,
+) {
+    assert!(cliphost_core::is_headless());
+    assert_eq!(
+        std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(),
+        Ok("1")
+    );
+    assert_eq!(ids.len(), 3);
+    let snapshot = |index: usize| {
+        let detail = host.detail(&json!({ "id": ids[index] })).unwrap();
+        NoticeEdit::checked(detail, None).unwrap()
+    };
+    let original = snapshot(0).detail;
+    let mut existing = None;
+    let open = |existing: &mut Option<WindowHandle<EditorWindow>>, index, cx: &mut App| {
+        EditorWindow::show_notice(
+            existing,
+            host.clone(),
+            tokens.clone(),
+            false,
+            snapshot(index),
+            cx,
+        )
+    };
+    open(&mut existing, 0, cx).unwrap();
+    let handle = existing.unwrap();
+    let title = handle
+        .update(cx, |view, _, _| {
+            assert!(view.editing_history() && !view.loading && !view.dirty());
+            assert_eq!(view.target.id(), ids[0]);
+            assert_eq!(view.draft.body, "青屿设计周");
+            std::mem::replace(&mut view.draft.title, "未保存的标题".into())
+        })
+        .unwrap();
+    assert!(open(&mut existing, 1, cx).is_err());
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.target.id(), ids[0]);
+            assert_eq!(view.draft.title, "未保存的标题");
+            view.draft.title = title;
+            assert!(!view.dirty());
+        })
+        .unwrap();
+    open(&mut existing, 1, cx).unwrap();
+    assert!(existing == Some(handle));
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.target.id(), ids[1]);
+            assert_eq!(view.draft.body, "海岸艺术中心");
+            assert!(view.toggle_close_if_clean(window, cx).unwrap());
+        })
+        .unwrap();
+    assert_eq!(snapshot(0).detail, original);
+    println!(
+        "GPUI copy notice editing selected the requested item and protected an unsaved draft."
+    );
+}
+
 #[derive(Clone)]
 struct FilePathDrag {
     target: EditorTarget,
@@ -924,6 +1035,31 @@ impl EditorWindow {
         target: EditorTarget,
         cx: &mut App,
     ) -> Result<(), String> {
+        Self::open(existing, host, tokens, dark, target, None, cx)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show_notice(
+        existing: &mut Option<WindowHandle<Self>>,
+        host: Arc<HostState>,
+        tokens: DesignTokens,
+        dark: bool,
+        notice: NoticeEdit,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let target = EditorTarget::History(notice.id.clone());
+        Self::open(existing, host, tokens, dark, target, Some(notice), cx)
+    }
+
+    fn open(
+        existing: &mut Option<WindowHandle<Self>>,
+        host: Arc<HostState>,
+        tokens: DesignTokens,
+        dark: bool,
+        target: EditorTarget,
+        mut prepared: Option<NoticeEdit>,
+        cx: &mut App,
+    ) -> Result<(), String> {
         if target.id().trim().is_empty() {
             return Err(tr("未选择条目", "No item selected").into());
         }
@@ -933,8 +1069,25 @@ impl EditorWindow {
                 if this.is_closed() {
                     return Ok(false);
                 }
+                if prepared.is_some()
+                    && (this.close_state(cx).blocked_by().is_some() || this.error.is_some())
+                {
+                    return Err(tr(
+                        "请先完成或关闭正在编辑的条目。",
+                        "Finish or close the current edit first.",
+                    )
+                    .to_owned());
+                }
                 this.set_design_tokens(tokens.clone(), dark, cx);
-                this.select(target.clone(), window, cx);
+                if let Some(checked) = prepared.take() {
+                    this.selection_follower.clear();
+                    if let Some(lease) = this.lease.take() {
+                        lease.release();
+                    }
+                    this.load_initial(target.clone(), Some(checked), window, cx);
+                } else {
+                    this.select(target.clone(), window, cx);
+                }
                 crate::platform::dock_editor(window, host.host_hwnd())?;
                 if background_qa {
                     crate::platform::register_probe_window(window)
@@ -969,7 +1122,8 @@ impl EditorWindow {
                     if let Err(error) = crate::platform::register_probe_window(window) {
                         log::warn!("Editor window probe registration failed: {error}");
                     }
-                    let entity = cx.new(|cx| Self::new(host, tokens, dark, target, window, cx));
+                    let entity =
+                        cx.new(|cx| Self::new(host, tokens, dark, target, prepared, window, cx));
                     let weak = entity.downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
                         if let Some(entity) = weak.upgrade() {
@@ -1119,18 +1273,8 @@ impl EditorWindow {
         let _ = handle.update(cx, |this, window, cx| this.request_close(window, cx));
     }
 
-    /// The clipboard toolbar is a visibility toggle, not a save/cancel action.
-    /// Only a settled, unchanged editor may close through this entry point.
-    /// A blocked toggle leaves all drafts, pending selections and writes intact.
-    pub fn toggle_close_if_clean(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<bool, String> {
-        if self.released {
-            return Ok(true);
-        }
-        let state = ToolbarCloseState {
+    fn close_state(&self, cx: &App) -> ToolbarCloseState {
+        ToolbarCloseState {
             loading: self.loading,
             saving: self.saving,
             switching: self.leave.is_some()
@@ -1145,7 +1289,21 @@ impl EditorWindow {
             unapplied: self.rich_input.read(cx).unapplied_error().is_some()
                 || unapplied_bulk_paths(self.kind(), &self.file_bulk, &self.draft.file_paths),
             dirty: self.dirty(),
-        };
+        }
+    }
+
+    /// The clipboard toolbar is a visibility toggle, not a save/cancel action.
+    /// Only a settled, unchanged editor may close through this entry point.
+    /// A blocked toggle leaves all drafts, pending selections and writes intact.
+    pub fn toggle_close_if_clean(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if self.released {
+            return Ok(true);
+        }
+        let state = self.close_state(cx);
         if state.blocked_by().is_some() {
             // The caller shows a toolbar notice. Preserve genuine load/save
             // errors; a blocked visibility toggle is not a failed write.
@@ -1339,6 +1497,11 @@ impl EditorWindow {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn editing_history(&self) -> bool {
+        !self.is_closed() && !self.target.is_favorite()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.released
     }
@@ -1354,6 +1517,7 @@ impl EditorWindow {
         tokens: DesignTokens,
         dark: bool,
         target: EditorTarget,
+        prepared: Option<NoticeEdit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1527,7 +1691,7 @@ impl EditorWindow {
             paint_metadata,
         };
         this.configure_inputs(window, cx);
-        this.load(target, window, cx);
+        this.load_initial(target, prepared, window, cx);
         this
     }
 
@@ -1740,6 +1904,16 @@ impl EditorWindow {
     }
 
     fn load(&mut self, target: EditorTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_initial(target, None, window, cx)
+    }
+
+    fn load_initial(
+        &mut self,
+        target: EditorTarget,
+        prepared: Option<NoticeEdit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selection_follower.loaded(&target);
         // A retired modal still owns the pending slot until its actual reply.
         // Loading another item must not allow a second picker to overlap it.
@@ -1777,6 +1951,19 @@ impl EditorWindow {
         self.path_rebuild_pending = false;
         self.writes.forget(&target);
         cx.notify();
+        if let Some(checked) = prepared {
+            debug_assert_eq!(target.id(), checked.id);
+            let result = EditLease::begin(self.host.clone()).map(|lease| Loaded {
+                detail: checked.detail,
+                lease,
+                image: None,
+                can_annotate: checked.raster.is_some() && self.host.raishot_available(),
+                raster: checked.raster,
+                folder_children: Vec::new(),
+            });
+            self.finish_load(result, window, cx);
+            return;
+        }
         let host = self.host.clone();
         cx.spawn_in(window, async move |this, cx| {
             let requested = target.clone();
@@ -1825,48 +2012,7 @@ impl EditorWindow {
                     }
                     return;
                 }
-                this.loading = false;
-                match result {
-                    Ok(loaded) => {
-                        this.draft =
-                            DraftSnapshot::from_detail(&loaded.detail, target.is_favorite());
-                        this.detail = Some(loaded.detail);
-                        this.folder_children = loaded.folder_children;
-                        this.lease = Some(loaded.lease);
-                        this.image = loaded.image;
-                        this.raster = loaded.raster;
-                        this.can_annotate = loaded.can_annotate;
-                        this.tab = match this.kind() {
-                            "HtmlClipItem" | "QQRichTextItem" => ContentTab::Rich,
-                            _ => ContentTab::Body,
-                        };
-                        this.edit_version = 0;
-                        this.sync_inputs(window, cx);
-                        if this.tab == ContentTab::Rich {
-                            this.rich_input
-                                .update(cx, |input, cx| input.focus_first(window, cx));
-                        } else {
-                            let focus = if matches!(
-                                this.kind(),
-                                "TextClipItem" | "HtmlClipItem" | "QQRichTextItem"
-                            ) || target.is_favorite()
-                                && matches!(
-                                    this.kind(),
-                                    "ActionClipItem"
-                                        | "StepClipItem"
-                                        | "CmdClipItem"
-                                        | "LinkClipItem"
-                                ) {
-                                this.body_input.read(cx).focus_handle()
-                            } else {
-                                this.title_input.read(cx).focus_handle()
-                            };
-                            window.focus(&focus);
-                        }
-                    }
-                    Err(error) => this.error = Some(error),
-                }
-                cx.notify();
+                this.finish_load(result, window, cx);
             });
             if accepted.is_err() {
                 if let Some(lease) = unclaimed {
@@ -1875,6 +2021,52 @@ impl EditorWindow {
             }
         })
         .detach();
+    }
+
+    fn finish_load(
+        &mut self,
+        result: Result<Loaded, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        match result {
+            Ok(loaded) => {
+                self.draft = DraftSnapshot::from_detail(&loaded.detail, self.target.is_favorite());
+                self.detail = Some(loaded.detail);
+                self.folder_children = loaded.folder_children;
+                self.lease = Some(loaded.lease);
+                self.image = loaded.image;
+                self.raster = loaded.raster;
+                self.can_annotate = loaded.can_annotate;
+                self.tab = match self.kind() {
+                    "HtmlClipItem" | "QQRichTextItem" => ContentTab::Rich,
+                    _ => ContentTab::Body,
+                };
+                self.edit_version = 0;
+                self.sync_inputs(window, cx);
+                if self.tab == ContentTab::Rich {
+                    self.rich_input
+                        .update(cx, |input, cx| input.focus_first(window, cx));
+                } else {
+                    let focus = if matches!(
+                        self.kind(),
+                        "TextClipItem" | "HtmlClipItem" | "QQRichTextItem"
+                    ) || self.target.is_favorite()
+                        && matches!(
+                            self.kind(),
+                            "ActionClipItem" | "StepClipItem" | "CmdClipItem" | "LinkClipItem"
+                        ) {
+                        self.body_input.read(cx).focus_handle()
+                    } else {
+                        self.title_input.read(cx).focus_handle()
+                    };
+                    window.focus(&focus);
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
     }
 
     pub fn select(&mut self, target: EditorTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -2715,6 +2907,38 @@ impl Render for EditorWindow {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn macos_notice_edit_checks_snapshot_revision_and_verified_image_bytes() {
+        let rich = json!({
+            "id": "first", "revision": "rev-a", "kind": "HtmlClipItem",
+            "bodyText": "A", "htmlData": "<b>A</b>"
+        });
+        for key in ["id", "revision"] {
+            let mut incomplete = rich.clone();
+            incomplete[key] = json!("");
+            assert!(NoticeEdit::checked(incomplete, None).is_err());
+        }
+        let edit = NoticeEdit::checked(rich, None).unwrap();
+        let mut draft = DraftSnapshot::from_detail(&edit.detail, false);
+        draft.title = "New".into();
+        let patch = build_patch(&EditorTarget::History(edit.id), &edit.detail, &draft).unwrap();
+        assert_eq!(
+            patch,
+            json!({"id":"first","expectedRevision":"rev-a","title":"New"})
+        );
+        let image = json!({"id":"second", "kind":"ImageClipItem", "revision":"rev-b"});
+        assert!(NoticeEdit::checked(image.clone(), None).is_err());
+        assert!(image_preview::Preview::from_notice(b"invalid").is_none());
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(3, 2)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        let raster = Arc::new(image_preview::Preview::from_notice(data.get_ref()).unwrap());
+        assert_eq!(raster.dimensions, (3, 2));
+        assert!(NoticeEdit::checked(edit.detail, Some(raster.clone())).is_err());
+        assert!(NoticeEdit::checked(image, Some(raster)).is_ok());
+    }
 
     #[test]
     fn editor_save_respects_platform_and_capture_shortcuts() {

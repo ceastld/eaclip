@@ -84,11 +84,13 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_INPUT_SMOKE \
             crates/cliphost-gpui/src/macos_quick.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/quick-input"
-          "$RUNNER_TEMP/quick-input"
+          "$RUNNER_TEMP/quick-input" | tee "$RUNNER_TEMP/quick-input.txt"
+          grep -F 'Quick file preview kept the original copy and Option-release paste targets.' "$RUNNER_TEMP/quick-input.txt"
           xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_PANEL_SMOKE \
             crates/cliphost-gpui/src/macos_quick_panel.m -framework AppKit -framework ImageIO \
             -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/quick-panel"
           "$RUNNER_TEMP/quick-panel" | tee "$RUNNER_TEMP/quick-panel.txt"
+          grep -F 'Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.' "$RUNNER_TEMP/quick-panel.txt"
           grep -F 'Quick Copy and Paste passed long text and color swatch checks.' "$RUNNER_TEMP/quick-panel.txt"
 
       - name: Check favorite star placement, search and dismissal offscreen
@@ -102,7 +104,8 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -DEACLIP_NOTICE_SMOKE \
             crates/cliphost-gpui/src/macos_notice.m -framework AppKit -framework Foundation \
             -framework QuartzCore -framework ImageIO -framework CoreGraphics -o "$RUNNER_TEMP/notice"
-          "$RUNNER_TEMP/notice"
+          "$RUNNER_TEMP/notice" | tee "$RUNNER_TEMP/notice.txt"
+          grep -F 'Copy notices kept edit distinct from annotation and withheld edit for masked items.' "$RUNNER_TEMP/notice.txt"
 
       - name: Check history and favorites shortcuts without registering system hotkeys
         run: |
@@ -148,6 +151,8 @@ jobs:
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_gif_palette_limits_decoded_colors_and_preserves_timing ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_gif_palette_aborts_on_invalid_input_cancellation_or_write_failure ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_capture_disable_refuses_background_thread ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'test macos_capture::tests::private_pasteboard_round_trips_synthetic_png_and_rejects_stale_writes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'cropped_annotations_preserve_pixels_without_a_window ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -271,6 +276,7 @@ jobs:
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
             -- "$RUSTSHOT_LONG_FIXTURE" | tee "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Movie playback speed, volume, mute and loop checks passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Capture switch rejected hidden pins and pending work and allowed idle shutdown' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Read-only image and video previews kept navigation and blocked output tools' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Open pin controls, group filters, location and image shortcuts passed.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -409,6 +415,7 @@ jobs:
           cargo build --locked -p cliphost-gpui --example macos_workspace_visual --config 'profile.dev.package.gpui.opt-level=0'
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --list-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/list-search.txt"
+          grep -F 'GPUI copy notice editing selected the requested item and protected an unsaved draft.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'AppKit list hit testing folded on leave, respected manual folding and restored on hover.' "$RUNNER_TEMP/list-search.txt"
@@ -482,6 +489,13 @@ jobs:
             ceabox::tests:: ceabox_matcher::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_edit_opens_the_chosen_revision_after_another_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_edit_rejects_masked_stale_and_retired_cards ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_file_explicit_thumbnail_preserves_the_private_board_file_action ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_file_queue_rechecks_preview_before_and_after_arming ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_file_rejects_replacement_and_edited_pixels_before_paste ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_file_rechecks_selection_mask_record_and_cancellation ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_quick_file_skips_groups_unsafe_paths_and_bad_or_oversized_images ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_ocr_reads_only_managed_verified_images_and_caches_results ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_device_sync_requires_a_live_unmasked_grant_and_never_adopts_an_old_copy ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_device_sync_rechecks_image_consent_and_keeps_replays_off_the_clipboard ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -765,7 +779,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -778,6 +792,10 @@ jobs:
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_quick_file_thumbnail_expires_on_hide_switch_and_commit ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_edit_checks_snapshot_revision_and_verified_image_bytes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'toolbar_toggle_closes_only_a_clean_settled_editor ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'toolbar_toggle_protects_bulk_paths_not_yet_added_to_the_draft ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_isolation_and_socket_cleanup_do_not_touch_replacements ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_instance_secondary_reopens_same_host_then_recovers_a_crashed_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_entry_and_pending_favorite_routes_are_unambiguous ... ok' "$RUNNER_TEMP/mac-actions.txt"
