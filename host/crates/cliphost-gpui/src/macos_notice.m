@@ -907,7 +907,7 @@ static int checkNoticeLinks(void) {
 
 static BOOL fixturePaste(uint64_t token, BOOL copy, BOOL masked, BOOL image) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{
-        @"title":@"Copied", @"summary":@"#11223380", @"english":@(token % 2 == 0),
+        @"title":@"Copied", @"summary":@"#11223380", @"english":@((BOOL)(token % 2 == 0)),
         @"copy":@(copy), @"masked":@(masked), @"image":@(image),
         @"annotate":@YES, @"pinnable":@YES, @"paste":@YES, @"swatch":@[@17,@34,@51,@128]
     } options:0 error:NULL];

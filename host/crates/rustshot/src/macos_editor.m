@@ -1833,7 +1833,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSColor *sample;
 @property(strong) RSEToolPresets *toolPresets;
 @property(strong) NSMutableDictionary *pendingParameters;
-@property(strong) NSColor *pickedInk;
+@property(strong) NSColor *pickedInk, *canvasInk;
 @property NSUInteger inkOpacity, highlighterOpacity, editRevision;
 @property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
@@ -2111,14 +2111,25 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             if (rsepValidField(tool,field,value.unsignedIntegerValue)) next[field] = value;
         }
         [self.pendingParameters removeObjectsForKeys:next.allKeys];
+        // A solid cover consumes the pending color choice, including any
+        // opacity it must ignore. Do not transfer it to a later pen.
+        if (tool == RSECover) [self.pendingParameters removeObjectForKey:@"opacity"];
         [self.toolPresets remember:tool changes:next];
     }
+    if (rsepInk(tool)) {
+        self.canvasInk = self.pickedInk;
+        self.pickedInk = nil;
+    }
+    [self syncToolStyle];
+}
+- (void)syncToolStyle {
+    RSETool tool = self.tool;
+    if (!self.toolPresets || !rsepKeys()[@(tool)]) return;
     NSDictionary *s = [self.toolPresets style:tool];
     self.weightIndex = s[@"weight"] ? [s[@"weight"] unsignedIntegerValue] : 1;
     if (rsepInk(tool)) {
         self.colourIndex = [s[@"palette"] unsignedIntegerValue];
-        self.sample = self.pickedInk ?: (s[@"rgb"] ? rseRGBColour([s[@"rgb"] unsignedIntValue]) : nil);
-        self.pickedInk = nil;
+        self.sample = self.canvasInk ?: (s[@"rgb"] ? rseRGBColour([s[@"rgb"] unsignedIntValue]) : nil);
         if (rseHighlighter(tool)) self.highlighterOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 35;
         else self.inkOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 100;
     }
@@ -3775,6 +3786,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         owner.contentView = next;
         owner.delegate = next;
         owner.title = next.stitchBase ? rseEditorTitle(YES,NO) : (self.stitchBase.title ?: @"");
+        // Both documents share the preset file. Reload the active defaults
+        // while preserving this canvas's own temporary eyedropper sample.
+        [next syncToolStyle];
         [next refresh];
         [next layoutSubtreeIfNeeded];
         [owner invalidateCursorRectsForView:next];
@@ -4071,7 +4085,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return YES;
     }
     if (colour) {
-        self.pickedInk = nil;
+        self.canvasInk = self.pickedInk = nil;
         self.sample = colour;
         self.draft.colour = colour;
         [self rememberParameters:@{@"rgb":@(rgb)}];
@@ -4464,7 +4478,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [m.path addObject:self.vertexRedo.lastObject];
         [self.vertexRedo removeLastObject];
     } else if (action == RSEColour) {
-        self.sample = nil;
+        self.canvasInk = self.sample = nil;
         self.colourIndex = (self.colourIndex+1)%self.palette.count;
         m.colour = self.palette[self.colourIndex];
         [self rememberParameters:@{@"palette":@(self.colourIndex)}];
@@ -5552,7 +5566,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             break;
         }
         case RSEColour:
-            self.pickedInk = nil;
+            self.canvasInk = self.pickedInk = nil;
             self.sample = nil;
             self.colourIndex = (self.colourIndex + 1) % self.palette.count;
             [self rememberParameters:@{@"palette":@(self.colourIndex)}];
@@ -8233,6 +8247,22 @@ static int rseSmokePresets(id source) {
                 [v configure];
                 return v;
             };
+            RSEToolPresets *shared = [RSEToolPresets new];
+            RSECanvas *other = canvas(shared);
+            [other invoke:RSEEdit];
+            [other rememberParameters:@{@"rgb":@0x112233,@"opacity":@0}];
+            [other invoke:RSECover];
+            if (other.currentOpacity != 100 || rseColourRGB(other.sample) != 0x112233 ||
+                other.pendingParameters[@"opacity"]) return 1186;
+            [other invoke:RSEPen];
+            if (other.currentOpacity != 100 || [shared style:RSEPen][@"opacity"]) return 1187;
+            [other invoke:RSEText];
+            [shared remember:RSEText changes:@{@"rgb":@0x123456,@"opacity":@72,@"font":@29}];
+            [other syncToolStyle];
+            RSEMark *glyph = rseEffectFixture(RSEText,CGPointMake(50,50),CGPointMake(50,50));
+            [other applyInkToMark:glyph];
+            if (rseColourRGB(glyph.colour) != 0x123456 || glyph.opacity.integerValue != 72 ||
+                glyph.fontSize != 29) return 1188;
             RSECanvas *v = canvas(styles);
             [v invoke:RSEColour];
             [v invoke:RSEWeight];
@@ -8297,6 +8327,7 @@ static int rseSmokePresets(id source) {
             v.sample = v.pickedInk = rseRGBColour(0x012345);
             [v invoke:RSEPen];
             [v invoke:RSEWeight];
+            [v syncToolStyle];
             if (rseColourRGB(v.sample) != 0x012345 || !styles.dirty) return 1164;
             struct stat info;
             if (!fstatat(profile,name,&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 1165;
