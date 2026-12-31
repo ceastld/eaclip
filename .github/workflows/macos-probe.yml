@@ -105,6 +105,7 @@ jobs:
             crates/cliphost-gpui/src/macos_notice.m -framework AppKit -framework Foundation \
             -framework QuartzCore -framework ImageIO -framework CoreGraphics -o "$RUNNER_TEMP/notice"
           "$RUNNER_TEMP/notice" | tee "$RUNNER_TEMP/notice.txt"
+          grep -F 'Nonactivating notices gated paste on a fresh click and drew validated color swatches.' "$RUNNER_TEMP/notice.txt"
           grep -F 'Copy notices opened only a complete painted web address after an explicit click.' "$RUNNER_TEMP/notice.txt"
           grep -F 'Copy notices kept edit distinct from annotation and withheld edit for masked items.' "$RUNNER_TEMP/notice.txt"
 
@@ -113,6 +114,7 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -DEACLIP_STATUS_SMOKE \
             crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/status"
           "$RUNNER_TEMP/status" | tee "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Copy notice paste stayed independent of list shortcuts and rejected stale toggles.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Workspace mirrors the active Mac session and rejects stale shortcut changes.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Capture toggle preserved clipboard shortcuts and rejected stale Mac actions.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Clipboard shortcuts took priority over saved capture conflicts after restart.' "$RUNNER_TEMP/workspace-commands.txt"
@@ -152,6 +154,8 @@ jobs:
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           cargo test --locked -p rustshot --lib --features embedded-host | tee "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_ocr_filter_classifies_only_matching_vision_lines ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_ocr_filter_separates_manual_erase_from_automatic_and_undo ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_favorite_region_delivers_only_the_current_result_once ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_embedded_gallery_binds_profile_and_rejects_stale_media_and_cancelled_actions ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_embedded_gallery_rejects_path_keys_and_non_image_edits ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -285,6 +289,8 @@ jobs:
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
             -- "$RUSTSHOT_LONG_FIXTURE" 2>&1 | tee "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Per-tool annotation presets, safe storage and isolated edits passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Screenshot OCR line filtering, restore, protected erasure and undo passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation marquee selection, scoped Select All and protected groups passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Duplicate pins kept editable text and layers independent and blocked stale or private copies.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -528,6 +534,10 @@ jobs:
             ceabox::tests:: ceabox_matcher::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_color_requires_complete_unmasked_plain_body ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_paste_binds_card_policy_revision_epoch_and_idle_output ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_paste_private_board_checks_target_version_and_single_press ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_paste_private_board_rechecks_files_before_write_and_press ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_table_css_preserves_excel_cells_and_inline_precedence_in_html_and_rtf ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_table_css_ignores_active_markup_external_styles_and_unselected_data ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_table_css_falls_back_to_the_selection_only_at_limits_or_with_attachments ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -860,6 +870,8 @@ jobs:
             ceabox::tests:: ceabox::localization_tests:: ceabox::streaming_tests:: \
             editor_save_respects_platform_and_capture_shortcuts editor_image_zoom_uses_the_platform_command_key \
             rich_shortcuts_respect_platform_ime_and_document_kind | tee "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_swatch_requires_matching_complete_plain_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_paste_is_explicit_session_only_and_never_for_masked_items ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorite_capture_requires_the_rendered_page_folder_and_feature_epoch ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorite_capture_sidebar_rejects_reopened_tabs_and_stale_history ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_embedded_gallery_matches_local_dates_categories_and_each_query_term ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -177,6 +177,13 @@ pub(super) mod native {
         STATE.lock().session()
     }
 
+    // A notice paste has already been admitted by the interactive worker.
+    // The final AX callback must never wait on an in-progress observation.
+    #[cfg(not(test))]
+    pub(crate) fn macos_try_notice_session() -> Option<u64> {
+        STATE.try_lock()?.session()
+    }
+
     pub fn macos_text_monitoring() -> bool {
         session().is_some()
     }

@@ -1,5 +1,6 @@
 //! A list paste belongs to the page and ordered selection accepted before
 //! returning to the original app. It never resolves a new receiver or retries.
+use super::macos_copy_notice::MacCopyNotice;
 use super::macos_text_actions::MacTextPreview;
 use super::*;
 use crate::clipboard_payload::MAX_LIST_TEXT_BYTES;
@@ -158,6 +159,11 @@ impl HostState {
 
 enum Origin {
     TextResult(Box<MacTextPreview>),
+    Notice {
+        card: Arc<MacCopyNotice>,
+        epoch: u64,
+        current: fn(u64) -> bool,
+    },
     List {
         _presentation: NativeRevealRequest,
         ticket: NativeClipboardActionRequest,
@@ -175,6 +181,22 @@ impl Origin {
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
         match self {
             Self::TextResult(preview) => preview.paste_current(host, inner),
+            Self::Notice {
+                card,
+                epoch,
+                current,
+            } => {
+                current(*epoch)
+                    && !host.keyboard_input_qa
+                    && inner.native_reveal_in_flight == 0
+                    && inner.native_context_menu.is_none()
+                    && !inner.spa_modal_open
+                    && !inner.spa_overlay_open
+                    && !inner.has_open_host_overlay
+                    && !inner.ole_drag_active
+                    && output_idle(inner)
+                    && card.paste_current(host, inner)
+            }
             Self::List { ticket, .. } => host
                 .verify_native_clipboard_action_locked(inner, ticket)
                 .is_ok(),
@@ -256,6 +278,39 @@ struct Selection {
 }
 
 impl Selection {
+    // A non-activating notice has its own lifetime, independent of a visible
+    // list or search window. Never acquire a new target on the worker.
+    fn notice(
+        host: &HostState,
+        card: Arc<MacCopyNotice>,
+        received: Instant,
+        epoch: u64,
+        current: fn(u64) -> bool,
+    ) -> Result<(Self, Vec<ClipRecord>), String> {
+        if !Instant::now()
+            .checked_duration_since(received)
+            .is_some_and(|age| age <= Duration::from_millis(300))
+            || !current(epoch)
+            || card.paste_attempted()
+        {
+            return Err(retired());
+        }
+        let id = card.paste_id().to_owned();
+        let origin = Origin::Notice {
+            card,
+            epoch,
+            current,
+        };
+        Self::capture_origin(
+            host,
+            &[id],
+            false,
+            false,
+            origin,
+            received + Duration::from_secs(10),
+        )
+    }
+
     fn text_result(
         host: &HostState,
         preview: MacTextPreview,
@@ -467,6 +522,12 @@ impl Selection {
                 favor_as_clip(&favor).map_err(|_| unsupported())?
             } else {
                 let row = db.get_clip(id).map_err(|_| retired())?;
+                if let Origin::Notice { card, .. } = &self.origin {
+                    if !card.matches_paste_row(&row) {
+                        card.cancel();
+                        return Err(retired());
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if let Origin::Search { revision, .. } = &self.origin {
                     if crate::ceabox::clip_revision(&row) != Some(*revision) {
@@ -796,22 +857,45 @@ mod native {
             } else {
                 None
             };
-            let published = payload.write_macos_if_unchanged(version, || {
-                if !gate() {
-                    return Err(retired());
-                }
-                target(version, false, &gate)?;
+            let notice = match &selection.origin {
+                Origin::Notice { card, .. } => Some(card.as_ref()),
+                _ => None,
+            };
+            let result = (|| {
+                let published = payload.write_macos_if_unchanged(version, || {
+                    if !gate() {
+                        return Err(retired());
+                    }
+                    target(version, false, &gate)?;
+                    verify(&selection, &pins, host)?;
+                    if !gate() || notice.is_some_and(|card| !card.claim_publication()) {
+                        return Err(retired());
+                    }
+                    Ok(())
+                })?;
                 verify(&selection, &pins, host)?;
                 if !gate() {
                     return Err(retired());
                 }
-                Ok(())
-            })?;
-            verify(&selection, &pins, host)?;
-            if !gate() {
-                return Err(retired());
+                // Check the held local descriptors again if the final AX
+                // query was slow. Do not traverse paths or read file bytes.
+                target(published, true, &|| {
+                    (notice.is_none()
+                        || pins
+                            .iter()
+                            .all(|p| Pin::stamp(&p.file).ok() == Some(p.stamp)))
+                        && gate()
+                })
+            })();
+            if result.is_err() && notice.is_some_and(MacCopyNotice::paste_attempted) {
+                // A native write error may follow clearContents. A failed
+                // Press may have been handled by the other app already.
+                return Err(tr(
+                    "剪贴板可能已更新，粘贴结果未确认。请检查目标内容，不要重复粘贴。",
+                    "The clipboard may have changed. Paste was not confirmed. Check the destination and do not paste again.",
+                ).into());
             }
-            target(published, true, &gate)?;
+            result?;
             drop(settings);
             drop(operation);
             for id in &selection.ids {
@@ -836,6 +920,35 @@ mod native {
     }
 
     impl HostState {
+        /// Worker only. The callback must be a non-blocking atomic epoch
+        /// check, including when invoked immediately before the AX press.
+        pub fn macos_paste_notice(
+            &self,
+            notice: Arc<MacCopyNotice>,
+            target: MacPasteTarget,
+            version: i64,
+            received: Instant,
+            epoch: u64,
+            current: fn(u64) -> bool,
+        ) -> Result<(), String> {
+            if version < 0 || !current(epoch) || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            self.require_external_effects("paste copy notice")
+                .map_err(|_| retired())?;
+            let (selection, rows) = Selection::notice(self, notice, received, epoch, current)?;
+            let prepared = MacListPaste::prepare(self, selection, &rows)?;
+            if prepared.version != version || pasteboard_version() != Some(version) {
+                return Err(retired());
+            }
+            prepared.deliver(
+                self,
+                &AtomicBool::new(false),
+                || target.begin(),
+                |version, press, gate| target.guarded(version, press, &gate),
+            )
+        }
+
         pub fn macos_prepare_text_paste(
             &self,
             preview: MacTextPreview,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::macos_copy_notice::{test_fixture as notice_fixture, test_save as save_notice};
 
 fn fixture() -> (tempfile::TempDir, HostState) {
     crate::clipboard::force_headless(true);
@@ -40,6 +41,209 @@ fn capture(
         &host.capture_native_clipboard_action(None)?,
         Instant::now() + Duration::from_secs(10),
     )
+}
+
+#[test]
+fn macos_notice_paste_binds_card_policy_revision_epoch_and_idle_output() {
+    static EPOCH: AtomicU64 = AtomicU64::new(7);
+    fn current(epoch: u64) -> bool {
+        EPOCH.load(Ordering::Acquire) == epoch
+    }
+    let (_root, host, mut rx) = notice_fixture();
+    host.config_update(&json!({"showCopyMessage":true}))
+        .unwrap();
+    host.inner.lock().window_visible = false;
+    let mut rich = ClipRecord::new_text("first", "fixture");
+    rich.kind = ClipKind::HtmlClipItem;
+    rich.html_data = Some("<b>first</b>".into());
+    let mut saved = save_notice(&host, &rich);
+    let card = Arc::new(rx.try_recv().unwrap());
+    save_notice(&host, &ClipRecord::new_text("second", "fixture"));
+    let other = Arc::new(rx.try_recv().unwrap());
+    let capture = |at, epoch| Selection::notice(&host, card.clone(), at, epoch, current);
+    assert!(capture(Instant::now() - Duration::from_secs(1), 7).is_err());
+    assert!(capture(Instant::now() + Duration::from_secs(1), 7).is_err());
+    assert!(capture(Instant::now(), 6).is_err());
+    let (selection, rows) = capture(Instant::now(), 7).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, saved.id);
+    assert_eq!(rows[0].html_data, rich.html_data);
+    let hidden = host.inner.lock().deferred_hidden.clone();
+    hidden.lock().insert(saved.id.clone());
+    assert!(!selection.current(&host));
+    hidden.lock().remove(&saved.id);
+    host.inner.lock().qp.overlay_visible = true;
+    assert!(!selection.current(&host));
+    host.inner.lock().qp.overlay_visible = false;
+    host.inner.lock().fifo = Some(vec![saved.id.clone()]);
+    assert!(!selection.current(&host));
+    host.inner.lock().fifo = None;
+    host.inner.lock().spa_overlay_open = true;
+    assert!(!selection.current(&host));
+    host.inner.lock().spa_overlay_open = false;
+    assert!(selection.current(&host));
+    EPOCH.store(9, Ordering::Release);
+    assert!(!selection.current(&host));
+    assert!(capture(Instant::now(), 7).is_err());
+    assert!(capture(Instant::now(), 9).is_ok());
+    saved.html_data = Some("<i>first</i>".into());
+    host.store().lock().save_clip(&saved).unwrap();
+    assert!(capture(Instant::now(), 9).is_err());
+    assert!(!card.paste_attempted());
+    host.set_clip_monitor_live(false);
+    host.set_clip_monitor_live(true);
+    assert!(Selection::notice(&host, other, Instant::now(), 9, current).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_paste_private_board_checks_target_version_and_single_press() {
+    use std::cell::Cell;
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let (_root, host, mut rx) = notice_fixture();
+    host.config_update(&json!({"showCopyMessage":true}))
+        .unwrap();
+    for mode in 0..8 {
+        let text = format!("private-notice-{mode}");
+        save_notice(&host, &ClipRecord::new_text(&text, "fixture"));
+        let card = Arc::new(rx.try_recv().unwrap());
+        let capture = || {
+            Selection::notice(&host, card.clone(), Instant::now(), 5, |epoch| {
+                EPOCH.load(Ordering::Acquire) == epoch
+            })
+        };
+        EPOCH.store(5, Ordering::Release);
+        if mode == 0 {
+            // The public entry must stay inert in a headless run. All actual
+            // publication checks below target a private board and fake AX.
+            let absent = unsafe { MacPasteTarget::from_raw(std::ptr::null_mut()) };
+            assert!(host
+                .macos_paste_notice(card.clone(), absent, 0, Instant::now(), 5, |_| true)
+                .is_err());
+            assert!(!card.paste_attempted());
+        }
+        let (selection, rows) = capture().unwrap();
+        let mut plan = MacListPaste::prepare(&host, selection, &rows).unwrap();
+        let version = plan.version;
+        if mode == 1 {
+            plan.version += 1_i64 << 32;
+        }
+        let checks = Cell::new(0);
+        let presses = Cell::new(0);
+        let result = plan.deliver(
+            &host,
+            &AtomicBool::new(false),
+            || if mode == 2 { Err(retired()) } else { Ok(()) },
+            |actual, press, gate| {
+                if !press {
+                    assert_eq!(actual, version);
+                    checks.set(checks.get() + 1);
+                    if mode == 3 {
+                        return Err(retired());
+                    }
+                    if mode == 4 {
+                        EPOCH.store(7, Ordering::Release);
+                    }
+                } else {
+                    assert_ne!(actual, version);
+                    assert!(card.paste_attempted());
+                    if mode == 5 {
+                        return Err(retired());
+                    }
+                    if mode == 6 {
+                        EPOCH.store(7, Ordering::Release);
+                    }
+                    if !gate() {
+                        return Err(retired());
+                    }
+                    presses.set(presses.get() + 1);
+                    if mode == 7 {
+                        return Err(retired());
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(checks.get(), if matches!(mode, 1 | 2) { 0 } else { 1 });
+        assert_eq!(presses.get(), if matches!(mode, 0 | 7) { 1 } else { 0 });
+        assert_eq!(result.is_ok(), mode == 0);
+        assert_eq!(card.paste_attempted(), mode == 0 || mode >= 5);
+        if mode >= 5 {
+            let error = result.unwrap_err();
+            assert!(!error.contains(&text));
+            assert!(error.contains("不要重复粘贴") || error.contains("do not paste again"));
+        }
+        if card.paste_attempted() {
+            EPOCH.store(5, Ordering::Release);
+            assert!(capture().is_err());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_paste_private_board_rechecks_files_before_write_and_press() {
+    let (root, host, mut rx) = notice_fixture();
+    host.config_update(&json!({"showCopyMessage":true}))
+        .unwrap();
+    for before_write in [true, false] {
+        let path = root.path().join(format!("ref-{before_write}.txt"));
+        std::fs::write(&path, b"original").unwrap();
+        let mut file = ClipRecord::new_text(format!("ref-{before_write}"), "fixture");
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec![path.to_str().unwrap().to_owned()];
+        save_notice(&host, &file);
+        let card = Arc::new(rx.try_recv().unwrap());
+        let (selection, rows) =
+            Selection::notice(&host, card.clone(), Instant::now(), 1, |_| true).unwrap();
+        let plan = MacListPaste::prepare(&host, selection, &rows).unwrap();
+        if before_write {
+            std::fs::rename(&path, root.path().join("old.txt")).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+        }
+        let result = plan.deliver(
+            &host,
+            &AtomicBool::new(false),
+            || {
+                assert!(!before_write);
+                Ok(())
+            },
+            |_, press, gate| {
+                if press {
+                    std::fs::write(&path, b"changed while querying target").unwrap();
+                    assert!(!gate());
+                    return Err(retired());
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(card.paste_attempted(), !before_write);
+    }
+    // A managed image has an expected digest even before the user clicks.
+    // A different, equally decodable PNG under its old name cannot be used.
+    let folder = host.inner.lock().paths.image_temp.clone();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("notice.png");
+    let write_png = |w| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(w, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, png.get_ref()).unwrap();
+        crate::model::sha256_hex(png.get_ref())
+    };
+    let mut image = ClipRecord::new_text("", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = Some(path.to_str().unwrap().to_owned());
+    image.content_hash = write_png(2);
+    save_notice(&host, &image);
+    let card = Arc::new(rx.try_recv().unwrap());
+    assert_ne!(write_png(3), image.content_hash);
+    let (selection, rows) =
+        Selection::notice(&host, card.clone(), Instant::now(), 1, |_| true).unwrap();
+    assert!(MacListPaste::prepare(&host, selection, &rows).is_err());
+    assert!(!card.paste_attempted());
 }
 
 #[test]

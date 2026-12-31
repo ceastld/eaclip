@@ -189,6 +189,11 @@ impl ResultSelection {
         !self.edits.is_empty()
     }
 
+    #[cfg(any(target_os = "macos", all(windows, test)))]
+    pub(crate) fn trim_undo(&mut self, limit: usize) {
+        self.edits.drain(..self.edits.len().saturating_sub(limit));
+    }
+
     /// 一次排除或恢复对应一个增量；自动开关不进入该历史。
     pub(crate) fn undo(&mut self) -> bool {
         let Some(edit) = self.edits.pop() else {

@@ -4,19 +4,32 @@
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
+#import "macos_swatch.h"
+#ifndef EACLIP_NOTICE_SMOKE
+#import <ApplicationServices/ApplicationServices.h>
+extern void *eaclip_notice_snapshot(int32_t pid);
+#endif
+#include <stdatomic.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
 typedef void (*ECNoticeEvent)(uint64_t, uint32_t);
-enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem, ECOpenLink };
+enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem, ECOpenLink, ECPaste };
 typedef enum { ECTopRight, ECBottomRight, ECBottomCenter } ECPlacement;
 
 void ec_notice_close(uint64_t token);
 void ec_notice_close_all(void);
 
+// Only the main thread may change this value. The worker reads it right
+// before writing or invoking Paste. Odd epochs identify enabled sessions.
+static _Atomic(uint64_t) pasteEpoch;
+uint64_t ec_notice_paste_epoch(void) { return atomic_load(&pasteEpoch); }
+
 #ifdef EACLIP_NOTICE_SMOKE
+static BOOL fixtureTrusted;
+static unsigned fixtureSnapshots;
 static NSTimeInterval fixtureTime;
 static NSRect fixtureScreen;
 static NSPoint fixtureMouse;
@@ -53,6 +66,14 @@ static BOOL isFlag(id value) {
         CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
 }
 
+static BOOL validSwatch(NSArray *rgba) {
+    if (![rgba isKindOfClass:NSArray.class] || rgba.count != 4) return NO;
+    for (NSNumber *n in rgba)
+        if (![n isKindOfClass:NSNumber.class] || isFlag(n) || !isfinite(n.doubleValue) ||
+            n.doubleValue < 0 || n.doubleValue > 255 || n.doubleValue != floor(n.doubleValue)) return NO;
+    return YES;
+}
+
 static NSString *displayText(NSString *text, NSUInteger limit) {
     if (![text isKindOfClass:NSString.class]) return @"";
     if (text.length > limit) {
@@ -72,6 +93,8 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
     for (NSString *key in @[@"english", @"copy", @"image", @"annotate", @"pinnable", @"masked"])
         if (!isFlag(model[key])) return nil;
     if (model[@"link"] && !isFlag(model[@"link"])) return nil;
+    if (model[@"paste"] && !isFlag(model[@"paste"])) return nil;
+    if (model[@"swatch"] && !validSwatch(model[@"swatch"])) return nil;
     NSNumber *duration = model[@"durationMs"];
     if (duration && (![duration isKindOfClass:NSNumber.class] || isFlag(duration) ||
                      !isfinite(duration.doubleValue))) return nil;
@@ -132,6 +155,7 @@ static NSArray<NSAttributedString *> *addressLines(NSString *address, NSRect are
 
 @interface ECNoticeSurface : NSView
 @property(nonatomic,copy) NSArray<NSAttributedString *> *lines;
+@property(nonatomic,copy) NSArray<NSNumber *> *swatch;
 @property(nonatomic) NSRect addressFrame;
 @property(nonatomic) BOOL painted;
 - (NSString *)destination;
@@ -158,6 +182,7 @@ static NSArray<NSAttributedString *> *addressLines(NSString *address, NSRect are
     [outline fill];
     [NSColor.separatorColor setStroke];
     [outline stroke];
+    if (_swatch) drawSwatch(_swatch, NSMakeRect(13,13,21,21),5);
     if (_lines.count && NSContainsRect(self.bounds,_addressFrame)) {
         CGFloat y = NSMinY(_addressFrame);
         for (NSAttributedString *line in _lines) {
@@ -170,7 +195,8 @@ static NSArray<NSAttributedString *> *addressLines(NSString *address, NSRect are
 @end
 
 @interface ECNoticePanel : NSPanel
-@property(nonatomic) uint64_t token;
+@property(nonatomic) uint64_t token, pasteEpoch;
+@property(nonatomic) BOOL takingTarget;
 @property(nonatomic) ECNoticeEvent notify;
 @property(nonatomic) ECPlacement placement;
 @property(nonatomic) NSRect work, position;
@@ -295,6 +321,8 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
         body.addressFrame = NSMakeRect(43,34,width-55,34);
         body.lines = addressLines(detail,body.addressFrame);
     }
+    if (copyCard && !masked && !self.allowPreview && ![model[@"link"] boolValue] &&
+        detail.length && [detail isEqual:model[@"summary"]]) body.swatch = model[@"swatch"];
     NSString *kind = model[@"kind"];
     BOOL warning = [kind isEqual:@"warning"], error = [kind isEqual:@"error"];
     NSString *glyph = masked ? @"lock.fill" : copyCard ? (self.allowPreview ? @"photo" : @"doc.on.doc") :
@@ -305,6 +333,12 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     if (copyCard) {
         [buttons addObject:[self button:ECCopy icon:@"doc.on.doc" title:en ? @"Copy" : @"复制"
             help:en ? @"Copy this item again" : @"再次复制此条内容"]];
+        uint64_t epoch = ec_notice_paste_epoch();
+        if (!masked && [model[@"paste"] boolValue] && (epoch & 1)) {
+            self.pasteEpoch = epoch;
+            [buttons addObject:[self button:ECPaste icon:@"doc.on.clipboard" title:en ? @"Paste" : @"粘贴"
+                help:en ? @"Paste into the focused text field of another app" : @"粘贴到其他应用的当前文本框"]];
+        }
         [buttons addObject:[self button:ECFavorite icon:@"star" title:en ? @"Favorite" : @"收藏"
             help:en ? @"Save to the root of Favorites" : @"收藏到总目录"]];
         if (!masked)
@@ -331,7 +365,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
         CGFloat textWidth = [button.title sizeWithAttributes:@{NSFontAttributeName:button.font}].width;
         widest = MAX(widest,ceil(textWidth)+32);
     }
-    // Balance wrapped actions, including the English six-button image card.
+    // Balance wrapped actions, including the English seven-button image card.
     NSUInteger capacity = MAX(1,(NSUInteger)floor((width-16)/(widest+6)));
     NSUInteger rows = MAX(1,(buttons.count+capacity-1)/capacity);
     NSUInteger columns = MAX(1,(buttons.count+rows-1)/rows);
@@ -347,7 +381,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     [self setContentSize:NSMakeSize(width,height)];
     self.icon = [[NSImageView alloc] initWithFrame:
         self.allowPreview ? NSMakeRect(12,11,48,48) : NSMakeRect(13,13,21,21)];
-    self.icon.image = symbol(glyph,17);
+    self.icon.image = body.swatch ? nil : symbol(glyph,17);
     self.icon.imageScaling = NSImageScaleProportionallyDown;
     self.icon.contentTintColor = error ? NSColor.systemRedColor :
         warning ? NSColor.systemOrangeColor : [kind isEqual:@"success"] ? NSColor.systemGreenColor : NSColor.controlAccentColor;
@@ -371,7 +405,9 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     NSInteger command = sender.tag;
     if (command == ECDismiss) { ec_notice_close(owner.token); return; }
     if (owner.busy || owner.succeeded || !sender.enabled || ![owner.actions containsObject:sender] ||
-        command < ECCopy || command > ECOpenLink) return;
+        sender.hidden || command < ECCopy || command > ECPaste) return;
+    if (command == ECPaste && (!owner.pasteEpoch || owner.pasteEpoch != ec_notice_paste_epoch())) return;
+    owner.takingTarget = command == ECPaste;
     ECNoticeSurface *body = (ECNoticeSurface *)owner.contentView;
     if (command == ECOpenLink && (!body.painted || !body.lines.count)) return;
     owner.opening = command == ECOpenLink;
@@ -379,7 +415,8 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     for (NSButton *button in owner.actions) button.enabled = NO;
     // A failed command re-enables the actions. Never replace a destination
     // with a result message while the Open button can still be used.
-    NSTextField *feedback = body.lines.count ? owner.heading : owner.summary;
+    NSTextField *feedback = body.lines.count || owner.pasteEpoch ? owner.heading : owner.summary;
+    feedback.toolTip = nil;
     feedback.textColor = NSColor.secondaryLabelColor;
     feedback.stringValue = owner.english ? @"Working…" : @"正在处理…";
     owner.notify(owner.token,(uint32_t)command);
@@ -392,10 +429,13 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     self.summary.stringValue = @"";
     ECNoticeSurface *body = (ECNoticeSurface *)self.contentView;
     if ([body isKindOfClass:ECNoticeSurface.class]) {
+        body.swatch = nil;
         body.lines = nil;
         body.painted = NO;
     }
-    self.opening = NO;
+    self.opening = self.takingTarget = NO;
+    self.pasteEpoch = 0;
+    self.heading.toolTip = self.summary.toolTip = nil;
     self.icon.image = nil;
     self.icon.layer.contents = nil;
     for (NSView *view in self.contentView.subviews) {
@@ -578,6 +618,56 @@ void ec_notice_hide_capture(uint64_t token) {
     }
 }
 
+void ec_notice_hide_paste(uint64_t token) {
+    if (!NSThread.isMainThread) return;
+    ECNoticePanel *card = findNotice(token);
+    if (!card.pasteEpoch) return;
+    card.takingTarget = NO;
+    for (ECNoticeButton *button in card.actions) {
+        if (button.tag != ECPaste) continue;
+        button.enabled = NO;
+        button.target = nil;
+        [button removeFromSuperview];
+        NSMutableArray *remaining = [card.actions mutableCopy];
+        [remaining removeObjectIdenticalTo:button];
+        card.actions = remaining;
+        break;
+    }
+}
+
+bool ec_notice_paste_enable(bool enabled) {
+    if (!NSThread.isMainThread) return false;
+    if ((ec_notice_paste_epoch() & 1) == enabled) return true;
+    if (enabled) {
+#ifdef EACLIP_NOTICE_SMOKE
+        if (!fixtureTrusted) return false;
+#else
+        // This explicit menu or workspace toggle is the only permission prompt.
+        NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES};
+        if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options)) return false;
+#endif
+    }
+    atomic_fetch_add(&pasteEpoch,1);
+    if (!enabled) for (ECNoticePanel *card in [stack copy]) ec_notice_hide_paste(card.token);
+    return true;
+}
+
+void *ec_notice_paste_target(uint64_t token, uint64_t epoch) {
+    if (!NSThread.isMainThread || !(epoch & 1) || epoch != ec_notice_paste_epoch()) return NULL;
+    @autoreleasepool {
+        ECNoticePanel *card = liveNotice(token);
+        if (!card.notify || !card.busy || !card.takingTarget || card.pasteEpoch != epoch) return NULL;
+        card.takingTarget = NO;
+#ifdef EACLIP_NOTICE_SMOKE
+        ++fixtureSnapshots;
+        return fixtureTrusted ? &fixtureSnapshots : NULL;
+#else
+        pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        return eaclip_notice_snapshot(pid);
+#endif
+    }
+}
+
 bool ec_notice_opening(uint64_t token, const uint8_t *address, size_t len) {
     if (!NSThread.isMainThread || !address || !len || len > 120) return false;
     @autoreleasepool {
@@ -595,7 +685,7 @@ void ec_notice_result(uint64_t token, bool success, const uint8_t *text, size_t 
         ECNoticePanel *card = liveNotice(token);
         if (!card.busy) return;
         card.busy = NO;
-        card.opening = NO;
+        card.opening = card.takingTarget = NO;
         card.succeeded = success;
         card.remaining = success ? 2. : 5.;
         for (NSButton *button in card.actions) button.enabled = !success;
@@ -604,7 +694,8 @@ void ec_notice_result(uint64_t token, bool success, const uint8_t *text, size_t 
         NSString *message = displayText(line,600);
         if (!message.length) message = success ? (card.english ? @"Done" : @"操作成功") :
             (card.english ? @"Try again" : @"操作失败，请重试");
-        NSTextField *feedback = card.summary.hidden ? card.heading : card.summary;
+        NSTextField *feedback = card.summary.hidden || card.pasteEpoch ? card.heading : card.summary;
+        feedback.toolTip = message;
         feedback.stringValue = message;
         feedback.textColor = success ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
     }
@@ -660,10 +751,10 @@ void ec_notice_preview(uint64_t token, const uint8_t *png, size_t len) {
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Notice check failed on line %d\n",__LINE__); return 1; } } while (0)
-static unsigned fired[32][ECOpenLink+1];
+static unsigned fired[32][ECPaste+1];
 
 static void fixtureEvent(uint64_t token, uint32_t command) {
-    if (token >= 32 || command > ECOpenLink) abort();
+    if (token >= 32 || command > ECPaste) abort();
     ++fired[token][command];
     if (command == ECDismiss) {
         if (findNotice(token) || fired[token][0] > 1) abort();
@@ -814,6 +905,69 @@ static int checkNoticeLinks(void) {
     return 0;
 }
 
+static BOOL fixturePaste(uint64_t token, BOOL copy, BOOL masked, BOOL image) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{
+        @"title":@"Copied", @"summary":@"#11223380", @"english":@(token % 2 == 0),
+        @"copy":@(copy), @"masked":@(masked), @"image":@(image),
+        @"annotate":@YES, @"pinnable":@YES, @"paste":@YES, @"swatch":@[@17,@34,@51,@128]
+    } options:0 error:NULL];
+    return ec_notice_present(token,data.bytes,data.length,fixtureEvent);
+}
+
+static int checkNoticePaste(void) {
+    fixtureScreen = NSMakeRect(0,0,276,600);
+    CHECK(!(ec_notice_paste_epoch() & 1) && !ec_notice_paste_enable(true));
+    CHECK(fixturePaste(27,YES,NO,NO));
+    ECNoticePanel *card = findNotice(27);
+    ECNoticeSurface *body = (ECNoticeSurface *)card.contentView;
+    CHECK(!control(card,ECPaste) && body.swatch.count == 4 && !card.icon.image);
+    CHECK(!validSwatch(@[]) && !validSwatch((id)@"red"));
+    for (id n in @[@-1,@256,@0.5,@YES,@"1",NSNull.null])
+        CHECK((!validSwatch(@[n,@0,@0,@0])));
+    CHECK(fits(card) && paint(card,NSAppearanceNameDarkAqua) && paint(card,NSAppearanceNameAqua));
+    fixtureTrusted = YES;
+    CHECK(ec_notice_paste_enable(true) && !control(card,ECPaste));
+    ec_notice_close(27);
+    CHECK(!body.swatch);
+    uint64_t epoch = ec_notice_paste_epoch();
+    CHECK((epoch & 1) && ec_notice_paste_enable(true) && epoch == ec_notice_paste_epoch());
+    for (uint64_t token = 28; token <= 29; ++token) {
+        CHECK(fixturePaste(token,token != 28,token == 29,NO));
+        card = findNotice(token);
+        CHECK(!control(card,ECPaste) && !((ECNoticeSurface *)card.contentView).swatch);
+        CHECK(!ec_notice_paste_target(token,epoch));
+        ec_notice_close(token);
+    }
+    CHECK(fixturePaste(30,YES,NO,YES));
+    card = findNotice(30);
+    ECNoticeButton *paste = control(card,ECPaste);
+    CHECK(card.actions.count == 7 && fits(card) && !((ECNoticeSurface *)card.contentView).swatch);
+    CHECK([paste.title isEqual:@"Paste"] && !card.canBecomeKeyWindow && !fixtureSnapshots);
+    CHECK(!ec_notice_paste_target(30,epoch) && click(card,ECPaste) && !click(card,ECPaste));
+    CHECK(!ec_notice_paste_target(30,epoch+2) && ec_notice_paste_target(30,epoch));
+    CHECK(!ec_notice_paste_target(30,epoch) && fixtureSnapshots == 1);
+    CHECK(ec_notice_paste_enable(false) && !control(card,ECPaste) && !paste.target);
+    ec_notice_result(30,false,NULL,0);
+    CHECK(ec_notice_paste_enable(true) && ec_notice_paste_epoch() != epoch);
+    [card selectCommand:paste];
+    CHECK(!card.busy && !control(card,ECPaste) && click(card,ECCopy));
+    CHECK(!ec_notice_paste_target(30,epoch) && !ec_notice_paste_target(30,ec_notice_paste_epoch()));
+    ec_notice_close(30);
+    CHECK(fixturePaste(31,YES,NO,NO));
+    card = findNotice(31);
+    CHECK([control(card,ECPaste).title isEqual:@"粘贴"] && click(card,ECPaste));
+    fixtureTrusted = NO;
+    CHECK(!ec_notice_paste_target(31,ec_notice_paste_epoch()) && fixtureSnapshots == 2);
+    ec_notice_result(31,false,NULL,0);
+    CHECK([card.summary.stringValue isEqual:@"#11223380"] && click(card,ECPaste));
+    ec_notice_hide_paste(31);
+    ec_notice_result(31,false,NULL,0);
+    CHECK(!control(card,ECPaste) && click(card,ECEditItem) && fired[31][ECPaste] == 2);
+    ec_notice_close(31);
+    CHECK(ec_notice_paste_enable(false) && !(ec_notice_paste_epoch() & 1));
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -933,6 +1087,8 @@ int main(void) {
         ec_notice_close_all();
         for (unsigned i = 10; i <= 16; ++i) CHECK(fired[i][0] == 1);
         CHECK(checkNoticeLinks() == 0);
+        CHECK(checkNoticePaste() == 0);
+        puts("Nonactivating notices gated paste on a fresh click and drew validated color swatches.");
         CHECK(!stack.count && !ticker && NSApp.keyWindow == key);
         puts("Copy notices opened only a complete painted web address after an explicit click.");
         puts("Copy notices kept edit distinct from annotation and withheld edit for masked items.");

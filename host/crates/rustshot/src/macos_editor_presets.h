@@ -1,0 +1,179 @@
+#pragma once
+// Private to macos_editor.m. Stable names, independent of toolbar order.
+// No annotation object, sampled pixel, text, file name or geometry belongs here.
+extern NSData *rseReadToolFile(NSString *, int, id *);
+extern BOOL rseWriteToolFile(id, NSData *);
+
+static NSDictionary<NSNumber *,NSString *> *rsepKeys(void) {
+    static NSDictionary *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @{@(RSEPen):@"pen", @(RSEHighlight):@"highlighter", @(RSELine):@"line",
+            @(RSEArrow):@"arrow", @(RSEBox):@"rectangle", @(RSEOval):@"ellipse", @(RSEText):@"text",
+            @(RSENumber):@"serial", @(RSEMosaic):@"mosaic", @(RSECover):@"cover",
+            @(RSESpotlight):@"spotlight", @(RSELens):@"lens", @(RSEMosaicBrush):@"mosaicBrush",
+            @(RSEBlur):@"blur", @(RSEBlurBrush):@"blurBrush", @(RSEEraser):@"eraser",
+            @(RSEPixelEraser):@"pixelEraser", @(RSEFillBrush):@"fillBrush", @(RSETriangle):@"triangle",
+            @(RSEDiamond):@"diamond", @(RSEStar):@"star", @(RSEHighlightBox):@"highlighterRect",
+            @(RSEPolyline):@"polyline"};
+    });
+    return names;
+}
+
+static BOOL rsepInk(RSETool tool) {
+    return rsepKeys()[@(tool)] && !rseEraser(tool) && !rseFilter(tool) && tool != RSEFillBrush;
+}
+static BOOL rsepInteger(id value) {
+    return [value isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)value) == CFNumberGetTypeID() &&
+        !CFNumberIsFloatType((__bridge CFNumberRef)value) &&
+        [value unsignedLongLongValue] <= 0xffffff;
+}
+static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
+    if ([key isEqual:@"diameter"]) return t == RSEEraser ? n >= 12 && n <= 200 :
+        (t == RSEPixelEraser || t == RSEFillBrush) && n >= 4 && n <= 80;
+    if ([key isEqual:@"weight"]) return t != RSEHighlightBox && !rseEraser(t) && t != RSEFillBrush &&
+        n < RSEWeightCount;
+    if (!rsepInk(t)) return NO;
+    if ([key isEqual:@"palette"]) return n < 8;
+    if ([key isEqual:@"rgb"]) return YES;
+    if ([key isEqual:@"opacity"]) return t != RSECover && n <= 100;
+    if ([key isEqual:@"filled"]) return rseFigure(t) && t != RSEHighlightBox && n <= 1;
+    if ([key isEqual:@"arrow"]) return t == RSEArrow && n <= RSEADart && n != RSEALine;
+    if ([key isEqual:@"dashed"]) return rseArrowTool(t) && n <= 1;
+    if ([key isEqual:@"level"]) return t == RSELens ? (n == 2 || n == 3 || n == 4 || n == 6) :
+        t == RSESpotlight && (n == 30 || n == 50 || n == 70 || n == 85);
+    if (t != RSEText) return NO;
+    if ([key isEqual:@"font"]) return n >= RSEFontMin && n <= RSEFontMax;
+    if ([key isEqual:@"alignment"]) return n == NSTextAlignmentLeft ||
+        n == NSTextAlignmentCenter || n == NSTextAlignmentRight;
+    if ([key isEqual:@"strokeWidth"]) return n >= 1 && n <= RSEOutlineMax;
+    if ([key isEqual:@"radius"]) return n <= RSEBackgroundRadiusMax;
+    if ([key isEqual:@"alpha"]) return n <= 100;
+    if ([key isEqual:@"strokeRGB"] || [key isEqual:@"backRGB"]) return YES;
+    return n <= 1 && ([@[@"regular",@"italic",@"outline",@"background"] containsObject:key]);
+}
+
+static BOOL rsepValid(RSETool tool, NSDictionary *style) {
+    if (!rsepKeys()[@(tool)] || ![style isKindOfClass:NSDictionary.class] || !style.count ||
+        (style[@"rgb"] && style[@"palette"])) return NO;
+    for (NSString *field in style) {
+        NSNumber *value = style[field];
+        if (!rsepInteger(value) || !rsepValidField(tool,field,value.unsignedIntegerValue)) return NO;
+    }
+    return !([style[@"arrow"] integerValue] == RSEADart && [style[@"dashed"] boolValue]);
+}
+
+static NSDictionary *rsepDecode(NSData *data) {
+    if (!data) return nil;
+    if (!data.length) return @{};
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![json isKindOfClass:NSDictionary.class] || json.count != 2 ||
+        !rsepInteger(json[@"version"]) || ![json[@"version"] isEqual:@1]) return nil;
+    NSDictionary *values = json[@"tools"];
+    if (![values isKindOfClass:NSDictionary.class] || values.count > rsepKeys().count) return nil;
+    for (NSString *name in values) {
+        NSNumber *tool = [rsepKeys() allKeysForObject:name].firstObject;
+        if (!tool || !rsepValid(tool.integerValue,values[name])) return nil;
+    }
+    return values;
+}
+
+@interface RSEToolPresets : NSObject
+@property(nonatomic,strong) id storage;
+@property(nonatomic,strong) NSMutableDictionary<NSString *,NSDictionary *> *styles;
+@property(nonatomic) BOOL dirty;
+- (NSDictionary *)style:(RSETool)tool;
+- (void)remember:(RSETool)tool changes:(NSDictionary *)changes;
+- (void)flush;
+@end
+
+// The editor and the stitched canvas share one profile on the main thread.
+// Only an immutable snapshot is submitted when closing, never per slider tick.
+static dispatch_queue_t rsepQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("cc.alinko.rustshot.tool-styles",DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+@implementation RSEToolPresets
+- (instancetype)init {
+    if ((self = [super init])) _styles = [NSMutableDictionary dictionary];
+    return self;
+}
+- (NSDictionary *)style:(RSETool)tool {
+    NSString *name = rsepKeys()[@(tool)];
+    return name ? _styles[name] : nil;
+}
+- (void)remember:(RSETool)tool changes:(NSDictionary *)changes {
+    NSString *name = rsepKeys()[@(tool)];
+    if (!name || !changes.count) return;
+    NSMutableDictionary *style = [_styles[name] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (changes[@"rgb"]) [style removeObjectForKey:@"palette"];
+    if (changes[@"palette"]) [style removeObjectForKey:@"rgb"];
+    if (changes[@"weight"] && tool == RSEText) [style removeObjectForKey:@"font"];
+    [style addEntriesFromDictionary:changes];
+    if (!rsepValid(tool,style) || [style isEqual:_styles[name]]) return;
+    _styles[name] = style.copy;
+    _dirty = YES;
+}
+- (void)flush {
+    if (!_dirty || !_storage) return;
+    id token = _storage;
+    NSDictionary *snapshot = @{@"version":@1,@"tools":_styles.copy};
+    _dirty = NO;
+    dispatch_async(rsepQueue(), ^{
+        @autoreleasepool {
+            @try {
+                NSData *data = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:NULL];
+                if (data.length && rsepDecode(data)) rseWriteToolFile(token,data);
+            } @catch (NSException *error) {}
+        }
+    });
+}
+@end
+
+static RSEToolPresets *rsepProfile;
+static RSEToolPresets *rsepLoad(NSString *root, int dir) {
+    RSEToolPresets *profile = [RSEToolPresets new];
+    @try {
+        id token = nil;
+        NSDictionary *styles = rsepDecode(rseReadToolFile(root,dir,&token));
+        if (styles) {
+            profile.styles = styles.mutableCopy;
+            profile.storage = token;
+        }
+    } @catch (NSException *error) {}
+    return profile;
+}
+
+void rustshot_editor_presets_install(NSString *root, int dir) {
+    if (!rsepProfile && NSThread.isMainThread) rsepProfile = rsepLoad(root,dir);
+}
+
+static void rsepApplyText(RSEMark *m, NSDictionary *style) {
+    m.fontSize = [style[@"font"] integerValue];
+    m.regular = [style[@"regular"] boolValue];
+    m.italic = [style[@"italic"] boolValue];
+    m.alignment = [style[@"alignment"] integerValue];
+    RSETextDecoration d = rseDecoration(m);
+    d.outline = [style[@"outline"] boolValue];
+    d.background = [style[@"background"] boolValue];
+    if (style[@"strokeWidth"]) d.width = [style[@"strokeWidth"] unsignedIntegerValue];
+    if (style[@"alpha"]) d.alpha = [style[@"alpha"] unsignedIntegerValue];
+    if (style[@"radius"]) d.radius = [style[@"radius"] unsignedIntegerValue];
+    if (style[@"strokeRGB"]) d.outlineRGB = [style[@"strokeRGB"] unsignedIntValue];
+    if (style[@"backRGB"]) d.backgroundRGB = [style[@"backRGB"] unsignedIntValue];
+    m.decoration = d;
+}
+
+static NSDictionary *rsepTextFields(RSEMark *m) {
+    RSETextDecoration d = rseDecoration(m);
+    return @{@"font":@((NSUInteger)rseFontSize(m)),@"regular":@((int)m.regular),@"italic":@((int)m.italic),
+        @"alignment":@(m.alignment),@"opacity":@(rseMarkOpacity(m)),@"outline":@((int)d.outline),
+        @"background":@((int)d.background),@"strokeWidth":@(d.width),@"alpha":@(d.alpha),
+        @"radius":@(d.radius),@"strokeRGB":@(d.outlineRGB),@"backRGB":@(d.backgroundRGB)};
+}

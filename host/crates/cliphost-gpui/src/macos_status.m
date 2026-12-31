@@ -10,6 +10,7 @@ typedef void (*EaClipAction)(uint32_t action, uint64_t token, void *snapshot);
 extern void *eaclip_queue_snapshot(int32_t pid);
 extern void eaclip_queue_release(void *snapshot);
 extern bool ec_return_enable(bool enabled);
+extern bool ec_notice_paste_enable(bool enabled);
 extern uint64_t ec_return_capture(void);
 extern void ec_return_clear(void);
 enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQuit,
@@ -197,7 +198,7 @@ static BOOL ecEnable(void) {
 @property(strong) NSMenuItem *recordSeparator;
 @property(weak) ECShortcutForm *shortcutForm;
 @property(strong) NSArray<NSMenuItem *> *shortcutHints;
-@property(strong) NSMenuItem *keysToggle, *quickToggle;
+@property(strong) NSMenuItem *keysToggle, *quickToggle, *noticeToggle;
 @property(strong) NSMenuItem *returnToggle, *historyActions, *numberReturn, *doubleReturn;
 @property NSUInteger next, total;
 @end
@@ -358,12 +359,14 @@ static BOOL ecEnable(void) {
     ec_quick_copy();
 }
 - (void)toggleReturn:(NSMenuItem *)sender {
-    if (sender != self.returnToggle) return;
+    if (!sender || (sender != self.returnToggle && sender != self.noticeToggle)) return;
     bool enabled = sender.state != NSControlStateValueOn;
-    if (ec_return_enable(enabled)) {
+    if (sender == self.noticeToggle ? ec_notice_paste_enable(enabled) : ec_return_enable(enabled)) {
         sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
-        self.historyActions.enabled = enabled;
-        self.numberReturn.state = self.doubleReturn.state = NSControlStateValueOff;
+        if (sender == self.returnToggle) {
+            self.historyActions.enabled = enabled;
+            self.numberReturn.state = self.doubleReturn.state = NSControlStateValueOff;
+        }
     } else {
         NSAlert *alert = [NSAlert new];
         alert.messageText = self.chinese ? @"请允许辅助功能访问" : @"Allow Accessibility access";
@@ -402,7 +405,10 @@ static BOOL ecEnable(void) {
         if (![item.representedObject isKindOfClass:NSArray.class]) continue;
         NSArray *titles = item.representedObject;
         item.title = titles[self.chinese ? 0 : 1];
-        if (item.action == @selector(toggleReturn:))
+        if (item == self.noticeToggle)
+            item.toolTip = self.chinese ? @"在新的复制提示上点“粘贴”，将内容粘贴到其他应用当前的文本框。" :
+                @"Click Paste on a new copy notice to paste into the focused text field in another app.";
+        if (item == self.returnToggle)
             item.toolTip = self.chinese ? @"从其他应用打开历史、收藏或聚合搜索，选中后按 ⌘↩ 粘贴到原输入框。" :
                 @"Open History, Favorites or Search from another app. Select an item and press ⌘↩ to paste back.";
         if (item.action == @selector(toggleQuick:))
@@ -459,6 +465,8 @@ static BOOL ecEnable(void) {
     self.doubleReturn = [actions addItemWithTitle:@"" action:@selector(toggleHistoryAction:) keyEquivalent:@""];
     self.numberReturn.target = self.doubleReturn.target = self;
     self.historyActions.submenu = actions;
+    self.noticeToggle = [self entry:0 action:@selector(toggleReturn:) zh:@"本次启用复制提示粘贴"
+             en:@"Enable Paste from Copy Notices for This Session"];
     self.quickToggle = [self entry:0 action:@selector(toggleQuick:) zh:@"本次启用便捷粘贴    ⌥`"
              en:@"Enable Quick Paste for This Session    ⌥`"];
     [self entry:ECWorkspace action:run zh:@"工作台…" en:@"Workspace…"];
@@ -494,7 +502,7 @@ static EaClipStatus *ecStatus;
 // Keep the menu as the single owner of registrations and paste permissions.
 // GPUI can read status without resolving a pasteboard item or prompting.
 enum { ECWorkspaceKeys = 1, ECWorkspaceQuick = 2, ECWorkspaceReturn = 4,
-       ECWorkspaceNumbers = 8, ECWorkspaceDouble = 16, ECWorkspaceCustomize = 32 };
+       ECWorkspaceNumbers = 8, ECWorkspaceDouble = 16, ECWorkspaceCustomize = 32, ECWorkspaceNotice = 64 };
 typedef struct {
     uint32_t flags;
     char clipboard[32], capture[32];
@@ -504,6 +512,7 @@ bool eaclip_workspace_state(ECWorkspaceState *state) {
     if (!NSThread.isMainThread || !ecSend || !ecStatus.menu || !state) return false;
     *state = (ECWorkspaceState){0};
     if (ecHandler) state->flags |= ECWorkspaceKeys;
+    if (ecStatus.noticeToggle.state == NSControlStateValueOn) state->flags |= ECWorkspaceNotice;
     if (ecStatus.quickToggle.state == NSControlStateValueOn) state->flags |= ECWorkspaceQuick;
     if (ecStatus.returnToggle.state == NSControlStateValueOn) {
         state->flags |= ECWorkspaceReturn;
@@ -524,6 +533,7 @@ static bool ecWorkspaceMatches(uint32_t action, uint32_t expected) {
     if (ecEditingKeys || !eaclip_workspace_state(&state) || state.flags != expected) return false;
     switch (action) {
         case ECWorkspaceKeys: case ECWorkspaceQuick: case ECWorkspaceReturn: case ECWorkspaceCustomize:
+        case ECWorkspaceNotice:
             return true;
         case ECWorkspaceNumbers: case ECWorkspaceDouble:
             return (state.flags & ECWorkspaceReturn) != 0;
@@ -541,6 +551,7 @@ bool eaclip_workspace_action(uint32_t action, uint32_t expected) {
             case ECWorkspaceKeys: [ecStatus toggleKeys:ecStatus.keysToggle]; break;
             case ECWorkspaceQuick: [ecStatus toggleQuick:ecStatus.quickToggle]; break;
             case ECWorkspaceReturn: [ecStatus toggleReturn:ecStatus.returnToggle]; break;
+            case ECWorkspaceNotice: [ecStatus toggleReturn:ecStatus.noticeToggle]; break;
             case ECWorkspaceNumbers: [ecStatus toggleHistoryAction:ecStatus.numberReturn]; break;
             case ECWorkspaceDouble: [ecStatus toggleHistoryAction:ecStatus.doubleReturn]; break;
             case ECWorkspaceCustomize: [ecStatus customizeKeys:nil]; break;
@@ -655,6 +666,8 @@ static void receive(UInt32 action, uint64_t token, void *unused) {
 uint64_t ec_return_capture(void) { return ++captures; }
 void ec_return_clear(void) { clears++; }
 bool ec_return_enable(bool enabled) { ec_return_clear(); return true; }
+static bool noticeEnabled;
+bool ec_notice_paste_enable(bool enabled) { noticeEnabled = enabled; return true; }
 void *eaclip_queue_snapshot(int32_t pid) { return NULL; }
 void eaclip_queue_release(void *snapshot) {}
 void ec_quick_interrupt(void) { interrupts++; }
@@ -845,6 +858,14 @@ static int ecShortcutSmoke(void) {
         !ecWorkspaceMatches(ECWorkspaceNumbers, state.flags) ||
         eaclip_workspace_action(ECWorkspaceQuick, state.flags ^ ECWorkspaceQuick) ||
         eaclip_workspace_action(77, state.flags)) return 57;
+    uint32_t beforeNotice = state.flags;
+    if (noticeEnabled || (state.flags & ECWorkspaceNotice) ||
+        !ecWorkspaceMatches(ECWorkspaceNotice, state.flags) ||
+        ![status.noticeToggle.title isEqual:@"本次启用复制提示粘贴"]) return 111;
+    [status toggleReturn:status.noticeToggle];
+    if (!noticeEnabled || !eaclip_workspace_state(&state) ||
+        state.flags != (beforeNotice | ECWorkspaceNotice) ||
+        eaclip_workspace_action(ECWorkspaceNotice, beforeNotice)) return 112;
     eaclip_macos_status_language(false);
     if (ec_history_return_shortcuts() != 3 || ![status.doubleReturn.title hasPrefix:@"Double-Click"] ||
         ![status.numberReturn.title containsString:@"Number Keys"] || clears != cleared+2) return 53;
@@ -858,6 +879,12 @@ static int ecShortcutSmoke(void) {
         (state.flags & (ECWorkspaceReturn | ECWorkspaceNumbers | ECWorkspaceDouble)) ||
         state.clipboard[0] || state.capture[0] ||
         ![[menu itemWithTag:ECWorkspace].title isEqual:@"Workspace…"]) return 58;
+    if (!(state.flags & ECWorkspaceNotice) || ![status.noticeToggle.title hasPrefix:@"Enable Paste from Copy"] ||
+        ![status.noticeToggle.toolTip containsString:@"text field"]) return 113;
+    [status toggleReturn:status.noticeToggle];
+    if (noticeEnabled || !eaclip_workspace_state(&state) ||
+        (state.flags & (ECWorkspaceNotice | ECWorkspaceReturn))) return 114;
+    puts("Copy notice paste stayed independent of list shortcuts and rejected stale toggles.");
     // Re-enabling the parent restores neither opt-in history action.
     [status toggleReturn:pasteBack];
     if (ec_history_return_shortcuts() || calls != sends || captured != captures) return 56;

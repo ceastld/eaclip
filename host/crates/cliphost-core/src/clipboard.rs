@@ -43,6 +43,8 @@ pub use macos_clipboard::native::{macos_text_monitoring, set_macos_text_monitori
 #[cfg(target_os = "macos")]
 pub(crate) use macos_clipboard::{native::FavoriteBoard, FavoriteMedia};
 #[cfg(all(target_os = "macos", not(test)))]
+pub(crate) use macos_clipboard::native::macos_try_notice_session;
+#[cfg(all(target_os = "macos", not(test)))]
 pub(crate) fn macos_notice_session() -> Option<u64> {
     if std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1") {
         return None;

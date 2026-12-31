@@ -11,6 +11,7 @@ pub(super) enum Control {
     Numbers = 8,
     Double = 16,
     Customize = 32,
+    Notice = 64,
 }
 
 // ECWorkspaceState in macos_status.m. Shortcuts are short UTF-8 labels, never
@@ -137,11 +138,14 @@ impl HomeSettingsPage {
                 .child(toggle("home-session-double", tr("双击回贴", "Double-click to paste"), Control::Double))
                 .into_any_element());
         }
+        rows.push(row()
+            .child(toggle("home-session-notice", tr("在新复制提示上显示粘贴按钮", "Show Paste on new copy notices"), Control::Notice))
+            .into_any_element());
         widgets::section(tr("本次快捷键与回贴", "Session shortcuts and paste back"), s, t)
             .child(widgets::card(rows, s, p))
             .child(widgets::note(tr(
-                "本组开关退出后重置。便捷粘贴和列表回贴需要辅助功能权限，请先在目标应用中定位光标。",
-                "Only these session switches reset on quit. Quick paste and paste back require Accessibility access. Place the cursor in the destination app first.",
+                "本组开关退出后重置。便捷粘贴、列表回贴和复制提示粘贴需要辅助功能权限，请先在目标应用中定位光标。",
+                "Only these session switches reset on quit. Quick paste, paste back and pasting from notices require Accessibility access. Place the cursor in the destination app first.",
             ), p))
     }
 }
@@ -159,6 +163,10 @@ mod tests {
         assert_eq!(s.shortcut(true), None);
         assert!(s.can_change(Control::Customize));
         assert!(s.can_change(Control::Quick));
+        assert!(s.can_change(Control::Notice));
+        assert!(!s.on(Control::Notice));
+        s.flags = Control::Notice as u32;
+        assert!(s.on(Control::Notice) && !s.on(Control::Quick) && !s.on(Control::Return));
         assert!(!s.can_change(Control::Numbers));
         assert!(!s.can_change(Control::Double));
         s.flags = Control::Keys as u32 | Control::Return as u32;

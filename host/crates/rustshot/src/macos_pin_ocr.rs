@@ -2,6 +2,9 @@
 //! then return NSRange offsets in UTF-16, never byte offsets or text copies.
 use crate::ocr_sensitive_formats::{classify_line, SensitiveKind, MAX_CANDIDATES};
 
+#[path = "macos_ocr_filter.rs"]
+mod editor_filter;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Match {

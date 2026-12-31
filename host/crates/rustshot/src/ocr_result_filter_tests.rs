@@ -1,5 +1,5 @@
 use super::*;
-use crate::{annotation::Point, recognition::TextGeometry};
+use crate::{geometry::Point, recognition::TextGeometry};
 
 fn line(text: &str, x: u32, y: u32, width: u32, height: u32) -> RecognizedLine {
     RecognizedLine {
