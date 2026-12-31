@@ -202,8 +202,9 @@ pub(crate) use native::{hide_status, set_exit_pending, show_status};
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
+    use crate::{editor::NoticeEdit, view::ClipboardPreview};
     use cliphost_core::{host::MacCopyNotice, HostState};
-    use gpui::{App, AppContext, AsyncApp, Timer, WindowHandle};
+    use gpui::{App, AsyncApp, Timer, WindowHandle};
     use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
     use tokio::sync::mpsc;
 
