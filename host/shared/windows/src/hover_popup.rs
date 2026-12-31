@@ -95,7 +95,7 @@ impl Service {
 
 #[cfg(windows)]
 mod win {
-    use super::{actions::ActionStrip, placement::{CenterMotion, CursorAnchor}, surface::Surface, ItemPlacement, Request, ScreenOptions};
+    use super::{actions::ActionStrip, placement::{column_right, default_right, CenterMotion, CursorAnchor, ImageFit}, surface::Surface, ItemPlacement, Request, ScreenOptions};
     use std::{
         collections::{HashMap, HashSet, VecDeque},
         future::Future,
@@ -1263,24 +1263,9 @@ mod win {
         let (edge, width) = if right { (right_edge, right_width) } else { (left_edge, left_width) };
         (width > 0).then_some(ImageSide { right, edge, width })
     }
-    /// Side lock thresholds in DIP; see `Request::side_lock`.
-    const COMFORT_DIP: f64 = 480.0;
-    const USABLE_DIP: f64 = 240.0;
-    const SWITCH_GAIN: f64 = 1.6;
     /// Physical room (right, left) between the owner's gap and the work edge.
     fn side_rooms(owner: RECT, work: RECT, gap: i32) -> (i32, i32) {
-        ((work.right - owner.right - gap).max(0), (owner.left - gap - work.left).max(0))
-    }
-    /// A new session: right when it is comfortable or not the smaller side,
-    /// independent of the image, so a session never starts on a cramped side.
-    fn default_right(rooms: (i32, i32), scale: f64) -> bool {
-        f64::from(rooms.0) >= COMFORT_DIP * scale || rooms.0 >= rooms.1
-    }
-    /// In split view prefer the outside of the hovered column. A narrow
-    /// side can wrap text or shrink media, but may never overlap the list.
-    fn column_right(rooms: (i32, i32), scale: f64, prefer_right: bool) -> bool {
-        let (near, far) = if prefer_right { rooms } else { (rooms.1, rooms.0) };
-        if f64::from(near) < USABLE_DIP * scale && near < far { !prefer_right } else { prefer_right }
+        super::placement::side_rooms((owner.left, owner.right), (work.left, work.right), gap)
     }
     fn side_at(owner: RECT, work: RECT, gap: i32, right: bool) -> Option<ImageSide> {
         let (edge, width) = if right {
@@ -1312,24 +1297,11 @@ mod win {
                     && to.0.saturating_add(width) <= beside.left)
         })
     }
-    /// Keep the locked side unless this image would be narrower than the
-    /// usable width there and at least SWITCH_GAIN larger on the other side.
     #[allow(clippy::too_many_arguments)]
     fn locked_image_right(owner: RECT, work: RECT, gap: i32, scale: f64, locked: Option<bool>,
         image: (u32, u32), pad: i32, meta: i32, max_w: i32, max_h: i32) -> bool {
-        let rooms = side_rooms(owner, work, gap);
-        let mut right = locked.unwrap_or_else(|| default_right(rooms, scale));
-        let fit = |room: i32| {
-            let ratio = ((room.min(max_w) - 2 * pad).max(1) as f64 / f64::from(image.0.max(1)))
-                .min((max_h - 2 * pad - meta).max(1) as f64 / f64::from(image.1.max(1)))
-                .min(1.0);
-            (f64::from(image.0) * ratio, f64::from(image.1) * ratio)
-        };
-        let (here, there) = if right { (fit(rooms.0), fit(rooms.1)) } else { (fit(rooms.1), fit(rooms.0)) };
-        if here.0 < USABLE_DIP * scale && there.0 * there.1 >= here.0 * here.1 * SWITCH_GAIN * SWITCH_GAIN {
-            right = !right;
-        }
-        right
+        ImageFit { size: image, pad, meta, max: (max_w, max_h) }
+            .right(side_rooms(owner, work, gap), scale, None, locked)
     }
     unsafe fn clear_presentation(hwnd: HWND, ui: &Ui) {
         ui.shared.control.lock().unwrap().item_position = None;
@@ -1529,14 +1501,12 @@ mod win {
                         return;
                     };
                     let rooms = side_rooms(owner, work, gap);
-                    let right = if let Some(prefer) = item.preferred_right {
-                        column_right(rooms, show.scale, prefer)
-                    } else if let Some(image) = show.content.media_dimensions() {
-                        locked_image_right(owner, work, gap, show.scale, locked,
-                            image, pad, px * 3, max_w, max_h)
+                    let right = if let Some(size) = show.content.media_dimensions() {
+                        ImageFit { size, pad, meta: px * 3, max: (max_w, max_h) }
+                            .right(rooms, show.scale, item.preferred_right, locked)
                     } else {
                         column_right(rooms, show.scale,
-                            locked.unwrap_or_else(|| default_right(rooms, show.scale)))
+                            item.preferred_right.or(locked).unwrap_or_else(|| default_right(rooms, show.scale)))
                     };
                     let Some(side) = side_at(owner, work, gap, right)
                         .filter(|side| side.width >= 2 * pad + px) else {
@@ -1602,11 +1572,10 @@ mod win {
                             ActionStrip::new(actions, show.scale, available));
                         let strip_w = strip.as_ref().map_or(0, |s| s.width);
                         let strip_h = strip.as_ref().map_or(0, |s| s.height);
-                        let ratio = (available.0.max(1) as f64 / image_width as f64)
-                            .min((available.1 - strip_h) as f64 / image_height as f64)
-                            .min(1.0);
-                        let w = (image_width as f64 * ratio).round().max(1.0) as i32;
-                        let h = (image_height as f64 * ratio).round().max(1.0) as i32;
+                        let (w, h) = super::placement::fit_image(
+                            (image_width, image_height), (available.0, available.1 - strip_h));
+                        let w = w.round().max(1.0) as i32;
+                        let h = h.round().max(1.0) as i32;
                         // Keep the measured caption width even for a small or
                         // height-limited image, so drawing cannot wrap it again.
                         let body_width = w.max(caption_width);

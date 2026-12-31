@@ -1,6 +1,8 @@
 //! Placement uses AppKit screen points (bottom-left origin), even across
 //! displays with different scales. Only the row hit test uses GPUI coordinates.
 use super::{Action, Bounds, Pixels};
+use crate::hover::placement::{side_rooms, CenterMotion, CursorAnchor, ImageFit};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
@@ -46,61 +48,143 @@ struct Placement {
     image: Rect,
 }
 
-const EDGE: f64 = 6.;
-const GAP: f64 = 1.;
+const EDGE: i32 = 6;
 const MIN_WIDTH: f64 = 224.;
+const MAX_WIDTH: i32 = 480;
 
-fn place(p: Sample, right: bool, aspect: f64) -> Option<Placement> {
+/// No media, source identity or command survives a row switch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Previous {
+    owner: Rect,
+    screen: Rect,
+    right: bool,
+    center: i32,
+}
+
+struct Layout {
+    placement: Placement,
+    anchor: CursorAnchor,
+    right: bool,
+    motion: Option<CenterMotion>,
+}
+
+impl Layout {
+    fn previous(&self, p: Sample) -> Previous {
+        let image = self.placement.image;
+        Previous {
+            owner: p.owner,
+            screen: p.screen,
+            right: self.right,
+            center: (p.screen.y + p.screen.h - image.y - image.h / 2.).floor() as i32,
+        }
+    }
+
+    // Convert the vertical axis at the AppKit boundary. Center the image
+    // under the pointer, accounting for the 26pt controls above the image.
+    fn follow(&mut self, p: Sample, now: Instant) -> Option<()> {
+        let top = p.screen.y + p.screen.h;
+        if !p.cursor_y.is_finite() {
+            return None;
+        }
+        let target =
+            ((top - p.cursor_y).round() as i32).clamp(self.anchor.work.1, self.anchor.work.3);
+        self.anchor.y = CenterMotion::step(&mut self.motion, target, now);
+        let frame = &mut self.placement.frame;
+        let height = frame.h as i32;
+        let y = self.anchor.top_for_center(height, height / 2 + 13);
+        frame.y = top - f64::from(y + height);
+        let image = &mut self.placement.image;
+        image.y = frame.y + 8. + (frame.h - 42. - image.h) / 2.;
+        Some(())
+    }
+}
+
+fn layout(
+    p: Sample,
+    preferred: Option<bool>,
+    previous: Option<Previous>,
+    size: (u32, u32),
+    now: Instant,
+) -> Option<Layout> {
     let screen = p.screen;
     let win = p.owner;
-    if !screen.valid()
-        || !win.valid()
-        || !p.cursor_y.is_finite()
-        || !aspect.is_finite()
-        || aspect <= 0.
-    {
+    if !screen.valid() || !win.valid() || !p.cursor_y.is_finite() {
         return None;
     }
-    let left_space = win.x - screen.x - EDGE - GAP;
-    let right_space = screen.x + screen.w - EDGE - win.x - win.w - GAP;
-    let (on_right, room) = if right && right_space >= MIN_WIDTH || left_space < MIN_WIDTH {
-        (true, right_space)
-    } else {
-        (false, left_space)
+    let max_h = (screen.h - f64::from(EDGE * 2) - 42.).min(500.).floor();
+    if max_h < 100. || screen.w < MIN_WIDTH || size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    // Screen-local whole points, rounded inward at both owner edges.
+    let work = (
+        EDGE,
+        EDGE,
+        screen.w.floor() as i32 - EDGE,
+        screen.h.floor() as i32 - EDGE,
+    );
+    let target = (screen.y + screen.h - p.cursor_y).round() as i32;
+    let anchor = CursorAnchor::new((0, target), work, 1.);
+    let left = win.x - screen.x;
+    let rooms = side_rooms(
+        (left.floor() as i32, (left + win.w).ceil() as i32),
+        (work.0, work.2),
+        anchor.gap,
+    );
+    let previous = previous.filter(|old| old.owner == win && old.screen == screen);
+    let fit = ImageFit {
+        size,
+        pad: 8,
+        meta: 26,
+        max: (MAX_WIDTH, max_h as i32 + 42),
     };
-    let max_h = (screen.h - EDGE * 2. - 42.).min(500.).floor();
-    if room < MIN_WIDTH || max_h < 100. {
+    let right = fit.right(
+        rooms,
+        anchor.scale,
+        preferred,
+        previous.map(|old| old.right),
+    );
+    let room = if right { rooms.0 } else { rooms.1 };
+    // AppKit's caption and buttons require a 224pt panel. Fall back to
+    // the inline card if neither outside edge can accommodate the panel.
+    if f64::from(room) < MIN_WIDTH {
         return None;
     }
-    let w = room
-        .floor()
-        .min(480.)
-        .min((max_h * aspect + 16.).ceil().max(MIN_WIDTH));
-    let iw = (w - 16.).min(max_h * aspect);
-    let ih = (iw / aspect).min(max_h);
+    let (iw, ih) = fit.size_in(room);
+    let w = (iw + 16.)
+        .ceil()
+        .clamp(MIN_WIDTH, f64::from(room.min(MAX_WIDTH)));
+    let ih = ih.min(max_h);
     if iw < 1. || ih < 1. {
         return None;
     }
     let h = ih.ceil().max(32.) + 42.;
-    let x = if on_right {
-        win.x + win.w + GAP
+    let gap = f64::from(anchor.gap);
+    let x = if right {
+        win.x + win.w + gap
     } else {
-        win.x - GAP - w
+        win.x - gap - w
     };
-    let y = (p.cursor_y - h / 2.)
-        .round()
-        .clamp(screen.y + EDGE, screen.y + screen.h - h - EDGE);
     if x < screen.x || x + w > screen.x + screen.w {
         return None;
     }
-    let frame = Rect { x, y, w, h };
+    let frame = Rect { x, y: 0., w, h };
     let image = Rect {
         x: x + (w - iw) / 2.,
-        y: y + 8. + (h - 42. - ih) / 2.,
+        y: 0.,
         w: iw,
         h: ih,
     };
-    Some(Placement { frame, image })
+    let motion = previous
+        .filter(|old| old.right == right)
+        .and_then(|old| CenterMotion::new(old.center, anchor.y, now));
+    let mut layout = Layout {
+        placement: Placement { frame, image },
+        anchor,
+        right,
+        motion,
+    };
+    layout.follow(p, now)?;
+    Some(layout)
 }
 
 #[derive(Debug, PartialEq)]
@@ -188,7 +272,7 @@ mod native {
     use std::{
         ffi::c_void,
         sync::atomic::{AtomicU64, Ordering},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     unsafe extern "C" {
@@ -236,10 +320,8 @@ mod native {
     pub(crate) struct Panel {
         token: u64,
         initial: Sample,
-        placement: Placement,
+        layout: Layout,
         row: Bounds<Pixels>,
-        right: bool,
-        aspect: f64,
         flags: u32,
         crossing: Option<Instant>,
         next_frame: Instant,
@@ -258,8 +340,9 @@ mod native {
         pub(crate) fn open(
             window: &Window,
             row: Bounds<Pixels>,
-            right: bool,
-            aspect: f32,
+            preferred: Option<bool>,
+            previous: Option<Previous>,
+            size: (u32, u32),
             image: &RenderImage,
             caption: &str,
             actions: &[Action],
@@ -273,7 +356,7 @@ mod native {
             if location(initial, row, Rect::default()) != Some(Location::Row) {
                 return Err(());
             }
-            let Some(placement) = place(initial, right, aspect.into()) else {
+            let Some(layout) = layout(initial, preferred, previous, size, Instant::now()) else {
                 return Ok(None);
             };
             let flags = action_mask(actions);
@@ -281,7 +364,7 @@ mod native {
                 eaclip_hover_open(
                     view(window).ok_or(())?,
                     token,
-                    &placement,
+                    &layout.placement,
                     flags,
                     cliphost_core::i18n::is_english(),
                     dark,
@@ -292,12 +375,10 @@ mod native {
             let mut panel = Self {
                 token,
                 initial,
-                placement,
+                layout,
                 row,
-                right,
                 flags,
                 crossing: None,
-                aspect: aspect.into(),
                 next_frame: Instant::now(),
                 index: 0,
                 status: String::new(),
@@ -341,7 +422,7 @@ mod native {
             unsafe {
                 eaclip_hover_update(
                     self.token,
-                    &self.placement,
+                    &self.layout.placement,
                     caption.as_ptr(),
                     caption.len(),
                     busy,
@@ -358,7 +439,23 @@ mod native {
             if point.owner != self.initial.owner || point.screen != self.initial.screen {
                 return None;
             }
-            Some((point, location(point, self.row, self.placement.frame)?))
+            Some((
+                point,
+                location(point, self.row, self.layout.placement.frame)?,
+            ))
+        }
+
+        pub(crate) fn previous(&self) -> Previous {
+            self.layout.previous(self.initial)
+        }
+
+        pub(crate) fn returned_to_list(&self, window: &Window) -> bool {
+            sample(window, self.token, false).is_some_and(|p| {
+                p.owner == self.initial.owner
+                    && p.screen == self.initial.screen
+                    && p.hit == 1
+                    && location(p, self.row, self.layout.placement.frame).is_none()
+            })
         }
 
         pub(crate) fn crossing(&self, window: &Window) -> bool {
@@ -403,11 +500,13 @@ mod native {
             } else {
                 self.crossing = None;
             }
-            let before = self.placement;
+            let before = self.layout.placement;
             if region == Location::Row {
-                self.placement = place(sample, self.right, self.aspect)?;
+                self.layout.follow(sample, Instant::now())?;
+            } else {
+                self.layout.motion = None;
             }
-            self.paint(image, caption, busy, before != self.placement)?;
+            self.paint(image, caption, busy, before != self.layout.placement)?;
             Some(confirmed_click(region, self.flags, sample.clicked, busy))
         }
 
@@ -423,6 +522,17 @@ mod native {
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    fn place(p: Sample, right: bool, aspect: f64) -> Option<Placement> {
+        layout(
+            p,
+            Some(right),
+            None,
+            ((aspect * 600.) as u32, 600),
+            Instant::now(),
+        )
+        .map(|layout| layout.placement)
+    }
 
     fn sample() -> Sample {
         Sample {
@@ -471,22 +581,82 @@ mod tests {
     }
 
     #[test]
+    fn macos_hover_side_single_and_split_share_the_windows_room_and_lock_rules() {
+        let t = Instant::now();
+        let mut p = sample();
+        p.owner.x = -820.; // 482pt on the right, 602pt on the left.
+        let image = (960, 600);
+        let single = layout(p, None, None, image, t).unwrap();
+        assert!(single.right);
+        let history = layout(p, Some(false), None, image, t).unwrap();
+        assert!(!history.right);
+        assert!(layout(p, Some(true), None, image, t).unwrap().right);
+        p.owner.x = -570.; // Right panel fits, but its 232pt are below the usable width.
+        assert!(!layout(p, Some(true), None, image, t).unwrap().right);
+        assert!(!layout(p, None, None, image, t).unwrap().right);
+        let locked = single.previous(p);
+        let small = layout(p, None, Some(locked), (60, 60), t).unwrap();
+        assert!(small.right);
+        assert_eq!(small.placement.image.w, 60.);
+        assert_eq!(small.placement.frame.w, MIN_WIDTH);
+        let large = layout(p, None, Some(locked), image, t).unwrap();
+        assert!(!large.right);
+        assert!(large.motion.is_none());
+        let previous = small.previous(p);
+        p.owner.x -= 1.;
+        assert!(!layout(p, None, Some(previous), (60, 60), t).unwrap().right);
+        p.owner = previous.owner;
+        p.screen.y -= 5.;
+        assert!(!layout(p, None, Some(previous), (60, 60), t).unwrap().right);
+    }
+
+    #[test]
+    fn macos_hover_side_warm_motion_centers_the_image_and_follows_live_pointer() {
+        use std::time::Duration;
+        let t = Instant::now();
+        let mut p = sample();
+        let start = layout(p, None, None, (960, 600), t).unwrap();
+        let old = start.previous(p);
+        let center = |layout: &Layout| {
+            let image = layout.placement.image;
+            image.y + image.h / 2.
+        };
+        assert_eq!(center(&start), p.cursor_y);
+        p.cursor_y -= 80.;
+        let mut next = layout(p, None, Some(old), (960, 600), t).unwrap();
+        assert_eq!(center(&next), center(&start));
+        next.follow(p, t + Duration::from_millis(50)).unwrap();
+        assert_eq!(center(&next), p.cursor_y + 20.);
+        p.cursor_y -= 25.;
+        next.follow(p, t + Duration::from_millis(100)).unwrap();
+        assert_eq!(center(&next), p.cursor_y);
+        assert_eq!(next.placement.frame.x, start.placement.frame.x);
+        assert!(next.motion.is_none());
+        let flipped = layout(p, Some(false), Some(old), (960, 600), t).unwrap();
+        assert_eq!(center(&flipped), p.cursor_y);
+        assert!(flipped.motion.is_none());
+    }
+
+    #[test]
     fn macos_hover_side_prefers_outer_column_and_fits_visible_screen() {
         let mut p = sample();
         let left = place(p, false, 1.6).unwrap();
         let right = place(p, true, 1.6).unwrap();
-        assert_eq!(left.frame.x + left.frame.w + GAP, p.owner.x);
-        assert_eq!(right.frame.x, p.owner.x + p.owner.w + GAP);
+        assert_eq!(left.frame.x + left.frame.w + 12., p.owner.x);
+        assert_eq!(right.frame.x, p.owner.x + p.owner.w + 12.);
         assert!((left.image.w / left.image.h - 1.6).abs() < 0.001);
         assert!(left.image.y > left.frame.y);
         assert!(left.image.y + left.image.h <= left.frame.y + left.frame.h - 34.);
         p.cursor_y += 22.;
         assert_eq!(place(p, false, 1.6).unwrap().frame.y, left.frame.y + 22.);
         p.cursor_y = p.screen.y;
-        assert_eq!(place(p, false, 0.1).unwrap().frame.y, p.screen.y + EDGE);
+        assert_eq!(
+            place(p, false, 0.1).unwrap().frame.y,
+            p.screen.y + f64::from(EDGE)
+        );
         p.cursor_y = p.screen.y + p.screen.h;
         let tall = place(p, true, 0.1).unwrap();
-        assert_eq!(tall.frame.y + tall.frame.h, p.cursor_y - EDGE);
+        assert_eq!(tall.frame.y + tall.frame.h, p.cursor_y - f64::from(EDGE));
         assert!(tall.image.w < tall.frame.w - 16.);
         assert_eq!(tall.image.w / tall.image.h, 0.1);
         p.owner.x = -1400.;

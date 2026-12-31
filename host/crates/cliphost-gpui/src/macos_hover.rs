@@ -68,6 +68,19 @@ struct Row {
     session: u64,
 }
 
+// Shared by the two columns of one clipboard window. A new list, owner,
+// masking policy or capture policy always starts with the normal delay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HoverSession {
+    presentation: (isize, u64, u64, bool),
+    session: u64,
+    generations: (u64, Option<u64>),
+    masked: bool,
+    capture_epoch: u64,
+}
+
+type Switch = crate::hover::WarmSwitch<HoverSession, Option<side::Previous>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Copy,
@@ -522,7 +535,6 @@ mod ui {
     use super::*;
     use crate::{
         favorites::NativeFavoritesView,
-        hover::HOVER_DELAY,
         preview::ThemeTokens,
         view::{color, ClipboardColumn, ClipboardPreview, ListHoverTarget},
     };
@@ -540,6 +552,7 @@ mod ui {
         cell::{Cell, RefCell},
         rc::{Rc, Weak},
         sync::Arc,
+        time::Instant,
     };
 
     #[derive(Clone)]
@@ -549,6 +562,20 @@ mod ui {
     }
 
     impl Page {
+        fn generations(&self, row: &Row, cx: &App) -> Option<(u64, Option<u64>)> {
+            match self {
+                Self::Clipboard(view) => {
+                    let owner = view.upgrade()?;
+                    let view = owner.read(cx);
+                    Some((
+                        view.page_generation,
+                        view.phrase_enabled().then_some(view.phrases.content_generation),
+                    ))
+                }
+                Self::Favorites(_) => Some((row.generation, None)),
+            }
+        }
+
         fn current(&self, row: &Row, cx: &App) -> bool {
             match self {
                 Self::Clipboard(view) => view.upgrade().is_some_and(|view| {
@@ -609,6 +636,8 @@ mod ui {
 
     struct Pending {
         row: Row,
+        session: HoverSession,
+        switch: Rc<Cell<Switch>>,
         bounds: Bounds<Pixels>,
         ticket: Arc<NativeClipboardActionRequest>,
         _task: Task<()>,
@@ -622,8 +651,29 @@ mod ui {
         card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     }
 
+    impl Pending {
+        fn remember_visible(&self) {
+            if self.card.is_none()
+                || self.live_row.upgrade().is_none()
+                || (self.side.is_none() && self.card_bounds.get().is_none())
+            {
+                return;
+            }
+            let mut switch = self.switch.get();
+            switch.leave(
+                self.session,
+                Instant::now(),
+                self.side.as_ref().map(side::Panel::previous),
+            );
+            self.switch.set(switch);
+        }
+    }
+
     #[derive(Clone, Default)]
-    pub(crate) struct Controller(Rc<RefCell<Option<Pending>>>);
+    pub(crate) struct Controller {
+        pending: Rc<RefCell<Option<Pending>>>,
+        switch: Rc<Cell<Switch>>,
+    }
 
     fn available(window: &Window, cx: &App) -> bool {
         window.is_window_active() && !cx.has_active_drag() && !crate::appearance::hover_suppressed()
@@ -631,7 +681,7 @@ mod ui {
 
     impl Controller {
         pub(crate) fn over_preview(&self, window: &Window) -> bool {
-            self.0
+            self.pending
                 .borrow()
                 .as_ref()
                 .is_some_and(|p| p.tooltip.is_some_and(|id| id.is_hovered(window))
@@ -639,7 +689,8 @@ mod ui {
         }
 
         pub(crate) fn clear(&self) {
-            self.0.borrow_mut().take();
+            self.pending.borrow_mut().take();
+            self.switch.set(Switch::default());
         }
 
         pub(crate) fn history(
@@ -717,16 +768,22 @@ mod ui {
                 move |bounds, window, cx| {
                     let bounds = bounds.intersect(&window.content_mask().bounds);
                     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                    let mut state = owner.0.borrow_mut();
-                    if state.as_ref().is_some_and(|p| {
-                        p.row == row
-                            && (p.bounds != bounds
-                                || !available(window, cx)
-                                || (p.side.is_none() && !bounds.contains(&window.mouse_position())
-                                    && !over_card(p.card_bounds.get(), window.mouse_position()))
-                                || !host.is_native_clipboard_action_current(&p.ticket))
-                    }) {
-                        state.take();
+                    let mut state = owner.pending.borrow_mut();
+                    if let Some(p) = state.as_ref().filter(|p| p.row == row) {
+                        if p.bounds != bounds
+                            || !available(window, cx)
+                            || !host.is_native_clipboard_action_current(&p.ticket)
+                            || p.session.masked != cx.try_global::<gpui::TextPaintMask>().is_some()
+                        {
+                            owner.switch.set(Switch::default());
+                            state.take();
+                        } else if p.side.is_none()
+                            && !bounds.contains(&window.mouse_position())
+                            && !over_card(p.card_bounds.get(), window.mouse_position())
+                        {
+                            p.remember_visible();
+                            state.take();
+                        }
                     }
                     if let Some(pending) = state
                         .as_mut()
@@ -750,14 +807,17 @@ mod ui {
                 },
                 move |_, (hitbox, bounds, host, row), window, _| {
                     let live = Rc::new(());
-                    if let Some(p) = paint.0.borrow_mut().as_mut().filter(|p| p.row == row) {
+                    if let Some(p) = paint.pending.borrow_mut().as_mut().filter(|p| p.row == row) {
                         p.live_row = Rc::downgrade(&live);
                     }
                     let scrolled = paint.clone();
                     let scroll_row = row.clone();
                     window.on_mouse_event(move |_: &gpui::ScrollWheelEvent, phase, window, _| {
-                        if phase == DispatchPhase::Capture && scroll_row.image {
-                            scrolled.retire(&scroll_row, window);
+                        if phase == DispatchPhase::Capture {
+                            scrolled.switch.set(Switch::default());
+                            if scroll_row.image {
+                                scrolled.retire(&scroll_row, window);
+                            }
                         }
                     });
                     let exit = paint.clone();
@@ -772,7 +832,7 @@ mod ui {
                             return;
                         }
                         if available(window, cx)
-                            && paint.0.borrow().as_ref().is_some_and(|p| {
+                            && paint.pending.borrow().as_ref().is_some_and(|p| {
                                 p.card_bounds.get().is_some_and(|rect| {
                                     !rect.contains(&event.position)
                                         && over_card(Some(rect), event.position)
@@ -781,8 +841,10 @@ mod ui {
                         {
                             return;
                         }
-                        if event.dragging() || !hitbox.is_hovered(window) || !available(window, cx)
-                        {
+                        if event.dragging() || !available(window, cx) {
+                            paint.switch.set(Switch::default());
+                            paint.retire(&row, window);
+                        } else if !hitbox.is_hovered(window) {
                             paint.leave(&row, window);
                         } else {
                             paint.enter(&row, bounds, &host, &page, &palette, &live, window, cx);
@@ -798,14 +860,17 @@ mod ui {
         fn leave(&self, row: &Row, window: &mut Window) {
             // MouseExit is also sent when crossing to a child panel. Let the
             // screen-coordinate hit test decide whether the pointer left.
-            if self.0.borrow().as_ref().is_some_and(|p| p.row == *row && p.side.is_some()) {
-                return;
+            if let Some(p) = self.pending.borrow().as_ref().filter(|p| p.row == *row) {
+                if p.side.is_some() {
+                    return;
+                }
+                p.remember_visible();
             }
             self.retire(row, window);
         }
 
         fn retire(&self, row: &Row, window: &mut Window) {
-            let old = self.0.borrow_mut().take_if(|pending| pending.row == *row);
+            let old = self.pending.borrow_mut().take_if(|pending| pending.row == *row);
             if old.is_some_and(|pending| pending.card.is_some()) {
                 window.refresh();
             }
@@ -823,7 +888,7 @@ mod ui {
             cx: &mut App,
         ) {
             if self
-                .0
+                .pending
                 .borrow()
                 .as_ref()
                 .is_some_and(|p| (p.row == *row && p.bounds == bounds)
@@ -832,7 +897,13 @@ mod ui {
             {
                 return;
             }
-            self.clear();
+            if let Some(previous) = self.pending.borrow_mut().take() {
+                if host.is_native_clipboard_action_current(&previous.ticket) {
+                    previous.remember_visible();
+                } else {
+                    self.switch.set(Switch::default());
+                }
+            }
             if cfg!(test)
                 || cliphost_core::is_headless()
                 || cliphost_core::NATIVE_ACCEPTANCE_BUILD
@@ -841,6 +912,7 @@ mod ui {
                 return;
             }
             let Ok(request) = host.capture_native_clipboard_action(None) else {
+                self.switch.set(Switch::default());
                 return;
             };
             let ticket = Arc::new(request);
@@ -848,13 +920,32 @@ mod ui {
             let key = row.clone();
             #[cfg(feature = "fusion")]
             let capture_epoch = crate::macos_capture_feature::epoch();
+            #[cfg(not(feature = "fusion"))]
+            let capture_epoch = 0;
             let masked = cx.try_global::<gpui::TextPaintMask>().is_some();
+            let Some(generations) = page.generations(row, cx) else {
+                self.switch.set(Switch::default());
+                return;
+            };
+            let session = HoverSession {
+                presentation: host.native_clipboard_presentation_stamp(),
+                session: row.session,
+                generations,
+                masked,
+                capture_epoch,
+            };
+            let (delay, previous) = self.switch.get().next(session, None, Instant::now());
+            if !delay.is_zero() {
+                self.switch.set(Switch::default());
+            }
             let host = host.clone();
             let page = page.clone();
             let theme = theme.clone();
-            let state = Rc::downgrade(&self.0);
+            let state = Rc::downgrade(&self.pending);
             let task = window.spawn(cx, async move |cx| {
-                cx.background_executor().timer(HOVER_DELAY).await;
+                if !delay.is_zero() {
+                    cx.background_executor().timer(delay).await;
+                }
                 let current = |window: &Window, cx: &App| {
                     #[cfg(feature = "fusion")]
                     if key.image && capture_epoch != crate::macos_capture_feature::epoch() {
@@ -863,6 +954,7 @@ mod ui {
                     available(window, cx)
                         && bounds.contains(&window.mouse_position())
                         && masked == cx.try_global::<gpui::TextPaintMask>().is_some()
+                        && session.presentation == host.native_clipboard_presentation_stamp()
                         && page.current(&key, cx)
                         && state.upgrade().is_some_and(|s| {
                             s.borrow().as_ref().is_some_and(|p| {
@@ -972,7 +1064,7 @@ mod ui {
                             };
                             pending.anchor = window.mouse_position();
                             let card = cx.new(|cx| Card::new(preview, styled, theme, source, cx));
-                            let Ok(side) = card.read(cx).open_side(bounds, window, cx) else {
+                            let Ok(side) = card.read(cx).open_side(bounds, previous, window, cx) else {
                                 return;
                             };
                             pending.side = side;
@@ -985,8 +1077,10 @@ mod ui {
                     }
                 });
             });
-            *self.0.borrow_mut() = Some(Pending {
+            *self.pending.borrow_mut() = Some(Pending {
                 row: row.clone(),
+                session,
+                switch: self.switch.clone(),
                 bounds,
                 ticket,
                 _task: task,
@@ -1124,21 +1218,37 @@ mod ui {
         text: String,
         scroll: ScrollHandle,
         styled: Option<rich::RichPreview>,
-        image: Option<(Arc<RenderImage>, f32)>,
+        image: Option<(Arc<RenderImage>, (u32, u32))>,
         source: Source,
         busy: bool,
         status: Option<&'static str>,
     }
 
     impl Card {
-        fn open_side(&self, bounds: Bounds<Pixels>, window: &Window, cx: &App) -> Result<Option<side::Panel>, ()> {
-            let Some((image, aspect)) = self.image.as_ref() else { return Ok(None) };
+        fn open_side(
+            &self,
+            bounds: Bounds<Pixels>,
+            previous: Option<side::Previous>,
+            window: &Window,
+            cx: &App,
+        ) -> Result<Option<side::Panel>, ()> {
+            let Some((image, size)) = self.image.as_ref() else { return Ok(None) };
             // Never project pixels onto a second surface while masking.
             if self.source.masked {
                 return Ok(None);
             }
-            side::Panel::open(window, bounds, self.source.row.favorite, *aspect,
-                image, &self.caption, &self.actions(cx, false), color(&self.theme.surface).l < 0.5)
+            let row = &self.source.row;
+            let (_, sidebar) = self.source.page.generations(row, cx).ok_or(())?;
+            let column = if row.favorite {
+                ClipboardColumn::Phrases
+            } else {
+                ClipboardColumn::History
+            };
+            let preferred = column.preferred_preview_right(sidebar.is_some());
+            side::Panel::open(
+                window, bounds, preferred, previous, *size, image, &self.caption,
+                &self.actions(cx, false), color(&self.theme.surface).l < 0.5,
+            )
         }
 
         fn advance_side(
@@ -1171,7 +1281,12 @@ mod ui {
                 Some(status) => status,
                 None => self.caption.as_str(),
             };
-            pending.side.as_mut()?.tick(window, image, caption, self.busy, &actions)
+            let panel = pending.side.as_mut()?;
+            let action = panel.tick(window, image, caption, self.busy, &actions);
+            if action.is_none() && panel.returned_to_list(window) {
+                pending.remember_visible();
+            }
+            action
         }
 
         fn new(
@@ -1232,7 +1347,7 @@ mod ui {
                         text: String::new(),
                         scroll: ScrollHandle::new(),
                         styled: None,
-                        image: Some((image, w as f32 / h as f32)),
+                        image: Some((image, (w, h))),
                         source,
                         busy: false,
                         status: None,
@@ -1723,7 +1838,8 @@ mod ui {
                 .overflow_hidden()
                 .child(toolbar)
                 .children(controls);
-            if let Some((image, ratio)) = &self.image {
+            if let Some((image, (w, h))) = &self.image {
+                let ratio = *w as f32 / *h as f32;
                 card.child(
                     img(image.clone())
                         .w(px(width))
@@ -1831,6 +1947,38 @@ mod tests {
             generation: 7,
             session: 11,
         }
+    }
+
+    #[test]
+    fn macos_hover_switch_expires_on_session_mask_capture_and_column_changes() {
+        use crate::hover::{HOVER_DELAY, WARM_GRACE};
+        use std::time::{Duration, Instant};
+
+        let mut switch = Switch::default();
+        let t = Instant::now();
+        let current = HoverSession {
+            presentation: (42, 5, 6, true),
+            session: 8,
+            generations: (10, Some(11)),
+            masked: false,
+            capture_epoch: 1,
+        };
+        assert_eq!(switch.next(current, None, t).0, HOVER_DELAY);
+        // Inline text has no saved geometry, but is still a visible preview.
+        switch.leave(current, t, None);
+        assert_eq!(switch.next(current, None, t + WARM_GRACE).0, Duration::ZERO);
+        for stale in [
+            HoverSession { presentation: (42, 5, 7, true), ..current },
+            HoverSession { session: 9, ..current },
+            HoverSession { generations: (12, Some(11)), ..current },
+            HoverSession { generations: (10, Some(12)), ..current },
+            HoverSession { generations: (10, None), ..current },
+            HoverSession { masked: true, ..current },
+            HoverSession { capture_epoch: 3, ..current },
+        ] {
+            assert_eq!(switch.next(stale, None, t).0, HOVER_DELAY);
+        }
+        assert_eq!(switch.next(current, None, t + HOVER_DELAY).0, HOVER_DELAY);
     }
 
     #[test]

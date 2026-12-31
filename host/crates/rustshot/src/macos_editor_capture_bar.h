@@ -5,11 +5,14 @@
 }
 - (NSButton *)visibleCommand:(NSInteger)tag {
     NSButton *button = [self commandForTag:tag];
-    if (!button.hidden || !self.captureBar) return button;
+    if (button && (!button.hidden || !self.captureBar)) return button;
+    if (!self.captureBar) return nil;
     for (RSEStrip *panel in @[self.captureBar.properties,self.captureBar.selectionStrip]) {
         NSButton *proxy = (NSButton *)[panel viewWithTag:tag];
         if (proxy && !panel.hidden) return proxy;
     }
+    if (self.captureBar.footer && !self.captureBar.footer.hidden)
+        return (NSButton *)[self.captureBar.footer viewWithTag:tag];
     return nil;
 }
 - (BOOL)overCaptureUI:(NSPoint)p {
@@ -18,6 +21,7 @@
     RSEStrip *bar = self.captureBar;
     return bar && ((!bar.properties.hidden && NSPointInRect(p,bar.properties.frame)) ||
         (!bar.selectionStrip.hidden && NSPointInRect(p,bar.selectionStrip.frame)) ||
+        (bar.footer && !bar.footer.hidden && NSPointInRect(p,bar.footer.frame)) ||
         (bar.flyout && NSPointInRect(p,bar.flyout.frame)));
 }
 - (void)chooseCaptureCommand:(NSMenuItem *)item {
@@ -28,9 +32,12 @@
 }
 - (NSMenu *)captureMoreMenu {
     NSMenu *menu = [self drawingMenuForSlot:nil];
-    for (NSArray *section in @[@[@(RSESelect),@(RSELasso),@(RSEPicker),@(RSEFigures),@(RSEArrowStyle),
+    NSArray *selection = self.overlay ? @[] : @[@(RSEPolygon),@(RSERegions),@(RSEFinish)];
+    for (NSArray *section in @[selection,@[@(RSESelect),@(RSELasso),@(RSEPicker),@(RSEFigures),@(RSEArrowStyle),
                                   @(RSEWatermark),@(RSEObjects),@(RSEEffect),@(RSESmart)],
-                               @[@(RSECode),@(RSETable),@(RSEQuickSave),@(RSECopyAndSave),@(RSECopy)]]) {
+                               @[@(RSECode),@(RSETable),@(RSEQuickSave),@(RSECopyAndSave),@(RSECopy)],
+                               (self.overlay ? @[] : @[@(RSECancel)])]) {
+        if (!section.count) continue;
         [menu addItem:NSMenuItem.separatorItem];
         for (NSNumber *tag in section) {
             NSButton *button = [self commandForTag:tag.integerValue];
@@ -191,13 +198,14 @@
     if (options.count < 2) return;
     NSRect p = bar.frame, a = bar.properties.frame;
     NSPoint center = [button convertPoint:NSMakePoint(NSMidX(button.bounds),NSMidY(button.bounds)) toView:self];
-    float main[] = {p.origin.x,p.origin.y,p.size.width,p.size.height};
-    float avoid[] = {a.origin.x,a.origin.y,a.size.width,a.size.height};
+    CGFloat top = self.overlay ? 0 : 52, bottom = self.overlay ? 0 : 32;
+    float main[] = {p.origin.x,p.origin.y-top,p.size.width,p.size.height};
+    float avoid[] = {a.origin.x,a.origin.y-top,a.size.width,a.size.height};
     float out[6];
-    if (!rustshot_toolbar_popup(NSWidth(self.bounds),NSHeight(self.bounds),main,
-        bar.properties.hidden ? NULL : avoid,center.x,center.y,options.count,out)) return;
+    if (!rustshot_toolbar_popup(NSWidth(self.bounds),NSHeight(self.bounds)-top-bottom,main,
+        bar.properties.hidden ? NULL : avoid,center.x,center.y-top,options.count,out)) return;
     BOOL above = out[5] != 0;
-    RSEStrip *flyout = [[RSEStrip alloc] initWithFrame:NSMakeRect(out[0],out[1]-(above ? 0 : 8),out[2],out[3]+8)];
+    RSEStrip *flyout = [[RSEStrip alloc] initWithFrame:NSMakeRect(out[0],top+out[1]-(above ? 0 : 8),out[2],out[3]+8)];
     flyout.tipX = out[4];
     flyout.above = above;
     __weak RSECanvas *weak = self;
@@ -215,6 +223,7 @@
         x += 35;
     }
     bar.flyout = flyout;
+    [bar syncPropertiesVisibility];
     bar.flyoutOwner = button;
     [self addSubview:flyout];
 }
@@ -236,35 +245,32 @@
     });
 }
 
-- (void)layoutCaptureStrips:(NSArray<NSButton *> *)ordered {
-    RSEStrip *bar = self.captureBar;
+- (NSArray<NSButton *> *)drawingSlots:(NSArray<NSButton *> *)ordered {
     NSMutableArray<NSButton *> *tools = [NSMutableArray array];
     for (NSButton *button in ordered)
         if ([button isKindOfClass:RSEToolButton.class]) [tools addObject:button];
-    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
-    NSRect crop = self.screenSelection;
-    BOOL valid = !NSIsEmptyRect(crop);
-    RSEBarItem items[80];
-    size_t count = rustshot_toolbar_layout(tools.count,MAX(64,width-24),items,80);
-    if (count < 2 || count > 80) return;
-    NSSize main = NSMakeSize(items[0].width,items[0].height);
-    BOOL below = NSMaxY(crop)+10+main.height+8+42 <= height-12;
-    NSPoint pos = NSMakePoint(NSMaxX(crop)-main.width,
-        below ? NSMaxY(crop)+10 : NSMinY(crop)-main.height-10);
-    if (self.stripOrigin && valid) {
-        pos = self.stripOrigin.pointValue;
-        below = pos.y + main.height/2 >= NSMidY(crop);
+    return tools;
+}
+- (NSString *)imageToolCaption:(NSButton *)button {
+    switch (button.tag) {
+        case RSEEdit: return rseBarText(@"选择",@"Select");
+        case RSESelect: return rseBarText(@"裁剪",@"Crop");
+        case RSERecognize: return rseBarText(@"识别",@"OCR");
+        case RSEToolbarMore: return rseBarText(@"更多",@"More");
+        case RSEPixelEraser: return rseBarText(@"橡皮擦",@"Eraser");
+        case RSEEraser: return rseBarText(@"擦对象",@"Remove");
+        case RSEHighlight: return rseBarText(@"荧光笔",@"Highlight");
+        case RSEHighlightBox: return rseBarText(@"高亮框",@"Mark box");
+        case RSEMosaicBrush: return rseBarText(@"打码笔",@"Pixel pen");
+        case RSEBlurBrush: return rseBarText(@"模糊笔",@"Blur pen");
+        case RSEFillBrush: return rseBarText(@"填充笔",@"Fill pen");
+        case RSELocalFill: return rseBarText(@"填充",@"Fill");
+        default: return button.accessibilityLabel ?: button.title;
     }
-    if (!valid) {
-        self.stripOrigin = nil;
-        pos = NSMakePoint((width-main.width)/2,height-main.height-12);
-        below = NO;
-    }
-    CGFloat reserve = valid && height >= main.height+74 ? 50 : 0;
-    pos.x = round(MAX(12,MIN(pos.x,width-main.width-12)));
-    pos.y = round(MAX(12+(below ? 0 : reserve),MIN(pos.y,height-main.height-12-(below ? reserve : 0))));
-    NSRect next = (NSRect){pos,main};
-    if (!NSEqualRects(bar.frame,next)) { [bar dismiss]; bar.frame = next; }
+}
+- (void)placeStripButtons:(RSEBarItem *)items count:(size_t)count slots:(NSArray<NSButton *> *)tools {
+    RSEStrip *bar = self.captureBar;
+    bar.legacy = NO;
     __weak RSECanvas *weak = self;
     bar.moveBar = ^(NSPoint point) {
         RSECanvas *canvas = weak;
@@ -275,8 +281,9 @@
     NSMutableArray *lines = [NSMutableArray array];
     NSMutableSet *shown = [NSMutableSet set];
     static const NSInteger commands[] = {-1,-1,RSEEdit,-1,-1,RSEUndo,RSERedo,RSEScroll,
-                                          RSEMovie,RSERecognize,RSEPin,RSESave,RSECancel,RSEComplete};
-    for (size_t i=1; i<count; ++i) {
+                                          RSEMovie,RSERecognize,RSEPin,RSESave,RSECancel,RSEComplete,
+                                          RSESelect,RSEToolbarMore};
+    for (size_t i=self.overlay ? 1 : 2; i<count; ++i) {
         RSEBarItem item = items[i];
         NSRect box = NSMakeRect(item.x,item.y,item.width,item.height);
         if (item.kind == 1) { bar.grip = box; continue; }
@@ -293,6 +300,14 @@
         button.keyBadge = @{@(RSEEdit):@"0",@(RSEScroll):@"L",@(RSEMovie):@"G"}[@(button.tag)];
         if (item.kind == 3 && item.index < 9) button.keyBadge = @(item.index+1).stringValue;
         button.over = ^(NSButton *sender, BOOL entered) { [weak hoverTool:sender entered:entered]; };
+        button.imageTile = !self.overlay;
+        if (!self.overlay) {
+            button.keyBadge = nil;
+            button.caption = box.size.height >= 50 ? [self imageToolCaption:button] : nil;
+            if ([self stripOptions:button].count > 1)
+                button.expand = ^(NSButton *sender) { [weak showStripOptions:sender]; };
+            else button.expand = nil;
+        }
         button.needsDisplay = YES;
     }
     for (NSButton *button in bar.subviews) {
@@ -303,22 +318,10 @@
     bar.needsDisplay = YES;
     if (bar.flyout && (!bar.flyoutOwner || bar.flyoutOwner.hidden || !bar.flyoutOwner.enabled ||
         !self.canArrangeTools)) [bar dismiss];
-
-    RSEStrip *selection = bar.selectionStrip;
-    NSMutableArray *controls = [NSMutableArray array];
-    if (valid) [controls addObjectsFromArray:@[@(RSEBarSize),@(RSEBarSeparator),@(RSEFinish),
-        @(RSEBarStyle),@(RSEBarSeparator)]];
-    [controls addObjectsFromArray:@[@(RSEPolygon),@(RSERegions),@(RSEToolbarMore)]];
-    [self fillStrip:selection tags:controls height:34];
-    CGFloat sx = MAX(12,MIN(valid ? NSMinX(crop) : NSMaxX(bar.frame)-NSWidth(selection.frame),
-                            width-NSWidth(selection.frame)-12));
-    CGFloat sy = valid ? NSMinY(crop)-40 : NSMinY(bar.frame)-42;
-    if (sy < 6) sy = 6;
-    NSRect row = NSMakeRect(sx,sy,NSWidth(selection.frame),34);
-    if (NSIntersectsRect(row,bar.frame))
-        row.origin.y = NSMinY(bar.frame) >= 54 ? NSMinY(bar.frame)-42 : NSMaxY(bar.frame)+8;
-    selection.frame = row;
-
+}
+- (void)updateStripProperties:(BOOL)valid {
+    RSEStrip *bar = self.captureBar;
+    CGFloat width = NSWidth(self.bounds);
     NSMutableArray *properties = [NSMutableArray array];
     if (valid) {
         RSETool tool = self.picked ? self.picked.tool : self.tool;
@@ -345,7 +348,53 @@
     }
     RSEStrip *props = bar.properties;
     [self fillStrip:props tags:properties height:42];
-    if (properties.count) {
+}
+- (void)layoutCaptureStrips:(NSArray<NSButton *> *)ordered {
+    RSEStrip *bar = self.captureBar;
+    NSArray *tools = [self drawingSlots:ordered];
+    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
+    NSRect crop = self.screenSelection;
+    BOOL valid = !NSIsEmptyRect(crop);
+    RSEBarItem items[80];
+    size_t count = rustshot_toolbar_layout(tools.count,MAX(64,width-24),items,80);
+    if (count < 2 || count > 80) return;
+    NSSize main = NSMakeSize(items[0].width,items[0].height);
+    BOOL below = NSMaxY(crop)+10+main.height+8+42 <= height-12;
+    NSPoint pos = NSMakePoint(NSMaxX(crop)-main.width,
+        below ? NSMaxY(crop)+10 : NSMinY(crop)-main.height-10);
+    if (self.stripOrigin && valid) {
+        pos = self.stripOrigin.pointValue;
+        below = pos.y + main.height/2 >= NSMidY(crop);
+    }
+    if (!valid) {
+        self.stripOrigin = nil;
+        pos = NSMakePoint((width-main.width)/2,height-main.height-12);
+        below = NO;
+    }
+    CGFloat reserve = valid && height >= main.height+74 ? 50 : 0;
+    pos.x = round(MAX(12,MIN(pos.x,width-main.width-12)));
+    pos.y = round(MAX(12+(below ? 0 : reserve),MIN(pos.y,height-main.height-12-(below ? reserve : 0))));
+    NSRect next = (NSRect){pos,main};
+    if (!NSEqualRects(bar.frame,next)) { [bar dismiss]; bar.frame = next; }
+    [self placeStripButtons:items count:count slots:tools];
+    RSEStrip *selection = bar.selectionStrip;
+    NSMutableArray *controls = [NSMutableArray array];
+    if (valid) [controls addObjectsFromArray:@[@(RSEBarSize),@(RSEBarSeparator),@(RSEFinish),
+        @(RSEBarStyle),@(RSEBarSeparator)]];
+    [controls addObjectsFromArray:@[@(RSEPolygon),@(RSERegions),@(RSEToolbarMore)]];
+    [self fillStrip:selection tags:controls height:34];
+    CGFloat sx = MAX(12,MIN(valid ? NSMinX(crop) : NSMaxX(bar.frame)-NSWidth(selection.frame),
+                            width-NSWidth(selection.frame)-12));
+    CGFloat sy = valid ? NSMinY(crop)-40 : NSMinY(bar.frame)-42;
+    if (sy < 6) sy = 6;
+    NSRect row = NSMakeRect(sx,sy,NSWidth(selection.frame),34);
+    if (NSIntersectsRect(row,bar.frame))
+        row.origin.y = NSMinY(bar.frame) >= 54 ? NSMinY(bar.frame)-42 : NSMaxY(bar.frame)+8;
+    selection.frame = row;
+
+    [self updateStripProperties:valid];
+    RSEStrip *props = bar.properties;
+    if (!NSIsEmptyRect(props.frame)) {
         NSPoint origin = NSMakePoint(MAX(12,NSMaxX(bar.frame)-NSWidth(props.frame)),
                                      below ? NSMaxY(bar.frame)+8 : NSMinY(bar.frame)-50);
         [props setFrameOrigin:origin];
@@ -355,6 +404,7 @@
             [selection setFrameOrigin:NSMakePoint(sx,y)];
         }
     }
+    [bar syncPropertiesVisibility];
     // Keep dynamic error and operation hints live. The selection controls
     // already display size, so suppress the normal duplicate status line.
     CGFloat hintY = valid ? MIN(NSMinY(bar.frame),props.hidden ? height : NSMinY(props.frame))-23 :

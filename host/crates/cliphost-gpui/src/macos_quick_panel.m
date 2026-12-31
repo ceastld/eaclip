@@ -24,6 +24,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) uint64_t session;
 @property(nonatomic) ECQuickPanelEvent callback;
 @property(nonatomic, copy) NSArray<NSDictionary *> *items;
+@property(nonatomic, copy) NSArray<NSNumber *> *actionKeys;
 @property(nonatomic) BOOL english, paste, canArm, canDelete, closeHovered;
 @property(nonatomic) BOOL pinHovered, allowPin;
 @property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
@@ -97,6 +98,24 @@ static BOOL linkRow(NSDictionary *item) {
 
 static BOOL richNumber(id value, NSUInteger maximum);
 
+static NSString *actionLabel(NSNumber *number) {
+    NSUInteger vk = number.unsignedIntegerValue;
+    if (vk >= 'A' && vk <= 'Z') return [NSString stringWithFormat:@"%c", (int)vk];
+    if (vk >= 0x70 && vk <= 0x83) return [NSString stringWithFormat:@"F%u", (unsigned)(vk - 0x6f)];
+    return @"";
+}
+
+static BOOL validActionKeys(NSArray *keys) {
+    if (![keys isKindOfClass:NSArray.class] || keys.count != 4) return NO;
+    for (NSUInteger i = 0; i < 4; ++i) {
+        if (!richNumber(keys[i], 0x83)) return NO;
+        NSUInteger vk = [keys[i] unsignedIntegerValue];
+        if (!vk || (i == 2 && vk == 0x26) || (i == 3 && vk == 0x28)) continue;
+        if (!actionLabel(keys[i]).length || [keys indexOfObject:keys[i]] != i) return NO;
+    }
+    return YES;
+}
+
 static NSDictionary *readModel(const uint8_t *json, size_t len) {
     if (!json || !len || len > 8 * 1024 * 1024) return nil;
     NSData *bytes = [NSData dataWithBytes:json length:len];
@@ -111,6 +130,10 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         (model[@"canArm"] && !isFlag(model[@"canArm"])) ||
         (model[@"canPin"] && !isFlag(model[@"canPin"])) ||
         (model[@"canDelete"] && !isFlag(model[@"canDelete"]))) return nil;
+    NSArray *keys = model[@"actionKeys"];
+    if (keys && (!validActionKeys(keys) ||
+        ([model[@"canArm"] boolValue] && ![keys[1] unsignedIntegerValue]) ||
+        ([model[@"canDelete"] boolValue] && ![keys[0] unsignedIntegerValue]))) return nil;
     NSArray *types = @[@"text", @"html", @"image", @"link", @"file", @"masked", @"queue"];
     for (NSDictionary *item in items) {
         if (![item isKindOfClass:NSDictionary.class] || !isFlag(item[@"pinned"]) ||
@@ -934,26 +957,38 @@ static NSString *kindSymbol(NSString *type) {
     else [self drawTextPreview:item inside:inside];
 }
 
+- (NSString *)footerKeys:(BOOL)compact {
+    if (!_paste) {
+        if (_items.count == 1) return _english ? @"Right-click to cancel" : @"右键取消";
+        return _english ? @"Scroll list to select     Right-click to cancel" : @"滚动列表选择     右键取消";
+    }
+    NSMutableArray *parts = [NSMutableArray array];
+    if (_items.count > 1) {
+        NSString *previous = actionLabel(_actionKeys[2]);
+        NSString *next = actionLabel(_actionKeys[3]);
+        [parts addObject:[NSString stringWithFormat:@"↑%@ ↓%@%@", previous, next,
+            compact ? @"" : (_english ? @" Select" : @" 选择")]];
+    }
+    [parts addObject:_english ? @"Esc Cancel" : @"Esc 取消"];
+    if (_canArm) [parts addObject:[actionLabel(_actionKeys[1]) stringByAppendingString:_english ? @" Queue" : @" 连续粘贴"]];
+    if (_canDelete) [parts addObject:[actionLabel(_actionKeys[0]) stringByAppendingString:_english ? @" Delete" : @" 删除"]];
+    return [parts componentsJoinedByString:compact ? @"  " : @"    "];
+}
+
 - (void)drawFooter:(NSRect)area {
     BOOL narrow = area.size.height > 50;
     NSString *main = _paste ? (_english ? @"Release ⌥ to paste" : @"松开 ⌥ 粘贴") :
                               (_english ? @"Click an item to copy" : @"单击条目复制");
-    NSString *keys = _paste ? (_english ? @"↑ ↓ Select     Esc Cancel" : @"↑ ↓ 选择     Esc 取消") :
-                              (_english ? @"Scroll list to select     Right-click to cancel" : @"滚动列表选择     右键取消");
-    if (_items.count == 1) {
-        keys = _paste ? (_english ? @"Esc Cancel" : @"Esc 取消") :
-                        (_english ? @"Right-click to cancel" : @"右键取消");
-    }
-    if (_paste) {
-        if (_canArm) keys = [keys stringByAppendingString:_english ? @"   F Queue" : @"   F 连续粘贴"];
-        if (_canDelete) keys = [keys stringByAppendingString:_english ? @"   D Delete" : @"   D 删除"];
-    }
     NSRect leading = NSMakeRect(16, NSMinY(area), narrow ? area.size.width - 32 : 168, narrow ? 30 : 42);
     NSRect trailing = NSMakeRect(narrow ? 16 : 186, NSMinY(area) + (narrow ? 27 : 0),
                                 area.size.width - (narrow ? 32 : 202), narrow ? 28 : 42);
     drawLine(main, leading, [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
              NSColor.labelColor, NSTextAlignmentLeft);
-    drawLine(keys, trailing, [NSFont systemFontOfSize:narrow ? 11 : 12], NSColor.secondaryLabelColor,
+    NSFont *font = [NSFont systemFontOfSize:narrow ? 11 : 12];
+    NSString *keys = [self footerKeys:NO];
+    if ([keys sizeWithAttributes:@{NSFontAttributeName:font}].width > NSWidth(trailing))
+        keys = [self footerKeys:YES];
+    drawLine(keys, trailing, font, NSColor.secondaryLabelColor,
              narrow ? NSTextAlignmentLeft : NSTextAlignmentRight);
 }
 
@@ -1373,6 +1408,7 @@ bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
         view.items = items;
         view.english = english;
         view.paste = paste;
+        view.actionKeys = model[@"actionKeys"] ?: @[@68, @70, @81, @40];
         view.canArm = paste && [model[@"canArm"] boolValue];
         view.canDelete = paste && [model[@"canDelete"] boolValue];
         view.allowPin = [model[@"canPin"] boolValue];
@@ -2002,7 +2038,9 @@ int main(void) {
         items[2] = @{@"kind":@"masked", @"title":@"", @"pinned":@YES, @"preview":@""};
         items[3] = @{@"kind":@"html", @"title":@"甲🦀", @"pinned":@NO, @"preview":@"甲🦀\n二\nBlue"};
         NSDictionary *model = @{@"selected":@2, @"items":items, @"canArm":@YES, @"canDelete":@YES,
-                                 @"canPin":@YES};
+                                 @"canPin":@YES, @"actionKeys":@[@65, @131, @74, @112]};
+        CHECK(!validActionKeys(@[@49, @70, @81, @40]) && !validActionKeys(@[@65, @65, @81, @40]));
+        CHECK(!validActionKeys(@[@65, @70, @40]) && validActionKeys(@[@0, @0, @38, @40]));
         testModel = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
         NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"selected":@15, @"items":items}
                                                           options:0 error:NULL];
@@ -2014,11 +2052,14 @@ int main(void) {
         CHECK((activePanel.styleMask & NSWindowStyleMaskNonactivatingPanel) && !activePanel.visible);
         CHECK(!ec_quick_panel_contains_pointer(51) && NSApp.keyWindow == key);
         CHECK(testCount == 0 && view.canArm && view.canDelete && view.selected == 2);
+        CHECK([[view footerKeys:NO] containsString:@"A Delete"] && [[view footerKeys:NO] containsString:@"F20 Queue"]);
+        CHECK([[view footerKeys:YES] containsString:@"↑J ↓F1"]);
         CHECK([rowTitle(view.items[2],view.english) isEqual:@"Hidden content"]);
         ec_quick_panel_language(50, false);
         CHECK(view.english);
         ec_quick_panel_language(51, false);
         CHECK(!view.english && surface() == view && view.selected == 2 && view.canArm && view.canDelete);
+        CHECK([[view footerKeys:NO] containsString:@"A 删除"] && [[view footerKeys:NO] containsString:@"F20 连续粘贴"]);
         CHECK([rowTitle(view.items[2],view.english) isEqual:@"已隐藏内容"] &&
               [rowPreview(view.items[2],view.english) containsString:@"敏感文字"] &&
               [rowTitle(view.items[1],view.english) isEqual:@"图片"] &&
@@ -2098,6 +2139,7 @@ int main(void) {
         [view releaseAt:fixturePoint([view rowRect:2])];
         CHECK(testCount == 5 && testSession == 51 && testAction == ECQuickPanelConfirm && testIndex == 2);
         CHECK(surface() && surface() != view && !surface().canArm && !surface().canDelete && !surface().paste);
+        CHECK(![[surface() footerKeys:NO] containsString:@"F20"]);
         ec_quick_panel_close(51);
         CHECK(surface().session == 52 && !ec_quick_panel_select(51, 5));
         [view pointerMoved:fixturePoint([view rowRect:0])];
@@ -2208,6 +2250,7 @@ int main(void) {
         puts("Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");
         puts("Quick Paste web links required a complete painted address and one explicit click.");
+        puts("Quick Paste custom key labels followed language changes without affecting Quick Copy.");
         puts("Quick Paste panel interactions passed");
         puts("Quick Paste panel language changes preserved masked content, thumbnails and focus.");
         puts("Quick Paste rich text passed style, session, masking and read-only checks.");

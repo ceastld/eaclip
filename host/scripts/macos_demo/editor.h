@@ -306,6 +306,35 @@ int rustshot_editor_demo(void) {
         v.picks = nil;
         [v refresh];
         ecDemoFrame(v,@"style",2,pointer,NO);
+        // Render the actual standalone and pin editors using the same
+        // synthetic poster and ink. Never open a file or create a real pin.
+        [window setContentSize:NSMakeSize(1120,800)];
+        for (int pin=0; pin<2; ++pin) {
+            if (pin) [window setContentSize:NSMakeSize(540,540)];
+            RSECanvas *image = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+            image.source = v.source;
+            if (pin) image.applyToPin = ^NSString *(CGImageRef pixels, NSData *png,
+                RSEPinDocument *doc, BOOL sensitive) { return @"fixture"; };
+            window.contentView = image;
+            [image configure];
+            image.marks = v.marks;
+            [image refresh];
+            [image layoutSubtreeIfNeeded];
+            if (!image.imageControls || window.visible || ![image visibleCommand:pin ? RSEApplyPin : RSEBarOpen])
+                return 27;
+            if (!pin) {
+                ecDemoFrame(image,@"image",0,pointer,NO);
+                RSEBarButton *tool = (RSEBarButton *)[image visibleCommand:RSEBox];
+                if (!tool.expand) return 28;
+                tool.expand(tool);
+                if (![image.captureBar.flyout viewWithTag:RSEOval]) return 29;
+                ecDemoFrame(image,@"image",1,pointer,NO);
+            } else {
+                [image commitRectangle:NSMakeRect(76,42,1048,568)];
+                [image refresh];
+                ecDemoFrame(image,@"image",2,pointer,NO);
+            }
+        }
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

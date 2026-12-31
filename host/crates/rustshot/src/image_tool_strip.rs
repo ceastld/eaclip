@@ -1,6 +1,7 @@
 //! 图片标注工具条。保留用户自定义排序、工具分组与原有的数字快捷键。
 use super::*;
 use crate::toolbar_layout::ImageStrip;
+use crate::toolbar_primary::{self, image, Kind};
 
 pub(super) fn caption(tool: Tool) -> &'static str {
     match tool {
@@ -31,19 +32,13 @@ impl CaptureView {
             .panel("primary-toolbar", layout.primary)
             .rounded(px(12.))
             .shadow_md()
-            .px(px(8.))
-            .py(px(6.))
+            .px(px(toolbar_primary::PADDING_X))
+            .py(px(image::STRIP_PADDING_Y))
             .flex()
             .flex_wrap()
-            .gap(px(2.))
-            .items_center()
-            .child(self.toolbar_grip(layout.primary, cx))
-            .child(self.image_tool(strip, Slot::Tool(Tool::Edit), cx))
-            .child(self.image_tool(strip, Slot::Tool(Tool::Crop), cx))
-            .child(self.separator());
-        for slot in self.toolbar_config.slots() {
-            bar = bar.child(self.image_tool(strip, slot, cx));
-        }
+            .gap(px(toolbar_primary::GAP))
+            .items_center();
+        let slots = self.toolbar_config.slots();
         let shown = self.shown_recognize_mode();
         let label = match shown {
             RecognizeMode::Text => tr!("识别", "OCR"),
@@ -55,30 +50,39 @@ impl CaptureView {
             RecognizeMode::Qr => tr!("二维码", "QR code"),
         };
         let p = Palette::new(self.light_theme);
-        bar.child(self.separator())
-            .child(self.image_tile(
-                strip,
-                "ocr",
-                label,
-                shown.hint().get().into(),
-                toolbar_icons::action(recognize_icon(shown), p.foreground),
-                Action::Recognize(shown),
-                Some(Flyout::Recognize),
-                false,
-                cx,
-            ))
-            .child(self.image_tile(
-                strip,
-                "more",
-                tr!("更多", "More"),
-                tr!("全部工具与更多操作", "All tools and more actions").into(),
-                toolbar_icons::action(Icon::More, p.foreground),
-                Action::More,
-                None,
-                self.toolbar_panel.more(),
-                cx,
-            ))
-            .child(self.probe("primary-toolbar"))
+        for item in image::items(slots.len()) {
+            bar = match item.kind {
+                Kind::Grip => bar.child(self.toolbar_grip(layout.primary, cx)),
+                Kind::Edit => bar.child(self.image_tool(strip, Slot::Tool(Tool::Edit), cx)),
+                Kind::Crop => bar.child(self.image_tool(strip, Slot::Tool(Tool::Crop), cx)),
+                Kind::Separator => bar.child(self.separator()),
+                Kind::Slot => bar.child(self.image_tool(strip, slots[item.index], cx)),
+                Kind::Recognize => bar.child(self.image_tile(
+                    strip,
+                    "ocr",
+                    label,
+                    shown.hint().get().into(),
+                    toolbar_icons::action(recognize_icon(shown), p.foreground),
+                    Action::Recognize(shown),
+                    Some(Flyout::Recognize),
+                    false,
+                    cx,
+                )),
+                Kind::More => bar.child(self.image_tile(
+                    strip,
+                    "more",
+                    tr!("更多", "More"),
+                    tr!("全部工具与更多操作", "All tools and more actions").into(),
+                    toolbar_icons::action(Icon::More, p.foreground),
+                    Action::More,
+                    None,
+                    self.toolbar_panel.more(),
+                    cx,
+                )),
+                _ => unreachable!("capture command in standalone image strip"),
+            };
+        }
+        bar.child(self.probe("primary-toolbar"))
     }
 
     fn image_tool(

@@ -148,13 +148,14 @@ bool eaclip_tool_window_resizable(void *rawView) {
         window.titleVisibility == NSWindowTitleHidden && window.titlebarAppearsTransparent;
 }
 
-// An editor follows one clipboard window. GPUI's owner ID is an opaque
-// generation, not a pointer. Both views must still belong to the same windows.
+// The item editor and LAN conversation share a single clipboard attachment.
+// The GPUI owner ID is opaque. Both views must still belong to the same windows.
 static __weak NSView *ecClipboardView;
 static __weak NSWindow *ecClipboardWindow;
 static uint64_t ecClipboardID;
 static BOOL ecClipboardPresented;
 static char ecEditorDockKey;
+static char ecPreviousDockKey;
 
 static NSRect ecEditorFrame(NSRect owner, NSRect work, NSSize minimum, CGFloat preferred,
                             NSRect manualOwner, NSRect manualEditor) {
@@ -321,14 +322,27 @@ void eaclip_editor_dock(void *rawView, uint64_t ownerID) {
     NSWindow *editor = view.window, *owner = ecClipboardWindow;
     if (!editor) return;
     ECItemDock *previous = objc_getAssociatedObject(editor,&ecEditorDockKey);
+    if (!ownerID) {
+        // Only release this particular tool. A queued close of the LAN pane
+        // must never detach the item editor that has since taken its place.
+        if (previous && previous.editorView == view) {
+            [previous detach];
+            // A retired binding has no observers or strong window references.
+            // Its manual layout can be reused when this same pane reopens.
+            objc_setAssociatedObject(editor,&ecPreviousDockKey,previous,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+    if (ownerID != ecClipboardID || !owner || owner == editor ||
+        ecClipboardView.window != owner) return;
     if (previous && [previous current] && previous.ownerID == ownerID && previous.editorView == view) {
         [previous schedule];
         return;
     }
     [previous detach];
-    if (!ownerID || ownerID != ecClipboardID || !owner || owner == editor ||
-        ecClipboardView.window != owner) return;
     [ecItemDock detach];
+    ECItemDock *saved = objc_getAssociatedObject(editor,&ecPreviousDockKey);
+    objc_setAssociatedObject(editor,&ecPreviousDockKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ECItemDock *dock = [ECItemDock new];
     dock.editorView = view;
     dock.editor = editor;
@@ -337,6 +351,15 @@ void eaclip_editor_dock(void *rawView, uint64_t ownerID) {
     dock.ownerID = ownerID;
     dock.originalLevel = previous ? previous.originalLevel : editor.level;
     dock.preferred = NSWidth(editor.frame);
+    if (saved.retired && saved.editorView == view && saved.editor == editor &&
+        saved.ownerID == ownerID && saved.owner == owner && saved.ownerView == ecClipboardView) {
+        dock.originalLevel = saved.originalLevel;
+        if (NSEqualRects(editor.frame,saved.applied)) {
+            dock.preferred = saved.preferred;
+            dock.manualOwner = saved.manualOwner;
+            dock.manualEditor = saved.manualEditor;
+        }
+    }
     objc_setAssociatedObject(editor,&ecEditorDockKey,dock,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ecItemDock = dock;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
@@ -533,6 +556,45 @@ int main(void) {
         if (!last.retired || ecItemDock || [last current]) return 22;
         tool.simulatedVisible = NO;
         puts("Editor docking followed the clipboard without activation or stale callbacks offscreen.");
+
+        ECOffscreenEditor *lan = ecOffscreenEditor(NSMakeRect(200,70,400,330));
+        void *lanView = (__bridge void *)lan.contentView;
+        eaclip_editor_dock(lanView,43);
+        ECItemDock *chat = ecItemDock;
+        [chat syncPresented:YES work:available];
+        if (![chat current] || NSMinX(lan.frame) != NSMaxX(owner.frame)+6 ||
+            NSHeight(lan.frame) != NSHeight(owner.frame) || NSWidth(lan.frame) != 400) return 32;
+        NSRect manual = lan.frame;
+        manual.origin.x += 10;
+        manual.size.width += 50;
+        [lan setFrame:manual display:NO];
+        [chat changed:[NSNotification notificationWithName:NSWindowDidResizeNotification object:lan]];
+        lan.simulatedVisible = YES;
+        [chat syncPresented:NO work:available];
+        if (lan.visible || !chat.hiddenByOwner) return 33;
+        [chat syncPresented:YES work:available];
+        if (!lan.visible || [lan isKeyWindow] || !NSEqualRects(lan.frame,manual)) return 34;
+        [chat syncPresented:NO work:available];
+        NSUInteger previousRestores = lan.restores;
+        eaclip_editor_dock(lanView,0);
+        eaclip_editor_dock(editorView,43);
+        ECItemDock *replacement = ecItemDock;
+        eaclip_editor_dock(lanView,0);
+        [chat syncPresented:YES work:available];
+        if (!chat.retired || ![replacement current] || lan.visible ||
+            lan.restores != previousRestores) return 35;
+        // Retargeting a reused editor to a notification detaches it. A
+        // later LAN reopen preserves its manual offset without reactivation.
+        eaclip_editor_dock(editorView,0);
+        eaclip_editor_dock(lanView,43);
+        ECItemDock *reopened = ecItemDock;
+        eaclip_editor_dock(lanView,41);
+        [reopened syncPresented:YES work:available];
+        if (!replacement.retired || ![reopened current] || !NSEqualRects(lan.frame,manual) ||
+            lan.visible || [lan isKeyWindow]) return 36;
+        eaclip_editor_dock(lanView,0);
+        if (ecItemDock || [reopened current]) return 37;
+        puts("LAN and editor shared one clipboard dock without restoring a dismissed window.");
         return 0;
     }
 }

@@ -18,9 +18,10 @@ use std::{
 use cliphost_core::{i18n::tr, HostState};
 use gpui::{
     div, img, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, FontWeight,
-    KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, Subscription, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, Subscription, Window, WindowHandle,
 };
+#[cfg(all(test, windows, debug_assertions))]
+use gpui::{WindowBounds, WindowOptions};
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -1068,8 +1069,11 @@ impl EditorWindow {
             return Err(tr("未选择条目", "No item selected").into());
         }
         let background_qa = cfg!(debug_assertions) && cliphost_core::is_headless();
+        let owner = host.host_hwnd();
+        // Capture this before prepared.take(). A notice edit is independent
+        // even when it reuses a window that previously followed the list.
         #[cfg(target_os = "macos")]
-        let editor_owner = if prepared.is_none() { host.host_hwnd() } else { 0 };
+        let owner = if prepared.is_none() { owner } else { 0 };
         if let Some(handle) = existing {
             if let Ok(reused) = handle.update(cx, |this, window, cx| {
                 if this.is_closed() {
@@ -1094,9 +1098,7 @@ impl EditorWindow {
                 } else {
                     this.select(target.clone(), window, cx);
                 }
-                crate::platform::dock_editor(window, host.host_hwnd())?;
-                #[cfg(target_os = "macos")]
-                crate::macos_window::dock_item_editor(window, editor_owner);
+                crate::platform::dock_editor(window, owner)?;
                 if background_qa {
                     crate::platform::register_probe_window(window)
                         .and_then(|_| crate::platform::set_no_activate(window, true))
@@ -1111,18 +1113,15 @@ impl EditorWindow {
                 }
             }
         }
-        let bounds = Bounds::centered(None, size(px(style::metric("width", 480.)), px(600.)), cx);
-        let owner = host.host_hwnd();
+        let options = crate::platform::tool_popup_options(
+            size(px(style::metric("width", 480.)), px(600.)),
+            size(px(style::metric("minWidth", 320.)), px(250.)),
+            !background_qa,
+            cx,
+        );
         let handle = cx
             .open_window(
-                WindowOptions {
-                    titlebar: None,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(style::metric("minWidth", 320.)), px(250.))),
-                    focus: !background_qa,
-                    show: false,
-                    ..Default::default()
-                },
+                options,
                 move |window, cx| {
                     window.set_window_title(tr("编辑剪贴板", "Edit item"));
                     #[cfg(target_os = "macos")]
@@ -1152,8 +1151,6 @@ impl EditorWindow {
                 let result = crate::platform::set_geometry(window, None, Some((f64::from(style::metric("width", 480.)), 600.)))
                     .and_then(|_| crate::platform::dock_editor(window, owner))
                     .and_then(|_| {
-                        #[cfg(target_os = "macos")]
-                        crate::macos_window::dock_item_editor(window, editor_owner);
                         if background_qa {
                             crate::platform::register_probe_window(window)
                                 .and_then(|_| crate::platform::set_no_activate(window, true))

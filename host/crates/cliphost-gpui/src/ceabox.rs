@@ -20,8 +20,7 @@ use cliphost_core::{
 use gpui::{
     div, list, prelude::*, px, relative, size, AnyElement, App, Context, Entity,
     FocusHandle, FontWeight, HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, SharedString, StyledText, Subscription, Task, Timer, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    MouseButton, SharedString, StyledText, Subscription, Task, Timer, Window, WindowHandle,
 };
 use gpui_rsx::rsx;
 use serde_json::{json, Value};
@@ -458,19 +457,12 @@ impl CeaBoxWindow {
             let build_host = host.clone();
             let p = tokens.ceabox_proposal;
             let minimum = size(px(p.min_width), px(p.min_height));
-            let (bounds, display_id) =
-                platform::initial_popup_bounds(size(px(p.width), px(p.height)), minimum, cx);
+            let options = platform::tool_popup_options(
+                size(px(p.width), px(p.height)), minimum, false, cx,
+            );
             let handle = cx
                 .open_window(
-                    WindowOptions {
-                        titlebar: None,
-                        show: false,
-                        focus: false,
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        display_id,
-                        window_min_size: Some(minimum),
-                        ..Default::default()
-                    },
+                    options,
                     move |window, cx| {
                         window.set_window_title("CeaBox");
                         #[cfg(target_os = "macos")]

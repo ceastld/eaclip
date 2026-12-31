@@ -5,6 +5,9 @@ extern size_t rustshot_toolbar_layout(size_t,float,RSEBarItem *,size_t);
 extern uint32_t rustshot_toolbar_color(bool,size_t);
 extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float,float,size_t,float *);
 extern uint32_t rustshot_popup_delay(bool);
+extern size_t rustshot_image_toolbar_layout(size_t,float,float,bool,const float *,const float *,RSEBarItem *,size_t);
+extern bool rustshot_image_toolbar_viewport(float,float,float,float *);
+extern bool rustshot_image_commands(float,bool,RSEBarItem *,size_t);
 
 enum { RSEBackground, RSEForeground, RSEMuted, RSEBorder, RSEHover, RSESelected, RSEAccent };
 
@@ -35,9 +38,23 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @property(strong) NSTrackingArea *tracking;
 @property(strong) NSColor *swatch;
 @property CGFloat glyphSize;
+@property BOOL primaryAction, imageTile;
+@property(copy) NSString *caption;
+@property(copy) void (^expand)(NSButton *);
 @property(copy) void (^secondaryClick)(void);
 @end
 @implementation RSEBarButton
+- (void)mouseDown:(NSEvent *)event {
+    if (self.expand && self.enabled && self.compact) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        CGFloat edge = self.caption.length ? 17 : 13;
+        if (p.x >= NSWidth(self.bounds)-edge && (self.isFlipped ? p.y : NSHeight(self.bounds)-p.y) <= edge) {
+            self.expand(self);
+            return;
+        }
+    }
+    [super mouseDown:event];
+}
 - (void)rightMouseDown:(NSEvent *)event {
     if (self.enabled && self.secondaryClick) self.secondaryClick();
     else [super rightMouseDown:event];
@@ -76,12 +93,15 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
         NSRectFill(NSMakeRect(floor(NSMidX(b)),5,1,NSHeight(b)-10));
         return;
     }
-    if (self.selectedTool || (self.enabled && (self.hovered || [self.cell isHighlighted]))) {
-        [rseBarColour(self,self.selectedTool ? RSESelected : RSEHover) setFill];
+    BOOL strong = self.primaryAction && self.enabled;
+    if (strong || self.selectedTool || (self.enabled && (self.hovered || [self.cell isHighlighted]))) {
+        [rseBarColour(self,strong ? RSEAccent : self.selectedTool ? RSESelected : RSEHover) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:b xRadius:6 yRadius:6] fill];
     }
     NSColor *ink = rseBarColour(self,self.selectedTool ? RSEAccent : RSEForeground);
-    if (!self.enabled) ink = [ink colorWithAlphaComponent:.3];
+    if (strong) ink = rseBarColour(self,RSEBackground);
+    if (!self.enabled && self.tag != RSEBarScale && self.tag != RSEBarDimensions)
+        ink = [ink colorWithAlphaComponent:.3];
     if (self.swatch) {
         NSRect disk = NSInsetRect(b,5,5);
         NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:disk];
@@ -93,7 +113,28 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
         }
     } else if (self.image) {
         CGFloat size = self.glyphSize ?: 20;
-        rseDrawIcon(self.image,NSMakeRect(NSMidX(b)-size/2,NSMidY(b)-size/2,size,size),ink);
+        CGFloat x = NSMidX(b)-size/2, y = NSMidY(b)-size/2;
+        if (self.caption.length) {
+            BOOL stacked = self.imageTile;
+            NSFont *font = [NSFont systemFontOfSize:stacked ? (NSWidth(b) > 60 ? 11 : 12) : 13
+                                            weight:strong ? NSFontWeightSemibold : NSFontWeightRegular];
+            NSDictionary *attrs = @{ NSFontAttributeName:font, NSForegroundColorAttributeName:ink };
+            NSSize label = [self.caption sizeWithAttributes:attrs];
+            CGFloat tx = NSMidX(b)-label.width/2, ty = NSMidY(b)-label.height/2;
+            if (stacked) {
+                y += self.isFlipped ? -9 : 9;
+                ty += self.isFlipped ? 11 : -11;
+            } else {
+                x -= (label.width+6)/2;
+                tx = x+size+6;
+            }
+            [self.caption drawAtPoint:NSMakePoint(floor(tx),floor(ty)) withAttributes:attrs];
+        }
+        rseDrawIcon(self.image,NSMakeRect(x,y,size,size),ink);
+        if (self.expand) {
+            rseDrawIcon(rseSharedIcon(@(RSEBarChevron)),
+                NSMakeRect(NSWidth(b)-13,self.isFlipped ? 2 : NSHeight(b)-13,11,11),rseBarColour(self,RSEMuted));
+        }
     } else {
         NSDictionary *a = @{NSFontAttributeName:[NSFont systemFontOfSize:12], NSForegroundColorAttributeName:ink};
         NSSize size = [self.title sizeWithAttributes:a];
@@ -127,11 +168,13 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @property(strong) NSTrackingArea *tracking;
 @property NSPoint anchor;
 @property BOOL moving;
-@property(strong) RSEStrip *selectionStrip, *properties, *flyout;
+@property(strong) RSEStrip *selectionStrip, *properties, *flyout, *footer;
+@property BOOL band, legacy;
 @property NSUInteger hoverEpoch;
 @property(weak) NSButton *flyoutOwner;
 @property CGFloat tipX;
 @property BOOL above;
+- (void)syncPropertiesVisibility;
 - (void)dismiss;
 @end
 @implementation RSEStrip
@@ -139,14 +182,25 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 - (void)setHidden:(BOOL)value {
     [super setHidden:value];
     if (self.selectionStrip) self.selectionStrip.hidden = value || NSIsEmptyRect(self.selectionStrip.frame);
-    if (self.properties) self.properties.hidden = value || NSIsEmptyRect(self.properties.frame);
+    [self syncPropertiesVisibility];
+    if (self.footer) self.footer.hidden = value || NSIsEmptyRect(self.footer.frame);
     if (value) [self dismiss];
+}
+// If only one side fits, the flyout temporarily takes the property's
+// place. Keep the geometry so dismiss and relayout restore it immediately.
+- (void)syncPropertiesVisibility {
+    if (!self.properties) return;
+    NSRect frame = self.properties.frame;
+    BOOL hide = self.hidden || NSIsEmptyRect(frame) ||
+        (self.flyout && NSIntersectsRect(self.flyout.frame, frame));
+    if (self.properties.hidden != hide) self.properties.hidden = hide;
 }
 - (void)dismiss {
     self.hoverEpoch++;
     [self.flyout removeFromSuperview];
     self.flyout = nil;
     self.flyoutOwner = nil;
+    [self syncPropertiesVisibility];
 }
 - (void)updateTrackingAreas {
     if (self.tracking) [self removeTrackingArea:self.tracking];
@@ -179,12 +233,19 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 - (void)scrollWheel:(NSEvent *)event {}
 - (void)drawRect:(NSRect)dirty {
     NSRect body = self.bounds;
+    if (self.band) {
+        [rseBarColour(self,RSEBackground) setFill];
+        NSRectFill(body);
+        [rseBarColour(self,RSEBorder) setFill];
+        NSRectFill(NSMakeRect(0,NSHeight(body) == 32 ? 0 : NSHeight(body)-1,NSWidth(body),1));
+        return;
+    }
     if (self.tipX) {
         body.size.height -= 8;
         if (!self.above) body.origin.y += 8;
     }
     NSBezierPath *panel = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(body,.5,.5) xRadius:8 yRadius:8];
-    [rseBarColour(self,RSEBackground) setFill];
+    [(self.legacy ? [NSColor colorWithWhite:.12 alpha:.97] : rseBarColour(self,RSEBackground)) setFill];
     [panel fill];
     [rseBarColour(self,RSEBorder) setStroke];
     [panel stroke];

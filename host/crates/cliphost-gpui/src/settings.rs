@@ -5269,16 +5269,22 @@ impl Render for SettingsForm {
             let mut rows: Vec<AnyElement> = fields.iter().enumerate()
                 .map(|(index, field)| self.row(field, index == 0, t, window, cx).into_any_element())
                 .collect();
-            #[cfg(not(target_os = "macos"))]
             if self.config_id == "quickPaste" && self.search_keys.is_none()
-                && fields.iter().any(|field| field["key"] == "QuickPastePrimaryKey") {
+                && fields.iter().any(|field| field["key"] == "QuickPasteDeleteKey") {
                 let error = self.trigger_issue.as_ref().filter(|(key, _)| key == "ResetQuickPasteKeys").map(|(_, error)| error.clone());
+                #[cfg(target_os = "macos")]
+                let hint = tr(
+                    "录入美式布局 A–Z 键位或 F1–F20，退格清除。便捷粘贴时按住 ⌥ 使用。数字直达，↑ ↓ 切换，Esc 取消。",
+                    "Record a US A–Z key position or F1–F20. Backspace clears a key. Hold ⌥ in Quick Paste. Digits select, arrows navigate and Escape cancels.",
+                );
+                #[cfg(not(target_os = "macos"))]
+                let hint = tr(
+                    "仅在便捷粘贴期间生效；Esc 取消，方向键切换。",
+                    "Only active in Quick Paste. Escape cancels; arrows navigate.",
+                );
                 rows.push(widgets::row(false, self.compact, s)
                     .child(div().min_w_0().flex_1().flex().flex_col()
-                        .child(widgets::description(palette).child(tr(
-                            "仅在便捷粘贴期间生效；Esc 取消，方向键切换。",
-                            "Only active in Quick Paste. Escape cancels; arrows navigate.",
-                        )))
+                        .child(widgets::description(palette).child(hint))
                         .when_some(error, |col, error| col.child(widgets::description(palette).text_color(color(&t.error)).child(error))))
                     .child(self.small_button("quick-paste-reset-action-keys".into(),
                         tr("恢复默认", "Restore defaults"), t, cx)

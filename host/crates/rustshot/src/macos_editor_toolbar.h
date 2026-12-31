@@ -3,7 +3,9 @@
 // Stable IDs are saved per user. AppKit tags, localized captions, grouping's
 // preferred tools and the active editor selection are all session-local.
 enum { RSEToolbarMore = 48000 };
-enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator };
+enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator,
+       RSEBarOpen, RSEBarFit, RSEBarActual, RSEBarZoomOut, RSEBarZoomIn, RSEBarScale,
+       RSEBarReset, RSEBarDimensions, RSEBarChevron };
 #ifdef RUSTSHOT_SMOKE
 static NSDictionary *rseTestToolbarSettings;
 static NSNumber *rseTestToolbarChinese;
@@ -104,7 +106,8 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSESmart):@"smart-mosaic", @(RSEPin):@"pin", @(RSESave):@"save",
             @(RSEWatermark):@"watermark", @(RSECopy):@"copy", @(RSECancel):@"close",
             @(RSEToolbarMore):@"more", @(RSEComplete):@"confirm",
-            @(RSEObjects):@"layers"
+            @(RSEObjects):@"layers", @(RSEBarOpen):@"folder", @(RSEBarFit):@"fit",
+            @(RSEBarChevron):@"chevron-up", @(RSEApplyPin):@"confirm"
         };
         templates = [NSMutableDictionary dictionary];
     });

@@ -1410,11 +1410,10 @@ impl HostState {
         // C# PascalCase/BOM/numeric enums must not silently become a fresh limit.
         let mut config = load_config(&paths)?;
         let filters = load_filters(&paths)?;
-        let mut qp_config: QuickPasteConfig = crate::config_compat::load(&paths.configs.join("QuickPasteConfig.json"))?;
+        let qp_config: QuickPasteConfig = crate::config_compat::load(&paths.configs.join("QuickPasteConfig.json"))?;
         if keyboard_qa {
             config.enable_vv_tab_text_instruction = false;
             config.use_win_v_shortcut = false;
-            qp_config.mouse_wheel_trigger.clear();
         }
         let hotkeys = crate::config_compat::load_hotkeys(&paths.configs)?;
         #[cfg(feature = "fusion")]
@@ -1694,7 +1693,11 @@ impl HostState {
                     machine: QuickPasteMachine::default(),
                     mouse: {
                         let mut mouse = QuickPasteMouseGesture::default();
-                        mouse.configure(QuickPasteMouseButton::parse_config(&qp_config.mouse_wheel_trigger));
+                        // Isolated hosts disable the gesture while preserving the
+                        // configured trigger across unrelated settings edits.
+                        if !keyboard_qa {
+                            mouse.configure(QuickPasteMouseButton::parse_config(&qp_config.mouse_wheel_trigger));
+                        }
                         mouse
                     },
                     mouse_press_foreground: 0,
@@ -2104,7 +2107,6 @@ impl HostState {
         if self.keyboard_input_qa {
             let mut inner = self.inner.lock();
             inner.qp_hook_enabled = false;
-            inner.qp_config.mouse_wheel_trigger.clear();
             inner.qp.mouse.configure(None);
             inner.config.enable_vv_tab_text_instruction = false;
             inner.config.use_win_v_shortcut = false;
@@ -5552,6 +5554,8 @@ impl HostState {
                 let mut hotkeys = prev_hotkeys.clone();
                 settings_form::apply_quick_paste(&mut qp, &values);
                 settings_form::apply_hotkeys(&mut hotkeys, &values);
+                #[cfg(target_os = "macos")]
+                settings_form::macos_quick_keys::apply_edit(&mut qp, &values, &hotkeys.hotkey_quick_paste)?;
                 #[cfg(not(target_os = "macos"))]
                 {
                     settings_form::apply_quick_paste_keys(
@@ -5625,6 +5629,8 @@ impl HostState {
                     if !qp.remember_selection || qp.selection_memory_seconds <= 0 {
                         inner.qp.remembered = None;
                     }
+                    #[cfg(target_os = "macos")]
+                    inner.macos_quick_keys_changing(&qp);
                     inner.qp_config = qp;
                 }
                 self.inner.lock().hotkeys = hotkeys.clone();
@@ -8917,6 +8923,7 @@ impl HostState {
 
     /// Preload only the enabled shortcut's hidden view, after the main page is ready.
     pub fn quick_paste_enabled(&self) -> bool {
+        if self.keyboard_input_qa { return false; }
         let inner = self.inner.lock();
         inner.qp_hook_enabled || QuickPasteMouseButton::parse_config(&inner.qp_config.mouse_wheel_trigger).is_some()
     }
@@ -18630,6 +18637,32 @@ pub fn resolve_listen_port() -> u16 {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn macos_quick_isolated_settings_keep_the_saved_wheel_trigger_inactive_on_reload() {
+        crate::clipboard::force_headless(true);
+        let root = tempdir().unwrap();
+        let paths = AppPaths::from_data_root(root.path().join("BetterClipTauri"));
+        let open = || HostState::open_with_store_services(
+            paths.clone(), 29065, AppStore::open_unprojected, true, false,
+        ).unwrap();
+        for trigger in ["none", "x1", "x2"] {
+            let host = open();
+            host.settings_form_update(&json!({
+                "configId": "quickPaste", "values": {"MouseWheelTrigger": trigger}
+            })).unwrap();
+            assert!(!host.quick_paste_enabled());
+            host.settings_form_update(&json!({
+                "configId": "quickPaste", "values": {"ListLimit": 13}
+            })).unwrap();
+            drop(host);
+            let reopened = open();
+            assert!(!reopened.quick_paste_enabled());
+            let inner = reopened.inner.lock();
+            assert_eq!(inner.qp_config.mouse_wheel_trigger, trigger);
+            assert_eq!(inner.qp_config.list_limit, 13);
+        }
+    }
 
     #[test]
     fn native_ui_poll_hint_covers_secondary_surfaces_and_settles_when_hidden() {

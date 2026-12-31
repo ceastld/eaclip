@@ -2,6 +2,9 @@
 //! GPUI wraps the children using these metrics. AppKit takes the same rows
 //! as explicit top-left rectangles, independently of the display scale.
 
+#[path = "toolbar_image.rs"]
+pub(crate) mod image;
+
 pub(crate) const TOOL_WIDTH: f32 = 32.;
 pub(crate) const GRIP_WIDTH: f32 = 14.;
 pub(crate) const PADDING_X: f32 = 8.;
@@ -43,10 +46,14 @@ pub(crate) struct Item {
 
 impl Item {
     fn width(self) -> f32 {
+        self.width_with(TOOL_WIDTH)
+    }
+
+    fn width_with(self, button: f32) -> f32 {
         match self.kind {
             Kind::Grip => GRIP_WIDTH,
             Kind::Separator => SEPARATOR_WIDTH + 2. * SEPARATOR_MARGIN,
-            _ => TOOL_WIDTH,
+            _ => button,
         }
     }
 }
@@ -106,17 +113,12 @@ fn flow<T: Copy>(
             rows += 1.;
             start = 0.;
         }
-        place(
-            item,
-            INSET_X + start,
-            INSET_Y + (rows - 1.) * (TOOL_WIDTH + GAP),
-        );
+        place(item, INSET_X + start, rows - 1.);
         used = start + size;
     }
     rows
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn primary_rows(items: &[f32], width: f32) -> f32 {
     flow(
         items.iter().copied(),
@@ -157,6 +159,35 @@ struct Spec {
     height: f32,
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl Spec {
+    fn panel(rect: crate::toolbar_popup::PanelRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            ..Self::default()
+        }
+    }
+
+    fn control(item: Item, x: f32, row: f32, button: f32, height: f32, inset: f32) -> Self {
+        let (margin, width, h) = match item.kind {
+            Kind::Grip => (0., GRIP_WIDTH, TOOL_WIDTH),
+            Kind::Separator => (SEPARATOR_MARGIN, SEPARATOR_WIDTH, SEPARATOR_HEIGHT),
+            _ => (0., button, height),
+        };
+        Self {
+            kind: item.kind as u32,
+            index: item.index as u32,
+            x: x + margin,
+            y: inset + row * (height + GAP) + (height - h) / 2.,
+            width,
+            height: h,
+        }
+    }
+}
+
 /// Return the required element count, including the panel at index zero.
 /// A missing or short buffer is a size query and is never partially filled.
 #[cfg(any(target_os = "macos", test))]
@@ -182,25 +213,8 @@ unsafe extern "C" fn rustshot_toolbar_layout(
         std::slice::from_raw_parts_mut(specs.cast::<std::mem::MaybeUninit<Spec>>(), required)
     };
     let mut next = 1;
-    let rows = flow(items(slots, false), width, Item::width, |item, x, y| {
-        let separator = item.kind == Kind::Separator;
-        let height = if separator {
-            SEPARATOR_HEIGHT
-        } else {
-            TOOL_WIDTH
-        };
-        output[next].write(Spec {
-            kind: item.kind as u32,
-            index: item.index as u32,
-            x: if separator { x + SEPARATOR_MARGIN } else { x },
-            y: y + (TOOL_WIDTH - height) / 2.,
-            width: if separator {
-                SEPARATOR_WIDTH
-            } else {
-                item.width()
-            },
-            height,
-        });
+    let rows = flow(items(slots, false), width, Item::width, |item, x, row| {
+        output[next].write(Spec::control(item, x, row, TOOL_WIDTH, TOOL_WIDTH, INSET_Y));
         next += 1;
     });
     output[0].write(Spec {
@@ -209,6 +223,103 @@ unsafe extern "C" fn rustshot_toolbar_layout(
         ..Spec::default()
     });
     required
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn image_window(width: f32, height: f32) -> bool {
+    (360.0..=1_048_576.0).contains(&width) && (240.0..=1_048_576.0).contains(&height)
+}
+
+/// Primary and property panels use window coordinates. Child rectangles
+/// start at index 2 and are relative to the primary panel. Return zero if
+/// the host needs its compact fallback instead of clipping any commands.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_image_toolbar_layout(
+    slots: usize,
+    width: f32,
+    height: f32,
+    english: bool,
+    position: *const f32,
+    property_size: *const f32,
+    specs: *mut Spec,
+    capacity: usize,
+) -> usize {
+    if slots > 128 || !image_window(width, height) {
+        return 0;
+    }
+    // Both optional inputs, when present, are two readable floats.
+    let position = (!position.is_null()).then(|| unsafe { (*position, *position.add(1)) });
+    let (pw, ph) = if property_size.is_null() {
+        (0., 0.)
+    } else {
+        unsafe { (*property_size, *property_size.add(1)) }
+    };
+    if position.is_some_and(|(x, y)| !x.is_finite() || !y.is_finite())
+        || !(0.0..=image::available(width)).contains(&pw)
+        || !(0.0..=height).contains(&ph)
+        || (pw == 0.) != (ph == 0.)
+    {
+        return 0;
+    }
+    let strip = image::ImageStrip::new(width, slots, english);
+    let placement = strip.place(width, height, position, (pw, ph));
+    let main = placement.primary;
+    let props = placement.properties;
+    let fits = |rect: crate::toolbar_popup::PanelRect| {
+        rect.y >= placement.monitor.y && rect.bottom() <= placement.monitor.bottom()
+    };
+    let separate = if placement.properties_above {
+        props.bottom() <= main.y
+    } else {
+        main.bottom() <= props.y
+    };
+    if !fits(main) || (pw > 0. && (!fits(props) || !separate)) {
+        return 0;
+    }
+    let required = image::items(slots).count() + 2;
+    if specs.is_null() || capacity < required {
+        return required;
+    }
+    // SAFETY: The caller reserves capacity aligned records for this call.
+    let output = unsafe {
+        std::slice::from_raw_parts_mut(specs.cast::<std::mem::MaybeUninit<Spec>>(), required)
+    };
+    output[0].write(Spec::panel(main));
+    output[1].write(if pw > 0. {
+        Spec::panel(props)
+    } else {
+        Spec::default()
+    });
+    strip.controls(slots, &mut output[2..]);
+    required
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_image_toolbar_viewport(
+    width: f32,
+    height: f32,
+    strip_height: f32,
+    out: *mut f32,
+) -> bool {
+    if out.is_null()
+        || !image_window(width, height)
+        || !(50.0..=height - image::IMAGE_HEADER - image::IMAGE_FOOTER).contains(&strip_height)
+    {
+        return false;
+    }
+    let area = image::fit_area((width as u32, height as u32), 1., strip_height);
+    // SAFETY: The host passes four writable floats measured in window points.
+    unsafe {
+        out.cast::<[f32; 4]>().write([
+            area.x as f32,
+            area.y as f32,
+            area.width as f32,
+            area.height as f32,
+        ]);
+    }
+    true
 }
 
 #[cfg(test)]

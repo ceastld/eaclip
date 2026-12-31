@@ -3,6 +3,89 @@
 use cliphost_core::window_place::{cursor_pos, overlay_work_area_from_point};
 use std::time::{Duration, Instant};
 
+/// All lengths are in the caller's coordinate space. AppKit uses points
+/// (scale 1), Windows physical pixels. Room is always ordered right, left.
+pub(crate) fn side_rooms(owner: (i32, i32), work: (i32, i32), gap: i32) -> (i32, i32) {
+    (
+        work.1.saturating_sub(owner.1).saturating_sub(gap).max(0),
+        owner.0.saturating_sub(work.0).saturating_sub(gap).max(0),
+    )
+}
+
+const COMFORT_DIP: f64 = 480.0;
+const USABLE_DIP: f64 = 240.0;
+const SWITCH_GAIN: f64 = 1.6;
+
+pub(crate) fn default_right(rooms: (i32, i32), scale: f64) -> bool {
+    f64::from(rooms.0) >= COMFORT_DIP * scale || rooms.0 >= rooms.1
+}
+
+/// In split view prefer the outside of the hovered column. A narrow
+/// side can wrap text or shrink media, but may never overlap the list.
+pub(crate) fn column_right(rooms: (i32, i32), scale: f64, prefer_right: bool) -> bool {
+    let (near, far) = if prefer_right {
+        rooms
+    } else {
+        (rooms.1, rooms.0)
+    };
+    if f64::from(near) < USABLE_DIP * scale && near < far {
+        !prefer_right
+    } else {
+        prefer_right
+    }
+}
+
+pub(crate) struct ImageFit {
+    pub size: (u32, u32),
+    pub pad: i32,
+    pub meta: i32,
+    pub max: (i32, i32),
+}
+
+/// Preserve the source aspect ratio, with a maximum zoom of 100%. Callers
+/// apply platform-specific pixel alignment after choosing the layout.
+pub(crate) fn fit_image(size: (u32, u32), available: (i32, i32)) -> (f64, f64) {
+    let ratio = (f64::from(available.0.max(1)) / f64::from(size.0.max(1)))
+        .min(f64::from(available.1) / f64::from(size.1.max(1)))
+        .min(1.0);
+    (f64::from(size.0) * ratio, f64::from(size.1) * ratio)
+}
+
+impl ImageFit {
+    pub(crate) fn size_in(&self, room: i32) -> (f64, f64) {
+        let width = (room.min(self.max.0) - 2 * self.pad).max(1);
+        let height = (self.max.1 - 2 * self.pad - self.meta).max(1);
+        fit_image(self.size, (width, height))
+    }
+
+    /// Outside a split view, keep the previous side unless this image would
+    /// be both too narrow there and substantially larger across the window.
+    pub fn right(
+        &self,
+        rooms: (i32, i32),
+        scale: f64,
+        preferred: Option<bool>,
+        locked: Option<bool>,
+    ) -> bool {
+        if let Some(prefer) = preferred {
+            return column_right(rooms, scale, prefer);
+        }
+        let right = locked.unwrap_or_else(|| default_right(rooms, scale));
+        let (here, there) = if right {
+            (self.size_in(rooms.0), self.size_in(rooms.1))
+        } else {
+            (self.size_in(rooms.1), self.size_in(rooms.0))
+        };
+        if here.0 < USABLE_DIP * scale
+            && there.0 * there.1 >= here.0 * here.1 * SWITCH_GAIN * SWITCH_GAIN
+        {
+            !right
+        } else {
+            right
+        }
+    }
+}
+
 /// Only a change of row needs a transition. The destination is sampled on
 /// every frame so moving inside the new row never queues another animation.
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +182,46 @@ impl CursorAnchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_image_fit_preserves_small_sources_and_scales_by_the_tighter_edge() {
+        assert_eq!(fit_image((60, 40), (480, 320)), (60., 40.));
+        assert_eq!(fit_image((1600, 1000), (400, 500)), (400., 250.));
+        assert_eq!(fit_image((1000, 1600), (480, 400)), (250., 400.));
+    }
+
+    #[test]
+    fn hover_image_side_scales_the_thresholds_and_respects_split_columns() {
+        for scale in [1, 2] {
+            let rooms = side_rooms(
+                (-500 * scale, -200 * scale),
+                (-1200 * scale, 292 * scale),
+                12 * scale,
+            );
+            assert_eq!(rooms, (480 * scale, 688 * scale));
+            let fit = ImageFit {
+                size: (3840, 2160),
+                pad: 8 * scale,
+                meta: 26 * scale,
+                max: (960 * scale, 640 * scale),
+            };
+            let right = |width, preferred, locked| {
+                fit.right((width * scale, rooms.1), scale.into(), preferred, locked)
+            };
+            assert!(right(480, None, None));
+            assert!(!right(479, None, None));
+            assert!(!right(480, Some(false), Some(true)));
+            assert!(right(240, Some(true), Some(false)));
+            assert!(!right(239, Some(true), Some(true)));
+            assert!(right(300, None, Some(true)));
+            assert!(!right(235, None, Some(true)));
+            let small = ImageFit {
+                size: (60, 60),
+                ..fit
+            };
+            assert!(small.right((235 * scale, rooms.1), scale.into(), None, Some(true)));
+        }
+    }
 
     #[test]
     fn warm_switch_uses_elapsed_time_and_finishes_at_the_live_pointer() {

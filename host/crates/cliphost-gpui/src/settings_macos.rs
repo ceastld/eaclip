@@ -144,6 +144,10 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 key,
                 "ListLimit"
                     | "EnableDeleteShortcut"
+                    | "QuickPasteDeleteKey"
+                    | "QuickPasteFifoKey"
+                    | "QuickPastePreviousKey"
+                    | "QuickPasteNextKey"
                     | "RememberSelection"
                     | "SelectionMemorySeconds"
                     | "BurstGapSeconds"
@@ -851,7 +855,7 @@ mod tests {
             ("SessionIdleSeconds", 90),
         ] {
             let form = project_schema("quickPaste", schema("quickPaste", &quick));
-            assert_eq!(form["fields"].as_array().unwrap().len(), if cfg!(target_os = "macos") { 7 } else { 6 });
+            assert_eq!(form["fields"].as_array().unwrap().len(), if cfg!(target_os = "macos") { 11 } else { 10 });
             let value = number_json(field(&form, key), number as f64);
             apply_quick_paste(&mut quick, &json!({(key): value}));
         }
@@ -863,6 +867,20 @@ mod tests {
         assert_eq!(field(&form, "SessionIdleSeconds")["value"], 90);
         assert_eq!(saved.mouse_wheel_trigger, "x2");
         assert_eq!(saved.list_limit, 8);
+    }
+
+    #[test]
+    fn macos_settings_quick_keys_expose_only_supported_recorders() {
+        let form = project_schema("quickPaste", schema("quickPaste", &Default::default()));
+        let fields = form["fields"].as_array().unwrap();
+        let recorders: Vec<_> = fields.iter()
+            .filter(|field| field["formEditor"] == "hotkey")
+            .map(|field| (field["key"].as_str().unwrap(), field["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(recorders, [
+            ("QuickPasteDeleteKey", "D"), ("QuickPasteFifoKey", "F"),
+            ("QuickPastePreviousKey", "Q"), ("QuickPasteNextKey", "Down"),
+        ]);
     }
 
     #[test]

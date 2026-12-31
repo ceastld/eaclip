@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Vision/Vision.h>
 #import "macos_quick_save.h"
+#import "macos_local_file.h"
 #import "macos_pin_document.h"
 #import "macos_selection.h"
 #import "macos_editor_arrow.h"
@@ -1932,6 +1933,10 @@ typedef struct {
 @property NSPoint draftPointer;
 @property(strong) NSView *bar;
 @property(strong) RSEStrip *captureBar;
+@property BOOL imageControls;
+@property NSRect imageViewport;
+- (BOOL)layoutImageStrips:(NSArray<NSButton *> *)ordered;
+- (NSMenu *)captureMoreMenu;
 @property(strong) NSValue *stripOrigin;
 @property(copy) NSString *stripHint;
 - (void)layoutCaptureStrips:(NSArray<NSButton *> *)ordered;
@@ -2014,6 +2019,7 @@ typedef struct {
 // Only one editor can be active, including during save sheets.
 static RSEWindow *rseWindow;
 static BOOL rseOpening;
+static NSData *rseReadFile(NSURL *url);
 
 // Main-thread, process-local geometry only. A display ID alone can be
 // reassigned on reconnect. Compare every desktop frame and physical output.
@@ -2444,6 +2450,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return NSMakeRect(0, 0, CGImageGetWidth(image), CGImageGetHeight(image));
 }
 - (NSRect)viewport {
+    if (self.imageControls) return self.imageViewport;
     NSRect b = self.bounds;
     if (!self.overlay) {
         b = NSInsetRect(b, 12, 12);
@@ -2483,6 +2490,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.focusFraction = NSMakePoint((point.x-NSMinX(from))/NSWidth(from)+(NSMidX(v)-point.x)/width,
                                      (point.y-NSMinY(from))/NSHeight(from)+(NSMidY(v)-point.y)/height);
     self.zoom = z;
+    if (self.imageControls) self.needsLayout = YES;
     self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f%%    滚动平移    ⌘0 适合窗口    ⌘1 原始像素",
         @"%.0f%%    Scroll to pan    ⌘0 Fit to window    ⌘1 Actual size"),100*z/self.pixelZoom];
     self.needsDisplay = YES;
@@ -2637,7 +2645,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         done.tag = RSEComplete;
         [self.bar addSubview:done positioned:NSWindowAbove relativeTo:[self.bar viewWithTag:RSECopy]];
     }
-    NSButton *more = [NSButton buttonWithTitle:@"…" target:self action:@selector(press:)];
+    NSButton *more = [[RSEBarButton alloc] initWithFrame:NSZeroRect];
+    more.title = @"…";
+    more.target = self;
+    more.action = @selector(press:);
     more.bordered = NO;
     more.refusesFirstResponder = YES;
     more.tag = RSEToolbarMore;
@@ -2880,21 +2891,18 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.fillSize = 16;
     self.tool = self.overlay ? RSESelect : RSEArrow;
     if (!self.overlay) self.selection = self.full;
-    if (self.overlay) {
-        RSEStrip *bar = [[RSEStrip alloc] initWithFrame:NSZeroRect];
-        bar.selectionStrip = [[RSEStrip alloc] initWithFrame:NSZeroRect];
-        bar.properties = [[RSEStrip alloc] initWithFrame:NSZeroRect];
-        self.captureBar = bar;
-        self.bar = bar;
-        [self addSubview:bar.selectionStrip];
-        [self addSubview:bar.properties];
-    } else {
-        self.bar = [[NSView alloc] initWithFrame:NSZeroRect];
-        self.bar.wantsLayer = YES;
-        self.bar.layer.backgroundColor = [NSColor colorWithWhite:.12 alpha:.97].CGColor;
-        self.bar.layer.cornerRadius = 10;
-        self.bar.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    RSEStrip *bar = [[RSEStrip alloc] initWithFrame:NSZeroRect];
+    bar.selectionStrip = [[RSEStrip alloc] initWithFrame:NSZeroRect];
+    bar.properties = [[RSEStrip alloc] initWithFrame:NSZeroRect];
+    self.captureBar = bar;
+    self.bar = bar;
+    if (!self.overlay) {
+        bar.footer = [[RSEStrip alloc] initWithFrame:NSZeroRect];
+        bar.footer.band = YES;
+        [self addSubview:bar.footer];
     }
+    [self addSubview:bar.selectionStrip];
+    [self addSubview:bar.properties];
     [self addSubview:self.bar];
     NSArray *actions = self.toolbarActions;
     for (NSInteger i = 0; i < (NSInteger)actions.count; ++i) {
@@ -2976,23 +2984,34 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     NSInteger capacity = MAX(1,(NSInteger)((NSWidth(self.bounds)-32)/36));
     NSInteger span = self.stitchButton.hidden ? 0 : MIN(3,capacity);
     NSArray *ordered = [self orderedButtons];
-    if (self.captureBar && !span && !self.shapeDraft && NSWidth(self.bounds) >= 360 && NSHeight(self.bounds) >= 240) {
-        [self layoutCaptureStrips:ordered];
-        return;
+    if (!span && !self.shapeDraft && NSWidth(self.bounds) >= 360 && NSHeight(self.bounds) >= 240) {
+        if (self.overlay) {
+            [self layoutCaptureStrips:ordered];
+            return;
+        }
+        if ([self layoutImageStrips:ordered]) return;
     }
     if (self.captureBar) {
         // Multi-region stitching has its own wide return/confirm control.
         [self.captureBar dismiss];
+        self.imageControls = NO;
+        self.captureBar.legacy = YES;
+        self.captureBar.footer.frame = NSZeroRect;
+        self.captureBar.footer.hidden = YES;
         self.captureBar.grip = NSZeroRect;
         self.captureBar.lines = nil;
         self.captureBar.properties.frame = self.captureBar.selectionStrip.frame = NSZeroRect;
         self.captureBar.properties.hidden = self.captureBar.selectionStrip.hidden = YES;
         self.hint.alphaValue = 1;
+        self.hint.drawsBackground = YES;
+        self.hint.alignment = NSTextAlignmentCenter;
+        self.hint.textColor = NSColor.whiteColor;
         for (NSButton *button in ordered) {
             button.hidden = NO;
             if ([button isKindOfClass:RSEBarButton.class]) {
                 RSEBarButton *item = (RSEBarButton *)button;
                 item.compact = NO;
+                item.expand = nil;
                 item.over = nil;
             }
         }
@@ -3011,11 +3030,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     CGFloat x = floor((NSWidth(self.bounds)-width)/2);
     [self.bar setFrameOrigin:NSMakePoint(x,y)];
-    self.stitchButton.frame = NSMakeRect(6,5+(rows-1)*34,MAX(1,span)*36,34);
+    self.stitchButton.frame = NSMakeRect(6,5,MAX(1,span)*36,34);
     NSInteger slot = span;
     for (NSView *item in ordered) {
         NSInteger i = slot++;
-        item.frame = NSMakeRect(6+(i%columns)*36,5+(rows-1-i/columns)*34,36,34);
+        item.frame = NSMakeRect(6+(i%columns)*36,5+(i/columns)*34,36,34);
     }
     self.hint.frame = NSMakeRect(x, y >= 28 ? y-22 : y+height+2, width, 20);
 }
@@ -6402,7 +6421,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (void)press:(NSButton *)sender {
     self.finishClick = (RSEFinishClick){0};
     [self.captureBar dismiss];
-    if (sender.tag == RSEEdit && self.captureBar && self.tool == RSEEdit && sender.enabled &&
+    if (sender.tag == RSEEdit && self.overlay && self.tool == RSEEdit && sender.enabled &&
         !self.shape && !self.shapeDraft) {
         [self invoke:RSESelect];
         return;
@@ -6414,7 +6433,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     if (sender.tag == RSEToolbarMore) {
         if (sender.enabled && self.canArrangeTools)
-            [[self drawingMenuForSlot:nil] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+            [(self.imageControls ? [self captureMoreMenu] : [self drawingMenuForSlot:nil])
+                popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
         return;
     }
     if (sender.tag == RSEFigures) {
@@ -6434,6 +6454,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if ([self canEditObjects]) [self.objectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
 }
 #import "macos_editor_capture_bar.h"
+#import "macos_editor_image_bar.h"
 
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if (self.window.attachedSheet || (self.window && self.window.firstResponder != self) ||
@@ -6472,6 +6493,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             }
             return YES;
         }
+    }
+    if (self.imageControls && [k isEqualToString:@"o"] &&
+        !(event.modifierFlags & (NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl))) {
+        if (!event.isARepeat) [self openEditorImage];
+        return YES;
     }
     if (!self.overlay && [@[@"0",@"1",@"=",@"+",@"-"] containsObject:k]) {
         NSRect v = self.viewport;
@@ -6810,8 +6836,8 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
 }
 
 static NSData *rseReadFile(NSURL *url) {
-    if (!url.isFileURL || !url.fileSystemRepresentation) return nil;
-    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (!url.isFileURL || (url.host.length && ![url.host.lowercaseString isEqual:@"localhost"])) return nil;
+    int fd = gLocal(url.path, NO);
     if (fd < 0) return nil;
     @try {
         struct stat info;
@@ -6826,7 +6852,13 @@ static NSData *rseReadFile(NSURL *url) {
             offset += (size_t)count;
         }
         uint8_t extra;
-        return read(fd,&extra,1) == 0 ? data : nil;
+        struct stat after;
+        if (read(fd,&extra,1) != 0 || fstat(fd,&after) || !gResident(&after) ||
+            after.st_size != info.st_size || after.st_mtimespec.tv_sec != info.st_mtimespec.tv_sec ||
+            after.st_mtimespec.tv_nsec != info.st_mtimespec.tv_nsec ||
+            after.st_ctimespec.tv_sec != info.st_ctimespec.tv_sec ||
+            after.st_ctimespec.tv_nsec != info.st_ctimespec.tv_nsec) return nil;
+        return data;
     } @finally {
         close(fd);
     }
@@ -7003,6 +7035,7 @@ int rustshot_macos_editor_open(bool clipboard) {
             }
             NSOpenPanel *panel = [NSOpenPanel openPanel];
             panel.allowedContentTypes = @[UTTypeImage];
+            panel.resolvesAliases = NO;
             panel.canChooseDirectories = NO;
             panel.allowsMultipleSelection = NO;
             rseOpening = YES;
@@ -8490,7 +8523,7 @@ static BOOL rseSmokeToolbarFit(RSECanvas *view) {
         }
     }
     NSButton *done = (NSButton *)[view.bar viewWithTag:RSEComplete];
-    if (view.captureDocument ? (!done.enabled || done.hidden) : done != nil) return NO;
+    if (view.captureDocument ? (!done.enabled || ![view visibleCommand:RSEComplete]) : done != nil) return NO;
     return YES;
 }
 
@@ -8547,6 +8580,88 @@ static int rseSmokeEditorLanguage(id source) {
 
 static RSEMark *rseEffectFixture(RSETool, NSPoint, NSPoint);
 
+// Drive the actual window controls on the main AppKit thread without
+// opening a file sheet, displaying a window or changing a real pin.
+static int rseSmokeImageStrips(id source, BOOL chinese) {
+    if (rseWindow) return 1679;
+    RSEWindow *window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,860,600)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.restorable = NO;
+    @try {
+        RSECanvas *v = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        window.contentView = v;
+        window.delegate = v;
+        v.source = source;
+        [v configure];
+        [v layoutSubtreeIfNeeded];
+        RSEStrip *bar = v.captureBar;
+        if (!v.imageControls || !rseSmokeToolbarFit(v) || window.visible || !v.canOpenEditorImage ||
+            !NSEqualRects(v.viewport,NSMakeRect(18,68,824,360))) return 1680;
+        if (!NSEqualRects(bar.frame,NSMakeRect(chinese ? 113 : 53,492,chinese ? 634 : 754,64)) ||
+            bar.lines.count != 2 || bar.footer.hidden || bar.selectionStrip.hidden ||
+            NSIntersectsRect(bar.frame,bar.properties.frame)) return 1681;
+        CGFloat edge = 0;
+        for (NSNumber *tag in @[@(RSEBarOpen),@(RSEUndo),@(RSERedo),@(RSEBarZoomOut),@(RSEBarScale),
+                                @(RSEBarZoomIn),@(RSEBarFit),@(RSEBarActual),@(RSEPin),@(RSESave),@(RSECopy)]) {
+            NSButton *item = [v visibleCommand:tag.integerValue];
+            if (!item || item.hidden || item.superview != bar.selectionStrip ||
+                !NSContainsRect(bar.selectionStrip.bounds,item.frame) || NSMinX(item.frame)<edge) return 1682;
+            edge = NSMaxX(item.frame);
+        }
+        RSEBarButton *pen = (RSEBarButton *)[v visibleCommand:RSEPen];
+        if (!pen.expand || !pen.caption.length || pen.frame.size.height != 50) return 1683;
+        pen.expand(pen);
+        RSEBarButton *choice = (RSEBarButton *)[bar.flyout viewWithTag:RSEHighlight];
+        if (!choice || !NSContainsRect(v.bounds,bar.flyout.frame) ||
+        (NSIntersectsRect(bar.flyout.frame,bar.properties.frame) && !bar.properties.hidden)) return 1684;
+        NSRect fit = v.frameForImage;
+        [v pressStripButton:choice];
+        [v layoutSubtreeIfNeeded];
+        if (v.tool != RSEHighlight || !NSEqualRects(fit,v.frameForImage) || bar.flyout || bar.properties.hidden) return 1685;
+        [v pressImageCommand:(RSEBarButton *)[v visibleCommand:RSEBarZoomIn]];
+        if (v.zoom <= 1) return 1686;
+        [v pressImageCommand:(RSEBarButton *)[v visibleCommand:RSEBarActual]];
+        if (fabs(v.zoom-v.pixelZoom)>.0001) return 1687;
+        [v pressImageCommand:(RSEBarButton *)[v visibleCommand:RSEBarFit]];
+        if (!NSEqualRects(fit,v.frameForImage)) return 1688;
+        [v commitRectangle:NSMakeRect(24,32,160,88)];
+        [v refresh];
+        [v layoutSubtreeIfNeeded];
+        RSEBarButton *reset = (RSEBarButton *)[v visibleCommand:RSEBarReset];
+        if (!reset.enabled || reset.hidden || !v.imageHasEdits) return 1689;
+        [v pressImageCommand:reset];
+        if (!NSEqualRects(v.selection,v.full) || v.imageHasEdits) return 1690;
+        [window setContentSize:NSMakeSize(480,360)];
+        [v setFrameSize:NSMakeSize(480,360)];
+        [v layoutSubtreeIfNeeded];
+        RSEBarButton *active = (RSEBarButton *)[v visibleCommand:RSEHighlight];
+        if (!rseSmokeToolbarFit(v) || !v.imageControls || !active || active.caption.length ||
+            !NSEqualSizes(bar.frame.size,NSMakeSize(434,50))) return 1691;
+        bar.moveBar(NSMakePoint(-90,-200));
+        if (NSMinX(bar.frame)<12 || NSMinY(bar.frame)<52 ||
+            !NSContainsRect(v.bounds,bar.properties.frame) || NSIntersectsRect(bar.properties.frame,bar.frame)) return 1692;
+        bar.hidden = YES;
+        if (!bar.selectionStrip.hidden || !bar.properties.hidden || !bar.footer.hidden) return 1693;
+        bar.hidden = NO;
+        if ([v installEditorImage:nil inWindow:window] || window.contentView != v) return 1694;
+        v.working = YES;
+        rseWindow = window;
+        if ([v installEditorImage:source inWindow:window] || window.contentView != v) return 1695;
+        rseWindow = nil;
+        v.working = NO;
+        if ([v installEditorImage:source inWindow:window] || window.contentView != v) return 1697;
+        rseWindow = window;
+        if (![v installEditorImage:source inWindow:window] || window.contentView == v ||
+            [v installEditorImage:source inWindow:window] || window.visible) return 1696;
+        if (chinese) puts("Image editor shared header, zoom, crop reset, popup, drag and document replacement passed.");
+        return 0;
+    } @finally {
+        [window close];
+        if (rseWindow == window) rseWindow = nil;
+    }
+}
+
 static int rseSmokeToolbar(id source) {
     @try {
         RSEToolLayout *defaults = [RSEToolLayout fromProfile:nil];
@@ -8569,6 +8684,8 @@ static int rseSmokeToolbar(id source) {
         for (int lang=0; lang<2; ++lang) {
             rseTestToolbarChinese = @(lang != 0);
             rseTestToolbarSettings = nil;
+            int image = rseSmokeImageStrips(source,lang != 0);
+            if (image) return image;
             RSECanvas *fresh = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
             fresh.source = source;
             fresh.captureDocument = YES;
@@ -10195,7 +10312,7 @@ static int rseSmokeSmart(id source) {
     [v commit:old];
     [v layoutSubtreeIfNeeded];
     NSButton *button = (NSButton *)[v.bar viewWithTag:RSESmart];
-    if (!button.enabled || !NSContainsRect(v.bar.bounds,button.frame)) return 320;
+    if (!button.enabled || ![[v captureMoreMenu] itemWithTag:RSESmart].enabled) return 320;
 
     NSString *text = @"测试 🎨：a@example.org，电话：138-0000-1234，证件 11010519491231002X";
     NSMutableDictionary *boxes = [@{
@@ -10486,7 +10603,8 @@ static int rseSmokeFigures(id source) {
     [v refresh];
     [v layoutSubtreeIfNeeded];
     NSButton *button = (NSButton *)[v.bar viewWithTag:RSEFigures];
-    if (!button.enabled || !NSContainsRect(v.bar.bounds,button.frame)) return 260;
+    if (!button.enabled || ![[v captureMoreMenu] itemWithTag:RSEFigures].enabled ||
+        ![[v captureMoreMenu] itemWithTag:RSEFigures].submenu) return 260;
     CGPoint a = CGPointMake(48,36), b = CGPointMake(144,108), mid = CGPointMake(96,72);
     for (NSNumber *n in @[@(RSEBox),@(RSEOval),@(RSETriangle),@(RSEDiamond),@(RSEStar),@(RSEHighlightBox)]) {
         RSETool tool = n.integerValue;
@@ -11694,7 +11812,9 @@ static BOOL rseSmokeApplyPin(id source) {
     [canvas configure];
     NSButton *apply = nil;
     for (NSButton *button in canvas.bar.subviews) if (button.tag == RSEApplyPin) apply = button;
-    if (!apply) return NO;
+    [canvas layoutSubtreeIfNeeded];
+    if (!apply || !canvas.imageControls || ![canvas visibleCommand:RSEApplyPin] ||
+        [canvas visibleCommand:RSEBarOpen] || canvas.canOpenEditorImage) return NO;
     [canvas invoke:RSEApplyPin]; // no change must preserve the pin's existing Undo
     if (canvas.command != RSESelect) return NO;
     canvas.selection = NSMakeRect(0,0,4,4);
@@ -11702,7 +11822,7 @@ static BOOL rseSmokeApplyPin(id source) {
     [canvas invoke:RSEApplyPin];
     if (canvas.command != RSESelect) return NO;
     canvas.working = NO;
-    [canvas press:apply];
+    [canvas pressImageCommand:(RSEBarButton *)[canvas visibleCommand:RSEApplyPin]];
     if (canvas.command != RSEApplyPin) return NO;
     canvas.command = RSESelect;
     NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint

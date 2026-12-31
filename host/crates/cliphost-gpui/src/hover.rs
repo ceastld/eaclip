@@ -9,6 +9,8 @@
 #[path = "hover_state.rs"]
 mod hover_state;
 use hover_state::{Binding, Hide, Ledger};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use hover_state::WarmSwitch;
 pub use hover_state::{Owner, Ticket, HOVER_DELAY, WARM_GRACE};
 #[path = "hover_content.rs"]
 pub mod content;
