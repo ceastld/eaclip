@@ -289,6 +289,40 @@ fn macos_list_shortcut_rejects_changed_rows_busy_store_and_replaced_connection()
 }
 
 #[test]
+fn macos_list_enter_requires_every_rendered_id_in_order_on_the_same_page() {
+    let (_root, host) = fixture();
+    let a = ClipRecord::new_text("first", "fixture");
+    let mut b = ClipRecord::new_text("second", "fixture");
+    host.store()
+        .lock()
+        .insert_clips(&[a.clone(), b.clone()])
+        .unwrap();
+    let ids = [b.id.clone(), a.id.clone()];
+    let (_, stamp) = host.macos_history_page(|| ());
+    let stamp = stamp.unwrap();
+    let (both, _) = capture(&host, &ids, false, false).unwrap();
+    assert!(stamp.matches_enter(&both, &ids));
+    assert!(!stamp.matches(&both));
+    assert!(!stamp.matches_enter(&both, &[a.id.clone(), b.id.clone()]));
+    assert!(!stamp.matches_enter(&both, &[b.id.clone(), b.id.clone()]));
+    assert!(!stamp.matches_enter(&both, &ids[..1]));
+    assert!(!stamp.matches_enter(&both, &[]));
+    let (plain, _) = capture(&host, &ids, false, true).unwrap();
+    assert!(!stamp.matches_enter(&plain, &ids));
+    let (one, _) = capture(&host, &ids[..1], false, false).unwrap();
+    assert!(stamp.matches_enter(&one, &ids[..1]));
+    assert!(!stamp.matches_enter(&one, &ids));
+
+    b.body_text = Some("changed under the same ID".into());
+    host.store().lock().save_clip(&b).unwrap();
+    assert!(!stamp.matches_enter(&both, &ids));
+    let (reloaded, _) = capture(&host, &ids, false, false).unwrap();
+    assert!(!stamp.matches_enter(&reloaded, &ids));
+    let (_, fresh) = host.macos_history_page(|| ());
+    assert!(fresh.unwrap().matches_enter(&reloaded, &ids));
+}
+
+#[test]
 fn macos_list_shortcut_binds_search_results_before_first_paint() {
     let (_root, host) = fixture();
     let mut item = ClipRecord::new_text("matching preview", "fixture");

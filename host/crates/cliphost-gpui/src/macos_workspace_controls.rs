@@ -12,6 +12,8 @@ pub(super) enum Control {
     Double = 16,
     Customize = 32,
     Notice = 64,
+    Single = 128,
+    Enter = 256,
 }
 
 // ECWorkspaceState in macos_status.m. Shortcuts are short UTF-8 labels, never
@@ -46,7 +48,8 @@ impl Session {
     }
 
     fn can_change(self, control: Control) -> bool {
-        !matches!(control, Control::Numbers | Control::Double) || self.on(Control::Return)
+        !matches!(control, Control::Numbers | Control::Double | Control::Single | Control::Enter)
+            || self.on(Control::Return)
     }
 
     pub(super) fn shortcut(self, capture: bool) -> Option<String> {
@@ -135,6 +138,10 @@ impl HomeSettingsPage {
         if state.on(Control::Return) {
             rows.push(row()
                 .child(toggle("home-session-number", tr("按数字键回贴", "Paste with number keys"), Control::Numbers))
+                .child(toggle("home-session-enter", tr("回车回贴", "Paste with Return"), Control::Enter))
+                .into_any_element());
+            rows.push(row()
+                .child(toggle("home-session-single", tr("单击回贴", "Single-click to paste"), Control::Single))
                 .child(toggle("home-session-double", tr("双击回贴", "Double-click to paste"), Control::Double))
                 .into_any_element());
         }
@@ -144,8 +151,8 @@ impl HomeSettingsPage {
         widgets::section(tr("本次快捷键与回贴", "Session shortcuts and paste back"), s, t)
             .child(widgets::card(rows, s, p))
             .child(widgets::note(tr(
-                "本组开关退出后重置。便捷粘贴、列表回贴和复制提示粘贴需要辅助功能权限，请先在目标应用中定位光标。",
-                "Only these session switches reset on quit. Quick paste, paste back and pasting from notices require Accessibility access. Place the cursor in the destination app first.",
+                "本组开关退出后重置。单击和双击回贴只能选一种。便捷粘贴、列表回贴和复制提示粘贴需要辅助功能权限，请先在目标应用中定位光标。",
+                "These switches reset on quit. Choose either single-click or double-click paste. Quick paste, paste back and pasting from notices require Accessibility access. Place the cursor in the destination app first.",
             ), p))
     }
 }
@@ -169,9 +176,14 @@ mod tests {
         assert!(s.on(Control::Notice) && !s.on(Control::Quick) && !s.on(Control::Return));
         assert!(!s.can_change(Control::Numbers));
         assert!(!s.can_change(Control::Double));
+        assert!(!s.can_change(Control::Single));
+        assert!(!s.can_change(Control::Enter));
         s.flags = Control::Keys as u32 | Control::Return as u32;
         assert!(s.can_change(Control::Numbers));
         assert!(s.can_change(Control::Double));
+        assert!(s.can_change(Control::Single));
+        assert!(s.can_change(Control::Enter));
+        assert!(!s.on(Control::Single) && !s.on(Control::Enter));
         assert_eq!(s.shortcut(true).as_deref(), Some("⌥⌘S"));
         assert_eq!(s.shortcut(false), None);
         s.clipboard = [b'V'; 32];

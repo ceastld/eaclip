@@ -416,6 +416,9 @@ impl Panel {
             };
             details = format!("{}  ·  {}  ·  {size}", details, row.description());
         }
+        if let Some((w, h)) = self.dimensions.get(&index) {
+            details = format!("{w}×{h}  ·  {details}");
+        }
         let text = div()
             .flex()
             .flex_col()
@@ -863,6 +866,11 @@ impl Render for Panel {
         if self.visible.is_empty() {
             let info = if self.loading {
                 tr("正在读取图库…", "Loading gallery…")
+            } else if self.measurement.is_some() {
+                tr(
+                    "正在匹配图片和视频尺寸…",
+                    "Checking image and video dimensions…",
+                )
             } else if !self.query.is_empty() || self.range != (None, None) {
                 tr("没有符合条件的项目", "No matching items")
             } else {

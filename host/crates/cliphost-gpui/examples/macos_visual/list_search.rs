@@ -270,6 +270,16 @@ pub(super) fn exercise(
             Timer::after(Duration::from_millis(250)).await;
             gallery_menu(cx, 170., 24., true, &[0], None);
             println!("Embedded gallery video filters, right-click and Control-click menus, ordered GIF selection and search focus passed.");
+            handle.update(cx, |view, _, cx| view.start_gallery_dimensions_visual(cx)).unwrap();
+            for _ in 0..50 {
+                Timer::after(Duration::from_millis(100)).await;
+                if report(cx)["gallery"]["visibleCount"] == 1 {
+                    break;
+                }
+            }
+            handle.update(cx, |view, _, cx| view.finish_gallery_dimensions_visual(cx)).unwrap();
+            println!("Embedded gallery dimensions matched the current video query and retired the previous image search.");
+            Timer::after(Duration::from_millis(120)).await;
             send(cx, "x", Some("蓝色"));
             Timer::after(Duration::from_millis(120)).await;
             assert_eq!(report(cx)["gallery"]["visibleCount"], 1);

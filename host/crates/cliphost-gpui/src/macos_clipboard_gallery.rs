@@ -22,6 +22,8 @@ use std::{
 #[cfg(target_os = "macos")]
 use rustshot::{macos_gallery::embedded as files, macos_pin::embedded as pins};
 
+#[path = "macos_gallery_dimensions.rs"]
+mod dimensions;
 #[cfg(any(test, debug_assertions))]
 #[path = "macos_gallery_fixtures.rs"]
 mod fixtures;
@@ -162,7 +164,8 @@ impl Row {
                 )
             })
             .unwrap_or_default();
-        let haystack = format!("{} {} {kind} {date}", self.label, self.description(),)
+        let star = if self.starred { "星标 starred" } else { "" };
+        let haystack = format!("{} {} {kind} {date} {star}", self.label, self.description())
             .replace('/', "-")
             .to_lowercase();
         terms.iter().all(|term| haystack.contains(term))
@@ -327,6 +330,8 @@ pub(super) struct Panel {
     message: Option<String>,
     entries: Vec<Row>,
     visible: Vec<usize>,
+    measurement: Option<u64>,
+    dimensions: HashMap<usize, (u32, u32)>,
     selection: Selection,
     menu: Option<menu::Menu>,
     tools_open: bool,
@@ -396,6 +401,8 @@ impl Panel {
             message: None,
             entries: Vec::new(),
             visible: Vec::new(),
+            measurement: None,
+            dimensions: HashMap::new(),
             selection: Selection::default(),
             menu: None,
             tools_open: false,
@@ -482,6 +489,8 @@ impl Panel {
         self.generation = self.generation.wrapping_add(1);
         self.view_generation = self.view_generation.wrapping_add(1);
         self.stamp = None;
+        self.measurement = None;
+        self.dimensions.clear();
         self.loading = false;
         self.visible.clear();
         self.entries.clear();
@@ -593,19 +602,36 @@ impl Panel {
             self.message = None;
         }
         self.view_generation = self.view_generation.wrapping_add(1);
-        let terms: Vec<_> = self
+        self.measurement = None;
+        self.dimensions.clear();
+        let mut terms: Vec<_> = self
             .query
             .split_whitespace()
             .map(|word| word.replace('/', "-").to_lowercase())
             .collect();
+        let sizes = dimensions::take_filters(&mut terms, self.masked(), self.category);
         let today = chrono::Local::now().date_naive();
-        self.visible = self
+        let candidates: Vec<usize> = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.matches_on(self.category, self.range, &terms, today))
             .map(|(i, _)| i)
             .collect();
+        if !sizes.is_empty() && !candidates.is_empty() {
+            self.measure_matches(candidates, sizes, keep.map(<[String]>::to_vec), cx);
+        } else {
+            self.publish_filter(candidates, keep, cx);
+        }
+    }
+
+    fn publish_filter(
+        &mut self,
+        visible: Vec<usize>,
+        keep: Option<&[String]>,
+        cx: &mut Context<Self>,
+    ) {
+        self.visible = visible;
         self.selection = Selection::restore(keep, &self.entries, &self.visible);
         self.wanted.clear();
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);

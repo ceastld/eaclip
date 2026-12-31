@@ -1,4 +1,5 @@
-//! An in-window preview. Toolbar actions keep the hovered row and the ticket
+//! Managed images prefer a nonactivating side panel. Other cards stay inside
+//! the list. Toolbar actions keep the hovered row and the ticket
 //! that supplied its contents. Selection and embedded file paths stay inert.
 use crate::hover::{row_hover_content, Content, ImageSource, RowHoverInput, RowHoverSource};
 use gpui::{px, Bounds, Pixels, Point};
@@ -6,6 +7,9 @@ use std::io::Cursor;
 
 #[path = "macos_rich_preview.rs"]
 mod rich;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_hover_side.rs"]
+mod side;
 #[path = "macos_hover_files.rs"]
 mod files;
 #[path = "macos_hover_pages.rs"]
@@ -609,6 +613,10 @@ mod ui {
         ticket: Arc<NativeClipboardActionRequest>,
         _task: Task<()>,
         card: Option<Entity<Card>>,
+        side: Option<side::Panel>,
+        // The registered mouse handler owns this marker. If a virtual row is
+        // no longer painted, even keyboard scrolling retires the external card.
+        live_row: Weak<()>,
         tooltip: Option<TooltipId>,
         anchor: Point<Pixels>,
         card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -626,8 +634,8 @@ mod ui {
             self.0
                 .borrow()
                 .as_ref()
-                .and_then(|pending| pending.tooltip)
-                .is_some_and(|id| id.is_hovered(window))
+                .is_some_and(|p| p.tooltip.is_some_and(|id| id.is_hovered(window))
+                    || p.side.as_ref().is_some_and(|panel| panel.holds_pointer(window)))
         }
 
         pub(crate) fn clear(&self) {
@@ -714,7 +722,7 @@ mod ui {
                         p.row == row
                             && (p.bounds != bounds
                                 || !available(window, cx)
-                                || (!bounds.contains(&window.mouse_position())
+                                || (p.side.is_none() && !bounds.contains(&window.mouse_position())
                                     && !over_card(p.card_bounds.get(), window.mouse_position()))
                                 || !host.is_native_clipboard_action_current(&p.ticket))
                     }) {
@@ -722,7 +730,7 @@ mod ui {
                     }
                     if let Some(pending) = state
                         .as_mut()
-                        .filter(|p| p.row == row && p.bounds == bounds)
+                        .filter(|p| p.row == row && p.bounds == bounds && p.side.is_none())
                     {
                         if let Some(card) = &pending.card {
                             let card_bounds = pending.card_bounds.clone();
@@ -741,6 +749,17 @@ mod ui {
                     (hitbox, bounds, host, row)
                 },
                 move |_, (hitbox, bounds, host, row), window, _| {
+                    let live = Rc::new(());
+                    if let Some(p) = paint.0.borrow_mut().as_mut().filter(|p| p.row == row) {
+                        p.live_row = Rc::downgrade(&live);
+                    }
+                    let scrolled = paint.clone();
+                    let scroll_row = row.clone();
+                    window.on_mouse_event(move |_: &gpui::ScrollWheelEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture && scroll_row.image {
+                            scrolled.retire(&scroll_row, window);
+                        }
+                    });
                     let exit = paint.clone();
                     let exit_row = row.clone();
                     window.on_mouse_event(move |_: &MouseExitEvent, phase, window, _| {
@@ -766,7 +785,7 @@ mod ui {
                         {
                             paint.leave(&row, window);
                         } else {
-                            paint.enter(&row, bounds, &host, &page, &palette, window, cx);
+                            paint.enter(&row, bounds, &host, &page, &palette, &live, window, cx);
                         }
                     });
                 },
@@ -777,6 +796,15 @@ mod ui {
         }
 
         fn leave(&self, row: &Row, window: &mut Window) {
+            // MouseExit is also sent when crossing to a child panel. Let the
+            // screen-coordinate hit test decide whether the pointer left.
+            if self.0.borrow().as_ref().is_some_and(|p| p.row == *row && p.side.is_some()) {
+                return;
+            }
+            self.retire(row, window);
+        }
+
+        fn retire(&self, row: &Row, window: &mut Window) {
             let old = self.0.borrow_mut().take_if(|pending| pending.row == *row);
             if old.is_some_and(|pending| pending.card.is_some()) {
                 window.refresh();
@@ -790,6 +818,7 @@ mod ui {
             host: &Arc<HostState>,
             page: &Page,
             theme: &ThemeTokens,
+            live: &Rc<()>,
             window: &mut Window,
             cx: &mut App,
         ) {
@@ -797,7 +826,9 @@ mod ui {
                 .0
                 .borrow()
                 .as_ref()
-                .is_some_and(|p| p.row == *row && p.bounds == bounds)
+                .is_some_and(|p| (p.row == *row && p.bounds == bounds)
+                    || (p.row.favorite != row.favorite
+                        && p.side.as_ref().is_some_and(|panel| panel.crossing(window))))
             {
                 return;
             }
@@ -825,13 +856,18 @@ mod ui {
             let task = window.spawn(cx, async move |cx| {
                 cx.background_executor().timer(HOVER_DELAY).await;
                 let current = |window: &Window, cx: &App| {
+                    #[cfg(feature = "fusion")]
+                    if key.image && capture_epoch != crate::macos_capture_feature::epoch() {
+                        return false;
+                    }
                     available(window, cx)
                         && bounds.contains(&window.mouse_position())
-                        && (key.image || masked == cx.try_global::<gpui::TextPaintMask>().is_some())
+                        && masked == cx.try_global::<gpui::TextPaintMask>().is_some()
                         && page.current(&key, cx)
                         && state.upgrade().is_some_and(|s| {
                             s.borrow().as_ref().is_some_and(|p| {
-                                key.still_bound(&p.row, Arc::ptr_eq(&p.ticket, &request))
+                                p.live_row.upgrade().is_some()
+                                    && key.still_bound(&p.row, Arc::ptr_eq(&p.ticket, &request))
                             })
                         })
                         && host.is_native_clipboard_action_current(&request)
@@ -935,8 +971,15 @@ mod ui {
                                 reader,
                             };
                             pending.anchor = window.mouse_position();
-                            pending.card =
-                                Some(cx.new(|cx| Card::new(preview, styled, theme, source, cx)));
+                            let card = cx.new(|cx| Card::new(preview, styled, theme, source, cx));
+                            let Ok(side) = card.read(cx).open_side(bounds, window, cx) else {
+                                return;
+                            };
+                            pending.side = side;
+                            if pending.side.is_some() {
+                                Self::follow_side(state.clone(), request.clone(), window, cx);
+                            }
+                            pending.card = Some(card);
                             window.refresh();
                         }
                     }
@@ -948,11 +991,47 @@ mod ui {
                 ticket,
                 _task: task,
                 card: None,
+                side: None,
+                live_row: Rc::downgrade(live),
                 tooltip: None,
                 anchor: window.mouse_position(),
                 card_bounds: Rc::new(Cell::new(None)),
             });
             window.refresh();
+        }
+
+        fn follow_side(
+            state: Weak<RefCell<Option<Pending>>>,
+            ticket: Arc<NativeClipboardActionRequest>,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            // Neither the window task nor AppKit owns the card. Dropping the
+            // row dismisses its child synchronously and ends the timer.
+            window.spawn(cx, async move |cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+                let keep = cx.update(|window, cx| {
+                    let Some(owner) = state.upgrade() else { return false };
+                    let card = owner.borrow().as_ref()
+                        .filter(|p| Arc::ptr_eq(&p.ticket, &ticket))
+                        .and_then(|p| p.card.clone());
+                    let Some(card) = card else { return false };
+                    let action = card.read(cx).advance_side(&owner, window, cx);
+                    match action {
+                        None => {
+                            owner.borrow_mut().take_if(|p| Arc::ptr_eq(&p.ticket, &ticket));
+                            window.refresh();
+                            false
+                        }
+                        Some(Some(action)) => {
+                            card.update(cx, |card, cx| card.invoke(action, window, cx));
+                            true
+                        }
+                        Some(None) => true,
+                    }
+                }).unwrap_or(false);
+                if !keep { break; }
+            }).detach();
         }
     }
 
@@ -1010,11 +1089,16 @@ mod ui {
 
         fn bound(&self, window: &Window, cx: &App) -> bool {
             available(window, cx)
+                && self.masked == cx.try_global::<gpui::TextPaintMask>().is_some()
                 && self.state.upgrade().is_some_and(|state| {
                     state.borrow().as_ref().is_some_and(|pending| {
                         self.row
                             .still_bound(&pending.row, Arc::ptr_eq(&self.ticket, &pending.ticket))
-                            && pending.tooltip.is_some_and(|id| id.is_hovered(window))
+                            && pending.live_row.upgrade().is_some()
+                            && match &pending.side {
+                                Some(panel) => panel.image_frame(window).is_some(),
+                                None => pending.tooltip.is_some_and(|id| id.is_hovered(window)),
+                            }
                     })
                 })
                 && self.page.current(&self.row, cx)
@@ -1024,6 +1108,14 @@ mod ui {
                         && r.document.current(&self.host)
                 })
         }
+    }
+
+    enum Prepared {
+        Copied,
+        #[cfg(feature = "fusion")]
+        Image(rustshot::macos_pin::PreparedPreviewImage),
+        #[cfg(feature = "fusion")]
+        Text(Vec<u8>),
     }
 
     struct Card {
@@ -1039,6 +1131,49 @@ mod ui {
     }
 
     impl Card {
+        fn open_side(&self, bounds: Bounds<Pixels>, window: &Window, cx: &App) -> Result<Option<side::Panel>, ()> {
+            let Some((image, aspect)) = self.image.as_ref() else { return Ok(None) };
+            // Never project pixels onto a second surface while masking.
+            if self.source.masked {
+                return Ok(None);
+            }
+            side::Panel::open(window, bounds, self.source.row.favorite, *aspect,
+                image, &self.caption, &self.actions(cx, false), color(&self.theme.surface).l < 0.5)
+        }
+
+        fn advance_side(
+            &self,
+            owner: &RefCell<Option<Pending>>,
+            window: &Window,
+            cx: &App,
+        ) -> Option<Option<Action>> {
+            let (image, _) = self.image.as_ref()?;
+            if !available(window, cx)
+                || cx.try_global::<gpui::TextPaintMask>().is_some()
+                || !self.source.host.is_native_clipboard_action_current(&self.source.ticket)
+                || !self.source.page.current(&self.source.row, cx)
+            {
+                return None;
+            }
+            #[cfg(feature = "fusion")]
+            if self.source.capture_epoch != crate::macos_capture_feature::epoch() {
+                return None;
+            }
+            let actions = self.actions(cx, false);
+            let mut state = owner.borrow_mut();
+            let pending = state.as_mut()?;
+            if pending.live_row.upgrade().is_none()
+                || !self.source.row.still_bound(&pending.row, Arc::ptr_eq(&self.source.ticket, &pending.ticket))
+            {
+                return None;
+            }
+            let caption = match self.status {
+                Some(status) => status,
+                None => self.caption.as_str(),
+            };
+            pending.side.as_mut()?.tick(window, image, caption, self.busy, &actions)
+        }
+
         fn new(
             preview: Preview,
             styled: Option<rich::RichPreview>,
@@ -1234,7 +1369,7 @@ mod ui {
             cx.spawn_in(window, async move |this, cx| {
                 // The card retains just a thumbnail or a bounded text excerpt.
                 // Recover the full original and reject edits under the same ID.
-                let result: Result<Option<Vec<u8>>, String> = if action == Action::Copy {
+                let result: Result<Prepared, String> = if action == Action::Copy {
                     let prepared = cx
                         .background_executor()
                         .spawn(async move {
@@ -1259,14 +1394,16 @@ mod ui {
                         return;
                     }
                     cx.background_executor()
-                        .spawn(async move { prepared.and_then(|commit| commit()).map(|_| None) })
+                        .spawn(async move { prepared.and_then(|commit| commit()).map(|_| Prepared::Copied) })
                         .await
                 } else {
+                    #[cfg(not(feature = "fusion"))]
+                    { Err(tr("截图不可用", "Capture unavailable").into()) }
+                    #[cfg(feature = "fusion")]
                     cx.background_executor()
                         .spawn(async move {
-                            #[cfg(feature = "fusion")]
                             if !crate::macos_capture_feature::current(capture_epoch) {
-                                return Ok(None);
+                                return Err(tr("截图不可用", "Capture unavailable").into());
                             }
                             let bytes = host.macos_rustshot_item(
                                 &row.id,
@@ -1277,10 +1414,51 @@ mod ui {
                             if blake3::hash(&bytes) != digest {
                                 return Err(tr("内容已变化", "Content changed").into());
                             }
-                            Ok(Some(bytes))
+                            if !row.image {
+                                return Ok(Prepared::Text(bytes));
+                            }
+                            rustshot::macos_pin::prepare_preview_image(&bytes)
+                                .map(Prepared::Image)
+                                .map_err(|_| tr("图片不可用", "Image unavailable").to_string())
                         })
                         .await
                 };
+                #[cfg(feature = "fusion")]
+                if let Ok(Prepared::Image(prepared)) = result {
+                    let placement = this.update_in(cx, |card, window, cx| {
+                        if !card.source.current(action, window, cx) {
+                            card.busy = false;
+                            card.status = None;
+                            cx.notify();
+                            return None;
+                        }
+                        let owner = card.source.state.upgrade()?;
+                        let state = owner.borrow();
+                        match &state.as_ref()?.side {
+                            Some(panel) => panel.image_frame(window).map(Some),
+                            None => Some(None),
+                        }
+                    }).ok().flatten();
+                    // An editor can synchronously make its window key. Do not
+                    // hold GPUI window or entity borrows across that callback.
+                    let ok = placement.is_some_and(|frame| {
+                        crate::macos_capture_feature::current(capture_epoch)
+                            && prepared.pin(frame, action == Action::Annotate).is_ok()
+                    });
+                    let _ = this.update_in(cx, |card, window, cx| {
+                        card.busy = false;
+                        if ok {
+                            if let Some(owner) = card.source.state.upgrade() {
+                                owner.borrow_mut().take_if(|p| Arc::ptr_eq(&p.ticket, &card.source.ticket));
+                            }
+                            window.refresh();
+                        } else {
+                            card.status = placement.is_some().then(|| tr("操作失败", "Action failed"));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.busy = false;
                     this.status = None;
@@ -1289,17 +1467,10 @@ mod ui {
                         return;
                     }
                     let ok = match result {
-                        Ok(None) => action == Action::Copy,
+                        Ok(Prepared::Copied) => action == Action::Copy,
                         #[cfg(feature = "fusion")]
-                        Ok(Some(bytes)) => match (action, this.source.row.image) {
-                            (Action::Pin, true) => rustshot::macos_pin::pin_image(&bytes).is_ok(),
-                            (Action::Pin, false) => std::str::from_utf8(&bytes)
-                                .is_ok_and(|text| rustshot::macos_pin::pin_text(text).is_ok()),
-                            (Action::Annotate, true) => {
-                                rustshot::macos_editor::edit(&bytes, None).is_ok()
-                            }
-                            _ => false,
-                        },
+                        Ok(Prepared::Text(bytes)) => action == Action::Pin &&
+                            std::str::from_utf8(&bytes).is_ok_and(|text| rustshot::macos_pin::pin_text(text).is_ok()),
                         _ => false,
                     };
                     this.status = Some(match action {
@@ -1460,8 +1631,7 @@ mod ui {
 
     impl Render for Card {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            if !self.source.row.image
-                && self.source.masked != cx.try_global::<gpui::TextPaintMask>().is_some()
+            if self.source.masked != cx.try_global::<gpui::TextPaintMask>().is_some()
             {
                 return div();
             }

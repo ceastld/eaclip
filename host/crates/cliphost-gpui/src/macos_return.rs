@@ -13,17 +13,26 @@ pub(crate) struct Destination {
 pub(crate) struct HistoryShortcuts {
     pub(crate) numbers: bool,
     pub(crate) double_click: bool,
+    pub(crate) single_click: bool,
+    pub(crate) enter: bool,
 }
 
 impl HistoryShortcuts {
     fn from_menu(bits: u32, favorites_page: bool) -> Self {
-        if favorites_page || bits > 3 {
+        // A conflicting click mode is never an invitation to paste.
+        if favorites_page || bits & !15 != 0 || bits & 6 == 6 {
             return Self::default();
         }
         Self {
             numbers: bits & 1 != 0,
             double_click: bits & 2 != 0,
+            single_click: bits & 4 != 0,
+            enter: bits & 8 != 0,
         }
+    }
+
+    pub(crate) fn pointer(self) -> bool {
+        self.single_click || self.double_click
     }
 }
 
@@ -111,6 +120,7 @@ impl Offer {
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) use native::{
     bind_search, claim_search, destination, paste, returning, route_changed, search_destination,
+    HistoryGesture,
 };
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub use native::{show, show_search};
@@ -524,6 +534,11 @@ mod native {
         active().is_some_and(|s| !s.search && Arc::ptr_eq(host, &s.host) && s.offer.claimed.get())
     }
 
+    pub(crate) enum HistoryGesture {
+        Row(MacHistoryShortcut),
+        Enter(MacHistoryShortcut),
+    }
+
     pub(crate) fn paste(
         host: Arc<HostState>,
         target: Destination,
@@ -531,7 +546,7 @@ mod native {
         favorite: bool,
         plain: bool,
         prepared: Option<MacListPaste>,
-        shortcut: Option<MacHistoryShortcut>,
+        shortcut: Option<HistoryGesture>,
         cx: &mut App,
     ) -> Result<(), String> {
         let s = active().ok_or_else(stale)?;
@@ -544,9 +559,16 @@ mod native {
                 favorite
                     || plain
                     || prepared.is_some()
-                    || ids.len() != 1
-                    || target.shortcuts == HistoryShortcuts::default()
-                    || !seen.current(&host)
+                    || match seen {
+                        HistoryGesture::Row(page) => {
+                            ids.len() != 1
+                                || !(target.shortcuts.numbers || target.shortcuts.pointer())
+                                || !page.current(&host)
+                        }
+                        HistoryGesture::Enter(page) => {
+                            !target.shortcuts.enter || !page.current(&host)
+                        }
+                    }
             })
             || prepared.as_ref().is_some_and(|batch| {
                 let matches = if plain {
@@ -573,10 +595,10 @@ mod native {
                     .spawn(async move {
                         let plan = worker
                             .macos_prepare_list_paste(&ids, favorite, plain, version, &request)?;
-                        if shortcut
-                            .as_ref()
-                            .is_some_and(|seen| !plan.matches_history_shortcut(seen))
-                        {
+                        if shortcut.as_ref().is_some_and(|seen| match seen {
+                            HistoryGesture::Row(page) => !plan.matches_history_shortcut(page),
+                            HistoryGesture::Enter(page) => !plan.matches_history_enter(page, &ids),
+                        }) {
                             return Err(stale());
                         }
                         Ok(plan)
@@ -671,7 +693,7 @@ mod tests {
             );
         }
         assert_eq!(
-            HistoryShortcuts::from_menu(5, false),
+            HistoryShortcuts::from_menu(16, false),
             HistoryShortcuts::default()
         );
         let mut session = sample(false);
@@ -680,6 +702,39 @@ mod tests {
         assert!(!session.claim(&old, 1, false));
         assert!(session.claim(&session.destination, 1, false));
         assert!(!session.claim(&session.destination, 1, false));
+    }
+
+    #[test]
+    fn macos_return_single_click_and_enter_require_unambiguous_history_offers() {
+        for bits in 0..16 {
+            let shortcuts = HistoryShortcuts::from_menu(bits, false);
+            assert_eq!(
+                HistoryShortcuts::from_menu(bits, true),
+                HistoryShortcuts::default()
+            );
+            if bits & 6 == 6 {
+                assert_eq!(shortcuts, HistoryShortcuts::default());
+                continue;
+            }
+            assert_eq!(shortcuts.single_click, bits & 4 != 0);
+            assert_eq!(shortcuts.double_click, bits & 2 != 0);
+            assert_eq!(shortcuts.enter, bits & 8 != 0);
+            assert_eq!(shortcuts.pointer(), bits & 6 != 0);
+        }
+        for invalid in [16, 17, 32, u32::MAX] {
+            assert_eq!(
+                HistoryShortcuts::from_menu(invalid, false),
+                HistoryShortcuts::default()
+            );
+        }
+        let mut offer = sample(false);
+        offer.destination.shortcuts = HistoryShortcuts::from_menu(12, false);
+        let mut changed = offer.destination.clone();
+        changed.shortcuts = HistoryShortcuts::from_menu(10, false);
+        assert!(!offer.claim(&changed, 1, false));
+        assert!(!offer.claim(&offer.destination, 51, false));
+        assert!(offer.claim(&offer.destination, 50, false));
+        assert!(!offer.claim(&offer.destination, 1, false));
     }
 
     #[test]

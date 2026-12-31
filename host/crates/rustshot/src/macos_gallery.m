@@ -1645,6 +1645,9 @@ int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDat
             NSString *key = s.items.allKeys.firstObject;
             NSData *thumb = geThumbnail(s,key,1);
             if (!thumb || geThumbnail(s,url.path,1) || geThumbnail(s,@"unknown",1)) return 5;
+            uint64_t size = (600ull << 32) | 300;
+            if (geDimensions(s,key,1) != size || geDimensions(s,key,1) != size ||
+                geDimensions(s,url.path,1) || geDimensions(s,key,2)) return 38;
             pngSink(output,thumb.bytes,thumb.length);
             GEBatchItem item = geFixtureItem(s,key);
             GERequest *request = geSingleRequest(s,&item,GCopy);
@@ -1682,12 +1685,12 @@ int rustshot_embedded_fixture(void *context, GERowSink sink, void *output, GEDat
             if (gePrepare(s,pending) || !geSingleCurrent(s,pending)) return 24;
             if (renameat(parent,"Sample.png",parent,"Original.png") ||
                 ![source writeToURL:url options:NSDataWritingWithoutOverwriting error:NULL]) return 13;
-            if (geSingleCurrent(s,pending) || geThumbnail(s,key,2) ||
+            if (geSingleCurrent(s,pending) || geThumbnail(s,key,2) || geDimensions(s,key,2) ||
                 !gePrepare(s,request) || gStarred(gLoad(dir))) return 14;
             if (unlinkat(parent,"Sample.png",0) || symlinkat("Original.png",parent,"Sample.png") ||
-                geThumbnail(s,key,2) || !gePrepare(s,request)) return 15;
+                geThumbnail(s,key,2) || geDimensions(s,key,2) || !gePrepare(s,request)) return 15;
             if (unlinkat(parent,"Sample.png",0) || renameat(parent,"Original.png",parent,"Sample.png") ||
-                !geThumbnail(s,key,2)) return 16;
+                !geThumbnail(s,key,2) || geDimensions(s,key,2) != size) return 16;
             // Even a byte-for-byte index at the same pathname cannot replace
             // the installed directory. Never recreate it during a lookup.
             if (renameat(parent,"RustShotGallery",parent,"old") || geBound(s)) return 17;

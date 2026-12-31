@@ -17,6 +17,7 @@
 
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_publish_pin_png(NSPasteboard *, NSData *, NSInteger);
+extern bool rustshot_macos_editor_active(void);
 
 // Keep in sync with PinError and check() in macos_pin.rs.
 enum {
@@ -26,7 +27,7 @@ enum {
 enum {
     MaxPins = 24, MaxPending = 2, MaxEncoded = 64 * 1024 * 1024,
     MaxPixels = 40000000, MaxResident = 512 * 1024 * 1024,
-    MaxText = 1024 * 1024
+    MaxText = 1024 * 1024, MaxPreviewPixels = 32000000, MaxPreviewBytes = 32 * 1024 * 1024
 };
 
 static NSString *label(NSString *zh, NSString *en) {
@@ -104,12 +105,14 @@ static int checkBatch(const RSPinImageInput *images, size_t count) {
     return PinOK;
 }
 
-// Decode on a serial worker. Only single-frame raster images are accepted.
-// Keep the original PNG for Copy and Edit. No filesystem paths or lazy pasteboard
-// providers are retained by a pin.
-static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png,
-                                 NSUInteger remaining) CF_RETURNS_RETAINED;
-static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png, NSUInteger remaining) {
+static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) CF_RETURNS_RETAINED;
+
+// Decode on a serial worker. Detached previews get independent, premultiplied
+// pixels and a new PNG without the source's metadata or hidden transparent RGB.
+static CGImageRef decodePinImage(NSData *data, BOOL allowOther, NSData **png,
+                                 NSUInteger remaining, BOOL detached) CF_RETURNS_RETAINED;
+static CGImageRef decodePinImage(NSData *data, BOOL allowOther, NSData **png,
+                                 NSUInteger remaining, BOOL detached) {
     if (!data.length || data.length > MaxEncoded) return NULL;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return NULL;
@@ -125,6 +128,7 @@ static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png, NSU
         NSUInteger height = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
         if (!width || !height || width > 32768 || height > 32768 || width > MaxPixels / height)
             return NULL;
+        if (detached && width > MaxPreviewPixels / height) return NULL;
         // Preflight a full RGBA raster before requesting pixels from ImageIO.
         // Check the actual stride and converted PNG again after decode.
         if (width * height * 4 + (isPNG ? data.length : 0) > remaining) return NULL;
@@ -137,7 +141,24 @@ static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png, NSU
         CGImageRef image = CGImageSourceCreateThumbnailAtIndex(
             source, 0, (__bridge CFDictionaryRef)options);
         if (!image) return NULL;
-        *png = isPNG ? data : pngData(image);
+        if (detached) {
+            size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+            if (!w || !h || w > 32768 || h > 32768 || w > MaxPreviewPixels / h) {
+                CGImageRelease(image);
+                return NULL;
+            }
+            CGContextRef context = pinBitmap(w,h,NULL);
+            if (context) {
+                CGContextClearRect(context,CGRectMake(0,0,w,h));
+                CGContextDrawImage(context,CGRectMake(0,0,w,h),image);
+            }
+            CGImageRelease(image);
+            if (!context) return NULL;
+            image = CGBitmapContextCreateImage(context);
+            CGContextRelease(context);
+            if (!image) return NULL;
+        }
+        *png = isPNG && !detached ? data : pngData(image);
         size_t rows = CGImageGetHeight(image), stride = CGImageGetBytesPerRow(image);
         if (!*png || !rows || !stride || (*png).length > remaining ||
             stride > (remaining - (*png).length) / rows ||
@@ -149,6 +170,12 @@ static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png, NSU
     } @finally {
         CFRelease(source);
     }
+}
+
+static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png,
+                                 NSUInteger remaining) CF_RETURNS_RETAINED;
+static CGImageRef decodeBounded(NSData *data, BOOL allowOther, NSData **png, NSUInteger remaining) {
+    return decodePinImage(data,allowOther,png,remaining,NO);
 }
 
 static CGImageRef decodeImage(NSData *data, BOOL allowOther, NSData **png) CF_RETURNS_RETAINED;
@@ -189,6 +216,35 @@ static NSRect imageFrame(NSRect bounds, NSSize pixels) {
     CGFloat k = MIN(NSWidth(bounds) / pixels.width, NSHeight(bounds) / pixels.height);
     return NSMakeRect(NSMidX(bounds) - pixels.width * k / 2,
                       NSMidY(bounds) - pixels.height * k / 2, pixels.width * k, pixels.height * k);
+}
+
+static BOOL pinValidPreviewRect(NSRect r) {
+    return fabs(r.origin.x) <= 1000000 && fabs(r.origin.y) <= 1000000 &&
+           r.size.width > 0 && r.size.width <= 1000000 && r.size.height > 0 && r.size.height <= 1000000;
+}
+
+static CGFloat pinPreviewOverlap(NSRect image, NSRect work) {
+    if (!pinValidPreviewRect(image) || !pinValidPreviewRect(work)) return 0;
+    NSRect overlap = NSIntersectionRect(image,work);
+    return NSWidth(overlap)*NSHeight(overlap);
+}
+
+// Both the GPUI image bounds and the work area are global AppKit points.
+// Apply backing scale only to the full-resolution raster's natural size.
+static NSRect pinPreviewLayout(NSRect work, const NSRect *image, NSSize natural,
+                               NSUInteger index, CGFloat *zoom) {
+    if (!pinValidPreviewRect(work) || !pinValidPreviewRect((NSRect){NSZeroPoint,natural}) ||
+        (image && !pinPreviewOverlap(*image,work))) return NSZeroRect;
+    if (image) {
+        CGFloat width = MIN(NSWidth(*image),NSWidth(work));
+        CGFloat height = MIN(NSHeight(*image),NSHeight(work));
+        *zoom = MIN(5,MIN(width/natural.width,height/natural.height));
+        NSPoint center = NSMakePoint(NSMidX(*image),NSMidY(*image));
+        return pinFrame(natural,*zoom,center,work,NO);
+    }
+    CGFloat offset = ((NSInteger)(index % 7)-2)*22;
+    *zoom = MIN(1,MIN(.58*NSWidth(work)/natural.width,.58*NSHeight(work)/natural.height));
+    return pinFrame(natural,*zoom,NSMakePoint(NSMidX(work)+offset,NSMidY(work)-offset),work,NO);
 }
 
 static NSRect dragRect(NSPoint a, NSPoint b) {
@@ -273,13 +329,13 @@ static BOOL pinImageOperation(RSPinOperation op) {
 typedef NS_ENUM(NSInteger, RSTextOutput) { RSTextCopyImage, RSTextSaveImage, RSTextQuickImage };
 
 static dispatch_queue_t pinDecoder(void) {
-    // Called on main only. New pins, transformations and undo share one budget.
+    // Pin preparation can also be requested from a GPUI background worker.
     static dispatch_queue_t decoder;
-    if (!decoder) decoder = dispatch_queue_create("cc.alinko.eaclip.pins", DISPATCH_QUEUE_SERIAL);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ decoder = dispatch_queue_create("cc.alinko.eaclip.pins", DISPATCH_QUEUE_SERIAL); });
     return decoder;
 }
 
-static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) CF_RETURNS_RETAINED;
 static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!space) return NULL;
@@ -609,6 +665,8 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)saveTextImage:(id)sender;
 - (void)quickTextImage:(id)sender;
 - (void)editImage:(id)sender;
+- (NSString *)beginImageEdit;
+- (int)openPinEditor:(CGImageRef)source access:(RSEPinAccess *)access apply:(RSEDocumentApply)apply;
 - (void)toggleComparison:(id)sender;
 - (void)endComparison;
 - (RSEDocumentApply)editorCallback;
@@ -2424,13 +2482,23 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
 }
 - (void)editImage:(id)sender {
+    NSString *problem = [self beginImageEdit];
+    if (problem) [shelf() report:problem];
+}
+- (int)openPinEditor:(CGImageRef)source access:(RSEPinAccess *)access apply:(RSEDocumentApply)apply {
+    return rustshot_macos_edit_document(source,self.history.document,access,apply);
+}
+- (NSString *)beginImageEdit {
     NSString *problem = pinCheckTarget(self,self.picture);
-    if (problem) { [shelf() report:problem]; return; }
+    if (problem) return problem;
     CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
     RSEPinAccess *access = [RSEPinAccess new];
-    if (!source || !self.png || rustshot_macos_edit_document(source,self.history.document,access,self.editorCallback))
-        [shelf() report:label(@"未能打开标注窗口。", @"Could not open the annotation editor.")];
-    else self.editingAccess = access;
+    if (!source || !self.png || !access || [self openPinEditor:source access:access apply:self.editorCallback]) {
+        access.revoked = YES;
+        return label(@"未能打开标注窗口。", @"Could not open the annotation editor.");
+    }
+    self.editingAccess = access;
+    return nil;
 }
 - (void)outputTextImage:(RSTextOutput)action {
     RSPinShelf *owner = shelf();
@@ -3820,6 +3888,117 @@ int rustshot_macos_pin_image(const uint8_t *bytes, size_t length) {
     }
 }
 
+// The caller owns one retained, detached payload. The serial decoder never
+// consults the shelf, a screen, the pasteboard, or any file or application.
+static RSPreparedPin *pinPreparePreview(NSData *data) {
+    if (!data.length || data.length > MaxPreviewBytes) return nil;
+    NSData *png = nil;
+    id pixels = CFBridgingRelease(decodePinImage(data,YES,&png,MaxResident,YES));
+    if (!pixels || !png.length) return nil;
+    RSPreparedPin *ready = [RSPreparedPin new];
+    ready.pixels = pixels;
+    ready.png = png;
+    return ready;
+}
+
+int rustshot_macos_prepare_preview_image(const uint8_t *bytes, size_t length, void **out) {
+    if (!out) return PinInvalid;
+    *out = NULL;
+    if (!bytes || !length) return PinInvalid;
+    if (length > MaxPreviewBytes) return PinTooLarge;
+    if (NSThread.isMainThread) return PinUnavailable;
+    dispatch_sync(pinDecoder(), ^{
+        @autoreleasepool {
+            @try {
+                RSPreparedPin *ready = pinPreparePreview([NSData dataWithBytes:bytes length:length]);
+                if (ready) *out = (__bridge_retained void *)ready;
+            } @catch (NSException *exception) {}
+        }
+    });
+    return *out ? PinOK : PinInvalid;
+}
+
+void rustshot_macos_release_preview_image(void *image) {
+    @autoreleasepool {
+        if (image) (void)CFBridgingRelease(image);
+    }
+}
+
+// Publish synchronously, after the caller's final check of the original row.
+// Reserve the whole raster without evicting other pins' undo documents. On
+// failure discard this provisional panel without recording a closed pin.
+static int pinPublishPreview(RSPreparedPin *ready, const NSRect *image, NSRect work,
+                             CGFloat backing, BOOL edit) {
+    if (!NSThread.isMainThread) return PinMainThread;
+    if (!ready.pixels || !ready.png.length) return PinInvalid;
+    if (!(backing >= 1 && backing <= 8)) return PinNoScreen;
+    RSPinShelf *owner = shelf();
+    if (!resumeIdle(owner) || resumePending || owner.pins.count >= MaxPins ||
+        (edit && rustshot_macos_editor_active())) return PinLimit;
+    CGImageRef pixels = (__bridge CGImageRef)ready.pixels;
+    NSUInteger cost = pinReplacementCost(pixels,ready.png.length);
+    if (!cost) return PinInvalid;
+    if (cost > pinAvailable(owner,nil)) return PinLimit;
+    NSUInteger generation = owner.generation, ticket = ++owner.latestTicket;
+    RSPinPanel *panel = nil;
+    BOOL committed = NO;
+    @try {
+        int status = [owner buildPanel:&panel text:nil image:pixels png:ready.png backing:backing];
+        if (status) return status;
+        CGFloat zoom = 0;
+        NSRect frame = pinPreviewLayout(work,image,panel.natural,owner.pins.count,&zoom);
+        if (NSIsEmptyRect(frame) || !(zoom > 0)) return PinNoScreen;
+        panel.zoom = zoom;
+        [panel setFrame:frame display:NO];
+        if (owner != pinShelf || generation != owner.generation || ticket <= owner.hiddenThrough ||
+            !resumeIdle(owner) || resumePending || owner.pins.count >= MaxPins ||
+            panel.cost > pinAvailable(owner,nil)) return PinLimit;
+        [owner.pins addObject:panel];
+        [panel orderFrontRegardless];
+        if (!panel.visible || ![owner.pins containsObject:panel] ||
+            generation != owner.generation || ticket <= owner.hiddenThrough) return PinUnavailable;
+        [owner refresh];
+        if (edit && [panel beginImageEdit]) return PinUnavailable;
+        committed = YES;
+        return PinOK;
+    } @finally {
+        if (!committed && panel) {
+            panel.editingAccess.revoked = YES;
+            [owner.pins removeObjectIdenticalTo:panel];
+            [panel orderOut:nil];
+            [panel close];
+            [owner refresh];
+        }
+    }
+}
+
+int rustshot_macos_pin_preview_image(void *ready, const double *frame, bool edit) {
+    if (!NSThread.isMainThread) return PinMainThread;
+    if (!ready) return PinInvalid;
+    @autoreleasepool {
+        @try {
+            NSScreen *screen = nil;
+            NSRect image = NSZeroRect;
+            if (frame) {
+                image = NSMakeRect(frame[0],frame[1],frame[2],frame[3]);
+                if (!pinValidPreviewRect(image)) return PinInvalid;
+                // Do not silently reveal the image on the pointer's display
+                // if the original monitor vanished while decoding.
+                CGFloat best = 0;
+                for (NSScreen *candidate in NSScreen.screens) {
+                    CGFloat overlap = pinPreviewOverlap(image,candidate.visibleFrame);
+                    if (overlap > best) { best = overlap; screen = candidate; }
+                }
+            } else {
+                screen = pointerScreen();
+            }
+            if (!screen) return PinNoScreen;
+            return pinPublishPreview((__bridge RSPreparedPin *)ready,frame ? &image : NULL,
+                                     screen.visibleFrame,screen.backingScaleFactor,edit);
+        } @catch (NSException *exception) { return PinUnavailable; }
+    }
+}
+
 int rustshot_macos_pin_images(const RSPinImageInput *images, size_t count) {
     if (![NSThread isMainThread]) return PinMainThread;
     @autoreleasepool {
@@ -4406,6 +4585,37 @@ bool rustshot_macos_pin_test_geometry(void) {
         && NSMinX(small) == NSMinX(left) && NSMinY(small) == NSMinY(left);
 }
 
+bool rustshot_macos_pin_test_preview_geometry(void) {
+    NSRect work = NSMakeRect(-1200,-900,1200,840);
+    NSRect right = NSMakeRect(0,-900,1000,840);
+    NSRect anchor = NSMakeRect(-900,-620,400,200);
+    NSSize size = NSMakeSize(800,400);
+    CGFloat zoom = 0;
+    NSRect frame = pinPreviewLayout(work,&anchor,size,0,&zoom);
+    if (!NSEqualRects(frame,anchor) || zoom != .5 || pinPreviewOverlap(anchor,right)) return false;
+    NSRect crossing = NSMakeRect(-320,-420,400,200);
+    frame = pinPreviewLayout(work,&crossing,size,0,&zoom);
+    if (pinPreviewOverlap(crossing,right) >= pinPreviewOverlap(crossing,work) ||
+        !NSEqualRects(frame,NSMakeRect(-400,-420,400,200))) return false;
+    NSRect larger = NSMakeRect(-1600,-980,2000,1000);
+    frame = pinPreviewLayout(work,&larger,size,0,&zoom);
+    if (!NSContainsRect(work,frame) || NSWidth(frame) != 1200 || NSHeight(frame) != 600 ||
+        zoom != 1.5) return false;
+    frame = pinPreviewLayout(work,&anchor,NSMakeSize(10000,5000),0,&zoom);
+    if (!NSEqualRects(frame,anchor) || fabs(zoom-.04) > .00001) return false;
+    frame = pinPreviewLayout(work,&anchor,NSMakeSize(400,400),0,&zoom);
+    if (!NSEqualRects(frame,NSMakeRect(-800,-620,200,200))) return false;
+    NSRect tiny = NSMakeRect(-1050,-870,100,50);
+    frame = pinPreviewLayout(work,&tiny,NSMakeSize(1,1),0,&zoom);
+    if (zoom != 5 || !NSContainsRect(work,frame)) return false;
+    NSRect invalid[] = {right,NSZeroRect,NSMakeRect(NAN,0,1,1),NSMakeRect(-980,-710,12,-30),
+                        NSMakeRect(-1000,-730,INFINITY,100)};
+    for (NSUInteger i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++)
+        if (!NSIsEmptyRect(pinPreviewLayout(work,&invalid[i],size,0,&zoom))) return false;
+    frame = pinPreviewLayout(work,NULL,size,2,&zoom);
+    return NSContainsRect(work,frame) && NSMidX(frame) == NSMidX(work) && NSMidY(frame) == NSMidY(work);
+}
+
 bool rustshot_macos_pin_test_compact(void) {
     NSSize size = NSMakeSize(1600,900);
     NSRect work = NSMakeRect(-1900,-200,1680,960);
@@ -4679,6 +4889,9 @@ static int pinComparisonSmoke(void) {
 @interface RSPinDuplicateShelf : RSPinShelf
 @property(nonatomic) BOOL failShow;
 @property(nonatomic) NSUInteger errors;
+@property(nonatomic) BOOL failEditor;
+@property(nonatomic,strong) RSEPinAccess *editorAccess;
+@property(nonatomic,copy) RSEDocumentApply editorApply;
 @end
 @interface RSPinDuplicateFixture : RSPinPanel
 @property(nonatomic) BOOL shown;
@@ -4690,6 +4903,13 @@ static int pinComparisonSmoke(void) {
 - (NSRect)editorBounds { return NSMakeRect(-1000,-700,1000,700); }
 - (void)orderFrontRegardless { self.shown = !((RSPinDuplicateShelf *)shelf()).failShow; }
 - (void)orderOut:(id)sender { self.shown = NO; [super orderOut:sender]; }
+- (int)openPinEditor:(CGImageRef)source access:(RSEPinAccess *)access apply:(RSEDocumentApply)apply {
+    RSPinDuplicateShelf *owner = (RSPinDuplicateShelf *)shelf();
+    owner.editorAccess = access;
+    if (owner.failEditor || !source || !apply || !self.visible || ![owner.pins containsObject:self]) return 3;
+    owner.editorApply = apply;
+    return 0;
+}
 - (void)refit {
     [self setFrame:pinFrame(self.natural,self.zoom,NSMakePoint(-500,-350),
                            self.editorBounds,self.compact) display:NO];
@@ -4853,6 +5073,74 @@ static int pinDuplicateSmoke(void) {
     } @finally {
         for (RSPinPanel *pin in owner.pins.copy) {
             [pin detachInput];
+            [pin orderOut:nil];
+            [pin close];
+        }
+        [owner.pins removeAllObjects];
+        pinShelf = previous;
+    }
+}
+
+// Only intercept the final editor-window presentation. Apply, undo, redo and
+// stale write-back use the same panel and callbacks as an ordinary annotation.
+static int pinPreviewSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinDuplicateShelf *owner = [RSPinDuplicateShelf new];
+    pinShelf = owner;
+    @try {
+        NSRect work = NSMakeRect(-1000,-700,1000,700), anchor = NSMakeRect(-800,-465,300,180);
+        CGContextRef bitmap = pinBitmap(400,240,NULL);
+        if (!bitmap) return 660;
+        CGContextSetRGBFillColor(bitmap,1,0,0,1);
+        CGContextFillRect(bitmap,CGRectMake(0,0,400,240));
+        id pixels = CFBridgingRelease(CGBitmapContextCreateImage(bitmap));
+        CGContextRelease(bitmap);
+        if (!pixels) return 661;
+        NSMutableData *input = [pngData((__bridge CGImageRef)pixels) mutableCopy];
+        RSPreparedPin *ready = pinPreparePreview(input);
+        if (!ready || !ready.png.length || pinPreparePreview([@"invalid" dataUsingEncoding:NSUTF8StringEncoding]))
+            return 662;
+        [input setLength:0];
+        if (!ready.png.length || ![pinHex((__bridge CGImageRef)ready.pixels,0,0) isEqual:@"#FF0000"]) return 663;
+        owner.pending = 1;
+        if (pinPublishPreview(ready,&anchor,work,2,NO) != PinLimit) return 664;
+        owner.pending = 0;
+        owner.textImageBudget = MaxResident;
+        if (pinPublishPreview(ready,&anchor,work,2,NO) != PinLimit) return 665;
+        owner.textImageBudget = 0;
+        owner.failShow = YES;
+        if (pinPublishPreview(ready,&anchor,work,2,YES) != PinUnavailable || owner.editorAccess ||
+            owner.pins.count || owner.recent.count) return 666;
+        owner.failShow = NO;
+        owner.failEditor = YES;
+        if (pinPublishPreview(ready,&anchor,work,2,YES) != PinUnavailable ||
+            !owner.editorAccess.revoked || owner.editorApply || owner.pins.count || owner.recent.count) return 667;
+        owner.failEditor = NO;
+        owner.editorAccess = nil;
+        if (pinPublishPreview(ready,&anchor,work,2,NO) || owner.pins.count != 1 ||
+            owner.editorAccess || owner.editorApply) return 668;
+        RSPinPanel *original = owner.pins.firstObject;
+        if (!NSEqualRects(original.frame,anchor) || original.zoom != 1.5 ||
+            !NSEqualSizes(original.picture.size,NSMakeSize(400,240))) return 669;
+        if (pinPublishPreview(ready,&anchor,work,2,YES) || owner.pins.count != 2 ||
+            !owner.editorApply || owner.editorAccess.revoked) return 670;
+        RSPinPanel *pin = owner.pins.lastObject;
+        if (pin == original || pin.editingAccess != owner.editorAccess ||
+            !NSEqualRects(pin.frame,anchor) || pin.picture == original.picture) return 671;
+        RSPreparedPin *blue = pinPreparePreview(pinBatchFixture(0,1));
+        if (!blue || owner.editorApply((__bridge CGImageRef)blue.pixels,blue.png,nil,NO) ||
+            ![pin.png isEqual:blue.png] || ![original.png isEqual:ready.png] ||
+            ![pin.history.past.lastObject.png isEqual:ready.png] || original.history.past.count) return 672;
+        [pin moveHistory:RSUndo];
+        if (![pin.png isEqual:ready.png] || ![pin.history.future.lastObject.png isEqual:blue.png] ||
+            !owner.editorApply((__bridge CGImageRef)blue.pixels,blue.png,nil,NO)) return 673;
+        [pin moveHistory:RSRedo];
+        if (![pin.png isEqual:blue.png] || ![original.png isEqual:ready.png] ||
+            owner.errors || owner.pending || owner.recent.count) return 674;
+        puts("Hover preview pins kept the image frame and isolated annotation, undo and failed launches.");
+        return 0;
+    } @finally {
+        for (RSPinPanel *pin in owner.pins.copy) {
             [pin orderOut:nil];
             [pin close];
         }
@@ -5995,6 +6283,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (comparison) return comparison;
             int duplicate = pinDuplicateSmoke();
             if (duplicate) return duplicate;
+            int preview = pinPreviewSmoke();
+            if (preview) return preview;
             int embedded = pinEmbeddedSmoke();
             if (embedded) return embedded;
             int direct = pinDirectSelectionSmoke();

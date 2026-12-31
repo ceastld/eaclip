@@ -29,7 +29,7 @@ enum {
     MovieInvalid, MoviePublish, MovieBusy, MovieIdle, MovieRegionInvalid,
     MovieMicDenied, MovieMicUsage, MovieNoMic, MovieStartupCancelled, MovieOverlayUnavailable,
     MovieExclusionUnavailable, MovieJoin, MovieCleanup, MovieSavedCleanup, MovieChanged, MovieTransition,
-    MovieGifFailed, MovieGifCancelled
+    MovieGifFailed, MovieGifCancelled, MovieRepeatExpired
 };
 
 const char *rustshot_movie_message(int code) {
@@ -87,6 +87,8 @@ const char *rustshot_movie_message(int code) {
             "Recording is changing state. Check the menu bar before trying to pause or resume again.";
         case MovieGifFailed: return zh ? "未能保存 GIF，请检查本地保存位置或缩短录制时间。" :
             "Could not save the GIF. Check the destination or try a shorter recording.";
+        case MovieRepeatExpired: return zh ? "原视频或预览已变化，请重新选择录制范围。" :
+            "The original recording or preview changed. Select the recording area again.";
         default: return zh ? "系统录屏服务出错。" :
             "The screen recording service encountered an error.";
     }
@@ -98,6 +100,44 @@ typedef struct {
     CGSize imageSize;
 } MovieRegion;
 
+// A display ID can be reassigned after reconnecting a monitor. Scope reuse
+// to the same physical display, desktop position, orientation and scale.
+typedef struct {
+    uint32_t display;
+    CFUUIDBytes uuid;
+    CGRect bounds;
+    size_t width, height;
+    double rotation;
+} MovieScreen;
+
+static MovieScreen movieScreenState(uint32_t display) {
+    if (!display || !CGDisplayIsOnline(display) || !CGDisplayIsActive(display)) return (MovieScreen){0};
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(display);
+    if (!uuid) return (MovieScreen){0};
+    MovieScreen result = {.display=display,.uuid=CFUUIDGetUUIDBytes(uuid),
+        .bounds=CGDisplayBounds(display),.rotation=CGDisplayRotation(display)};
+    CFRelease(uuid);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode) return (MovieScreen){0};
+    result.width = CGDisplayModeGetPixelWidth(mode);
+    result.height = CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    return result;
+}
+
+static BOOL validMovieScreen(MovieScreen screen) {
+    CFUUIDBytes empty = {0};
+    return screen.display && screen.width && screen.height && isfinite(screen.rotation) &&
+        !CGRectIsEmpty(screen.bounds) && memcmp(&screen.uuid,&empty,sizeof empty) != 0;
+}
+
+static BOOL sameMovieScreen(MovieScreen expected, MovieScreen current) {
+    return validMovieScreen(expected) && expected.display == current.display &&
+        !memcmp(&expected.uuid,&current.uuid,sizeof expected.uuid) &&
+        CGRectEqualToRect(expected.bounds,current.bounds) && expected.rotation == current.rotation &&
+        expected.width == current.width && expected.height == current.height;
+}
+
 typedef struct {
     MovieRegion region;
     int fps, shortSide, startDelay;
@@ -105,6 +145,7 @@ typedef struct {
     bool systemAudio, microphone, cursor, annotate, gif;
     CGWindowID inkWindow;
     CGSize expectedPixels;
+    MovieScreen lockedScreen;
 } MovieOptions;
 
 static MovieOptions movieDefaults(void) {
@@ -187,6 +228,24 @@ static bool validRegion(MovieRegion region) {
            rect.size.width >= 2 && rect.size.height >= 2 &&
            rect.origin.x + rect.size.width <= size.width &&
            rect.origin.y + rect.size.height <= size.height;
+}
+
+static BOOL repeatOptions(MovieOptions captured, MovieScreen screen, int delay, MovieOptions *result) {
+    if (captured.gif || !validMovieScreen(screen) ||
+        !(captured.expectedPixels.width >= 2 && captured.expectedPixels.height >= 2) ||
+        !isfinite(captured.expectedPixels.width) || !isfinite(captured.expectedPixels.height) ||
+        (captured.region.enabled && (!validRegion(captured.region) ||
+         !CGSizeEqualToSize(captured.region.imageSize,captured.expectedPixels)))) return NO;
+    captured.lockedScreen = screen;
+    captured.startDelay = delay; // the countdown consumes its own copy before the first frame
+    captured.inkWindow = kCGNullWindowID; // no previous drawing surface or marks survive
+    *result = captured;
+    return YES;
+}
+
+static BOOL movieScreenStillValid(MovieOptions options, uint32_t display) {
+    return !options.lockedScreen.display ||
+        sameMovieScreen(options.lockedScreen,movieScreenState(display));
 }
 
 static int configureStream(SCStreamConfiguration *config, MovieOptions options,
@@ -367,6 +426,7 @@ static bool hasVideo(NSURL *url) {
 
 API_AVAILABLE(macos(15.0))
 @interface EaClipMovie : NSObject <SCRecordingOutputDelegate, SCStreamDelegate>
+@property(nonatomic, copy) RSGRecordingCurrent repeatCurrent;
 @property(nonatomic, strong) NSURL *target;
 @property(nonatomic, strong) NSURL *temporary;
 @property(nonatomic) CGSize capturedPixels;
@@ -505,6 +565,7 @@ API_AVAILABLE(macos(15.0))
     if ([self startupCancelled]) return MovieStartupCancelled;
     if (!CGPreflightScreenCaptureAccess()) return MovieAccess;
     if (!displayID) displayID = CGMainDisplayID();
+    if (!movieScreenStillValid(options,displayID)) return MovieDisplay;
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC);
     __block SCContentFilter *filter = nil;
     // The application or a newly ordered panel can be missing from the
@@ -569,6 +630,8 @@ API_AVAILABLE(macos(15.0))
     _output = [[SCRecordingOutput alloc] initWithConfiguration:movie delegate:self];
     if (!_output || ![_stream addRecordingOutput:_output error:NULL]) return MovieStart;
     SCStream *stream = _stream;
+    if (_repeatCurrent && !_repeatCurrent()) return MovieRepeatExpired;
+    if (!movieScreenStillValid(options,displayID)) return MovieDisplay;
     if (![self claimStart]) return MovieStartupCancelled;
     [stream startCaptureWithCompletionHandler:^(NSError *error) {
         BOOL late;
@@ -949,11 +1012,47 @@ static int saveGifParts(NSArray<RSMoviePart *> *parts, NSURL *target, struct sta
     return status;
 }
 
+extern bool rustshot_macos_editor_active(void);
+bool rustshot_movie_idle(void);
+
+// Never restore a filename, an authorization decision or a running stream.
+static BOOL applyMovieChoices(MovieOptions choices, NSPopUpButton *rate, NSPopUpButton *resolution,
+                              NSPopUpButton *delay, NSArray<NSButton *> *checks) {
+    NSUInteger frameRate = [@[@15,@24,@30,@60] indexOfObject:@(choices.fps)];
+    NSUInteger size = [@[@720,@1080,@2160] indexOfObject:@(choices.shortSide)];
+    NSInteger wait = 0;
+    while (wait < delay.numberOfItems && movieDelay(wait) != choices.startDelay) ++wait;
+    if (frameRate >= (NSUInteger)rate.numberOfItems || size >= (NSUInteger)resolution.numberOfItems ||
+        wait >= delay.numberOfItems || checks.count != 4) return NO;
+    [rate selectItemAtIndex:frameRate];
+    [resolution selectItemAtIndex:size];
+    [delay selectItemAtIndex:wait];
+    BOOL values[] = {choices.systemAudio, choices.microphone, choices.cursor, choices.annotate};
+    for (NSUInteger i=0; i<checks.count; ++i)
+        checks[i].state = values[i] ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
+
+static NSString *repeatMessage(MovieOptions options) {
+    CGRect crop = options.region.selection;
+    NSString *area = options.region.enabled ? [NSString stringWithFormat:
+        movieText(@"选区 %.0f, %.0f · %.0f × %.0f 像素",@"Area %.0f, %.0f · %.0f × %.0f px"),
+        crop.origin.x,crop.origin.y,crop.size.width,crop.size.height] :
+        movieText(@"整个显示器",@"Full display");
+    return [area stringByAppendingString:options.microphone ?
+        movieText(@"。上次启用了麦克风，请确认本次声音设置。新录屏将另存，不会替换原件。",
+                  @". Microphone was on. Review audio before starting. The original video will be kept.") :
+        movieText(@"。请确认声音设置并另选文件名，原视频会保留。",
+                  @". Review audio and choose a new filename. The original video will be kept.")];
+}
+
 // User-initiated UI. AppKit controls and their callbacks stay on the main
 // thread. The controller remains busy until the encoder and file are closed.
 API_AVAILABLE(macos(15.0))
 @interface EaClipRecordMenu : NSObject <NSOpenSavePanelDelegate, EaClipRecordKeyTarget>
 - (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region;
+- (MovieScreen)readScreen:(uint32_t)display;
+- (BOOL)captureAllowed;
 - (void)stop:(id)sender;
 - (void)togglePause:(id)sender;
 - (int)requestPauseChange;
@@ -989,6 +1088,29 @@ API_AVAILABLE(macos(15.0))
 @end
 @implementation RSRunningMovieProbe
 - (BOOL)running { return YES; }
+@end
+
+API_AVAILABLE(macos(15.0))
+@interface RSRepeatProbe : RSCountdownProbe
+@property(nonatomic) MovieScreen screen;
+@property(nonatomic) BOOL denied;
+@property(nonatomic) int panels;
+@property(nonatomic) int result;
+@property(nonatomic) uint32_t selectedDisplay;
+@property(nonatomic) MovieRegion requested;
+@end
+@implementation RSRepeatProbe
+- (MovieScreen)readScreen:(uint32_t)display { return _screen; }
+- (BOOL)captureAllowed { return !_denied; }
+- (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region {
+    ++_panels;
+    _selectedDisplay = displayID;
+    _requested = region;
+}
+- (void)complete:(int)status {
+    _result = status;
+    [super complete:MovieOK];
+}
 @end
 #endif
 
@@ -1034,8 +1156,59 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSMutableArray<NSURL *> *_unconfirmed;
     uint32_t _displayID;
     MovieOptions _options;
+    MovieScreen _recordedScreen;
+    int _requestedDelay;
+    NSURL *_originalOutput;
+    RSGRecordingCurrent _repeatCurrent;
     NSTimeInterval _startTime, _elapsed;
     BOOL _starting, _pausing, _paused, _stopping, _finishRequested, _cancelled, _waitingForMic;
+}
+
+- (MovieScreen)readScreen:(uint32_t)display { return movieScreenState(display); }
+- (BOOL)captureAllowed { return CGPreflightScreenCaptureAccess(); }
+- (int)repeatStatus {
+    if (!_repeatCurrent) return MovieOK;
+    if (atomic_load(&programmaticMovies) || rsgMovieBusy() || rsgGIFBusy() ||
+        rustshot_macos_editor_active()) return MovieBusy;
+    if (!_repeatCurrent()) return MovieRepeatExpired;
+    if (!sameMovieScreen(_options.lockedScreen,[self readScreen:_options.lockedScreen.display])) return MovieDisplay;
+    return [self captureAllowed] ? MovieOK : MovieAccess;
+}
+
+- (int)prepareRepeat:(MovieOptions)seed original:(NSURL *)original current:(RSGRecordingCurrent)current {
+    if (!NSThread.isMainThread) return MovieThread;
+    if (activeMenu || !rustshot_movie_idle() || NSApp.modalWindow) return MovieBusy;
+    if (!current || !original.isFileURL || !seed.lockedScreen.display) return MovieRepeatExpired;
+    _originalOutput = original;
+    _repeatCurrent = [current copy];
+    _options = seed;
+    int status = [self repeatStatus];
+    if (status) return status;
+    activeMenu = self;
+    atomic_store(&interactiveBusy,true);
+    @try {
+        rsgPauseMovie();
+        [self chooseOutput:seed.lockedScreen.display region:seed.region];
+    } @catch (NSException *exception) {
+        _panel.delegate = nil;
+        [_panel orderOut:nil];
+        _panel = nil;
+        [self complete:MovieOK];
+        return MoviePath;
+    }
+    return MovieOK;
+}
+
+- (RSGRecordAgain)repeatActionFor:(NSURL *)original {
+    MovieOptions seed;
+    if (!repeatOptions(_options,_recordedScreen,_requestedDelay,&seed)) return nil;
+    // The preview retains only immutable settings. No controller or temporary
+    // data from the completed recording is carried into the next session.
+    return ^NSString *(RSGRecordingCurrent current) {
+        EaClipRecordMenu *next = [EaClipRecordMenu new];
+        int status = [next prepareRepeat:seed original:original current:current];
+        return status ? [NSString stringWithUTF8String:rustshot_movie_message(status)] : nil;
+    };
 }
 
 - (void)confirmRecording {
@@ -1103,7 +1276,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [_timer invalidate];
     _timer = nil;
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
-    if (!_overlay)
+    if (!_overlay && !_options.lockedScreen.display)
         [NSNotificationCenter.defaultCenter removeObserver:self
             name:NSApplicationDidChangeScreenParametersNotification object:nil];
     EaClipRecordCountdown *previous = _countdown;
@@ -1113,6 +1286,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 
 - (void)complete:(int)status {
     if (activeMenu != self) return;
+    _repeatCurrent = nil;
+    _originalOutput = nil;
     [self closeRecordBar];
     [self clearCountdown];
     _gifJob = nil;
@@ -1182,7 +1357,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)displayChanged:(NSNotification *)notification {
-    if ((_countdown && ![_countdown matchesDisplay]) || (_overlay && ![_overlay matchesDisplay]))
+    if (!movieScreenStillValid(_options,_displayID) ||
+        (_countdown && ![_countdown matchesDisplay]) || (_overlay && ![_overlay matchesDisplay]))
         [self stop:nil];
 }
 
@@ -1291,7 +1467,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 if (saved)
                     rustshot_gallery_saved_if_current(target,output.st_dev,output.st_ino);
                 [self complete:status == MovieGifCancelled ? MovieOK : status];
-                if (saved && !gif) rsgPreviewRecording(target,output);
+                if (saved && !gif) rsgPreviewRecording(target,output,[self repeatActionFor:target]);
             });
         }
     });
@@ -1372,7 +1548,10 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     if (_countdown || _stopping || _starting || _pausing || _finishRequested || !_pause.enabled)
         return MovieTransition;
     if (_paused) {
-        if (_overlay && ![_overlay matchesDisplay]) { [self stop:nil]; return MovieDisplay; }
+        if (!movieScreenStillValid(_options,_displayID) || (_overlay && ![_overlay matchesDisplay])) {
+            [self stop:nil];
+            return MovieDisplay;
+        }
         [self startPart];
     } else if ([_movie running]) {
         [self sealPartDiscarding:NO];
@@ -1470,7 +1649,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                              NSWorkspaceSessionDidResignActiveNotification]) {
         [workspace addObserver:self selector:@selector(interruptCountdown:) name:name object:nil];
     }
-    if (!_overlay)
+    if (!_overlay && !_options.lockedScreen.display)
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:)
             name:NSApplicationDidChangeScreenParametersNotification object:nil];
     _countdownStart = NSProcessInfo.processInfo.systemUptime;
@@ -1482,6 +1661,10 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)launch:(uint32_t)displayID url:(NSURL *)target options:(MovieOptions)options {
+    int check = [self repeatStatus];
+    if (check) { [self complete:check]; return; }
+    _recordedScreen = options.lockedScreen.display ? options.lockedScreen : [self readScreen:displayID];
+    _requestedDelay = options.startDelay;
     if (options.annotate) {
         _overlay = [EaClipRecordOverlay new];
         _overlay.recordTarget = self;
@@ -1525,6 +1708,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
         name:RSUILanguageDidChange object:nil];
     _displayID = displayID;
+    if (!_overlay && options.lockedScreen.display)
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:)
+            name:NSApplicationDidChangeScreenParametersNotification object:nil];
     _parts = [NSMutableArray array];
     _unconfirmed = [NSMutableArray array];
     _target = target;
@@ -1532,6 +1718,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)startPart {
+    int check = [self repeatStatus];
+    if (check) { [self complete:check]; return; }
     _starting = YES;
     _paused = NO;
     _pause.enabled = NO;
@@ -1541,13 +1729,21 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     uint32_t displayID = _displayID;
     _movie = [EaClipMovie new];
     _movie.target = _target;
+    _movie.repeatCurrent = _repeatCurrent;
+    _repeatCurrent = nil;
+    _originalOutput = nil;
     EaClipMovie *movie = _movie;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             int result = startMovie(movie, displayID, options);
+            movie.repeatCurrent = nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (activeMenu != self || self->_movie != movie) return;
                 self->_starting = NO;
+                if (!result) {
+                    self->_options.expectedPixels = movie.capturedPixels;
+                    if (!self->_parts.count) rsgRetireRecordAgain();
+                }
                 if (result == MovieCleanup && movie.temporary) [self->_unconfirmed addObject:movie.temporary];
                 if (self->_finishRequested) {
                     if (!result) [self sealPartDiscarding:self->_cancelled];
@@ -1566,7 +1762,6 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 } else if (result) {
                     [self complete:result];
                 } else {
-                    self->_options.expectedPixels = movie.capturedPixels;
                     self->_pause.enabled = YES;
                     self->_pause.title = movieText(@"暂停录屏",@"Pause Recording");
                     self->_save.enabled = YES;
@@ -1625,6 +1820,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
+    if (_originalOutput && [_originalOutput.path isEqual:url.path]) {
+        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
+            userInfo:@{NSLocalizedDescriptionKey:movieText(@"请另选文件名，原录屏会保留。",
+                @"Choose a different filename. The original video will be kept.")}];
+        return NO;
+    }
     if (_format.indexOfSelectedItem == 1) {
         _gifDirectory = gifOutputFolder(url,&_gifFolder);
         if (_gifDirectory) return YES;
@@ -1666,16 +1867,36 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     if (name.length) _panel.nameFieldStringValue = [name stringByAppendingPathExtension:ext];
 }
 
+- (BOOL)acceptRecordingChoice:(NSModalResponse)result target:(NSURL *)target
+                    selected:(uint32_t)selected required:(uint32_t)required {
+    if (activeMenu != self) return NO;
+    if (_cancelled || result != NSModalResponseOK || !target) {
+        _cancelled = YES;
+        [self complete:MovieOK];
+        return NO;
+    }
+    int status = !selected || (required && selected != required) ? MovieDisplay :
+        (_originalOutput && [_originalOutput.path isEqual:target.path]) ? MovieExists : [self repeatStatus];
+    if (status) { [self complete:status]; return NO; }
+    return YES;
+}
+
 - (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region {
+    MovieOptions initial = _repeatCurrent ? _options : movieDefaults();
+    BOOL locked = region.enabled || initial.lockedScreen.display;
     _panel = [NSSavePanel savePanel];
     _panel.title = region.enabled ? movieText(@"录制选区",@"Record Region") : movieText(@"录制屏幕",@"Record Screen");
+    if (_repeatCurrent) {
+        _panel.title = movieText(@"原区域再录",@"Record Again");
+        _panel.message = repeatMessage(initial);
+    }
     _panel.prompt = movieText(@"开始录屏",@"Start Recording");
     _panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"mp4"]];
     _panel.canCreateDirectories = YES;
     _panel.delegate = self;
     NSDateFormatter *format = [NSDateFormatter new];
     format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    format.dateFormat = @"yyyyMMdd-HHmmss";
+    format.dateFormat = _repeatCurrent ? @"yyyyMMdd-HHmmss-SSS" : @"yyyyMMdd-HHmmss";
     _panel.nameFieldStringValue = [NSString stringWithFormat:@"EaClip-%@.mp4",
                                    [format stringFromDate:NSDate.date]];
     EaClipRecordAccessory *options = [[EaClipRecordAccessory alloc] initWithFrame:NSMakeRect(0, 0, 460, 174)];
@@ -1712,8 +1933,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         screens.lastItem.representedObject = number;
         if (number.unsignedIntValue == displayID) selected = index;
     }
+    if (locked && selected < 0) { _panel = nil; [self complete:MovieDisplay]; return; }
     [screens selectItemAtIndex:selected];
-    screens.enabled = !region.enabled;
+    screens.enabled = !locked;
     [options addSubview:screens];
     NSTextField *formatLabel = [NSTextField labelWithString:movieText(@"格式",@"Format")];
     [formatLabel sizeToFit];
@@ -1752,13 +1974,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     NSPopUpButton *resolution = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63, 45, 222, 28)
                                                             pullsDown:NO];
     [resolution addItemsWithTitles:@[@"720p", @"1080p", movieText(@"原始尺寸（最高 4K）",@"Original (up to 4K)")]];
-    [resolution selectItemAtIndex:2];
     [options addSubview:resolution];
     NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(291, 45, 169, 28)
                                                       pullsDown:NO];
     for (NSNumber *fps in @[@15,@24,@30,@60])
         [rate addItemWithTitle:[NSString stringWithFormat:movieText(@"%@ 帧/秒",@"%@ fps"),fps]];
-    [rate selectItemAtIndex:2];
     [options addSubview:rate];
     NSButton *audio = [NSButton checkboxWithTitle:movieText(@"系统音频",@"System audio") target:nil action:nil];
     NSButton *mic = [NSButton checkboxWithTitle:movieText(@"麦克风",@"Microphone") target:nil action:nil];
@@ -1771,10 +1991,12 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _quality = quality;
     _rate = rate;
     _resolution = resolution;
-    audio.state = mic.state = NSControlStateValueOff;
-    annotate.state = NSControlStateValueOff;
-    cursor.state = NSControlStateValueOn;
     NSArray<NSButton *> *checks = @[audio, mic, cursor, annotate];
+    if (!applyMovieChoices(initial,rate,resolution,delay,checks)) {
+        _panel = nil;
+        [self complete:MovieRepeatExpired];
+        return;
+    }
     for (NSUInteger i = 0; i < checks.count; i++) {
         [checks[i] sizeToFit];
         [checks[i] setFrameOrigin:NSMakePoint(4 + 117 * i, 8)];
@@ -1792,13 +2014,8 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         self->_settings.recordTarget = nil;
         self->_settings = nil;
         self->_panel = nil;
-        if (result != NSModalResponseOK || !target) {
-            self->_cancelled = YES;
-            [self complete:MovieOK];
-        } else if (!selectedDisplay.unsignedIntValue ||
-                   (region.enabled && selectedDisplay.unsignedIntValue != displayID)) {
-            [self complete:MovieDisplay];
-        } else {
+        if ([self acceptRecordingChoice:result target:target selected:selectedDisplay.unsignedIntValue
+                               required:locked ? displayID : 0]) {
             BOOL gif = self->_format.indexOfSelectedItem == 1;
             if (gif) {
                 struct stat current;
@@ -1810,7 +2027,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 self->_gifDirectory = directory;
                 self->_gifFolder = current;
             }
-            MovieOptions settings = movieDefaults();
+            MovieOptions settings = initial;
             if (gif) settings.gifColors = self->_gifColors.titleOfSelectedItem.intValue;
             settings.region = region;
             settings.startDelay = movieDelay(delay.indexOfSelectedItem);
@@ -1913,6 +2130,99 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     }
 }
 
++ (int)checkRecordAgain {
+    MovieScreen screen = {.display=73,.width=2880,.height=1800,.uuid={1,2,3},
+        .bounds=CGRectMake(-1440,0,1440,900)};
+    MovieOptions captured = movieDefaults(), seed;
+    captured.region = (MovieRegion){true,CGRectMake(200,80,1920,1080),CGSizeMake(2880,1800)};
+    captured.expectedPixels = captured.region.imageSize;
+    captured.fps = 60;
+    captured.shortSide = 1080;
+    captured.cursor = false;
+    captured.systemAudio = captured.microphone = captured.annotate = true;
+    captured.inkWindow = 123;
+    if (repeatOptions(movieFormat(captured,YES),screen,3,&seed) ||
+        repeatOptions(captured,(MovieScreen){0},3,&seed)) return 60;
+    MovieOptions full = captured;
+    full.region = (MovieRegion){0};
+    if (!repeatOptions(full,screen,3,&seed) || seed.region.enabled || seed.inkWindow) return 61;
+    full = captured;
+    full.expectedPixels.width -= 1;
+    if (repeatOptions(full,screen,3,&seed) || !repeatOptions(captured,screen,3,&seed) ||
+        !seed.region.enabled || seed.inkWindow || seed.startDelay != 3 ||
+        !sameMovieScreen(screen,seed.lockedScreen) || !repeatMessage(seed).length) return 62;
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    if (configureStream(config,seed,screen.bounds.size,2) ||
+        !CGRectEqualToRect(config.sourceRect,CGRectMake(100,40,960,540)) ||
+        config.width != 1920 || config.height != 1080 || config.showsCursor ||
+        !config.capturesAudio || !config.captureMicrophone ||
+        configureStream(config,seed,screen.bounds.size,1) != MovieRegionInvalid) return 63;
+    NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    NSPopUpButton *size = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    NSPopUpButton *delay = movieDelayPicker(@"Delay");
+    [rate addItemsWithTitles:@[@"15",@"24",@"30",@"60"]];
+    [size addItemsWithTitles:@[@"720p",@"1080p",@"4K"]];
+    NSMutableArray<NSButton *> *checks = [NSMutableArray array];
+    for (int i=0; i<4; ++i)
+        [checks addObject:[NSButton checkboxWithTitle:@"" target:nil action:nil]];
+    if (!applyMovieChoices(seed,rate,size,delay,checks) || rate.indexOfSelectedItem != 3 ||
+        size.indexOfSelectedItem != 1 || movieDelay(delay.indexOfSelectedItem) != 3 ||
+        !checks[0].state || !checks[1].state || checks[2].state || !checks[3].state) return 64;
+    if (!applyMovieChoices(movieDefaults(),rate,size,delay,checks) || rate.indexOfSelectedItem != 2 ||
+        size.indexOfSelectedItem != 2 || delay.indexOfSelectedItem ||
+        checks[0].state || checks[1].state || !checks[2].state || checks[3].state) return 65;
+
+    NSURL *original = [NSURL fileURLWithPath:@"/synthetic-original.mp4" isDirectory:NO];
+    NSURL *target = [NSURL fileURLWithPath:@"/synthetic-another.mp4" isDirectory:NO];
+    for (int action=0; action<11; ++action) {
+        RSRepeatProbe *probe = [RSRepeatProbe new];
+        EaClipRecordMenu *menu = probe;
+        MovieScreen now = screen;
+        if (action == 0) now.uuid.byte2 ^= 1;
+        if (action == 1) now.bounds.origin.x += 1;
+        if (action == 2) now.rotation = 180;
+        if (action == 3) now.width = 1440;
+        probe.screen = now;
+        probe.denied = action == 4;
+        __block BOOL live = action != 5;
+        RSGRecordingCurrent current = ^BOOL{ return live; };
+        @try {
+            int code = [menu prepareRepeat:seed original:original current:current];
+            if (action < 6) {
+                int expected = action < 4 ? MovieDisplay : action == 4 ? MovieAccess : MovieRepeatExpired;
+                if (code != expected || probe.panels || activeMenu || probe.starts) return 66;
+                continue;
+            }
+            if (code || probe.panels != 1 || probe.selectedDisplay != screen.display ||
+                !CGRectEqualToRect(probe.requested.selection,captured.region.selection) ||
+                !CGSizeEqualToSize(probe.requested.imageSize,captured.region.imageSize) ||
+                probe.starts || activeMenu != menu || !atomic_load(&interactiveBusy)) return 67;
+            if ([menu prepareRepeat:seed original:original current:current] != MovieBusy ||
+                probe.panels != 1 || [menu panel:nil validateURL:original error:NULL]) return 68;
+            if (action == 7) live = NO;
+            if (action == 8) { now.display++; probe.screen = now; }
+            BOOL accepted = [menu acceptRecordingChoice:action == 6 ? NSModalResponseCancel : NSModalResponseOK
+                target:action == 9 ? original : target selected:screen.display required:screen.display];
+            if (action == 10) {
+                if (!accepted || probe.starts) return 69;
+                live = NO; // source retired during the microphone prompt
+                if ([menu repeatStatus] != MovieRepeatExpired) return 70;
+                [menu complete:MovieOK];
+            } else {
+                int expected = action == 6 ? MovieOK : action == 7 ? MovieRepeatExpired :
+                    action == 8 ? MovieDisplay : MovieExists;
+                if (accepted || probe.result != expected || menu->_cancelled != (action == 6)) return 71;
+            }
+            if (activeMenu || atomic_load(&interactiveBusy) || probe.starts || menu->_repeatCurrent ||
+                menu->_originalOutput) return 72;
+        } @finally {
+            if (activeMenu == menu) [menu complete:MovieOK];
+        }
+    }
+    puts("Record Again restored screen, region and recording choices without auto-start");
+    return 0;
+}
+
 + (int)checkCountdown {
     if (!NSThread.isMainThread || activeMenu) return 1;
     NSPopUpButton *colors = rsgGIFColorPicker(NSMakeRect(72,45,84,28),@"Colors");
@@ -2009,7 +2319,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     }
     int keys = [self checkRecordingKeys];
     if (!keys) puts("Offscreen recording F9/F10 focus, countdown, pause and stale shortcuts passed");
-    return keys;
+    return keys ?: [self checkRecordAgain];
 }
 #endif
 @end

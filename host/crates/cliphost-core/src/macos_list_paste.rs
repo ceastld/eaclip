@@ -206,7 +206,7 @@ impl Origin {
     }
 }
 
-/// A number or double-click refers to the history the user saw. Remember the
+/// A history shortcut refers to the rows the user saw. Remember the
 /// connection and both change counters at query time, before the first paint.
 #[derive(Clone)]
 pub struct MacHistoryShortcut {
@@ -248,12 +248,29 @@ impl MacHistoryShortcut {
         })
     }
 
-    // On the worker check external commits as well as same-process writes.
+    // A click or a number always identifies just one row.
     fn matches(&self, selection: &Selection) -> bool {
-        matches!(selection.origin, Origin::List { .. })
-            && !selection.favorite
+        selection.ids.len() == 1 && self.matches_page(selection)
+    }
+
+    // Return may act on the entire rendered selection in its original order.
+    // Never substitute the current page order or a partial batch.
+    fn matches_enter(&self, selection: &Selection, shown: &[String]) -> bool {
+        validate_batch(shown, false).is_ok()
+            && selection.ids == shown
+            && self.matches_page(selection)
+    }
+
+    // On the worker check external commits as well as same-process writes.
+    fn matches_page(&self, selection: &Selection) -> bool {
+        matches!(
+            selection.origin,
+            Origin::List {
+                mixed_page: None,
+                ..
+            }
+        ) && !selection.favorite
             && !selection.plain
-            && selection.ids.len() == 1
             && selection.changes == self.changes.0
             && self.store.ptr_eq(&Arc::downgrade(&selection.store))
             && selection.store.lock().change_stamp().ok() == Some(self.changes)
@@ -691,6 +708,14 @@ mod native {
     impl MacListPaste {
         pub fn matches_history_shortcut(&self, shortcut: &MacHistoryShortcut) -> bool {
             shortcut.matches(&self.selection)
+        }
+
+        pub fn matches_history_enter(
+            &self,
+            shortcut: &MacHistoryShortcut,
+            shown: &[String],
+        ) -> bool {
+            shortcut.matches_enter(&self.selection, shown)
         }
 
         pub async fn wait_after_activation<F: std::future::Future>(

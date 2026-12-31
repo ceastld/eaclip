@@ -68,6 +68,7 @@ type PngSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 unsafe extern "C" {
     fn rustshot_embedded_list(context: *mut c_void, sink: RowSink) -> i32;
     fn rustshot_embedded_thumbnail(key: *const u8, context: *mut c_void, sink: PngSink);
+    fn rustshot_embedded_dimensions(key: *const u8) -> u64;
     fn rustshot_embedded_perform(item: *const BatchItem, action: u32) -> i32;
     fn rustshot_embedded_batch(items: *const BatchItem, count: usize, action: u32) -> i32;
     fn rustshot_embedded_revision() -> u64;
@@ -189,6 +190,17 @@ unsafe extern "C" fn receive_png(context: *mut c_void, data: *const u8, len: usi
             unsafe { *context.cast::<Option<Vec<u8>>>() = Some(bytes.to_vec()) };
         }
     }
+}
+
+/// Resolve orientation-aware dimensions on the worker using the same
+/// opaque catalog key as thumbnail retrieval.
+pub fn dimensions(entry: &Entry) -> Option<(u32, u32)> {
+    if !valid_key(&entry.key) {
+        return None;
+    }
+    let raw = unsafe { rustshot_embedded_dimensions(entry.key.as_ptr()) };
+    let (w, h) = ((raw >> 32) as u32, raw as u32);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// Worker only. Returns a small PNG or None for unavailable or stale media.

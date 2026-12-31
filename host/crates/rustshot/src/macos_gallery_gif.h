@@ -17,7 +17,12 @@ BOOL rsgOpenMovie(NSDictionary *entry, BOOL saveCopy);
 // A gallery worker opened these assets from a verified local file handle.
 BOOL rsgOpenHeldMovie(NSDictionary *entry, NSFileHandle *file, AVURLAsset *asset, id lease, BOOL saveCopy);
 BOOL rsgOpenHeldGIF(NSDictionary *entry, AVURLAsset *asset, id lease);
-void rsgPreviewRecording(NSURL *url, struct stat published);
+// A recording recipe lives only in the preview opened by a successful save.
+// The recorder rechecks the preview's file lease after the user confirms.
+typedef BOOL (^RSGRecordingCurrent)(void);
+typedef NSString *(^RSGRecordAgain)(RSGRecordingCurrent current);
+void rsgPreviewRecording(NSURL *url, struct stat published, RSGRecordAgain again);
+void rsgRetireRecordAgain(void);
 void rsgPauseMovie(void);
 BOOL rsgMovieBusy(void);
 BOOL rsgOpenGIF(NSDictionary *entry);
