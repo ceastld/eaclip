@@ -14,7 +14,10 @@ pub(crate) fn configure(config: &Value, cx: &mut App) {
         // The nonactivating AppKit panel owns a snapshot outside the GPUI
         // render tree. Retire it and any pending reads before repainting.
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        crate::macos_quick::interrupt_for_mask_change();
+        {
+            crate::macos_quick::interrupt_for_mask_change();
+            rustshot::macos_gallery::embedded::cancel_pending();
+        }
         if enabled {
             cx.set_global(TextPaintMask(sensitive_ranges));
         } else {

@@ -30,7 +30,7 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-fn interactive() -> bool {
+pub(crate) fn interactive() -> bool {
     !cfg!(test)
         && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
         && !cliphost_core::is_headless()
@@ -350,6 +350,84 @@ fn picked_paths(reply: Value, folder: bool) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+pub(crate) enum CaptureTarget {
+    Page(Option<String>),
+    Sidebar {
+        source: String,
+        group: String,
+        session: std::sync::Weak<()>,
+    },
+}
+
+/// Both entry points use the same region editor. Check the initiating view
+/// before entering AppKit and after it returns, with no GPUI borrow held.
+pub(crate) async fn capture_to_favorites(
+    host: &std::sync::Arc<HostState>,
+    target: CaptureTarget,
+    revision: String,
+    lease: u64,
+    ticket: &NativeClipboardActionRequest,
+    generation: u64,
+    cx: &mut gpui::AsyncApp,
+    visible: impl Fn(&mut gpui::AsyncApp) -> bool,
+) -> Result<Option<Value>, String> {
+    use crate::macos_capture_feature as feature;
+
+    let valid = |cx: &mut gpui::AsyncApp| {
+        feature::current(generation)
+            && host.native_context_menu_is_current(lease)
+            && host.is_native_clipboard_action_current(ticket)
+            && visible(cx)
+    };
+    if !valid(cx) {
+        return Err(changed());
+    }
+    let worker = host.clone();
+    let request = ticket.clone();
+    let capture = cx
+        .background_executor()
+        .spawn(async move {
+            match target {
+                CaptureTarget::Page(parent) => worker.macos_prepare_favorite_capture(
+                    parent.as_deref(),
+                    &revision,
+                    &request,
+                    lease,
+                    generation,
+                    feature::current,
+                ),
+                CaptureTarget::Sidebar {
+                    source,
+                    group,
+                    session,
+                } => worker.macos_prepare_sidebar_capture(
+                    (&source, &group),
+                    session,
+                    &revision,
+                    &request,
+                    lease,
+                    generation,
+                    feature::current,
+                ),
+            }
+        })
+        .await?;
+    if !valid(cx) {
+        return Err(changed());
+    }
+    let Some(png) = feature::capture_for_favorite(host, generation, cx).await? else {
+        return Ok(None);
+    };
+    if !valid(cx) {
+        return Err(changed());
+    }
+    let worker = host.clone();
+    cx.background_executor()
+        .spawn(async move { worker.macos_commit_favorite_capture(capture, png) })
+        .await
+        .map(Some)
+}
+
 #[derive(PartialEq, Eq)]
 struct Scope {
     file_preview: Option<Candidate>,
@@ -368,59 +446,6 @@ impl Scope {
             && self.session == session
             && !self.revision.is_empty()
             && rendered == generation
-    }
-
-    async fn capture(
-        &self,
-        view: &gpui::WeakEntity<NativeFavoritesView>,
-        lease: u64,
-        ticket: &NativeClipboardActionRequest,
-        generation: u64,
-        cx: &mut gpui::AsyncApp,
-    ) -> Result<bool, String> {
-        use crate::macos_capture_feature as feature;
-
-        let current = |this: &NativeFavoritesView, cx: &gpui::App| {
-            feature::current(generation) && self.current_add(this, lease, ticket, cx)
-        };
-        let host = view
-            .update(cx, |this, cx| current(this, cx).then(|| this.host.clone()))
-            .ok()
-            .flatten()
-            .ok_or_else(changed)?;
-        let worker = host.clone();
-        let (parent, revision, request) =
-            (self.folder.clone(), self.revision.clone(), ticket.clone());
-        let capture = cx
-            .background_executor()
-            .spawn(async move {
-                worker.macos_prepare_favorite_capture(
-                    parent.as_deref(),
-                    &revision,
-                    &request,
-                    lease,
-                    generation,
-                    feature::current,
-                )
-            })
-            .await?;
-        let valid =
-            |cx: &mut gpui::AsyncApp| view.update(cx, |v, cx| current(v, cx)).unwrap_or(false);
-        if !valid(cx) {
-            return Err(changed());
-        }
-        // AppKit may prompt for Screen Recording access. Hold no GPUI borrow
-        // while presenting it or while the user selects a region.
-        let Some(png) = feature::capture_for_favorite(&host, generation, cx).await? else {
-            return Ok(false);
-        };
-        if !valid(cx) {
-            return Err(changed());
-        }
-        cx.background_executor()
-            .spawn(async move { host.macos_commit_favorite_capture(capture, png) })
-            .await?;
-        Ok(true)
     }
 
     fn owns_add_menu(&self, held: Option<&(u64, String)>, lease: u64, live: Option<&Self>) -> bool {
@@ -548,7 +573,26 @@ impl NativeFavoritesView {
         self.cancel_native_hover();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = scope.capture(&this, lease, &ticket, generation, cx).await;
+            let result = capture_to_favorites(
+                &host,
+                CaptureTarget::Page(scope.folder.clone()),
+                scope.revision.clone(),
+                lease,
+                &ticket,
+                generation,
+                cx,
+                |cx| {
+                    this.update(cx, |view, cx| {
+                        scope.owns_add_menu(
+                            view.menu_lease.as_ref(),
+                            lease,
+                            view.macos_menu_scope("", cx).as_ref(),
+                        )
+                    })
+                    .unwrap_or(false)
+                },
+            )
+            .await;
             let released = host.release_native_context_menu(lease);
             let _ = this.update(cx, |view, cx| {
                 if view.menu_lease.take_if(|(id, _)| *id == lease).is_none() {
@@ -559,7 +603,7 @@ impl NativeFavoritesView {
                     return;
                 }
                 match result {
-                    Ok(true) => {
+                    Ok(Some(_)) => {
                         host.show_host_toast(
                             tr("已添加截图到收藏夹", "Screenshot added to favorites"),
                             "success",

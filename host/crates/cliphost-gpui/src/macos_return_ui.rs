@@ -249,7 +249,7 @@ mod native {
             cx: &App,
         ) -> Option<Rc<HistoryOffer>> {
             let keys = target.shortcuts;
-            if self.favorites_active()
+            if !self.history_active()
                 || self.lan_companion_is_open(cx)
                 || (!keys.numbers && !keys.double_click)
             {
@@ -486,7 +486,7 @@ mod native {
                     .inactive_reason()
                     .is_none();
             let double = target.shortcuts.double_click
-                && !self.favorites_active()
+                && self.history_active()
                 && !self.lan_companion_is_open(cx);
             let title = if selection.is_some() || numbers || double {
                 tr("粘贴到", "Paste to")

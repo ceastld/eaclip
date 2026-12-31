@@ -230,6 +230,16 @@ impl Selection {
         revision: &str,
         ticket: &NativeClipboardActionRequest,
     ) -> Result<Self, String> {
+        Self::bind(host, parent, revision, ticket, None)
+    }
+
+    fn bind(
+        host: &HostState,
+        parent: Option<&str>,
+        revision: &str,
+        ticket: &NativeClipboardActionRequest,
+        capture: Option<capture::Binding>,
+    ) -> Result<Self, String> {
         if host.keyboard_input_qa
             || revision.is_empty()
             || parent.is_some_and(|id| {
@@ -242,7 +252,7 @@ impl Selection {
         }
         let selection = Self {
             clipboard: None,
-            capture: None,
+            capture,
             page: ticket.clone(),
             _hold: host
                 .hold_native_reveal(ticket.clone(), None)
@@ -263,12 +273,13 @@ impl Selection {
     }
 
     fn verify_page(&self, host: &HostState, inner: &HostInner) -> Result<(), String> {
-        if let Some(capture) = &self.capture {
-            capture.verify(inner)?;
-        }
+        let route = match &self.capture {
+            Some(capture) => capture.verify(inner)?,
+            None => "/favorites",
+        };
         if Instant::now() >= self.expires
             || inner.macos_isolated_core
-            || inner.ui.clipboard_route.split(['?', '#']).next() != Some("/favorites")
+            || inner.ui.clipboard_route.split(['?', '#']).next() != Some(route)
             || inner.config.black_list != self.blacklist
         {
             return Err(changed());
@@ -300,6 +311,9 @@ impl Selection {
                 .is_some_and(|id| !rows.iter().any(|row| row.id == *id && row.is_folder))
         {
             return Err(changed());
+        }
+        if let Some(capture) = &self.capture {
+            capture.verify_folder(&rows, self.parent.as_deref())?;
         }
         Ok(roots)
     }

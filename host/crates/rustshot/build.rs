@@ -9,11 +9,13 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_local_file.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_gif.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_search.h");
+        println!("cargo:rerun-if-changed=src/macos_gallery_embedded.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");
         println!("cargo:rerun-if-changed=src/macos_pin_ocr.h");
         println!("cargo:rerun-if-changed=src/macos_pin_direct.h");
         println!("cargo:rerun-if-changed=src/macos_pin_find.h");
         println!("cargo:rerun-if-changed=src/macos_pin_manager.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_embedded.h");
         println!("cargo:rerun-if-changed=src/macos_pin_document.h");
         println!("cargo:rerun-if-changed=src/macos_pin_scan.h");
         println!("cargo:rerun-if-changed=src/macos_pin_session.h");

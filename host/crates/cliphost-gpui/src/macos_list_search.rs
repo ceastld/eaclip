@@ -1,4 +1,4 @@
-//! Type to filter when a history or favorites list owns keyboard focus.
+//! Type to filter when the history, favorites or gallery list has focus.
 //! GPUI dispatches shortcuts before sending text to the platform input handler.
 //! Never treat the raw keystroke (including a pinyin key) as committed text.
 use super::*;
@@ -9,6 +9,7 @@ use std::rc::Rc;
 pub(crate) enum List {
     History { digit_shortcuts: bool },
     Favorites,
+    Gallery,
 }
 
 impl List {
@@ -266,6 +267,7 @@ mod tests {
             assert!(!history.accepts(&key, true));
             assert!(history.accepts(&key, false));
             assert!(List::Favorites.accepts(&key, true));
+            assert!(List::Gallery.accepts(&key, true));
             assert!(List::History {
                 digit_shortcuts: false
             }

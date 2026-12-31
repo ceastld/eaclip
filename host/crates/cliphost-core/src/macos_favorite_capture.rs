@@ -1,6 +1,7 @@
 //! Save exactly one in-memory region into the folder chosen before capture.
 //! The guard travels with the image through publication and SQLite commit.
 use super::*;
+use std::sync::Weak;
 
 fn expired() -> String {
     tr(
@@ -18,17 +19,34 @@ fn invalid() -> String {
     .into()
 }
 
+pub(super) enum Target<'a> {
+    Page(Option<&'a str>),
+    Sidebar {
+        source: &'a str,
+        group: &'a str,
+        session: Weak<()>,
+    },
+}
+
+struct Sidebar {
+    source: String,
+    group_selected: bool,
+    // The GPUI column owns the only strong reference for this projection.
+    session: Weak<()>,
+}
+
 pub(super) struct Binding {
     lease: u64,
     generation: u64,
     current: fn(u64) -> bool,
-    store: std::sync::Weak<Mutex<AppStore>>,
+    store: Weak<Mutex<AppStore>>,
     library: PathBuf,
+    sidebar: Option<Sidebar>,
 }
 
 impl Binding {
     // Runs under HostInner, including immediately before the transaction commits.
-    pub(super) fn verify(&self, inner: &HostInner) -> Result<(), String> {
+    pub(super) fn verify(&self, inner: &HostInner) -> Result<&'static str, String> {
         if !inner
             .native_context_menu
             .is_some_and(|menu| menu.owner == "clipboard" && menu.id == self.lease)
@@ -38,7 +56,52 @@ impl Binding {
         {
             return Err(expired());
         }
-        Ok(())
+        let Some(sidebar) = &self.sidebar else {
+            return Ok("/favorites");
+        };
+        if sidebar.session.strong_count() == 0
+            || !inner.config.clip_list_phrase_column
+            || inner.config.clip_list_phrase_folder_id.as_ref() != Some(&sidebar.source)
+        {
+            return Err(expired());
+        }
+        Ok("/clipboard")
+    }
+
+    pub(super) fn verify_folder(
+        &self,
+        rows: &[FavorRecord],
+        parent: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(sidebar) = &self.sidebar else {
+            return Ok(());
+        };
+        let source = &sidebar.source;
+        if !source.is_empty() && !rows.iter().any(|r| r.is_folder && r.id == *source) {
+            return Err(expired());
+        }
+        if !sidebar.group_selected {
+            // The All tab uses the configured source. Only an explicitly
+            // configured empty source may resolve to the Favorites root.
+            if parent != (!source.is_empty()).then_some(source.as_str()) {
+                return Err(expired());
+            }
+            return Ok(());
+        }
+        let id = parent.ok_or_else(expired)?;
+        // Same effective Children edges as favor_tree, including shared
+        // folders and older records which only have ParentId.
+        let edges = crate::panel::effective_children(rows);
+        let direct = if source.is_empty() {
+            rows.iter()
+                .any(|r| r.id == id && r.parent_id.as_ref().is_none_or(String::is_empty))
+                && !edges.values().flatten().any(|child| child == id)
+        } else {
+            edges
+                .get(source)
+                .is_some_and(|children| children.iter().any(|child| child == id))
+        };
+        direct.then_some(()).ok_or_else(expired)
     }
 }
 
@@ -72,7 +135,43 @@ impl HostState {
         current: fn(u64) -> bool,
     ) -> Result<MacFavoriteCapture, String> {
         self.check_favorite_capture()?;
-        MacFavoriteCapture::prepare(self, parent, revision, ticket, lease, generation, current)
+        MacFavoriteCapture::prepare(
+            self,
+            Target::Page(parent),
+            revision,
+            ticket,
+            lease,
+            generation,
+            current,
+        )
+    }
+
+    /// The pair is (configured source, selected tab). Keep the two separate
+    /// so a missing tab cannot be mistaken for an explicit root selection.
+    pub fn macos_prepare_sidebar_capture(
+        &self,
+        (source, group): (&str, &str),
+        session: Weak<()>,
+        revision: &str,
+        ticket: &NativeClipboardActionRequest,
+        lease: u64,
+        generation: u64,
+        current: fn(u64) -> bool,
+    ) -> Result<MacFavoriteCapture, String> {
+        self.check_favorite_capture()?;
+        MacFavoriteCapture::prepare(
+            self,
+            Target::Sidebar {
+                source,
+                group,
+                session,
+            },
+            revision,
+            ticket,
+            lease,
+            generation,
+            current,
+        )
     }
 
     /// Worker only. No clipboard read, pasteboard write, or history entry.
@@ -89,23 +188,49 @@ impl HostState {
 impl MacFavoriteCapture {
     pub(super) fn prepare(
         host: &HostState,
-        parent: Option<&str>,
+        target: Target<'_>,
         revision: &str,
         ticket: &NativeClipboardActionRequest,
         lease: u64,
         generation: u64,
         current: fn(u64) -> bool,
     ) -> Result<Self, String> {
-        let mut selection = Selection::capture(host, parent, revision, ticket)?;
+        let (parent, sidebar) = match target {
+            Target::Page(parent) => (parent, None),
+            Target::Sidebar {
+                source,
+                group,
+                session,
+            } => {
+                if !source.is_empty()
+                    && (source.trim().is_empty()
+                        || crate::panel::is_root_folder_id(source)
+                        || crate::panel::is_orphans_folder_id(source))
+                {
+                    return Err(expired());
+                }
+                let destination = if group.is_empty() { source } else { group };
+                (
+                    (!destination.is_empty()).then_some(destination),
+                    Some(Sidebar {
+                        source: source.to_owned(),
+                        group_selected: !group.is_empty(),
+                        session,
+                    }),
+                )
+            }
+        };
         let inner = host.inner.lock();
-        selection.capture = Some(Binding {
+        let binding = Binding {
             lease,
             generation,
             current,
             store: Arc::downgrade(&inner.store),
             library: inner.paths.image_library.clone(),
-        });
+            sidebar,
+        };
         drop(inner);
+        let selection = Selection::bind(host, parent, revision, ticket, Some(binding))?;
         let capture = Self(selection);
         capture.check_destination(host)?;
         Ok(capture)

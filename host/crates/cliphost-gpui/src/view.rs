@@ -76,6 +76,9 @@ mod list_settings;
 mod filter_popover;
 #[path = "clipboard_gallery.rs"]
 mod clipboard_gallery;
+#[cfg(any(all(target_os = "macos", feature = "fusion"), all(test, windows, feature = "fusion")))]
+#[path = "macos_clipboard_gallery.rs"]
+mod macos_clipboard_gallery;
 use clipboard_gallery::{ClipboardTab, Gallery};
 
 #[path = "hover_binding.rs"]
@@ -1462,6 +1465,8 @@ impl ClipboardPreview {
     }
 
     fn favorite_navigation_busy(&self, cx: &gpui::App) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.gallery_overlay(cx) { return true; }
         self.phrases.draft.is_some()
             || self.favorites.as_ref().is_some_and(|favorites| favorites.read(cx).blocks_external_navigation())
     }
@@ -1515,13 +1520,13 @@ impl ClipboardPreview {
             if self.phrases.draft.is_some() { return; }
         }
         let tab = ClipboardTab::from_route(route, self.gallery.enabled && host.capture_enabled());
-        let route = if tab == ClipboardTab::History && route.starts_with("/gallery") {
+        let route = if tab == ClipboardTab::Gallery || (tab == ClipboardTab::History && route.starts_with("/gallery")) {
             tab.route()
         } else {
             route
         };
         if tab != self.primary_tab {
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             if self.gallery_active() {
                 if self.gallery.enabled && self.gallery.workspace.as_ref().is_some_and(|w| !w.can_leave(cx)) {
                     host.show_host_toast(
@@ -1588,7 +1593,7 @@ impl ClipboardPreview {
                 self.focus.focus(window);
                 self.restore_no_focus(window);
             }
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             if self.gallery_active() {
                 self.resume_gallery(window, cx);
             }
@@ -2431,7 +2436,7 @@ impl ClipboardPreview {
         {
             return;
         }
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if self.gallery_active() {
             if let Some(workspace) = &self.gallery.workspace {
                 workspace.focus_gallery_search(window, cx);
@@ -2464,6 +2469,15 @@ impl ClipboardPreview {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.gallery_active() {
+            if let Some(w) = &self.gallery.workspace {
+                if w.search_focused(window, cx) && w.can_leave(cx) && self.filter_panel.is_none() {
+                    w.focus_gallery(window, cx);
+                }
+            }
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.macos_hover.over_preview(window) {
             return;
@@ -3096,7 +3110,7 @@ impl ClipboardPreview {
                             }
                         }
                         let snapshot = host.hide_snapshot();
-                        #[cfg(all(windows, feature = "fusion"))]
+                        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
                         this.sync_gallery(&host,
                             (snapshot.visible && !snapshot.is_collapsed) || cliphost_core::is_headless(),
                             window, cx);
@@ -3214,6 +3228,9 @@ impl ClipboardPreview {
                                 if snapshot.is_collapsed {
                                     this.cancel_native_hover();
                                     this.focus.focus(window);
+                                } else if this.gallery_active() {
+                                    #[cfg(feature = "fusion")]
+                                    if let Some(w) = &this.gallery.workspace { w.focus_gallery(window, cx); }
                                 } else if let Some(favorites) = this.favorites.as_ref().filter(|_| this.favorites_active()) {
                                     favorites.read(cx).focus_list(window);
                                 } else {
@@ -3786,6 +3803,7 @@ impl ClipboardPreview {
 
     #[cfg(target_os = "macos")]
     fn macos_list_edit_target(&self, window: &Window, cx: &gpui::App) -> Option<ListEditTarget> {
+        if self.gallery_active() { return None; }
         if self.model.host().is_some_and(|host| !host.native_clipboard_list_presented()) {
             return None;
         }
@@ -4582,6 +4600,8 @@ impl ClipboardPreview {
     }
 
     fn dismiss(&mut self, window: &mut Window) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.gallery_active() { rustshot::macos_gallery::embedded::cancel_pending(); }
         self.cancel_column_scrollbars();
         if let Some(host) = self.model.host() {
             host.window_hide();
@@ -5928,7 +5948,7 @@ impl ClipboardPreview {
 
     fn close_filter_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_panel = None;
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if self.gallery_active() {
             if let Some(workspace) = &self.gallery.workspace {
                 workspace.focus_gallery(window, cx);
@@ -5942,7 +5962,7 @@ impl ClipboardPreview {
     }
 
     fn set_advanced(&mut self, update: impl FnOnce(&mut AdvancedFilter), cx: &mut Context<Self>) {
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         if self.gallery_active() {
             self.gallery.set_filter(update, cx);
             cx.notify();
@@ -7294,7 +7314,7 @@ impl ClipboardPreview {
                 "favorites": self.favorites.as_ref().map(|view| view.read(cx).search_focus_report(window, cx)),
                 "phraseDraft": self.phrase_editor_focus_report(window, cx),
             });
-            #[cfg(all(windows, feature = "fusion"))]
+            #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             if let Some(workspace) = self.gallery.workspace.as_ref().filter(|_| self.gallery_active()) {
                 let (count, list, thumbnails) = workspace.gallery_diagnostics(cx);
                 report["gallery"] = json!({"visibleCount":count, "list":list, "thumbnails":thumbnails,
@@ -7326,6 +7346,10 @@ impl ClipboardPreview {
 #[cfg(target_os = "macos")]
 impl ClipboardPreview {
     fn macos_fold_busy(&self, window: &Window, cx: &gpui::App) -> bool {
+        #[cfg(feature = "fusion")]
+        if self.gallery_active() && self.gallery.workspace.as_ref().is_some_and(|w| w.blocks_fold(window, cx)) {
+            return true;
+        }
         self.exit_pending || self.list_overlay_open() || self.menu_lease.is_some()
             || self.favorite_lease.is_some() || self.phrases.picking_source
             || self.native_dragging || self.native_drag_over.is_some() || cx.has_active_drag()
@@ -7338,6 +7362,11 @@ impl ClipboardPreview {
     fn macos_unfold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_state["isCollapsed"] != true { return; }
         self.window_action("setCollapsed", "isCollapsed", cx);
+        #[cfg(feature = "fusion")]
+        if self.gallery_active() {
+            if let Some(w) = &self.gallery.workspace { w.focus_gallery(window, cx); }
+            return;
+        }
         if let Some(favorites) = self.favorites.as_ref().filter(|_| self.favorites_active()) {
             favorites.read(cx).focus_list(window);
         } else {
@@ -7349,7 +7378,8 @@ impl ClipboardPreview {
     // input and favorite actions. A small viewport also covers the frame
     // between an Unfold command and AppKit applying the expanded size.
     fn macos_folded_bar(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let label = if self.favorites_active() { tr("收藏", "Favorites") }
+        let label = if self.gallery_active() { tr("截图", "Screenshots") }
+            else if self.favorites_active() { tr("收藏", "Favorites") }
             else { tr("剪贴板历史", "Clipboard History") };
         let pinned = self.window_state["isPinned"] == true;
         let hover = color(&t.hover);
@@ -7488,6 +7518,10 @@ impl Render for ClipboardPreview {
         // Only the window width decides what fits; focus and typing never
         // reflow the row (user feedback: morphing chips on focus felt odd).
         let search_focused = self.search.read(cx).focus_handle().is_focused(window);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let search_focused = if self.gallery_active() {
+            self.gallery.workspace.as_ref().is_some_and(|w| w.search_focused(window, cx))
+        } else { search_focused };
         let process_tabs = preset_tabs(&self.process_presets, &self.process_selection);
         let mode = self.tab_mode();
         let default_tab = self.tabs.iter().position(|tab| tab.request_type == "all");
@@ -7574,12 +7608,12 @@ impl Render for ClipboardPreview {
                 });
             });
         let filter_active = self.current_filter().is_active() || self.filter_panel.is_some();
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let gallery_body = self.gallery_body(viewport_width, window, cx);
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let gallery_search = self.gallery.workspace.as_ref()
             .filter(|_| self.gallery_active()).map(|workspace| workspace.gallery_search(cx));
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let gallery_search: Option<gpui::AnyElement> = None;
         let search_box = div()
             .relative()
@@ -7800,13 +7834,15 @@ impl Render for ClipboardPreview {
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 #[cfg(target_os = "macos")]
                                 {
-                                    if this.list_overlay_open() || this.search.read(cx).is_composing()
+                                    if this.gallery_overlay(cx) || this.list_overlay_open() || this.search.read(cx).is_composing()
                                         || this.favorites.as_ref().is_some_and(|v| v.read(cx).is_composing(cx)
                                             || v.read(cx).blocks_external_navigation())
                                     {
                                         return;
                                     }
                                     this.cancel_native_hover();
+                                    #[cfg(feature = "fusion")]
+                                    if this.gallery_active() { rustshot::macos_gallery::embedded::cancel_pending(); }
                                     this.focus.focus(_window);
                                 }
                                 this.window_action("setCollapsed", "isCollapsed", cx)
@@ -8106,7 +8142,7 @@ impl Render for ClipboardPreview {
             })
             .unwrap_or_default();
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let return_hint = return_target.as_ref().map(|target| self.macos_return_hint(target, window, cx));
+        let return_hint = return_target.as_ref().filter(|_| !self.gallery_active()).map(|target| self.macos_return_hint(target, window, cx));
         let multi = self.multi_select_snapshot(window, cx);
         let multi_keys = multi.clone();
         let element = div()
@@ -8183,6 +8219,11 @@ impl Render for ClipboardPreview {
             .on_scroll_wheel(cx.listener(|this, _, _, _| this.cancel_native_hover()))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.gallery_active() {
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if this.filter_panel.is_none() && this.macos_gallery_key(event, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.keystroke.key == "tab" && !event.is_held
                         && event.keystroke.modifiers.number_of_modifiers() == u8::from(event.keystroke.modifiers.shift)
                         && this.filter_panel.is_none()
@@ -8456,7 +8497,7 @@ impl Render for ClipboardPreview {
             .when(self.favorites_active(), |element| {
                 element.children(self.favorites.clone())
             });
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let element = element.children(gallery_body);
         let element = element
             .when(self.history_active(), |element| {

@@ -168,13 +168,196 @@ fn capture_plan(
     assert!(host.acquire_native_context_menu(45, "clipboard"));
     MacFavoriteCapture::prepare(
         host,
-        folder,
+        capture::Target::Page(folder),
         &host.favorite_drag_revision()?,
         &host.capture_native_clipboard_action(None)?,
         45,
         9,
         current,
     )
+}
+
+fn sidebar_plan(
+    host: &HostState,
+    source: &str,
+    group: &str,
+    session: &Arc<()>,
+) -> Result<MacFavoriteCapture, String> {
+    assert!(host.acquire_native_context_menu(46, "clipboard"));
+    MacFavoriteCapture::prepare(
+        host,
+        capture::Target::Sidebar {
+            source,
+            group,
+            session: Arc::downgrade(session),
+        },
+        &host.favorite_drag_revision()?,
+        &host.capture_native_clipboard_action(None)?,
+        46,
+        9,
+        |epoch| epoch == 9,
+    )
+}
+
+fn show_sidebar(host: &HostState, source: &str) {
+    let mut inner = host.inner.lock();
+    inner.ui.clipboard_route = "/clipboard?type=all".into();
+    inner.config.clip_list_phrase_column = true;
+    inner.config.clip_list_phrase_folder_id = Some(source.to_owned());
+}
+
+#[test]
+fn macos_favorite_capture_sidebar_respects_tab_configured_source_and_explicit_root() {
+    let (_root, host, board) = fixture();
+    let folder = host
+        .favor_folder_create(&json!({"title":"侧栏来源"}))
+        .unwrap();
+    let source = folder["id"].as_str().unwrap();
+    let tab = host
+        .favor_folder_create(&json!({"title":"子分类","parentId":source}))
+        .unwrap();
+    let group = tab["id"].as_str().unwrap();
+    let version = board.set(&png(2), &[], false, Some("org.nspasteboard.ConcealedType"));
+    for (configured, selected, destination) in [
+        (source, group, Some(group)),
+        (source, "", Some(source)),
+        ("", source, Some(source)),
+        ("", "", None),
+    ] {
+        show_sidebar(&host, configured);
+        let session = Arc::new(());
+        let plan = sidebar_plan(&host, configured, selected, &session).unwrap();
+        let bytes = png(17);
+        let saved = plan.save(&host, bytes.clone(), || {}).unwrap();
+        assert!(host.release_native_context_menu(46));
+        let id = saved["createdIds"][0].as_str().unwrap();
+        let store = host.store();
+        let db = store.lock();
+        let row = db.get_favor(id).unwrap();
+        assert_eq!(row.parent_id.as_deref(), destination);
+        assert!(row.source_clip_id.is_none());
+        assert_eq!(fs::read(row.image_path.unwrap()).unwrap(), bytes);
+        if let Some(parent) = destination {
+            assert!(db
+                .get_favor(parent)
+                .unwrap()
+                .children
+                .iter()
+                .any(|child| child == id));
+        }
+        assert!(db.list_clips().unwrap().is_empty());
+    }
+    assert!(FavoriteBoard::private(board.0).current(version));
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_favorite_capture_sidebar_rejects_other_routes_and_unrelated_folders() {
+    let (_root, host, _board) = fixture();
+    let folder = host
+        .favor_folder_create(&json!({"title":"侧栏来源"}))
+        .unwrap();
+    let source = folder["id"].as_str().unwrap();
+    let other = host.favor_folder_create(&json!({"title":"无关"})).unwrap();
+    let tab = host
+        .favor_folder_create(&json!({"title":"子分类","parentId":source}))
+        .unwrap();
+    let group = tab["id"].as_str().unwrap();
+    let session = Arc::new(());
+    show_sidebar(&host, source);
+    assert!(capture_plan(&host, Some(source), |_| true).is_err());
+    assert!(Selection::capture(
+        &host,
+        Some(source),
+        &host.favorite_drag_revision().unwrap(),
+        &host.capture_native_clipboard_action(None).unwrap(),
+    )
+    .is_err());
+    assert!(sidebar_plan(&host, source, other["id"].as_str().unwrap(), &session).is_err());
+    assert!(sidebar_plan(&host, source, "missing", &session).is_err());
+    assert!(sidebar_plan(&host, "", "", &session).is_err());
+    show_sidebar(&host, "");
+    assert!(sidebar_plan(&host, "", group, &session).is_err());
+    host.inner.lock().config.clip_list_phrase_folder_id = None;
+    assert!(sidebar_plan(&host, "", "", &session).is_err());
+    show_sidebar(&host, source);
+    for route in [
+        "/favorites",
+        "/gallery",
+        "/clipboard/gallery",
+        "/clipboardX",
+        "",
+    ] {
+        host.inner.lock().ui.clipboard_route = route.into();
+        assert!(
+            sidebar_plan(&host, source, group, &session).is_err(),
+            "{route}"
+        );
+    }
+    assert!(published(&host).is_empty());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_favorite_capture_sidebar_rechecks_projection_route_and_config_before_commit() {
+    let (_root, host, _board) = fixture();
+    let folder = host
+        .favor_folder_create(&json!({"title":"侧栏来源"}))
+        .unwrap();
+    let source = folder["id"].as_str().unwrap();
+    let tab = host
+        .favor_folder_create(&json!({"title":"子分类","parentId":source}))
+        .unwrap();
+    let group = tab["id"].as_str().unwrap();
+    show_sidebar(&host, source);
+    let before = host.favorite_drag_revision().unwrap();
+    let session = Arc::new(());
+    drop(sidebar_plan(&host, source, group, &session).unwrap());
+    assert!(published(&host).is_empty());
+    let plan = sidebar_plan(&host, source, group, &session).unwrap();
+    assert!(plan
+        .save(&host, png(4), || {
+            assert_eq!(published(&host).len(), 1);
+            drop(session);
+        })
+        .is_err());
+    let current = Arc::new(());
+    let prepare = || sidebar_plan(&host, source, group, &current).unwrap();
+    assert!(prepare()
+        .save(&host, png(5), || {
+            host.inner.lock().config.clip_list_phrase_column = false;
+        })
+        .is_err());
+    show_sidebar(&host, source);
+    assert!(prepare()
+        .save(&host, png(6), || {
+            host.inner.lock().config.clip_list_phrase_folder_id = Some(String::new());
+        })
+        .is_err());
+    show_sidebar(&host, source);
+    let plan = prepare();
+    for route in ["/gallery", "/clipboard?type=all"] {
+        host.chrome_web_action(&json!({
+            "kind":"clipboardHostChrome", "sourceHostWindow":"clipboard", "route":route
+        }));
+    }
+    assert!(plan.save(&host, png(7), || panic!()).is_err());
+    assert_eq!(host.favorite_drag_revision().unwrap(), before);
+    let stale = prepare();
+    host.favor_delete(&json!({"id":group})).unwrap();
+    assert!(stale.save(&host, png(8), || panic!()).is_err());
+    let pending = sidebar_plan(&host, source, "", &current).unwrap();
+    let journal = host
+        .inner
+        .lock()
+        .paths
+        .data_root
+        .join("clip-host-favorite-drag-journal.json");
+    fs::write(&journal, b"pending recovery").unwrap();
+    assert!(pending.save(&host, png(9), || panic!()).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), b"pending recovery");
+    assert!(published(&host).is_empty());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
 }
 
 #[test]
