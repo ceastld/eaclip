@@ -93,6 +93,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 matches!(
                     key,
                     "ClipListTabMode"
+                        | "DismissBehavior"
                         | "FilterItems"
                         | "MaxItemSize"
                         | "ClipListSeparatePinnedUi"
@@ -151,12 +152,42 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             "global" => matches!(
                 key,
                 "UiThemeMode" | "UiLanguage" | "WindowBackgroundColor" | "FontForegroundColor"
+                    | "WindowBackgroundImagePath" | "WindowBackgroundBlend"
+                    | "WindowBackgroundFrostedGlass"
             ),
             _ => true,
         }
     });
     for field in fields {
         match field["key"].as_str().unwrap_or_default() {
+            "WindowBackgroundImagePath" => field["description"] = json!(tr(
+                "选择本机 PNG、JPEG、BMP 或静态 WebP（最多 32 MiB），也可选择小型 GIF 动画（最多 4 MiB）。EaClip 使用本地副本，移动原图不影响显示。",
+                "Choose a local PNG, JPEG, BMP or still WebP up to 32 MiB, or a small animated GIF up to 4 MiB. EaClip keeps a copy so you can move the original.",
+            )),
+            "WindowBackgroundFrostedGlass" => field["description"] = json!(tr(
+                "模糊静态背景图。GIF 动画仅应用混合比例。",
+                "Blur still background images. Animated GIFs use the blend setting only.",
+            )),
+            "DismissBehavior" => {
+                // Edge docking depends on the Windows monitor edge hit test.
+                // Keep the settings page and footer on the same wire values.
+                field["options"] = json!(["hide", "fold"]);
+                field["selectionItems"] = json!([
+                    {"key":"hide", "name":tr("常规", "Normal"), "des":tr(
+                        "切换到其他应用时隐藏未置顶的窗口。",
+                        "Hide an unpinned window when switching to another app.")},
+                    {"key":"fold", "name":tr("自动折叠", "Auto-fold"), "des":tr(
+                        "鼠标离开后收起，只保留标题栏。悬停在标题栏上展开。",
+                        "Fold when the pointer leaves. Hover over the title bar to expand.")}
+                ]);
+                field["description"] = json!(tr(
+                    "未置顶时，鼠标移出列表可自动折叠为标题栏。移回标题栏展开，输入和拖动时保持展开。",
+                    "Automatically fold an unpinned list when the pointer leaves. Hover over the title bar to expand. Typing and dragging keep the list open.",
+                ));
+                if field["value"] != "fold" {
+                    field["value"] = json!("hide");
+                }
+            }
             "UiLanguage" => {
                 field["description"] = json!(tr(
                     "默认跟随 macOS 的首选语言。也可以为 EaClip 单独选择中文或英文。",
@@ -526,16 +557,15 @@ mod tests {
             "ClipMonitorOn",
             "UseShiftInsertToPasteProc",
             "EnableNoFocusMode",
-            "DismissBehavior",
             "CollectQuickerSteps",
             "HotkeyQuickPaste",
             "MouseWheelTrigger",
-            "WindowBackgroundImagePath",
         ] {
             assert!(index.matches(key, &order).is_empty(), "{key}");
         }
         for key in [
             "FilterItems",
+            "DismissBehavior",
             "UsingNumberKeyToPaste",
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             "RememberClipboardTab",
@@ -560,6 +590,9 @@ mod tests {
             "BlackList",
             "UiLanguage",
             "WindowBackgroundColor",
+            "WindowBackgroundImagePath",
+            "WindowBackgroundBlend",
+            "WindowBackgroundFrostedGlass",
             "ListLimit",
             #[cfg(target_os = "macos")]
             "EnableDeleteShortcut",
@@ -598,6 +631,25 @@ mod tests {
         }
         for field in clip["fields"].as_array().unwrap() {
             assert!(pages.contains(&ClipboardPage::for_key(field["key"].as_str().unwrap())));
+        }
+    }
+
+    #[test]
+    fn macos_fold_settings_and_footer_share_the_available_modes() {
+        for (original, expected) in [("hide", "hide"), ("fold", "fold"), ("edgehide", "hide")] {
+            let mut source = schema("clip", &Default::default());
+            let fields = source["fields"].as_array_mut().unwrap();
+            fields.iter_mut().find(|f| f["key"] == "DismissBehavior").unwrap()["value"] = json!(original);
+            let mut footer = fields.clone();
+            project_fields("clip", &mut footer);
+            let form = project_schema("clip", source);
+            let mode = field(&form, "DismissBehavior");
+            assert_eq!(mode["options"], json!(["hide", "fold"]));
+            assert_eq!(mode["selectionItems"].as_array().unwrap().len(), 2);
+            assert_eq!(mode["selectionItems"][1]["key"], "fold");
+            assert_eq!(mode["value"], expected);
+            assert_eq!(footer.iter().find(|f| f["key"] == "DismissBehavior"), Some(mode));
+            assert_eq!(project_schema("clip", form.clone()), form);
         }
     }
 

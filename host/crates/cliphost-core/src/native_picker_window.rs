@@ -3,6 +3,10 @@
 
 use super::*;
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_background.rs"]
+mod background;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerSurface {
     Clipboard,

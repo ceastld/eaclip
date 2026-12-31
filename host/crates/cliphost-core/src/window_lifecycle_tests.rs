@@ -17,6 +17,84 @@ fn pending(host: &HostState) -> Vec<ChromeCommand> {
 }
 
 #[test]
+fn macos_fold_settings_survive_restart_and_hover_never_requests_focus() {
+    let (root, host) = fixture();
+    host.settings_form_update(&json!({"configId":"clip","values":{"DismissBehavior":"fold"}})).unwrap();
+    drop(host);
+    let host = HostState::open(AppPaths::from_data_root(root.path().to_path_buf()), 28965).unwrap();
+    assert_eq!(host.hide_snapshot().behavior, DismissBehavior::Fold);
+    host.request_show();
+    host.inner.lock().expand_grace_until_ms = 0;
+    pending(&host);
+    let stamp = host.native_clipboard_activation_stamp();
+    host.poll_macos_fold(stamp, false, Some(false));
+    assert!(host.hide_snapshot().is_collapsed);
+    assert_eq!(pending(&host), vec![ChromeCommand::Fold]);
+    // A manual fold must not bounce open under a stationary pointer.
+    host.poll_macos_fold(stamp, true, Some(true));
+    assert!(host.hide_snapshot().is_collapsed);
+    host.poll_macos_fold(stamp, true, Some(false));
+    host.notify_deactivated();
+    host.poll_macos_fold(stamp, true, Some(true));
+    let state = host.hide_snapshot();
+    assert!(state.visible && !state.is_collapsed && !state.is_active);
+    assert_eq!(pending(&host), vec![ChromeCommand::Unfold]);
+    host.settings_form_update(&json!({"configId":"clip","values":{"DismissBehavior":"hide"}})).unwrap();
+    assert_eq!(host.hide_snapshot().behavior, DismissBehavior::Hide);
+    host.inner.lock().expand_grace_until_ms = 0;
+    host.poll_macos_fold(stamp, false, Some(false));
+    assert!(!host.hide_snapshot().is_collapsed);
+}
+
+#[test]
+fn macos_fold_resolves_legacy_edge_mode_without_changing_the_saved_preference() {
+    let (_root, host) = fixture();
+    {
+        let mut inner = host.inner.lock();
+        inner.config.dismiss_behavior = "EdgeHide".into();
+        inner.config.enable_edge_hide = true;
+    }
+    let expected = if cfg!(target_os = "macos") { DismissBehavior::Hide } else { DismissBehavior::EdgeHide };
+    assert_eq!(host.hide_snapshot().behavior, expected);
+    let inner = host.inner.lock();
+    assert_eq!(clipboard_deactivation_snapshot(&inner).behavior, expected);
+    assert_eq!(inner.config.dismiss_behavior, "EdgeHide");
+    assert!(inner.config.enable_edge_hide);
+}
+
+#[test]
+fn macos_fold_rejects_obsolete_frames_and_preserves_busy_windows() {
+    let (_root, host) = fixture();
+    host.inner.lock().config.dismiss_behavior = "Fold".into();
+    host.request_show();
+    let old = host.native_clipboard_activation_stamp();
+    host.request_show();
+    let stamp = host.native_clipboard_activation_stamp();
+    assert_ne!(stamp, old);
+    host.inner.lock().expand_grace_until_ms = 0;
+    host.poll_macos_fold(old, false, Some(false));
+    host.poll_macos_fold(stamp, true, Some(false));
+    host.poll_macos_fold(stamp, false, None);
+    assert!(!host.hide_snapshot().is_collapsed);
+    host.set_window_pinned(true);
+    host.poll_macos_fold(stamp, false, Some(false));
+    host.set_window_pinned(false);
+    host.apply_window_action("setSpaModalOpen", true);
+    host.poll_macos_fold(stamp, false, Some(false));
+    host.apply_window_action("setSpaModalOpen", false);
+    host.inner.lock().move_interaction_active = true;
+    host.poll_macos_fold(stamp, false, Some(false));
+    assert!(!host.hide_snapshot().is_collapsed);
+    host.inner.lock().move_interaction_active = false;
+    host.inner.lock().expand_grace_until_ms = 0;
+    host.poll_macos_fold(stamp, false, Some(false));
+    assert!(host.hide_snapshot().is_collapsed);
+    host.window_hide();
+    host.poll_macos_fold(stamp, true, Some(true));
+    assert!(!host.hide_snapshot().visible);
+}
+
+#[test]
 fn chrome_queue_wakes_dispatch_without_bypassing_lifecycle() {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
@@ -116,14 +194,27 @@ fn last_hide_cancels_queued_show_and_collapse() {
     }
 }
 
+fn assert_reopened_list(host: &HostState, before: (isize, u64)) {
+    let state = host.hide_snapshot();
+    assert_ne!(host.native_clipboard_activation_stamp(), before);
+    assert!(state.visible && !state.is_collapsed && host.native_clipboard_list_presented());
+    // A fresh Mac profile requests real window activation. Windows uses
+    // the no-activate session and fake focus to preserve the paste target.
+    let no_focus = !cfg!(target_os = "macos");
+    assert_eq!(state.enable_no_focus_mode, no_focus);
+    assert_eq!(state.no_focus_session_active, no_focus);
+    assert_eq!(state.has_fake_focus, no_focus);
+    assert_eq!(host.should_activate_on_show(), !no_focus);
+}
+
 #[test]
 fn reopen_discards_obsolete_policy_hide() {
     let (_root, host) = fixture();
     host.apply_window_action("hide", false);
+    let before = host.native_clipboard_activation_stamp();
     host.request_show();
     assert_eq!(pending(&host), vec![ChromeCommand::Show]);
-    assert!(host.hide_snapshot().visible);
-    assert!(host.hide_snapshot().has_fake_focus);
+    assert_reopened_list(&host, before);
 }
 
 #[test]
@@ -134,11 +225,12 @@ fn poll_decision_cannot_apply_after_a_concurrent_reopen() {
     for (behavior, expected) in [
         ("Hide", HostDismissAction::Hide),
         ("Fold", HostDismissAction::Fold),
-        ("EdgeHide", HostDismissAction::EdgeHide),
+        ("EdgeHide", if cfg!(target_os = "macos") { HostDismissAction::Hide } else { HostDismissAction::EdgeHide }),
     ] {
         let (_root, host) = fixture();
         host.request_show();
         pending(&host);
+        let before = host.native_clipboard_activation_stamp();
         {
             let mut inner = host.inner.lock();
             inner.config.dismiss_behavior = behavior.into();
@@ -174,9 +266,7 @@ fn poll_decision_cannot_apply_after_a_concurrent_reopen() {
         resume_poll.wait();
         assert_eq!(poll.join().unwrap().window_action, expected);
         show.join().unwrap();
-        let state = host.hide_snapshot();
-        assert!(state.visible && state.has_fake_focus, "{behavior} dismissed the new show");
-        assert!(!state.is_collapsed && !host.inner.lock().edge_tucked);
+        assert_reopened_list(&host, before);
         assert_eq!(pending(&host), vec![ChromeCommand::Show], "{behavior} retained old dismissal work");
     }
 }
@@ -193,6 +283,16 @@ fn edge_hover_restores_without_starting_a_new_fake_focus_session() {
     }
     host.set_pointer_in_host(false);
     host.poll_hide();
+    if cfg!(target_os = "macos") {
+        assert!(!host.hide_snapshot().visible);
+        assert!(!host.inner.lock().edge_tucked);
+        assert_eq!(pending(&host), vec![ChromeCommand::Hide]);
+        host.set_pointer_in_host(true);
+        host.poll_hide();
+        assert!(!host.hide_snapshot().visible);
+        assert!(pending(&host).is_empty());
+        return;
+    }
     assert!(host.inner.lock().edge_tucked);
     pending(&host);
     let no_focus = host.clipboard_no_activate();

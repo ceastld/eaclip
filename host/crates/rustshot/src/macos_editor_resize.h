@@ -140,6 +140,13 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     if (rseSizeLabel(m)) {
         copy.fontSize = MIN(RSEFontMax,MAX(RSEFontMin,round(rseFontSize(m)*sx)));
         if (!group && copy.fontSize == rseFontSize(m)) return m;
+        if (m.tool == RSEText && (m.decoration.outline || m.decoration.background)) {
+            RSETextDecoration d = rseDecoration(m);
+            CGFloat scale = copy.fontSize/rseFontSize(m);
+            if (d.outline) d.width = MIN(RSEOutlineMax,MAX(1,lround(d.width*scale)));
+            if (d.background) d.radius = MIN(RSEBackgroundRadiusMax,lround(d.radius*scale));
+            copy.decoration = d;
+        }
         // Re-measure real glyphs; line height and fallback fonts aren't
         // linear. Pin the opposite corner, or the label's center in a group.
         CGRect old = rseInkBounds(m), measured = rseInkBounds(copy);

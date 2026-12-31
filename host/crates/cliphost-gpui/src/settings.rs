@@ -37,6 +37,9 @@ use settings_clipboard::ClipboardPage;
 #[cfg(any(target_os = "macos", test))]
 #[path = "settings_macos.rs"]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+#[path = "settings_macos_background.rs"]
+mod macos_background;
 #[path = "settings_search.rs"]
 mod settings_search;
 use settings_search::{
@@ -2735,6 +2738,8 @@ impl SettingsForm {
             cx.notify();
         }
         if self.search_keys != keys {
+            #[cfg(target_os = "macos")]
+            self.folder_pickers.retire_key(macos_background::KEY);
             self.retire_sliders(cx);
             self.choice_popup = None;
             self.color_popup = None;
@@ -2826,6 +2831,8 @@ impl SettingsForm {
             if !self.group_open(&group) { continue; }
             for field in group.fields {
                 let key = field["key"].as_str().unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                if key == macos_background::KEY { continue; }
                 if kind(field) == Kind::MenuCategories {
                     handles.extend(self.category_focus.iter().cloned());
                 }
@@ -3613,6 +3620,11 @@ impl SettingsForm {
     }
 
     fn pick_image_file(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if key == macos_background::KEY {
+            self.pick_macos_background(window, cx);
+            return;
+        }
         self.pick_path(key, Kind::ImageFile, window, cx);
     }
 
@@ -4684,9 +4696,20 @@ impl SettingsForm {
                         || (input.read(cx).text().trim().is_empty()
                             && !self.failed_saves.contains(&key));
                     let clear_key = key.clone();
+                    // Keep the stored path in the form's save/undo draft only.
+                    // On Mac the file picker is the only way to change it.
+                    #[cfg(target_os = "macos")]
+                    let image_label = (key == macos_background::KEY).then(|| {
+                        self.read_only(macos_background::label(input.read(cx).text()).into(), t)
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let image_label: Option<AnyElement> = None;
+                    let path_control = image_label.unwrap_or_else(|| {
+                        self.boxed_input(input, t, window, cx).min_w(px(170.0)).into_any_element()
+                    });
                     rsx! {
                         <div flex flex_wrap items_center gap={px(6.0)} w_full min_w_0>
-                            {self.boxed_input(input, t, window, cx).min_w(px(170.0))}
+                            {path_control}
                         </div>
                     }
                         .child(
@@ -4730,6 +4753,10 @@ impl SettingsForm {
                             )
                         })
                         .into_any_element()
+                }
+                #[cfg(target_os = "macos")]
+                None if key == macos_background::KEY => {
+                    self.read_only(macos_background::label(&text_value(field)).into(), t)
                 }
                 None => self.read_only(text_value(field), t),
             },
@@ -6023,6 +6050,8 @@ impl SettingsWindow {
                 },
                 move |window, cx| {
                     window.set_window_title("EaClip");
+                    #[cfg(target_os = "macos")]
+                    crate::macos_window::prepare_tool_window(window);
                     #[cfg(windows)]
                     if let Ok(hwnd) = crate::platform::hwnd(window) {
                         host.set_main_hwnd(hwnd.0 as isize);

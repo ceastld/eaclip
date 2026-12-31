@@ -32,7 +32,10 @@ fn main() -> anyhow::Result<()> {
             && args.len() == 3
             && matches!(
                 args[0].as_str(),
-                "--workspace-fixture" | "--clipboard-only-fixture" | "--list-fixture"
+                "--workspace-fixture"
+                    | "--clipboard-only-fixture"
+                    | "--list-fixture"
+                    | "--resize-fixture"
             )
             && matches!(args[1].as_str(), "light" | "dark")
             && uuid::Uuid::parse_str(&args[2])?.to_string() == args[2],
@@ -152,6 +155,30 @@ fn main() -> anyhow::Result<()> {
                 assert!(!capture::current(active) && !host.capture_enabled());
             }
             Timer::after(Duration::from_millis(1600)).await;
+            if args[0] == "--resize-fixture" {
+                let expected = handle.update(cx, |_, window, _| {
+                    assert!(cliphost_gpui::macos_window::tool_window_resizable(window));
+                    let mut target = window.viewport_size();
+                    target.width += gpui::px(12.);
+                    target.height += gpui::px(8.);
+                    window.resize(target);
+                    target
+                }).expect("Resize the isolated workspace");
+                for _ in 0..80 {
+                    Timer::after(Duration::from_millis(50)).await;
+                    let resized = handle.update(cx, |view, window, app| {
+                        window.viewport_size() == expected
+                            && view.diagnostics(app)["homePageRetained"] == true
+                            && cliphost_gpui::macos_window::tool_window_resizable(window)
+                    }).unwrap();
+                    if resized {
+                        println!("GPUI workspace resized with the shared title bar and retained its home page.");
+                        cx.update(|app| app.quit()).unwrap();
+                        return;
+                    }
+                }
+                panic!("Workspace resize did not settle at {expected:?}");
+            }
             let ready = handle
                 .update(cx, |view, window, cx| {
                     let info = view.diagnostics(cx);

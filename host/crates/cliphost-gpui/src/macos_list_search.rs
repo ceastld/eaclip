@@ -42,6 +42,7 @@ pub(crate) fn host_available(host: &cliphost_core::HostState) -> bool {
 pub(super) struct Binding {
     focus: FocusHandle,
     current: Rc<dyn Fn(&App) -> Option<List>>,
+    pub(super) last_commit: Option<std::time::Instant>,
 }
 
 impl SearchInput {
@@ -53,7 +54,22 @@ impl SearchInput {
         self.list_search = Some(Binding {
             focus,
             current: Rc::new(current),
+            last_commit: None,
         });
+    }
+
+    // Typing directly into a list deliberately leaves the row focused.
+    // Let a short pause between keystrokes outlast the pointer leave.
+    pub(crate) fn blocks_auto_fold(&self, window: &Window) -> bool {
+        self.is_composing()
+            || (window.is_window_active()
+                && (self.focus.is_focused(window)
+                    || self.list_search.as_ref().is_some_and(|binding| {
+                        binding.focus.is_focused(window)
+                            && binding.last_commit.is_some_and(|at| {
+                                at.elapsed() < std::time::Duration::from_millis(1200)
+                            })
+                    })))
     }
 
     pub(crate) fn list_search_backspace(&mut self, cx: &mut Context<Self>) {
