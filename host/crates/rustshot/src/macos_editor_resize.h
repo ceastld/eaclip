@@ -34,11 +34,13 @@ static RSEGripLayout rseGripLayout(NSArray<RSEMark *> *picks) {
         if (rseProtected(m) || m.tool == RSEPolyline) return s; // existing vertex controls
         if (rseArrowTool(m.tool)) {
             s.endpoints = YES;
-            s.start = rseaAdd(m.start,m.offset,1);
-            s.end = rseaAdd(m.end,m.offset,1);
+            s.start = CGPointApplyAffineTransform(m.start,rsePlacement(m));
+            s.end = CGPointApplyAffineTransform(m.end,rsePlacement(m));
             return s;
         }
-        if (!rseSizeLabel(m)) {
+        // Axis-aligned handles on angled objects must preserve proportions.
+        // Stretching a rotated local rectangle in screen axes would shear it.
+        if (!rseSizeLabel(m) && !m.rotation) {
             if (m.tool == RSEPen || m.tool == RSEHighlight) {
                 s.box = CGRectInset(rseInkBounds(m),rseInkWidth(m)/2,rseInkWidth(m)/2);
             } else s.box = CGRectOffset(rseBounds(m),m.offset.x,m.offset.y);
@@ -72,7 +74,7 @@ static BOOL rseGripAvailable(RSEGripLayout s, RSEGrip g, CGFloat unit) {
 }
 
 static RSEMark *rseChangeEndpoint(RSEMark *m, BOOL start, CGPoint p) {
-    CGPoint q = rseaAdd(p,m.offset,-1);
+    CGPoint q = rseLocalPoint(m,p);
     if (CGPointEqualToPoint(q,start ? m.start : m.end)) return nil;
     RSEMark *copy = [m copy];
     if (start) copy.start = q; else copy.end = q;
@@ -132,6 +134,7 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     copy.start = CGPointApplyAffineTransform(m.start,local);
     copy.end = CGPointApplyAffineTransform(m.end,local);
     copy.offset = CGPointZero;
+    if (m.rotationCount) copy.rotationPivot = CGPointApplyAffineTransform(m.rotationPivot,local);
     if (m.path.count) {
         copy.traceTransform = CGAffineTransformConcat(rseTrace(m),local);
         if (m.tool == RSEPolyline) copy.end = rseLastVertex(copy);
@@ -153,10 +156,15 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
         CGRect dest = CGRectApplyAffineTransform(old,world);
         CGFloat fx = group ? .5 : (pivot.x > CGRectGetMidX(old) ? 1 : 0);
         CGFloat fy = group ? .5 : (pivot.y > CGRectGetMidY(old) ? 1 : 0);
-        copy.start = CGPointMake(copy.start.x + (dest.origin.x-measured.origin.x) +
-                                     fx*(dest.size.width-measured.size.width),
-                                 copy.start.y + (dest.origin.y-measured.origin.y) +
-                                     fy*(dest.size.height-measured.size.height));
+        CGSize correction = CGSizeMake((dest.origin.x-measured.origin.x) + fx*(dest.size.width-measured.size.width),
+                                       (dest.origin.y-measured.origin.y) + fy*(dest.size.height-measured.size.height));
+        // Glyph rounding moves only this label. Convert the correction as
+        // a vector (no translation) to keep a shared rotation axis fixed.
+        if (group && m.rotation)
+            correction = CGSizeApplyAffineTransform(correction,CGAffineTransformInvert(rsePlacement(copy)));
+        else if (m.rotation)
+            copy.rotationPivot = CGPointMake(copy.rotationPivot.x+correction.width,copy.rotationPivot.y+correction.height);
+        copy.start = CGPointMake(copy.start.x+correction.width,copy.start.y+correction.height);
         copy.end = copy.start;
     } else if (uniform && m.tool != RSESpotlight && m.tool != RSEHighlightBox) {
         copy.weight = MIN(64,MAX(.5,m.weight*sx));

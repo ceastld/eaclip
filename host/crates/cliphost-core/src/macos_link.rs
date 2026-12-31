@@ -1,5 +1,8 @@
-//! A preview can open one complete web address. It never searches titles,
-//! markup or arbitrary prose for a target, or treats a path as a URL.
+//! Validate complete HTTP(S) destinations. Only the plain-text hover reader
+//! can also offer individual addresses found inside a paragraph.
+#[path = "macos_inline_links.rs"]
+mod inline;
+pub use inline::{hover_addresses, MacInlineAddress};
 use url::{Host, Url};
 
 const MAX_URL_BYTES: usize = 2048;

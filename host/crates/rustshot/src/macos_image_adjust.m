@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 extern int rustshot_sharpen_rgba(uint8_t *,size_t,uint32_t,uint32_t,uint16_t,void *,RSImageCancelled);
@@ -206,11 +207,29 @@ static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
         if (!preview || CGImageSourceGetStatus(source) != kCGImageStatusComplete) return ToolSave;
         if (job.cancelled) return ToolCancel;
         result.preview = preview;
+        // Hand off the final stream exclusively. The encoder and its sink
+        // are gone; neither Save Copy nor Compare may mutate these bytes.
         result.data = job.buffer;
         result.options = p;
         job.buffer = nil;
         return ToolOK;
     } @finally { CFRelease(source); }
+}
+
+// Decode the entire encoded result, never the 1100px preview or the
+// pre-compression render. The worker uses only in-memory, immutable inputs.
+static id adjustComparedPixels(NSData *data, RSAdjustment p, ToolLimits limits, RSAdjustJob *job) {
+    if (job.cancelled || !adjustValid(p,limits) || !data.length || data.length > AdjustMaxBytes) return nil;
+    if (p.jpeg ? (data.length < 2 || memcmp(data.bytes,"\xff\xd8",2)) :
+                 (data.length < 8 || memcmp(data.bytes,"\x89PNG\r\n\x1a\n",8))) return nil;
+    uint64_t budget = (uint64_t)p.size.width*p.size.height;
+    CGImageRef frame = NULL;
+    int code = rustshot_decode_still(data,&budget,&frame);
+    id pixels = CFBridgingRelease(frame);
+    if (code || job.cancelled || !pixels || budget ||
+        CGImageGetWidth((__bridge CGImageRef)pixels) != p.size.width ||
+        CGImageGetHeight((__bridge CGImageRef)pixels) != p.size.height) return nil;
+    return pixels;
 }
 
 static BOOL adjustLocalURL(NSURL *url) {
@@ -350,6 +369,11 @@ static uint32_t adjustDimension(NSTextField *field) {
 @end
 static RSAdjustmentWindow *adjustSession;
 
+#ifdef RUSTSHOT_SMOKE
+static CGImageRef adjustFixtureImage(void);
+static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int green, int blue, int alpha);
+#endif
+
 @implementation RSAdjustmentWindow {
     ToolLimits _limits;
     ToolSize _original;
@@ -357,18 +381,24 @@ static RSAdjustmentWindow *adjustSession;
     dispatch_queue_t _queue;
     dispatch_block_t _finished;
     RSAdjustJob *_job;
+    RSAdjustJob *_comparisonJob;
     RSAdjustResult *_ready;
     NSTimer *_delay;
     NSWindow *_window;
+    NSWindow *_comparison;
     NSSavePanel *_panel;
     RSAdjustPreview *_image;
     NSTextField *_sourceLabel, *_status, *_width, *_height, *_angle, *_note;
-    NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel;
+    NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel, *_compare;
     NSPopUpButton *_format, *_sharpen;
     NSMutableArray<NSSlider *> *_sliders;
     NSMutableArray<NSTextField *> *_values;
     int _turns;
     BOOL _heightEdited, _saving, _closeAfterSave;
+#ifdef RUSTSHOT_SMOKE
+    BOOL _offscreen;
+    void (^_handoff)(dispatch_block_t);
+#endif
 }
 
 - (NSTextField *)label:(NSString *)title rect:(NSRect)rect {
@@ -467,13 +497,26 @@ static RSAdjustmentWindow *adjustSession;
     _note.textColor = NSColor.secondaryLabelColor;
     _status = [self label:adjustText(@"正在读取图片…",@"Opening image…") rect:NSMakeRect(18,55,805,23)];
     [self button:adjustText(@"重置",@"Reset") rect:NSMakeRect(13,10,96,32) action:@selector(reset:)];
+    _compare = [self button:@"" rect:NSMakeRect(114,10,150,32) action:@selector(compareOutput:)];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(compareLanguage:)
+        name:RSUILanguageDidChange object:nil];
     _cancel = [self button:@"" rect:NSMakeRect(541,10,126,32) action:@selector(cancel:)];
     _cancel.keyEquivalent = @"\e";
     _save = [self button:adjustText(@"另存副本…",@"Save Copy…") rect:NSMakeRect(667,10,163,32) action:@selector(save:)];
     _save.keyEquivalent = @"\r";
     [self controls];
+#ifdef RUSTSHOT_SMOKE
+    if (_offscreen) return;
+#endif
     [_window center];
     [_window makeKeyAndOrderFront:nil];
+}
+
+- (void)compareLanguage:(NSNotification *)notification {
+    _compare.title = _comparisonJob ? adjustText(@"正在解码…",@"Decoding…") :
+        adjustText(@"前后对比",@"Compare");
+    _compare.toolTip = adjustText(@"对比原图与实际编码后的副本，可拖动分界线或并排缩放。",
+        @"Compare the original with the encoded copy. Drag the divider or zoom side by side.");
 }
 
 - (void)controls {
@@ -486,11 +529,101 @@ static RSAdjustmentWindow *adjustSession;
     _sliders[3].enabled = enabled && jpeg;
     _values[3].hidden = !jpeg;
     _save.enabled = enabled && _ready != nil;
+    _compare.enabled = _save.enabled && !_comparisonJob;
+    [self compareLanguage:nil];
     _cancel.enabled = !_panel && !(_saving && _job.cancelled);
     _cancel.title = _saving ? adjustText(@"取消保存",@"Cancel Save") : adjustText(@"关闭",@"Close");
     _note.stringValue = jpeg
         ? adjustText(@"有损压缩，透明区域填充为白色。",@"Lossy compression. Transparent areas become white.")
         : adjustText(@"无损压缩，保留透明区域。",@"Lossless compression preserves transparency.");
+}
+
+- (void)showOutputStatus {
+    RSAdjustment p = _ready.options;
+    NSString *bytes = [NSByteCountFormatter stringFromByteCount:(int64_t)_ready.data.length
+                                                     countStyle:NSByteCountFormatterCountStyleFile];
+    _status.stringValue = [NSString stringWithFormat:@"%@   ·   %u × %u px   ·   %@",
+        p.jpeg ? @"JPEG" : @"PNG",p.size.width,p.size.height,bytes];
+}
+
+- (void)retireComparison {
+    [_comparisonJob cancel];
+    _comparisonJob = nil;
+    NSWindow *window = _comparison;
+    _comparison = nil;
+    window.delegate = nil;
+    rsRetireAdjustmentComparison(window);
+    [window close];
+}
+
+- (RSAdjustJob *)beginComparison {
+    if (!_finished || !_source || !_ready.data.length || _panel || _saving || _job ||
+        _delay || _comparisonJob || _comparison) return nil;
+    _comparisonJob = [RSAdjustJob new];
+    [self controls];
+    return _comparisonJob;
+}
+
+- (void)acceptComparison:(RSAdjustJob *)job source:(id)source result:(RSAdjustResult *)result pixels:(id)pixels {
+    if (!job || _comparisonJob != job) return;
+    _comparisonJob = nil;
+    [self controls];
+    if (job.cancelled || !_finished || _source != source || _ready != result ||
+        _saving || _panel || _comparison) return;
+#ifdef RUSTSHOT_SMOKE
+    NSRect visible = _offscreen ? NSMakeRect(-960,-600,960,600) :
+        (_window.screen ?: NSScreen.mainScreen).visibleFrame;
+#else
+    NSRect visible = (_window.screen ?: NSScreen.mainScreen).visibleFrame;
+#endif
+    NSWindow *window = rsAdjustmentComparison(source,pixels,result.options.jpeg,visible);
+    if (!window) {
+        _status.stringValue = adjustText(@"无法对比当前成品。仍可另存副本或重试。",
+            @"Cannot compare the current output. Save a copy or try again.");
+        return;
+    }
+    [self showOutputStatus];
+    _comparison = window;
+    window.delegate = self;
+#ifdef RUSTSHOT_SMOKE
+    if (_offscreen) return;
+#endif
+    [window makeKeyAndOrderFront:nil];
+    [window makeFirstResponder:window.contentView];
+}
+
+- (void)compareOutput:(id)sender {
+    if (_comparison) {
+        [_comparison makeKeyAndOrderFront:nil];
+        return;
+    }
+    RSAdjustJob *job = [self beginComparison];
+    if (!job) return;
+    // Retain the exact oriented source and encoded revision. A stale
+    // completion must never borrow a newer result or reopen a closed window.
+    id source = _source;
+    RSAdjustResult *result = _ready;
+    NSData *data = result.data;
+    RSAdjustment options = result.options;
+    ToolLimits limits = _limits;
+    __weak RSAdjustmentWindow *owner = self;
+#ifdef RUSTSHOT_SMOKE
+    void (^handoff)(dispatch_block_t) = _handoff;
+#endif
+    dispatch_async(_queue, ^{
+        @autoreleasepool {
+            id pixels = nil;
+            @try { pixels = adjustComparedPixels(data,options,limits,job); }
+            @catch (NSException *exception) {}
+            dispatch_block_t present = ^{
+                [owner acceptComparison:job source:source result:result pixels:pixels];
+            };
+#ifdef RUSTSHOT_SMOKE
+            if (handoff) { handoff(present); return; }
+#endif
+            dispatch_async(dispatch_get_main_queue(),present);
+        }
+    });
 }
 
 - (void)linked {
@@ -545,6 +678,7 @@ static RSAdjustmentWindow *adjustSession;
 
 - (void)changed:(id)sender {
     if (!_source || _panel || _saving) return;
+    [self retireComparison];
     if (sender == _lock) [self linked];
     [_delay invalidate];
     _delay = nil;
@@ -593,10 +727,7 @@ static RSAdjustmentWindow *adjustSession;
                         self->_image.image = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)output.preview
                                                                          size:NSZeroSize];
                         self->_image.alphaValue = 1;
-                        NSString *bytes = [NSByteCountFormatter stringFromByteCount:(int64_t)output.data.length
-                                                                          countStyle:NSByteCountFormatterCountStyleFile];
-                        self->_status.stringValue = [NSString stringWithFormat:@"%@   ·   %u × %u px   ·   %@",
-                            p.jpeg ? @"JPEG" : @"PNG",p.size.width,p.size.height,bytes];
+                        [self showOutputStatus];
                     }
                     [self controls];
                 });
@@ -657,6 +788,7 @@ static RSAdjustmentWindow *adjustSession;
 
 - (void)save:(id)sender {
     if (!_ready || _saving || _panel) return;
+    [self retireComparison];
     BOOL jpeg = _ready.options.jpeg;
     _panel = [NSSavePanel savePanel];
     _panel.title = adjustText(@"另存图片副本",@"Save Image Copy");
@@ -681,6 +813,7 @@ static RSAdjustmentWindow *adjustSession;
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (sender == _comparison) return YES;
     if (_panel) return NO;
     if (!_saving) return YES;
     _closeAfterSave = YES;
@@ -690,21 +823,32 @@ static RSAdjustmentWindow *adjustSession;
 
 - (void)finish {
     if (!_finished) return;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:RSUILanguageDidChange object:nil];
+    [self retireComparison];
     [_delay invalidate];
     _delay = nil;
     [_job cancel];
     _job = nil;
     _source = nil;
     _ready = nil;
+    _image.image = nil;
     dispatch_block_t done = _finished;
     _finished = nil;
     // A close while decoding must not release the shared busy flag until
     // that worker has relinquished its image and left the serial queue.
     dispatch_async(_queue, ^{ dispatch_async(dispatch_get_main_queue(),done); });
-    adjustSession = nil;
+    if (adjustSession == self) adjustSession = nil;
 }
 
-- (void)windowWillClose:(NSNotification *)notification { [self finish]; }
+- (void)windowWillClose:(NSNotification *)notification {
+    if (_comparison && notification.object == _comparison) {
+        _comparison.delegate = nil;
+        rsRetireAdjustmentComparison(_comparison);
+        _comparison = nil;
+    } else if (notification.object == _window) {
+        [self finish];
+    }
+}
 
 - (void)load:(id)input {
     [self buildWindow];
@@ -754,7 +898,137 @@ static RSAdjustmentWindow *adjustSession;
         @catch (NSException *exception) { [self finish]; }
     }];
 }
+
+#ifdef RUSTSHOT_SMOKE
++ (int)checkComparison {
+    // Hold the worker's reply until the simulated click is complete. The
+    // fixture needs no running event loop, picker, file or pasteboard.
+    RSAdjustmentWindow *owner = [self new];
+    owner->_offscreen = YES;
+    owner->_queue = dispatch_queue_create("cc.alinko.eaclip.adjust-fixture",DISPATCH_QUEUE_SERIAL);
+    owner->_finished = ^{};
+    ToolLimits limits = owner->_limits = (ToolLimits){1,32000000,65535};
+    id original = CFBridgingRelease(adjustFixtureImage());
+    if (!original) return 30;
+    RSAdjustResult *png = [RSAdjustResult new], *jpeg = [RSAdjustResult new];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block dispatch_block_t reply = nil;
+    __block BOOL worker = NO;
+    owner->_handoff = ^(dispatch_block_t present) {
+        worker = !NSThread.isMainThread;
+        reply = [present copy];
+        dispatch_semaphore_signal(done);
+    };
+    BOOL (^wait)(void) = ^BOOL{
+        return !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC));
+    };
+    @try {
+        __block BOOL valid = NO;
+        dispatch_async(owner->_queue, ^{
+            @autoreleasepool {
+                @try {
+                    CGImageRef input = (__bridge CGImageRef)original;
+                    RSAdjustment a = {.size={24,40},.edits={.turns=1},.quality=90};
+                    RSAdjustment b = {.size={1200,720},.jpeg=YES,.quality=25};
+                    if (adjustRender(input,a,limits,[RSAdjustJob new],png) ||
+                        adjustRender(input,b,limits,[RSAdjustJob new],jpeg)) return;
+                    // Both the low-quality JPEG matte and the rotated PNG
+                    // must survive full decoding. Neither can use the thumbnail.
+                    if (CGImageGetWidth((__bridge CGImageRef)jpeg.preview) > 1100) return;
+                    RSAdjustResult *decoded = [RSAdjustResult new];
+                    decoded.options = b;
+                    decoded.preview = adjustComparedPixels(jpeg.data,b,limits,[RSAdjustJob new]);
+                    if (!adjustPixel(decoded,3,255,255,255,255) ||
+                        !adjustPixel(decoded,0,255,0,0,255)) return;
+                    decoded.options = a;
+                    decoded.preview = adjustComparedPixels(png.data,a,limits,[RSAdjustJob new]);
+                    if (!adjustPixel(decoded,0,0,0,255,255) || !adjustPixel(decoded,2,0,0,0,0)) return;
+                    RSAdjustJob *cancelled = [RSAdjustJob new];
+                    [cancelled cancel];
+                    if (adjustComparedPixels(png.data,a,limits,cancelled) ||
+                        adjustComparedPixels(png.data,b,limits,[RSAdjustJob new])) return;
+                    a.size = (ToolSize){40,24};
+                    if (adjustComparedPixels(png.data,a,limits,[RSAdjustJob new])) return;
+                    valid = YES;
+                } @catch (NSException *exception) { valid = NO; }
+                @finally { dispatch_semaphore_signal(done); }
+            }
+        });
+        if (!wait() || !valid) return 31;
+        [owner buildWindow];
+        if (owner->_window.visible || owner->_compare.enabled || owner->_save.enabled ||
+            ![owner->_compare.title isEqual:adjustText(@"前后对比",@"Compare")] ||
+            NSIntersectsRect(owner->_compare.frame,owner->_save.frame) ||
+            NSIntersectsRect(owner->_compare.frame,owner->_cancel.frame)) return 32;
+        owner->_source = original;
+        owner->_original = (ToolSize){80,48};
+        BOOL (^request)(RSAdjustResult *) = ^BOOL(RSAdjustResult *output) {
+            owner->_ready = output;
+            [owner controls];
+            worker = NO;
+            reply = nil;
+            NSButton *button = owner->_compare;
+            if (!button.enabled || ![button sendAction:button.action to:button.target] ||
+                button.enabled || !owner->_comparisonJob || !wait()) return NO;
+            return worker && reply != nil;
+        };
+        RSAdjustResult *bad = [RSAdjustResult new];
+        bad.options = png.options;
+        bad.data = jpeg.data;
+        if (!request(bad)) return 43;
+        reply();
+        if (owner->_comparison || !owner->_compare.enabled || !owner->_save.enabled ||
+            ![owner->_status.stringValue containsString:adjustText(@"无法对比",@"Cannot compare")]) return 44;
+        for (RSAdjustResult *output in @[png,jpeg]) {
+            NSData *bytes = output.data;
+            if (!request(output)) return 33;
+            reply();
+            reply = nil;
+            NSWindow *child = owner->_comparison;
+            if (!child || !owner->_save.enabled || !owner->_compare.enabled ||
+                owner->_ready != output || output.data != bytes ||
+                ![owner->_status.stringValue hasPrefix:output.options.jpeg ? @"JPEG" : @"PNG"]) return 34;
+            int code = rsCheckAdjustmentComparison(child,original,output.options.jpeg,output.options.size);
+            if (code) return code;
+            if (output == png) {
+                [child close];
+                if (!owner->_ready || !owner->_finished) return 35;
+            } else {
+                owner->_width.stringValue = @"0";
+                [owner changed:nil];
+                if (owner->_compare.enabled || owner->_ready) return 36;
+            }
+            if (owner->_comparison || rsCheckAdjustmentComparison(child,nil,NO,(ToolSize){0})) return 37;
+        }
+        // The exact same ready object can be selected again. The old job
+        // cannot claim the new action even if its inputs compare equal.
+        if (!request(png)) return 38;
+        dispatch_block_t late = reply;
+        [owner changed:nil];
+        if (!request(png)) return 39;
+        late();
+        if (owner->_comparison || !owner->_comparisonJob) return 40;
+        [owner finish];
+        reply();
+        if (owner->_source || owner->_ready || owner->_comparison || owner->_comparisonJob) return 41;
+        return 0;
+    } @finally {
+        [owner finish];
+        owner->_window.delegate = nil;
+        [owner->_window close];
+    }
+}
+#endif
 @end
+
+#ifdef RUSTSHOT_SMOKE
+int rsAdjustmentComparisonSmoke(void) {
+    if (!NSThread.isMainThread || !NSApp) return 42;
+    int status = [RSAdjustmentWindow checkComparison];
+    if (!status) puts("Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.");
+    return status;
+}
+#endif
 
 void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished) {
     RSAdjustmentWindow *session = [RSAdjustmentWindow new];

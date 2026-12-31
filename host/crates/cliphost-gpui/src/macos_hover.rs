@@ -8,6 +8,8 @@ use std::io::Cursor;
 mod rich;
 #[path = "macos_hover_files.rs"]
 mod files;
+#[path = "macos_hover_pages.rs"]
+mod pages;
 
 const HOVER_TEXT_LIMIT: usize = 2048;
 
@@ -228,7 +230,7 @@ fn project(
             if !rich && length.unwrap_or_default() <= 36
                 && ![input.summary, input.display_text].iter().any(|s| {
                     s.contains(['\n', '\r']) || s.ends_with("...") || s.chars().nth(36).is_some()
-                        || cliphost_core::macos_link::validated_url(s).is_some()
+                        || s.contains("://")
                 })
             {
                 return None;
@@ -860,20 +862,25 @@ mod ui {
                                 None,
                                 None,
                                 snapshot,
+                                None,
                             ));
                         }
-                        let bytes = worker
-                            .macos_rustshot_item(&source.id, source.favorite, source.image, &token)
-                            .ok()?;
-                        if masked && !source.image
-                            && !mask_allows_preview(std::str::from_utf8(&bytes).ok()?, source.rich)
-                        {
-                            return None;
+                        if source.image {
+                            let bytes = worker
+                                .macos_rustshot_item(&source.id, source.favorite, true, &token)
+                                .ok()?;
+                            let digest = blake3::hash(&bytes);
+                            return Some((decode(bytes, true)?, Some(digest), None, None, None, None));
                         }
-                        let digest = blake3::hash(&bytes);
-                        let preview = decode(bytes, source.image)?;
+                        let (document, body) = worker.macos_hover_document(
+                            &source.id, source.favorite, source.rich, masked, &token,
+                        )?;
+                        let digest = blake3::hash(body.as_bytes());
+                        let pages = pages::Pages::new(&body)?;
+                        let (first, page) = pages.page(&body, 0, source.rich, masked)?;
+                        let preview = Preview::Text(first, pages.count);
                         let styled = match &preview {
-                            Preview::Text(text, count) if source.rich && *count <= HOVER_TEXT_LIMIT => {
+                            Preview::Text(text, count) if source.rich && !page.hidden && *count <= HOVER_TEXT_LIMIT => {
                                 let read = || worker.macos_hover_html(&source.id, source.favorite, text, &token);
                                 read().and_then(|html| {
                                     let doc = rich::RichPreview::project(&html, text, HOVER_TEXT_LIMIT, masked)?;
@@ -891,14 +898,24 @@ mod ui {
                                 .macos_hover_link(&source.id, source.favorite, text, masked, &token),
                             _ => None,
                         };
-                        Some((preview, Some(digest), styled, link, None))
+                        let reader = Reader {
+                            document: Arc::new(document),
+                            allow_pin: pages::Pages::can_pin(&body, masked),
+                            pages,
+                            page,
+                            selected: None,
+                            epoch: 0,
+                        };
+                        Some((preview, Some(digest), styled, link, None, Some(reader)))
                     })
                     .await;
-                let Some((preview, digest, styled, link, files)) = preview else {
+                let Some((preview, digest, styled, link, files, reader)) = preview else {
                     return;
                 };
                 let _ = cx.update(|window, cx| {
-                    if !current(window, cx) {
+                    if !current(window, cx)
+                        || reader.as_ref().is_some_and(|r| !r.document.current(&host))
+                    {
                         return;
                     }
                     if let Some(owner) = state.upgrade() {
@@ -915,6 +932,7 @@ mod ui {
                                 masked,
                                 link,
                                 files,
+                                reader,
                             };
                             pending.anchor = window.mouse_position();
                             pending.card =
@@ -938,6 +956,15 @@ mod ui {
         }
     }
 
+    struct Reader {
+        document: Arc<cliphost_core::host::MacHoverDocument>,
+        allow_pin: bool,
+        pages: pages::Pages,
+        page: pages::Page,
+        selected: Option<usize>,
+        epoch: usize,
+    }
+
     struct Source {
         #[cfg(feature = "fusion")]
         capture_epoch: u64,
@@ -950,15 +977,27 @@ mod ui {
         masked: bool,
         link: Option<cliphost_core::host::MacHoverLink>,
         files: Option<files::Snapshot>,
+        reader: Option<Reader>,
     }
 
     impl Source {
         fn actions(&self, cx: &App) -> Vec<Action> {
+            if let Some(reader) = &self.reader {
+                if reader.page.hidden || self.masked != cx.try_global::<gpui::TextPaintMask>().is_some() {
+                    return Vec::new();
+                }
+                if reader.selected.is_some() {
+                    return vec![Action::OpenLink];
+                }
+            }
             #[cfg(feature = "fusion")]
             let capture = crate::macos_capture_feature::current(self.capture_epoch);
             #[cfg(not(feature = "fusion"))]
             let capture = false;
             let mut actions = self.page.actions(&self.row, cx, capture);
+            if self.reader.as_ref().is_some_and(|r| !r.allow_pin) {
+                actions.retain(|action| *action != Action::Pin);
+            }
             if self.link.is_some() && self.masked == cx.try_global::<gpui::TextPaintMask>().is_some() {
                 actions.push(Action::OpenLink);
             }
@@ -980,6 +1019,10 @@ mod ui {
                 })
                 && self.page.current(&self.row, cx)
                 && self.host.is_native_clipboard_action_current(&self.ticket)
+                && self.reader.as_ref().is_none_or(|r| {
+                    self.masked == cx.try_global::<gpui::TextPaintMask>().is_some()
+                        && r.document.current(&self.host)
+                })
         }
     }
 
@@ -1023,8 +1066,6 @@ mod ui {
                     theme,
                     caption: if source.row.files.is_some() {
                         format!("{} · {count}", tr("文件列表", "File list"))
-                    } else if count > HOVER_TEXT_LIMIT {
-                        format!("{} · {HOVER_TEXT_LIMIT}/{count}", tr("已截断", "Truncated"))
                     } else if styled.is_some() {
                         format!("{} · {count}", tr("富文本预览", "Rich text"))
                     } else {
@@ -1114,7 +1155,13 @@ mod ui {
         }
 
         fn address_preview(&self, window: &Window, cx: &App) -> Option<String> {
-            let link = self.source.link.as_ref()?;
+            let address = match self.source.link.as_ref() {
+                Some(link) => link.address(),
+                None => {
+                    let reader = self.source.reader.as_ref()?;
+                    reader.page.links.get(reader.selected?)?.address()
+                }
+            };
             if self.source.masked != cx.try_global::<gpui::TextPaintMask>().is_some() {
                 return None;
             }
@@ -1128,7 +1175,12 @@ mod ui {
                 strikethrough: None,
             };
             let line = window.text_system().shape_line("M".into(), px(13.), &[run], None);
-            wrap_address(link.address(), width, height, f32::from(line.width))
+            let available = if self.source.reader.as_ref().is_some_and(|r| r.selected.is_some()) {
+                (height - 28.).max(20.)
+            } else {
+                height
+            };
+            wrap_address(address, width, available, f32::from(line.width))
         }
 
         fn actions(&self, cx: &App, address_fits: bool) -> Vec<Action> {
@@ -1158,8 +1210,12 @@ mod ui {
                 return;
             }
             if action == Action::OpenLink {
-                let link = self.source.link.take().expect("checked link action");
-                self.status = Some(if link.open(&self.source.host).is_ok() {
+                let Some(link) = self.source.link.take() else {
+                    self.open_selected_address(window, cx);
+                    return;
+                };
+                let result = link.open(&self.source.host);
+                self.status = Some(if result.is_ok() {
                     tr("已打开网址", "URL opened")
                 } else {
                     tr("无法打开网址", "Could not open URL")
@@ -1400,6 +1456,8 @@ mod ui {
         }
     }
 
+    include!("macos_hover_reader.rs");
+
     impl Render for Card {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             if !self.source.row.image
@@ -1409,6 +1467,10 @@ mod ui {
             }
             let (width, height) = Self::dimensions(window);
             let t = &self.theme;
+            let reader_epoch = self.reader_epoch();
+            let controls = self.page_controls(cx);
+            let fixed_height = controls.is_some();
+            let height = if fixed_height { (height - 28.).max(20.) } else { height };
             let address = self.address_preview(window, cx);
             let table = self.table(width);
             let actions = self.actions(cx, address.is_some());
@@ -1464,7 +1526,9 @@ mod ui {
                         .when(self.busy, |button| button.opacity(0.5))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.invoke(action, window, cx);
+                            if this.reader_epoch() == reader_epoch {
+                                this.invoke(action, window, cx);
+                            }
                         }))
                         .child(label)
                 }));
@@ -1487,7 +1551,8 @@ mod ui {
                 .border_color(color(&t.border))
                 .bg(color(&t.surface))
                 .overflow_hidden()
-                .child(toolbar);
+                .child(toolbar)
+                .children(controls);
             if let Some((image, ratio)) = &self.image {
                 card.child(
                     img(image.clone())
@@ -1504,18 +1569,25 @@ mod ui {
                     .text_color(color(&t.text));
                 if let Some(address) = address {
                     // Navigation requires the entire destination in one viewport.
-                    return card.child(body.font_family("Menlo").whitespace_nowrap().child(address));
+                    return card.child(body.font_family("Menlo").whitespace_nowrap()
+                        .when(fixed_height, |element| element.h(px(height))).child(address));
+                }
+                if self.source.reader.as_ref().is_some_and(|r| r.selected.is_some()) {
+                    return card.child(body.h(px(height)).child(tr(
+                        "放大窗口以查看完整网址。", "Enlarge the window to see the full URL."
+                    )));
                 }
                 let content = if let Some(table) = table {
                     body.child(self.table_view(table))
                 } else if let Some(styled) = self.styled.as_ref().filter(|s| s.table.is_none()) {
                     body.child(styled.view(color(&t.surface).l < 0.5, width))
                 } else {
-                    body.child(self.text.clone())
+                    self.plain_body(body, cx)
                 };
                 let viewport = div()
                     .id("mac-hover-body")
                     .w_full()
+                    .when(fixed_height, |element| element.h(px(height)))
                     .max_h(px(height))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll);

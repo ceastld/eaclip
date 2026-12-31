@@ -9,7 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-extern int rustshot_decode_still(NSData *data, uint64_t *remaining, CGImageRef *out);
+#import "macos_image_adjust.h"
 
 typedef struct { const uint8_t *bytes; size_t len; } InspectPart;
 enum { InspectPan, InspectPick, InspectMeasure };
@@ -272,6 +272,8 @@ static bool copyColor(NSString *color) {
 
 @interface RSInspectView : NSView
 @property(nonatomic,readonly) BOOL readOnly;
+@property(nonatomic,copy) NSString *adjustmentFormat;
+- (void)retireAdjustment;
 - (instancetype)initWithFrame:(NSRect)frame readOnly:(BOOL)readOnly;
 - (void)prepareForPair:(BOOL)pair pick:(BOOL)pick;
 - (void)showImages:(NSArray *)images startPicking:(BOOL)pick;
@@ -357,6 +359,10 @@ static bool copyColor(NSString *color) {
 - (void)languageChanged:(NSNotification *)notification {
     self.window.title = _readOnly ? inspectText(@"EaClip · 查看图片",@"EaClip · View Image") :
         inspectTitle(_requestedPair,_requestedPick);
+    if (_adjustmentFormat) {
+        self.window.title = [NSString stringWithFormat:inspectText(
+            @"前后对比 · A 原图 / B %@ 成品",@"Compare · A Original / B %@ Output"),_adjustmentFormat];
+    }
     if (!_images.count) {
         _status.stringValue = _failed ? inspectText(@"无法查看。请选择静态图片，每张最多 3200 万像素。按 Esc 关闭。",
             @"Choose still images up to 32 megapixels each. Press Esc to close.") :
@@ -382,6 +388,15 @@ static bool copyColor(NSString *color) {
     [self refresh];
 }
 
+- (void)retireAdjustment {
+    if (!_adjustmentFormat) return;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:RSUILanguageDidChange object:nil];
+    _images = nil;
+    _color = nil;
+    _gesture = InspectIdle;
+    _marked = NO;
+}
+
 - (void)showImages:(NSArray *)images startPicking:(BOOL)pick {
     if (!images.count || (_readOnly && images.count != 1)) {
         _failed = YES;
@@ -403,7 +418,9 @@ static bool copyColor(NSString *color) {
         [_modes setWidth:52 forSegment:InspectOnlyA];
         [_modes setWidth:52 forSegment:InspectOnlyB];
         [_modes setWidth:64 forSegment:InspectSplit];
-        _modes.selectedSegment = InspectSplit;
+        // A resized B could fall entirely under A on a common split canvas.
+        // Start edits with both frames fitted, matching the desktop tool.
+        _modes.selectedSegment = _adjustmentFormat ? InspectSideBySide : InspectSplit;
         _modes.autoresizingMask = NSViewMinYMargin;
         [self addSubview:_modes];
         _swapButton = [self button:@"" frame:NSMakeRect(309,y,94,27) action:@selector(swap:)];
@@ -747,6 +764,35 @@ static bool copyColor(NSString *color) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+// Called on the real, hidden comparison window from the adjustment smoke.
+- (int)checkAdjustment:(id)source jpeg:(BOOL)jpeg expected:(ToolSize)expected {
+    if (!source) return _images ? 51 : 0;
+    NSString *format = jpeg ? @"JPEG" : @"PNG";
+    if (self.window.visible || self.mode != InspectSideBySide || _images.count != 2 ||
+        _images[0] != source || _images[1] == source || _sizes[0].width != 80 || _sizes[0].height != 48 ||
+        _sizes[1].width != expected.width || _sizes[1].height != expected.height ||
+        ![self.window.title containsString:format] ||
+        ![self.window.title containsString:inspectText(@"A 原图",@"A Original")]) return 52;
+    if (![sampleHex((__bridge CGImageRef)_images[0],CGPointMake(60,36)) isEqual:@"#00000000"]) return 53;
+    if (!jpeg && ![sampleHex((__bridge CGImageRef)_images[1],
+        CGPointMake(expected.width/4,expected.height*3/4)) isEqual:@"#00000000"]) return 54;
+    InspectLayout before = self.inspectLayout;
+    [self larger:nil];
+    InspectLayout zoomed = self.inspectLayout;
+    for (int i=0; i<2; ++i)
+        if (fabs(zoomed.maps[i].scale/before.maps[i].scale - 1.25) > 1e-8) return 55;
+    _modes.selectedSegment = InspectSplit;
+    [self changeMode:nil];
+    [self beginGesture:CGPointMake(self.divider,CGRectGetMidY(self.stage))];
+    [self updateGesture:CGPointMake(210,CGRectGetMidY(self.stage))];
+    if (_gesture != InspectSliding || self.divider != 210) return 56;
+    [self swap:nil];
+    [self languageChanged:nil];
+    if (!_swapped || _images[0] != source || ![self.window.title containsString:format] ||
+        ![_actualButton.title containsString:@"1:1"]) return 57;
+    return 0;
+}
+
 // Exercise the real AppKit controls and responder paths without showing a
 // window, synthesizing system input or touching the user's pasteboard.
 + (int)checkControls:(NSArray *)images {
@@ -841,6 +887,41 @@ static bool copyColor(NSString *color) {
 }
 #endif
 @end
+
+// Do not close or replace a standalone viewer while inspecting an edit.
+// A remains the unmodified oriented source even when the sides are swapped.
+NSWindow *rsAdjustmentComparison(id original, id encoded, BOOL jpeg, NSRect visible) {
+    if (!NSThread.isMainThread || !original || !encoded ||
+        NSWidth(visible) < 760 || NSHeight(visible) < 340) return nil;
+    NSWindow *window = nil;
+    @try {
+        NSRect frame = NSMakeRect(0,0,clamp(NSWidth(visible)*.8,760,1180),
+            MIN(NSHeight(visible)-40,clamp(NSHeight(visible)*.8,360,820)));
+        window = [[NSWindow alloc] initWithContentRect:frame styleMask:
+            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable |
+            NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+        RSInspectView *view = [[RSInspectView alloc] initWithFrame:frame];
+        if (!view || !window) { [window close]; return nil; }
+        window.releasedWhenClosed = NO;
+        window.restorable = NO;
+        window.contentMinSize = NSMakeSize(760,300);
+        window.contentView = view;
+        view.adjustmentFormat = jpeg ? @"JPEG" : @"PNG";
+        [view prepareForPair:YES pick:NO];
+        [view showImages:@[original,encoded] startPicking:NO];
+        [window setFrameOrigin:NSMakePoint(floor(NSMidX(visible)-NSWidth(window.frame)/2),
+                                           floor(NSMidY(visible)-NSHeight(window.frame)/2))];
+        return window;
+    } @catch (NSException *exception) {
+        [window close];
+        return nil;
+    }
+}
+
+void rsRetireAdjustmentComparison(NSWindow *window) {
+    if (![window.contentView isKindOfClass:RSInspectView.class]) return;
+    [(RSInspectView *)window.contentView retireAdjustment];
+}
 
 @interface RSInspectController : NSWindowController <NSWindowDelegate>
 @end
@@ -1138,6 +1219,12 @@ int rustshot_inspect_compare_fixture(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+int rsCheckAdjustmentComparison(NSWindow *window, id source, BOOL jpeg, ToolSize expected) {
+    RSInspectView *view = (RSInspectView *)window.contentView;
+    if (![view isKindOfClass:RSInspectView.class]) return source ? 50 : 0;
+    return [view checkAdjustment:source jpeg:jpeg expected:expected];
+}
+
 int rustshot_inspect_controls_smoke(void) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !NSApp) return 20;
@@ -1145,7 +1232,8 @@ int rustshot_inspect_controls_smoke(void) {
         const uint8_t b[] = {0,0,0,255, 255,255,0,255};
         NSData *first = syntheticPng(a,2,2), *second = syntheticPng(b,2,1);
         if (!first || !second) return 21;
-        return [RSInspectView checkControls:decodeFrames(@[first,second])];
+        int status = [RSInspectView checkControls:decodeFrames(@[first,second])];
+        return status ?: rsAdjustmentComparisonSmoke();
     }
 }
 #endif

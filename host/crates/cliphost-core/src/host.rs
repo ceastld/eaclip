@@ -88,7 +88,7 @@ pub use macos_history_share::MacHistoryShare;
 #[path = "macos_hover_link.rs"]
 mod macos_hover_link;
 #[cfg(target_os = "macos")]
-pub use macos_hover_link::{MacHoverLink, MacMenuUrl};
+pub use macos_hover_link::{MacHoverDocument, MacHoverLink, MacMenuUrl};
 #[cfg(any(windows, target_os = "macos", test))]
 #[path = "favorite_transfer.rs"]
 mod favorite_transfer;

@@ -7,10 +7,13 @@ use html5ever::{
         states::RawKind, BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer,
     },
 };
-use std::{cell::RefCell, fmt::Write};
+use std::{borrow::Cow, cell::RefCell, fmt::Write};
 
 #[path = "macos_clipboard_rtf.rs"]
 mod rtf;
+
+#[path = "macos_clipboard_table.rs"]
+mod table;
 
 #[cfg(test)]
 #[path = "macos_clipboard_rich_tests.rs"]
@@ -28,6 +31,7 @@ struct Style {
     underline: bool,
     strike: bool,
     color: Option<Rgb>,
+    background: Option<Rgb>,
     half_points: Option<u16>,
 }
 
@@ -92,6 +96,9 @@ pub(crate) fn from_rtf(data: &[u8]) -> Option<(String, String)> {
         if let Some([r, g, b]) = s.color {
             write!(html, ";color:#{r:02x}{g:02x}{b:02x}").ok()?;
         }
+        if let Some([r, g, b]) = s.background {
+            write!(html, ";background-color:#{r:02x}{g:02x}{b:02x}").ok()?;
+        }
         if let Some(size) = s.half_points {
             write!(html, ";font-size:{}pt", f32::from(size) / 2.).ok()?;
         }
@@ -132,17 +139,87 @@ pub(crate) fn to_rtf(html: &str) -> Option<Vec<u8>> {
     rtf::write(&tokenize(html)?)
 }
 
+fn start_html(raw: &str) -> Option<usize> {
+    raw.lines()
+        .take(16)
+        .find_map(|s| s.strip_prefix("StartHTML:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+// A reader may prepend a UTF-8 BOM *after* computing CF_HTML byte offsets.
+// Choose the coordinate system before slicing either the head or selection.
+// Valid UTF-8 at a fragment offset is insufficient evidence for ASCII text.
+fn aligned(raw: &str) -> Option<&str> {
+    let Some(without_bom) = raw.strip_prefix('\u{feff}') else {
+        return Some(raw);
+    };
+    if !crate::cf_html::looks_like_complete_format(raw) {
+        return Some(without_bom);
+    }
+    if let Some(start) = start_html(raw) {
+        let begins = |s: &str| s.as_bytes().get(start) == Some(&b'<');
+        match (begins(raw), begins(without_bom)) {
+            (true, false) => return Some(raw),
+            (false, true) => return Some(without_bom),
+            _ => {}
+        }
+    }
+    // Marker-only documents still have an unambiguous selection.
+    let lower = raw.to_ascii_lowercase();
+    let (_, rest) = lower.split_once("<!--startfragment-->")?;
+    rest.contains("<!--endfragment-->").then_some(raw)
+}
+
+/// HTML, generated RTF and missing-body text all use this exact projection.
+/// A successfully hidden table is never replaced with its original bytes.
+fn selected_html(raw: &str) -> Option<Cow<'_, str>> {
+    let raw = aligned(raw.trim_end_matches('\0'))?;
+    let complete = crate::cf_html::looks_like_complete_format(raw);
+    let (prefix, selected) = if let Some((start, end)) = crate::cf_html::fragment_range(raw) {
+        if complete && start_html(raw).is_some_and(|html| start < html) {
+            return None;
+        }
+        (&raw[..start], raw.get(start..end)?)
+    } else if complete || raw.is_empty() {
+        return None;
+    } else {
+        // A public.html snapshot can arrive without CF_HTML or a plain body.
+        // Use the same body boundaries as the clipboard monitor's later save.
+        let start = raw.trim_start();
+        if raw.len() > MAX_RICH_BYTES
+            || !(start
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<html"))
+                || start
+                    .get(..9)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype")))
+        {
+            return Some(Cow::Borrowed(raw));
+        }
+        let wrapped = crate::cf_html::build_clipboard_html(raw, None);
+        let (start, end) = crate::cf_html::fragment_range(&wrapped)?;
+        if let Some(styled) = table::styled(&wrapped[..start], wrapped.get(start..end)?) {
+            return (!styled.is_empty()).then_some(Cow::Owned(styled));
+        }
+        return Some(Cow::Borrowed(raw));
+    };
+    match table::styled(prefix, selected) {
+        Some(styled) => (!styled.is_empty()).then_some(Cow::Owned(styled)),
+        None => (!selected.is_empty()).then_some(Cow::Borrowed(selected)),
+    }
+}
+
+pub(crate) fn output_fragment(raw: &str) -> Option<String> {
+    selected_html(raw).map(Cow::into_owned)
+}
+
 fn tokenize(html: &str) -> Option<Runs> {
     if html.len() > MAX_RICH_BYTES || html.is_empty() {
         return None;
     }
-    let html = if let Some((start, end)) = crate::cf_html::fragment_range(html) {
-        html.get(start..end)?
-    } else if crate::cf_html::looks_like_complete_format(html) {
-        return None;
-    } else {
-        html
-    };
+    let html = selected_html(html)?;
     let tokenizer = Tokenizer::new(Sink::default(), Default::default());
     let input = BufferQueue::default();
     input.push_back(StrTendril::from(html.trim_start_matches('\u{feff}')));
@@ -191,6 +268,7 @@ impl Frame {
                     }
                 }
                 "color" => self.style.color = color(value),
+                "background-color" | "background" => self.style.background = color(value),
                 "white-space" => self.pre = value.starts_with("pre"),
                 "display" if value == "none" => self.hidden = true,
                 "visibility" if value == "hidden" => self.hidden = true,

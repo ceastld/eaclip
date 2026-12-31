@@ -3,6 +3,11 @@
 use super::*;
 use crate::macos_link::validated_url;
 
+#[path = "macos_hover_document.rs"]
+mod document;
+#[cfg(target_os = "macos")]
+pub use document::MacHoverDocument;
+
 #[path = "macos_menu_url.rs"]
 mod menu;
 #[cfg(target_os = "macos")]
