@@ -82,6 +82,13 @@ jobs:
           "$RUNNER_TEMP/editor-dock" | tee "$RUNNER_TEMP/editor-dock.txt"
           grep -F 'Editor docking followed the clipboard without activation or stale callbacks offscreen.' "$RUNNER_TEMP/editor-dock.txt"
 
+      - name: Verify outgoing drag data and lifecycle without a live drop target
+        run: |
+          xcrun clang -fobjc-arc -fblocks -DEACLIP_DRAG_OUT_SMOKE \
+            crates/cliphost-gpui/src/macos_drag_out.m -framework AppKit -o "$RUNNER_TEMP/drag-out"
+          "$RUNNER_TEMP/drag-out" | tee "$RUNNER_TEMP/drag-out.txt"
+          grep -F 'Outgoing drag verified copy-only items, deferred data and stale sessions offscreen.' "$RUNNER_TEMP/drag-out.txt"
+
       - name: Check quick paste gestures and the nonactivating preview on synthetic inputs
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_QUICK_INPUT_SMOKE \
@@ -122,6 +129,7 @@ jobs:
           grep -F 'Copy and Quick Save dispatched from the status menu and respected the capture switch.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Single-click and Return paste back required explicit session choices and rejected stale changes.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Clipboard shortcuts took priority over saved capture conflicts after restart.' "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Capture action menus rejected stale clicks, rolled back shortcut conflicts and retired old registrations.' "$RUNNER_TEMP/workspace-commands.txt"
 
       - name: Check list paste activation and one-shot ownership without invoking Accessibility
         run: |
@@ -296,6 +304,8 @@ jobs:
           grep -F 'rendered_pixels_outlive_the_stitcher_and_preserve_row_order ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'cancel_wakes_both_startup_waits_and_rejects_late_permission_replies ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'direct_region_actions_require_an_image_and_an_explicit_display ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_direct_qr_requires_one_stable_host_validated_web_target ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_direct_qr_rejects_local_destinations_and_invalid_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'direct_region_ocr_keeps_newer_copy_and_preserves_multiline_text ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_barcodes_rejects_invalid_buffers_before_vision ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'recording_countdown_uses_elapsed_time_and_keeps_the_same_choices_for_gif ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -326,6 +336,8 @@ jobs:
           grep -F 'Record Again preview rejected busy, retired and replaced recordings' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Table preview copied edited Markdown and selected rows on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Editor finish actions, Return, double-click and toolbar dispatch passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Region flows checked screen identity, edit confirmation and resumable copy, save and pin actions.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Direct table and QR actions checked private pasteboard versions, ambiguous scans and explicit URL confirmation.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Mixed OCR Markdown kept edited paragraphs around the table and excluded them from selected rows.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Offscreen Copy and Quick Save preserved redaction, newer copies and existing files on retry' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Table preview edited cells and copied selected rows and the full table on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -501,6 +513,7 @@ jobs:
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
             --resize-fixture light "$(uuidgen | tr '[:upper:]' '[:lower:]')" | tee "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'GPUI workspace resized with the shared title bar and retained its home page.' "$RUNNER_TEMP/workspace-resize.txt"
+          grep -F 'GPUI capture actions saved and dispatched the reviewed steps once and rejected retired or disabled rows.' "$RUNNER_TEMP/workspace-resize.txt"
 
       - name: Check the GPUI history and workspace windows on Metal
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' && (inputs.record_demo || contains(github.event.head_commit.message, '[mac demo]')) }}
@@ -689,6 +702,9 @@ jobs:
           grep -F 'macos_history_share_rechecks_device_set_pairing_mask_and_lease ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_rejects_partial_batches_and_rolls_back_staging ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_round_trips_rich_text_images_order_and_metadata ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_drag_out_preserves_text_rich_formats_order_and_mask_epoch ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_drag_out_checks_files_as_one_batch_and_retires_on_replacement ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_drag_out_binds_favorite_revision_history_page_and_image_bytes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_native_exchange_roundtrip ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_scope_checks_full_archive_and_only_stages_selected_media ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_transfer_excluded_image_never_enters_the_export_reader ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -902,7 +918,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
-            macos_workspace_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
+            macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -1135,6 +1151,10 @@ jobs:
           grep -F 'history_menu_actions_follow_the_entire_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_share_requires_a_copyable_history_selection_and_explicit_approval ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_counts_skip_overlapping_categories_and_duplicates ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_drag_out_requires_explicit_boundary_and_a_single_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_flow_keeps_shared_presets_and_rejects_unimplemented_recipes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_flow_preserves_order_and_custom_actions_and_invalidates_old_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_flow_bounds_names_shortcuts_and_documents ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_scope_requires_one_group_and_retires_previous_picker ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_transfer_reports_origin_dates_and_exclusions_outside_additions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_editor_image_requires_displayed_bytes_and_target ... ok' "$RUNNER_TEMP/mac-actions.txt"

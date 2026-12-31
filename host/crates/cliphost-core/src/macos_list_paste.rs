@@ -171,6 +171,12 @@ enum Origin {
         mixed_page: Option<MacHistoryShortcut>,
     },
     #[cfg(target_os = "macos")]
+    Drag {
+        ticket: NativeClipboardActionRequest,
+        lease: u64,
+        mask_epoch: u64,
+    },
+    #[cfg(target_os = "macos")]
     Search {
         request: NativeCeaBoxExecuteRequest,
         revision: [u8; 32],
@@ -200,6 +206,18 @@ impl Origin {
             Self::List { ticket, .. } => host
                 .verify_native_clipboard_action_locked(inner, ticket)
                 .is_ok(),
+            #[cfg(target_os = "macos")]
+            Self::Drag { ticket, lease, mask_epoch } => {
+                !inner.config.mask_sensitive_text
+                    && inner.macos_mask_epoch == *mask_epoch
+                    && !inner.spa_overlay_open
+                    && !inner.has_open_host_overlay
+                    && !native_context_menu_for(inner, "clipboard")
+                    && inner.native_incoming_drag.is_some_and(|gesture| {
+                        gesture.id == *lease && gesture.owner == "clipboard"
+                    })
+                    && host.verify_native_clipboard_action_locked(inner, ticket).is_ok()
+            }
             #[cfg(target_os = "macos")]
             Self::Search { request, .. } => host.search_paste_current(inner, request),
         }
@@ -442,7 +460,7 @@ impl Selection {
         let (rows, revision, changes) = selection.read()?;
         selection.revision = revision;
         selection.changes = changes;
-        if !selection.current(host) {
+        if !selection.preparing(host) {
             return Err(retired());
         }
         Ok((selection, rows))
@@ -494,6 +512,17 @@ impl Selection {
                             .is_some_and(|clear| clear.ids.contains(id))
                 })
             })
+    }
+
+    fn preparing(&self, host: &HostState) -> bool {
+        // A history drag concurrently reads the favorites tree for internal
+        // drops. Only its background export worker may wait for that read.
+        #[cfg(target_os = "macos")]
+        if matches!(self.origin, Origin::Drag { .. }) {
+            let valid = self.valid(host, &host.inner.lock());
+            return valid && self.store.lock().connection().local_change_count() == self.changes;
+        }
+        self.current(host)
     }
 
     // The final AX callback may run after slow target queries. Fail closed on
@@ -647,6 +676,31 @@ mod native {
                 m.ctime(),
                 m.ctime_nsec(),
             ))
+        }
+
+        fn read_image(
+            selection: &Selection,
+            pins: &[Self],
+            host: &HostState,
+            item: &ClipRecord,
+        ) -> Result<Vec<u8>, String> {
+            if !selection.preparing(host) {
+                return Err(retired());
+            }
+            let path = item.image_path.as_deref().ok_or_else(unsupported)?;
+            let pin = pins.iter().find(|pin| pin.path == path).ok_or_else(retired)?;
+            let bytes = macos_local_paths::read_pinned_preview(
+                Path::new(path),
+                &pin.file,
+                crate::clipboard_sync::MAX_IMAGE_BYTES,
+            )
+            .ok_or_else(retired)?;
+            if !selection.favorite
+                && !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(&item.content_hash)
+            {
+                return Err(retired());
+            }
+            Ok(bytes)
         }
 
         fn collect(host: &HostState, rows: &[ClipRecord]) -> Result<Vec<Self>, String> {
@@ -820,28 +874,7 @@ mod native {
             rows: &[ClipRecord],
         ) -> Result<Self, String> {
             let pins = Pin::collect(host, rows)?;
-            let read = |item: &ClipRecord| {
-                if !selection.current(host) {
-                    return Err(retired());
-                }
-                let path = item.image_path.as_deref().ok_or_else(unsupported)?;
-                let pin = pins
-                    .iter()
-                    .find(|pin| pin.path == path)
-                    .ok_or_else(retired)?;
-                let bytes = macos_local_paths::read_pinned_preview(
-                    Path::new(path),
-                    &pin.file,
-                    crate::clipboard_sync::MAX_IMAGE_BYTES,
-                )
-                .ok_or_else(retired)?;
-                if !selection.favorite
-                    && !crate::model::sha256_hex(&bytes).eq_ignore_ascii_case(&item.content_hash)
-                {
-                    return Err(retired());
-                }
-                Ok(bytes)
-            };
+            let read = |item: &ClipRecord| Pin::read_image(&selection, &pins, host, item);
             let (payload, version) =
                 prepare_pinned_records(rows, &selection.opts, &read).map_err(|_| unsupported())?;
             let prepared = Self {
@@ -934,15 +967,24 @@ mod native {
         }
     }
 
-    fn verify(selection: &Selection, pins: &[Pin], host: &HostState) -> Result<(), String> {
+    fn verify_pins(pins: &[Pin]) -> Result<(), String> {
         for pin in pins {
             macos_local_paths::verify_pin(&pin.path, &pin.file).map_err(|_| retired())?;
             if Pin::stamp(&pin.file)? != pin.stamp {
                 return Err(retired());
             }
         }
+        Ok(())
+    }
+
+    fn verify(selection: &Selection, pins: &[Pin], host: &HostState) -> Result<(), String> {
+        verify_pins(pins)?;
         selection.verify(host)
     }
+
+    // Shares the exact descriptor checks and output formats above, without a
+    // clipboard, input target, list hide or usage update.
+    include!("macos_drag_export.rs");
 
     impl HostState {
         /// Worker only. The callback must be a non-blocking atomic epoch
@@ -1133,7 +1175,7 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-pub use native::MacListPaste;
+pub use native::{MacDragExport, MacListPaste};
 
 #[cfg(test)]
 #[path = "macos_list_paste_tests.rs"]

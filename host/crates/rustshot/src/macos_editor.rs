@@ -224,6 +224,17 @@ unsafe extern "C" {
         display: u32,
         action: u32,
     ) -> i32;
+    fn rustshot_macos_region_screen(display: u32, source: u32) -> u64;
+    fn rustshot_macos_forget_last_region();
+    fn rustshot_macos_region_flow(
+        bytes: *const u8,
+        length: usize,
+        display: u32,
+        action: u32,
+        edit: bool,
+        keep_history: bool,
+        source: u32,
+    ) -> i32;
     fn rustshot_macos_editor_active() -> bool;
 }
 
@@ -233,6 +244,7 @@ pub enum EditorError {
     NoScreen,
     Busy,
     Unavailable,
+    LastRegionUnavailable,
 }
 
 impl fmt::Display for EditorError {
@@ -245,6 +257,10 @@ impl fmt::Display for EditorError {
             Self::NoScreen => tr!(
                 "显示器已变更，请重试。",
                 "The display configuration changed. Try again."
+            ),
+            Self::LastRegionUnavailable => tr!(
+                "上次选区不可用，请在当前屏幕重新框选。",
+                "Last region unavailable. Select a new rectangle on this display."
             ),
             Self::Busy => tr!(
                 "请先完成当前标注或按 Esc 取消。",
@@ -264,6 +280,7 @@ fn check(code: i32) -> Result<(), EditorError> {
         1 => EditorError::InvalidImage,
         2 => EditorError::NoScreen,
         3 => EditorError::Busy,
+        5 => EditorError::LastRegionUnavailable,
         _ => EditorError::Unavailable,
     })
 }
@@ -456,6 +473,93 @@ pub enum RegionAction {
     Pin = 2,
     CopyText = 3,
     CopyAndSave = 4,
+    QuickSave = 5,
+    CopyAndPin = 6,
+    SaveAndPin = 7,
+    CopySaveAndPin = 8,
+    CopyTable = 9,
+    CopyQr = 10,
+    OpenQr = 11,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RegionSource {
+    Region = 0,
+    CurrentScreen = 1,
+    LastRegion = 2,
+}
+
+/// A main-thread display preflight. Only an opaque generation travels
+/// through the worker. No pixels or window information are retained here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionScreen {
+    display: u32,
+    source: RegionSource,
+    generation: u64,
+}
+
+impl RegionScreen {
+    pub fn check(&self) -> Result<(), EditorError> {
+        if region_screen(self.display, self.source)? == *self {
+            Ok(())
+        } else if self.source == RegionSource::LastRegion {
+            Err(EditorError::LastRegionUnavailable)
+        } else {
+            Err(EditorError::NoScreen)
+        }
+    }
+}
+
+/// Retire the last rectangle and pending display guards on disable (main thread).
+pub fn forget_last_region() {
+    unsafe { rustshot_macos_forget_last_region() }
+}
+
+/// Call on main before capturing, then check again on main before dispatch.
+pub fn region_screen(display: u32, source: RegionSource) -> Result<RegionScreen, EditorError> {
+    if display == 0 {
+        return Err(EditorError::NoScreen);
+    }
+    let generation = unsafe { rustshot_macos_region_screen(display, source as u32) };
+    if generation == 0 {
+        return Err(if source == RegionSource::LastRegion {
+            EditorError::LastRegionUnavailable
+        } else {
+            EditorError::NoScreen
+        });
+    }
+    Ok(RegionScreen {
+        display,
+        source,
+        generation,
+    })
+}
+
+/// Open the captured display on main. Editing defers the requested output
+/// until confirmation. A flow may opt out of, never override, history policy.
+pub fn region_flow(
+    bytes: &[u8],
+    display: u32,
+    action: RegionAction,
+    edit: bool,
+    keep_history: bool,
+    source: RegionSource,
+) -> Result<(), EditorError> {
+    if bytes.is_empty() || display == 0 {
+        return Err(EditorError::InvalidImage);
+    }
+    check(unsafe {
+        rustshot_macos_region_flow(
+            bytes.as_ptr(),
+            bytes.len(),
+            display,
+            action as u32,
+            edit,
+            keep_history,
+            source as u32,
+        )
+    })
 }
 
 pub fn direct_region(
@@ -608,11 +712,36 @@ mod tests {
             (2, RegionAction::Pin),
             (3, RegionAction::CopyText),
             (4, RegionAction::CopyAndSave),
+            (5, RegionAction::QuickSave),
+            (6, RegionAction::CopyAndPin),
+            (7, RegionAction::SaveAndPin),
+            (8, RegionAction::CopySaveAndPin),
+            (9, RegionAction::CopyTable),
+            (10, RegionAction::CopyQr),
+            (11, RegionAction::OpenQr),
         ] {
             assert_eq!(action as u32, wire);
             assert_eq!(direct_region(&[], 1, action), Err(EditorError::InvalidImage));
             assert_eq!(direct_region(&[1], 0, action), Err(EditorError::InvalidImage));
+            for source in [
+                RegionSource::Region,
+                RegionSource::CurrentScreen,
+                RegionSource::LastRegion,
+            ] {
+                assert_eq!(region_screen(0, source), Err(EditorError::NoScreen));
+                for edit in [false, true] {
+                    assert_eq!(
+                        region_flow(&[], 1, action, edit, false, source),
+                        Err(EditorError::InvalidImage)
+                    );
+                    assert_eq!(
+                        region_flow(&[1], 0, action, edit, true, source),
+                        Err(EditorError::InvalidImage)
+                    );
+                }
+            }
         }
+        assert_eq!(check(5), Err(EditorError::LastRegionUnavailable));
     }
 
     #[test]

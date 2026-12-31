@@ -97,6 +97,10 @@ static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh, BOOL capture
         if (k.action != ecDefaults[i].action || !ecMainKey(k.key) || !ecMaskLabel(k.modifiers))
             return zh ? @"快捷键格式无效。" : @"Invalid shortcut.";
         if (k.disabled) continue;
+        if (captureActive && ecFlowUses(ecChordID(k))) {
+            return [NSString stringWithFormat:zh ? @"%@ 已用于截图动作流程。" :
+                @"%@ is used by a capture action.", ecChord(k)];
+        }
         if (k.modifiers == (cmdKey | optionKey) && k.key == kVK_ANSI_N)
             return zh ? @"⌥⌘N 已为连续粘贴保留。" : @"⌥⌘N is reserved for the paste queue.";
         if ((k.modifiers == (cmdKey | shiftKey | optionKey) && k.key == kVK_ANSI_V) ||

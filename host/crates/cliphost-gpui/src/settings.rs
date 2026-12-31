@@ -6495,6 +6495,15 @@ impl SettingsWindow {
         self.reopen_page = Some(page);
     }
 
+    #[cfg(all(target_os = "macos", feature = "fusion", debug_assertions))]
+    #[doc(hidden)]
+    pub fn verify_capture_flow(&mut self, stage: u8, window: &mut Window, cx: &mut Context<Self>) {
+        assert!(cliphost_core::is_headless() && self.active == HOME_PAGE);
+        self.home_page.as_ref().unwrap().update(cx, |page, cx| {
+            page.verify_capture_flow(stage, window, cx);
+        });
+    }
+
     fn ensure_home_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = &self.home_page {
             page.update(cx, |page, cx| page.refresh(window, cx));

@@ -474,6 +474,24 @@ pub(super) fn prepare_records(
     prepare(|| records(items, plain_only, new_line, standard))
 }
 
+/// Reuse the representations of a checked clipboard batch for an outgoing
+/// NSDraggingSession. This path never opens or writes the general pasteboard.
+pub(crate) fn pinned_items(
+    items: &[ClipRecord],
+    options: &crate::paste::PasteOptions,
+    read: &PinnedImage<'_>,
+) -> Result<Vec<Item>, String> {
+    // Callers already validated every selected record before any file I/O.
+    let single = items.len() == 1;
+    record_items(
+        items,
+        options.plain_text,
+        single && options.paste_with_new_line,
+        single && options.standard_paste,
+        Some(read),
+    )
+}
+
 /// Preserve ordinary single/multi copy formatting while taking every image
 /// from a checked descriptor. Under test Board::new is always private.
 pub(crate) fn prepare_pinned_records(
@@ -488,16 +506,7 @@ pub(crate) fn prepare_pinned_records(
     if pasteboard_version().is_none() {
         return Err(UNSUPPORTED.get().into());
     }
-    let single = items.len() == 1;
-    let payload = prepare_on_board(Board::new(), || {
-        record_items(
-            items,
-            options.plain_text,
-            single && options.paste_with_new_line,
-            single && options.standard_paste,
-            Some(read),
-        )
-    })?;
+    let payload = prepare_on_board(Board::new(), || pinned_items(items, options, read))?;
     let version = payload.macos.as_ref().ok_or(UNSUPPORTED.get())?.version;
     Ok((payload, version))
 }

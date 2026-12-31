@@ -2368,6 +2368,7 @@ extern "C" fn dragging_entered(this: &Object, _: Sel, dragging_info: id) -> NSDr
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
     let paths = external_paths_from_event(dragging_info);
+    window_state.lock().external_files_dragged = false;
     if let Some(event) =
         paths.map(|paths| PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }))
         && send_new_event(&window_state, event)
@@ -2380,6 +2381,9 @@ extern "C" fn dragging_entered(this: &Object, _: Sel, dragging_info: id) -> NSDr
 
 extern "C" fn dragging_updated(this: &Object, _: Sel, dragging_info: id) -> NSDragOperation {
     let window_state = unsafe { get_window_state(this) };
+    if !window_state.lock().external_files_dragged {
+        return NSDragOperationNone;
+    }
     let position = drag_event_position(&window_state, dragging_info);
     if send_new_event(
         &window_state,
@@ -2402,6 +2406,9 @@ extern "C" fn dragging_exited(this: &Object, _: Sel, _: id) {
 
 extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -> BOOL {
     let window_state = unsafe { get_window_state(this) };
+    if !window_state.lock().external_files_dragged {
+        return false.to_objc();
+    }
     let position = drag_event_position(&window_state, dragging_info);
     send_new_event(
         &window_state,
@@ -2411,6 +2418,13 @@ extern "C" fn perform_drag_operation(this: &Object, _: Sel, dragging_info: id) -
 }
 
 fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths> {
+    // AppKit returns nil for another process (including Finder). An outgoing
+    // drag that crosses back into this app must not become a new file import.
+    // Check before asking the pasteboard to resolve any promised URLs.
+    let source: id = unsafe { msg_send![dragging_info, draggingSource] };
+    if source != nil {
+        return None;
+    }
     let mut paths = SmallVec::new();
     let pasteboard: id = unsafe { msg_send![dragging_info, draggingPasteboard] };
     let filenames = unsafe { NSPasteboard::propertyListForType(pasteboard, NSFilenamesPboardType) };
@@ -2429,6 +2443,7 @@ fn external_paths_from_event(dragging_info: *mut Object) -> Option<ExternalPaths
 
 extern "C" fn conclude_drag_operation(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
+    window_state.lock().external_files_dragged = false;
     send_new_event(
         &window_state,
         PlatformInput::FileDrop(FileDropEvent::Exited),
@@ -2442,6 +2457,15 @@ async fn synthetic_drag(
 ) {
     loop {
         Timer::after(Duration::from_millis(16)).await;
+        // A native dragging session consumes mouseUp. Avoid replaying the
+        // final left drag indefinitely in its absence. NSEvent button 0 is
+        // the left button, represented by bit 0 in pressedMouseButtons.
+        if event.pressed_button == Some(MouseButton::Left) {
+            let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+            if buttons & 1 == 0 {
+                break;
+            }
+        }
         if let Some(window_state) = window_state.upgrade() {
             let mut lock = window_state.lock();
             if lock.synthetic_drag_counter == drag_id {

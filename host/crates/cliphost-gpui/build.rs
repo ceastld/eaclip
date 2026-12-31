@@ -19,6 +19,7 @@ fn main() {
         if env::var_os("CARGO_FEATURE_FUSION").is_some() {
             sources.extend([
                 "src/macos_status.m",
+                "src/macos_drag_out.m",
                 "src/macos_return.m",
                 "src/macos_quick.m",
                 "src/macos_quick_panel.m",
@@ -33,6 +34,7 @@ fn main() {
             println!("cargo:rerun-if-changed=src/macos_quick_panel.h");
             println!("cargo:rerun-if-changed=src/macos_quick.h");
             println!("cargo:rerun-if-changed=src/macos_shortcuts.h");
+            println!("cargo:rerun-if-changed=src/macos_capture_flows.h");
             println!("cargo:rerun-if-changed=src/macos_star_panel.h");
         }
         let mut build = cc::Build::new();

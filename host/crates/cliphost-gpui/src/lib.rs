@@ -67,6 +67,8 @@ pub mod macos_capture_feature;
 pub mod macos_quick;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub mod macos_workspace;
+#[cfg(all(feature = "fusion", any(target_os = "macos", all(windows, test))))]
+pub mod macos_flows;
 #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
 pub mod macos_return;
 #[cfg(any(target_os = "macos", test))]

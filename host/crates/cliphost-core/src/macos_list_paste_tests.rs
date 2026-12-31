@@ -43,6 +43,145 @@ fn capture(
     )
 }
 
+#[cfg(target_os = "macos")]
+mod outgoing {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    fn start(host: &HostState) -> u64 {
+        let mut inner = host.inner.lock();
+        inner.config.mask_sensitive_text = false;
+        inner.config.plain_text_paste_by_default = false;
+        inner.config.paste_with_new_line = false;
+        inner.config.standard_paste = false;
+        drop(inner);
+        host.acquire_native_incoming_drag("clipboard", 100).unwrap()
+    }
+
+    fn history(host: &HostState, lease: u64, ids: &[String]) -> Result<MacDragExport, String> {
+        let (_, shown) = host.macos_history_page(|| ());
+        host.prepare_macos_drag_out(
+            ids, shown.as_ref(), None, lease, host.macos_drag_ticket().unwrap(),
+        )
+    }
+
+    #[test]
+    fn macos_drag_out_preserves_text_rich_formats_order_and_mask_epoch() {
+        let (_root, host) = fixture();
+        let mut first = ClipRecord::new_text("甲", "fixture");
+        first.kind = ClipKind::HtmlClipItem;
+        first.html_data = Some("<b>甲</b>".into());
+        let second = ClipRecord::new_text("乙", "fixture");
+        let ids = [second.id.clone(), first.id.clone()];
+        host.store().lock().insert_clips(&[first, second]).unwrap();
+        let lease = start(&host);
+        let export = history(&host, lease, &ids).unwrap();
+        assert!(export.verify());
+        assert_eq!(export.items().len(), 1);
+        let parts = &export.items()[0];
+        assert!(parts.iter().any(|(kind, bytes)| *kind == c"public.utf8-plain-text"
+            && bytes == "乙\r\n甲".as_bytes()));
+        assert!(parts.iter().any(|(kind, _)| *kind == c"public.html"));
+        host.inner.lock().config.plain_text_paste_by_default = true;
+        assert!(!export.verify());
+        let plain = history(&host, lease, &ids).unwrap();
+        assert_eq!(plain.items()[0].len(), 1);
+        assert_eq!(plain.items()[0][0].0, c"public.utf8-plain-text");
+        host.inner.lock().config.mask_sensitive_text = true;
+        assert!(host.macos_drag_ticket().is_none() && !plain.verify());
+        let mut inner = host.inner.lock();
+        inner.config.mask_sensitive_text = false;
+        inner.macos_mask_epoch += 2;
+        drop(inner);
+        assert!(!plain.verify());
+        assert!(history(&host, lease, &[ids[0].clone(), ids[0].clone()]).is_err());
+        assert!(host.release_native_incoming_drag(lease));
+    }
+
+    #[test]
+    fn macos_drag_out_checks_files_as_one_batch_and_retires_on_replacement() {
+        let (root, host) = fixture();
+        let dir = root.path().join("folder");
+        let file = root.path().join("a #1.txt");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, "sample").unwrap();
+        let mut files = ClipRecord::new_text("", "fixture");
+        files.kind = ClipKind::FileClipItem;
+        files.file_paths = vec![file.to_str().unwrap().into(), dir.to_str().unwrap().into()];
+        let text = ClipRecord::new_text("text", "fixture");
+        let ids = [files.id.clone(), text.id.clone()];
+        host.store().lock().insert_clips(&[files, text]).unwrap();
+        let lease = start(&host);
+        let export = history(&host, lease, &ids[..1]).unwrap();
+        assert!(export.verify());
+        assert_eq!(export.items().len(), 2);
+        for item in export.items() {
+            assert_eq!(item.len(), 1);
+            assert_eq!(item[0].0, c"public.file-url");
+        }
+        assert!(export.items()[0][0].1.ends_with(b"a%20%231.txt"));
+        assert!(export.items()[1][0].1.ends_with(b"/folder"));
+        fs::write(&file, "changed size").unwrap();
+        assert!(!export.verify());
+        let next = history(&host, lease, &ids[..1]).unwrap();
+        let old = root.path().join("old.txt");
+        fs::rename(&file, &old).unwrap();
+        symlink(&old, &file).unwrap();
+        assert!(!next.verify());
+        assert!(history(&host, lease, &ids[..1]).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::rename(&old, &file).unwrap();
+        assert!(history(&host, lease, &ids).is_err());
+        let last = history(&host, lease, &ids[..1]).unwrap();
+        host.release_native_incoming_drag(lease);
+        assert!(!last.verify());
+    }
+
+    #[test]
+    fn macos_drag_out_binds_favorite_revision_history_page_and_image_bytes() {
+        let (_root, host) = fixture();
+        let path = host.inner.lock().paths.image_temp.join("drag.png");
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 3)
+            .write_to(&mut file, image::ImageFormat::Png).unwrap();
+        let png = file.into_inner();
+        fs::write(&path, &png).unwrap();
+        let mut image = ClipRecord::new_text("", "fixture");
+        image.kind = ClipKind::ImageClipItem;
+        image.image_path = Some(path.to_str().unwrap().to_owned());
+        image.content_hash = crate::model::sha256_hex(&png);
+        host.store().lock().insert_clip(&image, true).unwrap();
+        let favorite = FavorRecord::from_clip(&image, None);
+        host.store().lock().insert_favor(&favorite).unwrap();
+        let lease = start(&host);
+        let ids = [image.id.clone()];
+        let export = history(&host, lease, &ids).unwrap();
+        assert_eq!(export.items()[0], vec![(c"public.png", png.clone())]);
+        let (_, old_page) = host.macos_history_page(|| ());
+        let revision = host.favorite_drag_revision().unwrap();
+        let prepare = |rev: &str| host.prepare_macos_drag_out(
+            std::slice::from_ref(&favorite.id), None, Some(rev), lease, host.macos_drag_ticket().unwrap(),
+        );
+        assert!(prepare("invalid").is_err());
+        let saved = prepare(&revision).unwrap();
+        assert!(saved.verify());
+        assert_eq!(saved.items()[0], vec![(c"public.png", png)]);
+        fs::write(&path, "replaced").unwrap();
+        assert!(!saved.verify());
+        assert!(history(&host, lease, &ids).is_err());
+        let later = ClipRecord::new_text("later", "fixture");
+        host.store().lock().insert_clip(&later, true).unwrap();
+        assert!(host.prepare_macos_drag_out(
+            &[later.id], old_page.as_ref(), None, lease, host.macos_drag_ticket().unwrap(),
+        ).is_err());
+        let selected = ClipRecord::new_text("selection", "fixture");
+        host.store().lock().insert_clip(&selected, true).unwrap();
+        let current = history(&host, lease, std::slice::from_ref(&selected.id)).unwrap();
+        host.store().lock().delete_clip(&selected.id).unwrap();
+        assert!(!current.verify());
+    }
+}
+
 #[test]
 fn macos_notice_paste_binds_card_policy_revision_epoch_and_idle_output() {
     static EPOCH: AtomicU64 = AtomicU64::new(7);

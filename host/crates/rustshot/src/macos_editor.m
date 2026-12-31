@@ -24,7 +24,6 @@
 extern void rustshot_edit_selection_size(NSWindow *, NSSize, NSRect, void (^)(NSRect));
 extern void rustshot_start_selection(uint32_t, void (^)(id, NSString *));
 extern int rustshot_macos_clipboard_version(int64_t *);
-extern int rustshot_macos_copy_png(const uint8_t *, size_t, int64_t);
 extern int rustshot_publish_capture_png(NSPasteboard *, NSData *, NSInteger);
 extern void rustshot_start_scroll(uint32_t, CGRect, CGSize, BOOL, BOOL, void (^)(id, NSString *));
 extern int rustshot_movie_region(uint32_t, CGRect, CGSize);
@@ -50,7 +49,8 @@ typedef NS_ENUM(NSInteger, RSETool) {
     RSEApplyPin, RSEObjects, RSEWatermark, RSESpotlight, RSELens, RSEEffect, RSEStitch, RSEArrowStyle,
     RSEMosaicBrush, RSEBlur, RSEBlurBrush, RSEFigures, RSESmart,
     RSEEraser, RSEPixelEraser, RSELasso, RSETable, RSEFinish, RSEFillBrush,
-    RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline, RSECopyAndSave, RSECopyAndPin
+    RSETriangle, RSEDiamond, RSEStar, RSEHighlightBox, RSEPolyline, RSECopyAndSave, RSECopyAndPin,
+    RSESaveAndPin, RSECopySaveAndPin, RSECopyText, RSECopyTable, RSECopyQR, RSEOpenQR
 };
 enum { RSEComplete = 48001 }; // A command button, never a stored drawing tool.
 typedef NS_ENUM(NSInteger, RSEObjectAction) {
@@ -63,17 +63,32 @@ typedef NS_ENUM(NSInteger, RSEObjectAction) {
 #import "macos_editor_toolbar.h"
 #import "macos_editor_finish.h"
 
-// One request belongs to one captured display. Only actions that save own a
-// settings snapshot. A pin never reads or writes the general pasteboard.
+typedef NS_ENUM(uint32_t, RSESource) { RSERegion, RSECurrentScreen, RSELastRegion };
+
+// One request belongs to one captured display. No clipboard contents,
+// screenshots, output URLs or action lists are stored with the geometry.
 @interface RSERegionAction : NSObject
 @property(nonatomic) RSETool output;
 @property(nonatomic,strong) RSQOptions *options;
+@property(nonatomic) RSESource source;
+@property(nonatomic) BOOL edit, privateFlow, guardBoard;
+@property(nonatomic) NSInteger clipboardVersion;
+@property(nonatomic) uint64_t generation;
 @end
 @implementation RSERegionAction
 @end
 
 static BOOL rseQuickOutput(RSETool tool) {
-    return tool == RSEQuickSave || tool == RSECopyAndSave;
+    return tool == RSEQuickSave || tool == RSECopyAndSave || tool == RSESaveAndPin || tool == RSECopySaveAndPin;
+}
+
+static BOOL rsePinPair(RSETool tool) {
+    return tool == RSECopyAndPin || tool == RSESaveAndPin || tool == RSECopySaveAndPin;
+}
+
+static BOOL rseClipboardOutput(RSETool tool) {
+    return tool == RSECopy || tool == RSERecognize || tool == RSECopyAndSave || tool == RSECopyAndPin ||
+        tool == RSECopySaveAndPin || tool == RSECopyTable || tool == RSECopyQR;
 }
 
 static RSETool rseCompletionTool(RSQFinish action) {
@@ -98,12 +113,29 @@ static NSString *rseCompletionName(RSQFinish action) {
     }
 }
 
-// Kept only after a successful copy, until the same document is saved,
-// edited or closed. A failed disk write never grants a second clipboard write.
+static NSString *rseFlowName(RSETool output) {
+    switch (output) {
+        case RSECopy: return rseCompletionName(RSQFinishCopy);
+        case RSEQuickSave: return rseCompletionName(RSQFinishSave);
+        case RSECopyAndSave: return rseCompletionName(RSQFinishCopySave);
+        case RSEPin: return rseCompletionName(RSQFinishPin);
+        case RSECopyAndPin: return rseCompletionName(RSQFinishCopyPin);
+        case RSESaveAndPin: return rseBarText(@"快存并贴图",@"Quick Save and Pin");
+        case RSECopySaveAndPin: return rseBarText(@"复制、快存并贴图",@"Copy, Quick Save and Pin");
+        case RSERecognize: return rseBarText(@"识字并复制",@"Recognize and Copy Text");
+        case RSECopyTable: return rseBarText(@"识别并复制表格",@"Recognize and Copy Table");
+        case RSECopyQR: return rseBarText(@"扫码并复制",@"Scan and Copy Code");
+        case RSEOpenQR: return rseBarText(@"扫码并确认打开",@"Scan and Confirm Link");
+        default: return nil;
+    }
+}
+
+// Retain a receipt only for steps already committed to external destinations.
+// A changed document invalidates it. Pin is always the final step.
 @interface RSECopiedOutput : NSObject
 @property(strong) NSData *png;
 @property(copy) BOOL (^current)(void);
-@property BOOL published;
+@property BOOL copied, published, verified;
 @end
 @implementation RSECopiedOutput
 @end
@@ -123,6 +155,13 @@ static RSETool rseRegionTool(uint32_t action) {
         case 2: return RSEPin;
         case 3: return RSERecognize;
         case 4: return RSECopyAndSave;
+        case 5: return RSEQuickSave;
+        case 6: return RSECopyAndPin;
+        case 7: return RSESaveAndPin;
+        case 8: return RSECopySaveAndPin;
+        case 9: return RSECopyTable;
+        case 10: return RSECopyQR;
+        case 11: return RSEOpenQR;
         default: return RSESelect;
     }
 }
@@ -137,8 +176,10 @@ static NSString *rseRegionHint(RSETool output) {
             @"Drag to select. Release to recognize and copy text.    Esc Cancel");
         case RSECopyAndSave: return rseBarText(@"拖动选择区域，松开即复制并快速保存    Esc 取消",
             @"Drag to select. Release to copy and Quick Save.    Esc Cancel");
-        default: return rseBarText(@"拖动选择区域，松开即快速保存    Esc 取消",
+        case RSEQuickSave: return rseBarText(@"拖动选择区域，松开即快速保存    Esc 取消",
             @"Drag to select. Release to Quick Save.    Esc Cancel");
+        default: return [NSString stringWithFormat:rseBarText(@"拖动选择区域，松开即%@    Esc 取消",
+            @"Drag to select. Release to %@.    Esc Cancel"),rseFlowName(output)];
     }
 }
 
@@ -1247,10 +1288,11 @@ static id rseRenderSelection(CGImageRef source, CGRect crop, NSArray<RSEMark *> 
 // must also get a private buffer, never a subimage retaining the desktop.
 static id rseFinalPixels(CGImageRef source, CGRect crop, NSArray<RSEMark *> *marks,
                          RSShape *shape, RSWatermark *watermark, RSFStyle finish, RSETool output) {
-    id pixels = (output == RSEApplyPin || output == RSEPin || output == RSECopyAndPin) && !shape ?
+    id pixels = (output == RSEApplyPin || output == RSEPin || rsePinPair(output)) && !shape ?
         rseComposite(source,crop,marks,watermark)
         : rseRenderSelection(source,crop,marks,shape,watermark);
     switch (output) {
+        case RSESaveAndPin: case RSECopySaveAndPin:
         case RSECopy: case RSESave: case RSEQuickSave: case RSECopyAndSave: case RSECopyAndPin: case RSEPin: case RSEApplyPin:
             return rsfCompose(pixels,finish);
         default: return pixels;
@@ -1913,7 +1955,17 @@ typedef struct {
 @property RSEFinishClick finishClick;
 // Non-nil only until the first valid drag in the dedicated region action.
 @property(strong) RSERegionAction *regionAction;
+@property(strong) RSERegionAction *automatic;
+@property RSETool flowOutput;
+@property BOOL privateFlow;
+@property uint64_t screenGeneration;
 @property(strong) RSECopiedOutput *copiedOutput;
+- (BOOL)acceptRender;
+- (NSPasteboard *)pairedPasteboard;
+- (NSInteger)expectedChangeCount:(NSPasteboard *)board;
+- (void)closeAfterOutput;
+- (void)showText:(NSString *)text paragraphPlan:(NSData *)plan notice:(NSString *)notice;
+- (void)runRegion:(RSERegionAction *)request;
 - (void)renderTool:(RSETool)tool quickOptions:(RSQOptions *)options directText:(BOOL)directText;
 @property(copy) RSEDocumentApply applyToPin;
 @property(strong) RSEPinAccess *pinAccess;
@@ -1949,6 +2001,96 @@ typedef struct {
 // Only one editor can be active, including during save sheets.
 static RSEWindow *rseWindow;
 static BOOL rseOpening;
+
+// Main-thread, process-local geometry only. A display ID alone can be
+// reassigned on reconnect. Compare every desktop frame and physical output.
+static uint32_t rseID(NSScreen *screen);
+static NSDictionary *rseScreenLayout(void) {
+    NSMutableDictionary *layout = [NSMutableDictionary dictionary];
+    CGDirectDisplayID online[33];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(33,online,&count) != kCGErrorSuccess || !count || count > 32) return nil;
+    NSMutableDictionary *mirrors = [NSMutableDictionary dictionary];
+    for (uint32_t i=0; i<count; ++i) mirrors[@(online[i])] = @(CGDisplayMirrorsDisplay(online[i]));
+    layout[@"mirrors"] = mirrors.copy;
+    for (NSScreen *screen in NSScreen.screens) {
+        uint32_t display = rseID(screen);
+        if (!display || !CGDisplayIsActive(display) || !mirrors[@(display)]) return nil;
+        CFUUIDRef idRef = CGDisplayCreateUUIDFromDisplayID(display);
+        if (!idRef) return nil;
+        NSString *uuid = CFBridgingRelease(CFUUIDCreateString(NULL,idRef));
+        CFRelease(idRef);
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+        if (!mode) return nil;
+        size_t w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        double rotation = CGDisplayRotation(display);
+        if (!uuid.length || !w || !h || !isfinite(rotation) || NSIsEmptyRect(screen.frame)) return nil;
+        layout[@(display)] = @[uuid,[NSValue valueWithRect:screen.frame],@(screen.backingScaleFactor),
+            [NSValue valueWithRect:CGDisplayBounds(display)],@(rotation),@(w),@(h)];
+    }
+    return layout.copy;
+}
+
+@interface RSERegionMemory : NSObject
+@property(copy) NSDictionary *layout;
+@property uint64_t generation;
+@property uint32_t display;
+@property NSSize size;
+@property NSRect crop;
+- (void)forget;
+- (uint64_t)observe:(NSDictionary *)layout display:(uint32_t)display;
+- (void)remember:(NSRect)crop size:(NSSize)size display:(uint32_t)display;
+- (NSRect)recover:(uint32_t)display size:(NSSize)size;
+@end
+@implementation RSERegionMemory
+- (void)forget {
+    self.display = 0;
+    self.crop = NSZeroRect;
+    self.size = NSZeroSize;
+    if (!++_generation) ++_generation;
+}
+- (uint64_t)observe:(NSDictionary *)layout display:(uint32_t)display {
+    if (![self.layout isEqual:layout]) { [self forget]; self.layout = layout; }
+    return layout[@(display)] ? self.generation : 0;
+}
+- (void)remember:(NSRect)crop size:(NSSize)size display:(uint32_t)display {
+    [self forget];
+    NSRect full = {NSZeroPoint,size};
+    if (!self.layout[@(display)] || NSIsEmptyRect(crop) || !NSContainsRect(full,crop) ||
+        !NSEqualRects(NSIntegralRect(crop),crop) || NSEqualRects(full,crop)) return;
+    self.display = display;
+    self.crop = crop;
+    self.size = size;
+}
+- (NSRect)recover:(uint32_t)display size:(NSSize)size {
+    return display && self.display == display && NSEqualSizes(size,self.size) ? self.crop : NSZeroRect;
+}
+@end
+
+static RSERegionMemory *rseSession;
+static uint64_t rseScreenGeneration(uint32_t display) {
+    if (!display || !NSThread.isMainThread) return 0;
+    if (!rseSession) {
+        rseSession = [RSERegionMemory new];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { [rseSession forget]; }];
+    }
+    return [rseSession observe:rseScreenLayout() display:display];
+}
+void rustshot_macos_forget_last_region(void) {
+    if (NSThread.isMainThread) [rseSession forget];
+}
+uint64_t rustshot_macos_region_screen(uint32_t display, uint32_t source) {
+    if (!NSThread.isMainThread || !display || source > RSELastRegion) return 0;
+    @autoreleasepool {
+        @try {
+            uint64_t generation = rseScreenGeneration(display);
+            if (source == RSELastRegion && rseSession.display != display) return 0;
+            return generation;
+        } @catch (NSException *error) { [rseSession forget]; return 0; }
+    }
+}
 
 bool rustshot_macos_editor_active(void) {
     if (!NSThread.isMainThread) return false;
@@ -2083,6 +2225,7 @@ static BOOL rseCopyString(NSString *text) {
 #import "macos_editor_find.h"
 #import "macos_editor_groups.h"
 #import "macos_editor_document.h"
+#import "macos_editor_recognition_actions.h"
 
 // Use the same conservative coverage test as grouping, before AND after a
 // turn. A clipped member, a covered label or a sampling effect locks the
@@ -2678,6 +2821,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)configure {
     self.captureDocument = self.overlay || self.captureDocument || self.stitchBase.origin.captureDocument;
+    if (self.stitchBase) {
+        self.flowOutput = self.stitchBase.origin.flowOutput;
+        self.privateFlow = self.stitchBase.origin.privateFlow;
+    }
     self.onFinish = !self.captureDocument ? RSQFinishCopy :
         self.stitchBase ? self.stitchBase.origin.onFinish : rsqCurrentFinish();
     self.zoom = 1;
@@ -2810,7 +2957,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     RSShape *draft = self.shapeDraft;
     RSShapeInfo info = draft ? draft.info : (RSShapeInfo){0};
     BOOL ready = info.polygon ? info.count >= 3 : info.outputWidth != 0;
-    NSString *completion = rseCompletionName(self.onFinish);
+    NSString *completion = rseFlowName(self.flowOutput) ?: rseCompletionName(self.onFinish);
     RSETool active = self.lasso ? RSELasso : draft ? (info.polygon ? RSEPolygon : RSERegions) : self.tool;
     for (NSButton *button in self.bar.subviews) {
         NSInteger i = button.tag;
@@ -2988,6 +3135,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 info.count,info.outputWidth,info.outputHeight];
     }
     else if (self.regionAction) self.hint.stringValue = rseRegionHint(self.regionAction.output);
+    else if (!valid && self.flowOutput)
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(
+            @"拖动框选，编辑后按 ↩ %@    Esc 取消",@"Select and edit. Press Return to %@.    Esc Cancel"),completion];
     else if (valid && self.tool == RSELocalFill)
         self.hint.stringValue = rseBarText(@"拖出矩形，四周留 2 像素背景    ·    填充不用于脱敏    Esc 取消",
             @"Leave a 2 px border for local fill. Use Solid cover for private content.    Esc Cancel");
@@ -4966,9 +5116,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     // leaves an ordinary editable selection, never another armed drag.
     self.regionAction = nil;
     [self commitRectangle:crop];
-    if (request) {
-        [self renderTool:request.output quickOptions:request.options directText:request.output == RSERecognize];
-    }
+    if (request) [self runRegion:request];
 }
 - (void)mouseUp:(NSEvent *)event {
     RSEFinishClick click = self.finishClick;
@@ -5227,7 +5375,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     rseBarText(@"未添加高亮，请重新识别。",@"No highlights added. Recognize the text again.");
                 return;
             }
-            if (response == RSEFindCopy && form.publisher.published) [window close];
+            if (response == RSEFindCopy && form.publisher.published) [canvas closeAfterOutput];
         } @finally { [form discard]; }
     }];
 }
@@ -5286,7 +5434,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     publisher.status = status;
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result == RSEFindCopy && publisher.published && publisher.pass.current &&
-            self.window && self.window == rseWindow && self.window.contentView == self) [self.window close];
+            self.window && self.window == rseWindow && self.window.contentView == self) [self closeAfterOutput];
     }];
     // NSAlert installs its own dismiss actions during layout. Leave Back alone.
     copy.target = publisher;
@@ -5299,13 +5447,13 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.saving = self.working = YES;
     [self refresh];
     self.hint.stringValue = rseBarText(@"正在准备另存图片…",@"Preparing to save the image…");
-    rsqSaveImageAs(png,self.window,^BOOL {
+    rsqSaveImageAsPolicy(png,self.window,!self.privateFlow,^BOOL {
         return self.window && self.window == rseWindow && self.window.contentView == self && self.saving;
     },^(NSURL *saved, NSString *error) {
         self.saving = self.working = NO;
         if (!self.window || self.window != rseWindow || self.window.contentView != self) return;
         [self refresh];
-        if (saved) [self.window close];
+        if (saved) [self closeAfterOutput];
         else if (error) self.hint.stringValue = error;
     });
 }
@@ -5319,12 +5467,51 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (NSPasteboard *)pairedPasteboard { return NSPasteboard.generalPasteboard; }
 
+- (NSInteger)expectedChangeCount:(NSPasteboard *)board {
+    if (!board) return -1;
+    NSInteger current = board.changeCount;
+    return self.automatic.guardBoard && current != self.automatic.clipboardVersion ? -1 : current;
+}
+
+- (void)closeAfterOutput {
+    if (self.screenGeneration && self.displayID && self.window == rseWindow && rseWindow.contentView == self) {
+        @try {
+            if (self.screenGeneration == rseScreenGeneration(self.displayID)) {
+                // Never replay the bounding box of holes or sample raw
+                // desktop pixels underneath an earlier privacy layer.
+                BOOL safe = !self.shape && !self.stitchBase && !rseWindow.parked.hasResultEdits &&
+                    !rseSensitivePin(self.marks,nil,NO,NO,self.selection,self.full);
+                [rseSession remember:safe ? self.selection : NSZeroRect size:self.full.size display:self.displayID];
+            }
+        } @catch (NSException *e) { [rseSession forget]; }
+    }
+    [self.window close];
+}
+
+// Only the first automatic execution carries the original clipboard ticket.
+// An explicit retry is a new authorization, subject to the output receipt.
+- (uint64_t)currentScreenGeneration { return rseScreenGeneration(self.displayID); }
+- (void)runRegion:(RSERegionAction *)request {
+    if (!request || self.working || self.saving || self.scrolling || self.window.attachedSheet ||
+        NSIsEmptyRect(self.selection)) return;
+    if (request.generation && request.generation != self.currentScreenGeneration) {
+        [self refresh];
+        self.hint.stringValue = rseBarText(@"显示器已变更，未自动输出。请取消后重新截图。",
+            @"Display changed. Automatic action stopped. Cancel and take a new screenshot.");
+        return;
+    }
+    self.automatic = request;
+    @try {
+        [self renderTool:request.output quickOptions:request.options directText:request.output == RSERecognize];
+    } @finally { self.automatic = nil; }
+}
+
 - (BOOL)placePin:(id)pixels png:(NSData *)png document:(RSEPinDocument *)document sensitive:(BOOL)sensitive {
     return pixels && !self.pinAccess.revoked &&
         rustshot_macos_pin_document((__bridge CGImageRef)pixels,png,document,sensitive) == 0;
 }
 
-- (void)saveCopiedOutput:(RSQOptions *)options {
+- (void)saveCopiedOutput:(RSQOptions *)options thenPin:(void (^)(void))pin {
     RSECopiedOutput *output = self.copiedOutput;
     if (!output || !output.current() || !rseWindow || self.window != rseWindow ||
         rseWindow.contentView != self || self.window.attachedSheet) {
@@ -5336,13 +5523,18 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     self.bar.hidden = self.hint.hidden = NO;
     if (output.published) {
-        self.hint.stringValue = rseBarText(@"已复制并写入文件，请先核对目录。另存副本请按 ⌘S。",
-            @"Copied and written. Check the folder first. Use ⌘S for a separate copy.");
+        if (pin && output.verified) { pin(); return; }
+        self.saving = self.working = NO;
+        [self refresh];
+        self.hint.stringValue = rseBarText(@"文件已写入，请先核对目录。另存副本请按 ⌘S。",
+            @"File already written. Check the folder first. Use ⌘S for a separate copy.");
         return;
     }
     self.saving = self.working = YES;
     [self refresh];
-    self.hint.stringValue = rseBarText(@"已复制，正在快速保存…",@"Copied. Saving to the Quick Save folder…");
+    self.hint.stringValue = output.copied ?
+        rseBarText(@"已复制，正在快速保存…",@"Copied. Saving to the Quick Save folder…") :
+        rseBarText(@"正在快速保存，成功后贴图…",@"Saving before pinning…");
     rsqSaveReport(output.png,options,^(NSURL *url, NSString *failure, BOOL published) {
         self.saving = self.working = NO;
         if (!rseWindow || self.window != rseWindow || rseWindow.contentView != self) return;
@@ -5350,19 +5542,29 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             self.copiedOutput = nil;
             [self refresh];
             self.hint.stringValue = published ?
-                rseBarText(@"已复制并写入之前的图片，请检查保存目录。",@"The earlier image was copied and written. Check the save folder.") :
-                rseBarText(@"之前的图片已复制，快存失败。请核对当前图片。",@"The earlier image was copied. Quick Save failed. Review the current image.");
+                rseBarText(@"已写入之前的图片，请检查保存目录。",@"Earlier image written. Check the save folder.") :
+                rseBarText(@"快存失败。请核对当前图片。",@"Quick Save failed. Review the current image.");
             return;
         }
         output.published = published;
+        output.verified = url != nil;
         if (published) output.png = nil;
         if (url) {
+            if (pin) { pin(); return; }
             self.copiedOutput = nil;
-            [self.window close];
+            [self closeAfterOutput];
             return;
         }
+        if (!published && !output.copied) self.copiedOutput = nil;
         [self refresh];
-        self.hint.stringValue = published ?
+        if (pin) {
+            NSString *prefix = output.copied ? rseBarText(@"已复制。",@"Copied. ") : @"";
+            self.hint.stringValue = [prefix stringByAppendingString:published ?
+                rseBarText(@"文件已写入但位置无法确认，未贴图。请核对目录或按 ⌘P 单独贴图。",
+                    @"File written but unverified. Check the folder or use ⌘P to pin only.") :
+                rseBarText(@"快存失败，未贴图。检查目录后按 ↩ 重试剩余步骤。",
+                    @"Quick Save failed. Nothing pinned. Check the folder, then press Return to retry the remaining steps.")];
+        } else self.hint.stringValue = published ?
             rseBarText(@"已复制，文件已写入但位置无法确认。请核对目录，未登记图库。",
                 @"Copied. File location unverified. Check the folder. No gallery entry added.") :
             rseBarText(@"已复制，快存失败。检查保存设置后按 ⇧⌘↩ 只重试保存，或按 ⌘S 另存为。",
@@ -5372,34 +5574,44 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 
 - (void)renderTool:(RSETool)tool quickOptions:(RSQOptions *)options directText:(BOOL)directText {
-    BOOL pairPin = tool == RSECopyAndPin;
+    uint64_t generation = self.flowOutput ? self.screenGeneration : 0;
+    if (generation && generation != self.currentScreenGeneration) {
+        [self refresh];
+        self.hint.stringValue = rseBarText(@"显示器已变更。请取消后重新截图。",
+            @"Display changed. Cancel and take a new screenshot.");
+        return;
+    }
+    if (tool == RSECopyTable || tool == RSECopyQR || tool == RSEOpenQR) {
+        rseDirectRecognition(self,tool);
+        return;
+    }
+    BOOL pairPin = rsePinPair(tool);
+    BOOL savePin = pairPin && rseQuickOutput(tool);
     BOOL paired = tool == RSECopyAndSave || pairPin;
     RSECopiedOutput *receipt = nil;
     if ((rseQuickOutput(tool) || pairPin) && self.copiedOutput) {
         if (!self.copiedOutput.current()) self.copiedOutput = nil;
         else if (pairPin) receipt = self.copiedOutput;
-        else { [self saveCopiedOutput:options]; return; }
+        else { [self saveCopiedOutput:options thenPin:nil]; return; }
     }
+    if (savePin && receipt.published && !receipt.verified) {
+        [self saveCopiedOutput:options thenPin:nil];
+        return;
+    }
+    BOOL needCopy = paired && rseClipboardOutput(tool) && !receipt.copied;
     int64_t version = -1;
     NSPasteboard *board = nil;
-    if (paired && !receipt) {
+    if (needCopy || tool == RSECopy || directText) {
         @try {
             board = self.pairedPasteboard;
-            if (board) version = board.changeCount;
+            version = [self expectedChangeCount:board];
         } @catch (NSException *error) {}
         if (version < 0) {
             [self refresh];
-            self.hint.stringValue = pairPin ?
-                rseBarText(@"剪贴板不可用，未贴图。只贴图请按 ⌘P。",@"Clipboard unavailable. Nothing pinned. Use ⌘P to pin only.") :
-                rseBarText(@"剪贴板不可用，未保存。只快存请按 ⌃⌘S。",
-                @"Clipboard unavailable. Nothing saved. Use ⌃⌘S to save only.");
+            self.hint.stringValue = rseBarText(@"剪贴板已变化或不可用，未执行。请核对后重试。",
+                @"Clipboard changed or unavailable. Nothing done. Review before retrying.");
             return;
         }
-    }
-    if ((tool == RSECopy || directText) && rustshot_macos_clipboard_version(&version) != 0) {
-        [self refresh];
-        self.hint.stringValue = rseBarText(@"剪贴板不可用",@"Clipboard unavailable.");
-        return;
     }
     BOOL analyze = tool == RSERecognize || tool == RSECode || tool == RSETable;
     RSEFindPass *find = tool == RSERecognize && !directText ? [[RSEFindPass alloc] initWithCanvas:self] : nil;
@@ -5412,7 +5624,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (quick || paired) self.bar.hidden = self.hint.hidden = NO;
     self.working = YES;
     [self refresh];
-    self.hint.stringValue = receipt ? rseBarText(@"已复制，正在重试贴图…",@"Already copied. Retrying Pin…") :
+    self.hint.stringValue = receipt ? rseBarText(@"正在重试未完成的步骤…",@"Retrying the remaining steps…") :
+        savePin ? [NSString stringWithFormat:@"%@…",rseFlowName(tool)] :
         pairPin ? rseBarText(@"正在生成图片，准备复制并贴图…",@"Preparing to copy and pin…") : paired ?
         rseBarText(@"正在生成图片，准备复制并快存…",@"Preparing to copy and Quick Save…") : quick ?
         rseBarText(@"正在快速保存…",@"Saving to the Quick Save folder…") : analyze ?
@@ -5464,6 +5677,13 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 RSECanvas *canvas = weak;
                 if (!canvas || !rseWindow || canvas.window != rseWindow || rseWindow.contentView != canvas ||
                     ![canvas acceptRender]) return;
+                if (generation && generation != canvas.currentScreenGeneration) {
+                    canvas.saving = canvas.working = NO;
+                    [canvas refresh];
+                    canvas.hint.stringValue = rseBarText(@"显示器已变更，已停止输出。请取消后重新截图。",
+                        @"Display changed. Output stopped. Cancel and take a new screenshot.");
+                    return;
+                }
                 if (paired) {
                     RSECopiedOutput *output = receipt ?: [RSECopiedOutput new];
                     if (!receipt) output.current = ^BOOL{
@@ -5480,7 +5700,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                             @"Image unavailable or over 64 MB. Nothing pinned. Select a smaller area.") :
                             rseBarText(@"图片无法生成或超过 64 MB，未复制或保存。请缩小选区。",
                             @"Image unavailable or over 64 MB. Nothing copied or saved. Select a smaller area.");
-                    else if (!receipt && rustshot_publish_capture_png(board,png,version))
+                    else if (needCopy && rustshot_publish_capture_png(board,png,version))
                         problem = pairPin ? rseBarText(@"剪贴板已变化或复制失败，未贴图。只贴图请按 ⌘P。",
                             @"Clipboard changed or copy failed. Nothing pinned. Use ⌘P to pin only.") :
                             rseBarText(@"剪贴板已变化或复制失败，未保存。只快存请按 ⌃⌘S。",
@@ -5491,28 +5711,37 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                         canvas.hint.stringValue = problem;
                         return;
                     }
-                    if (!receipt) {
-                        output.png = png;
-                        canvas.copiedOutput = output;
-                    }
+                    if (needCopy) output.copied = YES;
+                    if (!output.published) output.png = png;
+                    canvas.copiedOutput = output;
                     if (pairPin) {
-                        // Commit the same protected render to both destinations.
-                        // On failure keep only the normal copy receipt. A retry
-                        // rebuilds the pin without reading or writing the board.
-                        BOOL pinned = NO;
-                        @try {
-                            if (output.current() && rseWindow && canvas.window == rseWindow &&
-                                rseWindow.contentView == canvas && !canvas.window.attachedSheet)
-                                pinned = [canvas placePin:pinPixels png:png document:document sensitive:sensitive];
-                        } @catch (NSException *error) {}
-                        canvas.saving = canvas.working = NO;
-                        if (pinned) { canvas.copiedOutput = nil; [canvas.window close]; return; }
-                        [canvas refresh];
-                        canvas.hint.stringValue = rseBarText(@"已复制，贴图失败。关闭其他贴图后再试，画面未变时只重试贴图。",
-                            @"Copied. Pin failed. Close other pins and try again. An unchanged image only retries Pin.");
+                        // Hold the shared render only while publishing. A pin
+                        // failure keeps the receipt, never another desktop buffer.
+                        void (^pin)(void) = ^{
+                            canvas.saving = canvas.working = YES;
+                            BOOL pinned = NO;
+                            @try {
+                                if (output == canvas.copiedOutput && output.current() && rseWindow &&
+                                    (!generation || canvas.currentScreenGeneration == generation) &&
+                                    canvas.window == rseWindow && rseWindow.contentView == canvas &&
+                                    !canvas.window.attachedSheet)
+                                    pinned = [canvas placePin:pinPixels png:png document:document sensitive:sensitive];
+                            } @catch (NSException *error) {}
+                            canvas.saving = canvas.working = NO;
+                            if (pinned) { canvas.copiedOutput = nil; [canvas closeAfterOutput]; return; }
+                            [canvas refresh];
+                            NSString *done = output.verified ? (output.copied ?
+                                rseBarText(@"已复制并快存",@"Copied and saved") : rseBarText(@"已快存",@"Saved")) :
+                                rseBarText(@"已复制",@"Copied");
+                            canvas.hint.stringValue = [NSString stringWithFormat:rseBarText(
+                                @"%@，贴图失败。关闭其他贴图后再试，画面未变时只重试贴图。",
+                                @"%@. Pin failed. Close other pins and try again. An unchanged image only retries Pin."),done];
+                        };
+                        if (savePin) [canvas saveCopiedOutput:options thenPin:pin];
+                        else pin();
                         return;
                     }
-                    [canvas saveCopiedOutput:options];
+                    [canvas saveCopiedOutput:options thenPin:nil];
                     return;
                 }
                 if (pinOutput && !rseCurrentPinRender(canvas,revision,source,crop,marks,shape,watermark,finish)) {
@@ -5526,10 +5755,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     canvas.saving = YES;
                     RSEPublish result = RSEPublishFailed;
                     @try {
-                        result = rsePublishString(NSPasteboard.generalPasteboard,version,text,YES);
+                        result = rsePublishString(board,version,text,YES);
                     } @catch (NSException *e) {}
                     canvas.saving = canvas.working = NO;
-                    if (result == RSEPublished) { [canvas.window close]; return; }
+                    if (result == RSEPublished) { [canvas closeAfterOutput]; return; }
                     [canvas refresh];
                     if (result == RSEPublishEmpty || !text.length) {
                         [canvas showText:(text ? @"" : nil) paragraphPlan:nil notice:nil];
@@ -5561,10 +5790,21 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     return;
                 }
                 if (quick && png.length) {
-                    rsqSavePNG(png,options,^(NSURL *url, NSString *failure) {
+                    rsqSaveReport(png,options,^(NSURL *url, NSString *failure, BOOL published) {
                         canvas.saving = canvas.working = NO;
+                        if (!rseWindow || canvas.window != rseWindow || rseWindow.contentView != canvas) return;
+                        if (published && !url) {
+                            // A completed rename is not safe to repeat, even if
+                            // revalidation could not establish the final path.
+                            RSECopiedOutput *written = [RSECopiedOutput new];
+                            written.current = ^BOOL{
+                                return rseCurrentPinRender(weak,revision,source,crop,marks,shape,watermark,finish);
+                            };
+                            written.published = YES;
+                            canvas.copiedOutput = written;
+                        }
                         [canvas refresh];
-                        if (url) [canvas.window close];
+                        if (url) [canvas closeAfterOutput];
                         else canvas.hint.stringValue = failure;
                     });
                     return;
@@ -5603,11 +5843,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                             @"Could not create the pin. Edits kept. Retry, select a smaller area or close other pins.");
                         return;
                     }
-                } else if (rustshot_macos_copy_png(png.bytes, png.length, version) != 0) {
+                } else if (rustshot_publish_capture_png(board,png,version) != 0) {
                     canvas.hint.stringValue = rseBarText(@"剪贴板已变化或不可用，请重试",@"Clipboard changed or unavailable. Try again.");
                     return;
                 }
-                [canvas.window close];
+                [canvas closeAfterOutput];
             });
         }
     });
@@ -5637,6 +5877,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 self.working = self.scrolling = NO;
                 if (!original || original != rseWindow) return;
                 if (image && rsePresent(image,0,nil,nil,nil,nil,YES) == 0) {
+                    RSECanvas *result = (RSECanvas *)rseWindow.contentView;
+                    result.privateFlow = self.privateFlow;
+                    result.flowOutput = self.flowOutput;
+                    [result refresh];
                     [original close];
                     return;
                 }
@@ -5652,7 +5896,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (!self.canArrangeTools || !self.source || self.regionAction || NSIsEmptyRect(self.selection) ||
         !NSContainsRect(self.full,self.selection) ||
         (self.window && (self.window.contentView != self || self.window.firstResponder != self))) return;
-    RSETool tool = self.captureDocument ? rseCompletionTool(self.onFinish) : RSECopy;
+    RSETool tool = self.captureDocument ? (self.flowOutput ?: rseCompletionTool(self.onFinish)) : RSECopy;
+    if (tool == RSERecognize) tool = RSECopyText;
     if (tool == RSESelect) {
         self.bar.hidden = self.hint.hidden = NO;
         self.hint.stringValue = rseBarText(@"无法载入完成动作，请检查“保存与输出”或单独选择复制、另存或贴图。",
@@ -5684,7 +5929,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return;
     }
     if (tool == RSEApplyPin && (!self.applyToPin || self.overlay)) return;
-    if ((tool == RSEPin || tool == RSEApplyPin || tool == RSECopyAndPin) && self.pinAccess.revoked) {
+    if ((tool == RSEPin || tool == RSEApplyPin || rsePinPair(tool)) && self.pinAccess.revoked) {
         self.hint.stringValue = rseBarText(@"原贴图已裁剪或进入隐私保护，不能再次贴出。请完成打码后重新打开。",
             @"The original pin was cropped or protected. Finish redaction and reopen it before pinning.");
         return;
@@ -5817,7 +6062,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         (!self.displayID || self.marks.count || self.shape || self.watermark || rsfEnabled(self.finishStyle))) return;
     // Recognition exposes source pixels too. Copying its text closes the
     // editor, so confirm before showing a potentially unredacted result.
-    BOOL recognize = tool == RSERecognize || tool == RSECode || tool == RSETable;
+    BOOL recognize = tool == RSERecognize || tool == RSECode || tool == RSETable ||
+        tool == RSECopyTable || tool == RSECopyText || tool == RSECopyQR || tool == RSEOpenQR;
     BOOL exits = tool == RSECopy || tool == RSESave || rseQuickOutput(tool) || tool == RSEPin || tool == RSECopyAndPin ||
         tool == RSEApplyPin || tool == RSEScroll || tool == RSEMovie || recognize;
     if (exits && !confirmed && owner.parked.hasResultEdits) {
@@ -5871,10 +6117,12 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             [self rememberParameters:@{@"weight":@(self.weightIndex)}];
             break;
         case RSECopy: case RSESave: case RSEQuickSave: case RSECopyAndSave: case RSECopyAndPin: case RSEPin: case RSEApplyPin:
+        case RSESaveAndPin: case RSECopySaveAndPin: case RSECopyText: case RSECopyTable: case RSECopyQR: case RSEOpenQR:
         case RSERecognize: case RSECode: case RSETable: {
-        RSQOptions *options = rseQuickOutput(tool) ? (self.regionAction.options ?: rsqCurrent()) : nil;
-        self.regionAction = nil;
-        [self renderTool:tool quickOptions:options directText:NO];
+            RSQOptions *options = rseQuickOutput(tool) ? (self.regionAction.options ?: rsqCurrent()) : nil;
+            if (self.privateFlow && options) options = rsqWithoutHistory(options);
+            self.regionAction = nil;
+            [self renderTool:tool == RSECopyText ? RSERecognize : tool quickOptions:options directText:tool == RSECopyText];
             return;
         }
         default:
@@ -6359,6 +6607,36 @@ uint32_t rustshot_macos_pointer_display(void) {
         if (NSPointInRect(NSEvent.mouseLocation, screen.frame)) return rseID(screen);
     return rseID(NSScreen.mainScreen);
 }
+
+static BOOL rsePrepareRegion(RSECanvas *canvas, RSERegionAction *request, RSERegionMemory *memory) {
+    if (!request) return YES;
+    if (!canvas.overlay || !canvas.displayID || !canvas.source || !rseFlowName(request.output) ||
+        !request.generation || request.generation != memory.generation) return NO;
+    NSRect selection = NSZeroRect;
+    switch (request.source) {
+        case RSERegion: break;
+        case RSECurrentScreen: selection = canvas.full; break;
+        case RSELastRegion:
+            selection = [memory recover:canvas.displayID size:canvas.full.size];
+            if (NSIsEmptyRect(selection) || !NSContainsRect(canvas.full,selection) ||
+                NSEqualRects(canvas.full,selection)) return NO;
+            break;
+        default: return NO;
+    }
+    canvas.selection = selection;
+    canvas.flowOutput = request.output;
+    canvas.privateFlow = request.privateFlow;
+    canvas.regionAction = !request.edit ? request : nil;
+    return YES;
+}
+
+static void rseStartPreparedRegion(RSECanvas *canvas) {
+    RSERegionAction *request = canvas.regionAction;
+    if (!request || request.source == RSERegion) return;
+    canvas.regionAction = nil;
+    [canvas runRegion:request];
+}
+
 static int rsePresent(id source, uint32_t display, RSERegionAction *region,
                       RSEDocumentApply apply, RSEPinDocument *document, RSEPinAccess *access, BOOL capture) {
     if (!source) return 1;
@@ -6368,7 +6646,10 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
         for (NSScreen *candidate in NSScreen.screens)
             if (rseID(candidate) == display) screen = candidate;
     }
-    if (!screen) return 2;
+    int stale = region.source == RSELastRegion ? 5 : 2;
+    if (!screen) return stale;
+    uint64_t generation = rseScreenGeneration(display);
+    if (region && (!generation || region.generation != generation)) return stale;
     NSRect frame = screen.frame;
     NSWindowStyleMask style = NSWindowStyleMaskBorderless;
     if (!display) {
@@ -6397,10 +6678,11 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
     canvas.overlay = display != 0;
     canvas.captureDocument = capture;
     canvas.displayID = display;
-    canvas.regionAction = region;
+    canvas.screenGeneration = generation;
     canvas.applyToPin = apply;
     canvas.pinAccess = access;
     canvas.source = source;
+    if (!rsePrepareRegion(canvas,region,rseSession)) { [window close]; return stale; }
     canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     canvas.toolPresets = rsepProfile;
     [canvas configure];
@@ -6411,6 +6693,7 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
     [window makeFirstResponder:canvas];
     [NSApp activateIgnoringOtherApps:YES];
     [window makeKeyAndOrderFront:nil];
+    rseStartPreparedRegion(canvas);
     return 0;
 }
 
@@ -6448,7 +6731,9 @@ static void rseLoad(NSData *bytes, NSURL *url, uint32_t display, RSERegionAction
                 @try { status = rsePresent(source,display,region,nil,nil,nil,display != 0); } @catch (NSException *e) {}
                 if (status) {
                     NSAlert *alert = [NSAlert new];
-                    alert.messageText = status == 2 ? rseBarText(@"显示器已变更，请重新截图",
+                    alert.messageText = status == 5 ? rseBarText(@"上次选区不可用，请在当前屏幕重新框选。",
+                        @"Last region unavailable. Select a new rectangle on this display.") :
+                        status == 2 ? rseBarText(@"显示器已变更，请重新截图",
                         @"The display changed. Take another screenshot.") :
                         rseBarText(@"无法读取图片，请选择不超过 64 MB、4000 万像素的本地静态图片",
                             @"Could not read the image. Choose a local still image up to 64 MB and 40 megapixels.");
@@ -6521,15 +6806,38 @@ static int rseOpenBytes(const uint8_t *bytes, size_t length, uint32_t display, R
 int rustshot_macos_editor(const uint8_t *bytes, size_t length, uint32_t display) {
     return rseOpenBytes(bytes,length,display,RSESelect);
 }
-int rustshot_macos_direct_region(const uint8_t *bytes, size_t length, uint32_t display, uint32_t action) {
+int rustshot_macos_region_flow(const uint8_t *bytes, size_t length, uint32_t display, uint32_t action,
+                              bool edit, bool keepHistory, uint32_t source) {
     if (!display) return 2;
     RSETool tool = rseRegionTool(action);
-    if (tool == RSESelect) return 1;
-    return rseOpenBytes(bytes,length,display,tool);
+    if (tool == RSESelect || source > RSELastRegion || !bytes || !length || length > rseLimit) return 1;
+    if (!NSThread.isMainThread) return 4;
+    if (rseWindow || rseOpening) return 3;
+    @autoreleasepool {
+        @try {
+            uint64_t generation = rustshot_macos_region_screen(display,source);
+            if (!generation) return source == RSELastRegion ? 5 : 2;
+            RSERegionAction *request = rseRegionAction(tool);
+            request.edit = edit;
+            request.source = (RSESource)source;
+            request.generation = generation;
+            request.privateFlow = !keepHistory;
+            if (request.options && !keepHistory) request.options = rsqWithoutHistory(request.options);
+            if (!edit && rseClipboardOutput(tool)) {
+                int64_t version = -1;
+                if (rustshot_macos_clipboard_version(&version) || version < 0) return 4;
+                request.guardBoard = YES;
+                request.clipboardVersion = (NSInteger)version;
+            }
+            return rseOpen([NSData dataWithBytes:bytes length:length],display,request);
+        } @catch (NSException *e) { return 4; }
+    }
+}
+int rustshot_macos_direct_region(const uint8_t *bytes, size_t length, uint32_t display, uint32_t action) {
+    return rustshot_macos_region_flow(bytes,length,display,action,false,true,RSERegion);
 }
 int rustshot_macos_quick_region(const uint8_t *bytes, size_t length, uint32_t display) {
-    if (!display) return 2;
-    return rseOpenBytes(bytes,length,display,RSEQuickSave);
+    return rustshot_macos_region_flow(bytes,length,display,5,false,true,RSERegion);
 }
 int rustshot_macos_edit_image(const uint8_t *bytes, size_t length) {
     return rustshot_macos_editor(bytes,length,0);
@@ -7316,11 +7624,13 @@ static int rseSmokeEditing(RSECanvas *canvas) {
 // Intercept the last UI step. Neither action may touch a real file or panel.
 @interface RSESaveProbe : RSECanvas
 @property RSETool command;
+@property uint64_t fixtureGeneration;
 @property(strong) RSQOptions *destination;
 @property BOOL directText;
 @property NSUInteger emissions;
 @end
 @implementation RSESaveProbe
+- (uint64_t)currentScreenGeneration { return self.fixtureGeneration; }
 - (void)renderTool:(RSETool)tool quickOptions:(RSQOptions *)options directText:(BOOL)directText {
     self.command = tool;
     self.destination = options;
@@ -7540,11 +7850,12 @@ static int rseSmokeObjects(id source) {
 }
 
 static int rseSmokeDirectRegions(id source) {
-    const RSETool expected[] = {RSESelect,RSECopy,RSEPin,RSERecognize,RSECopyAndSave};
-    if (rseRegionTool(0) != RSESelect || rseRegionTool(5) != RSESelect ||
-        rustshot_macos_direct_region(NULL,0,0,1) != 2 || rustshot_macos_direct_region(NULL,0,1,5) != 1)
+    const RSETool expected[] = {RSESelect,RSECopy,RSEPin,RSERecognize,RSECopyAndSave,
+        RSEQuickSave,RSECopyAndPin,RSESaveAndPin,RSECopySaveAndPin,RSECopyTable,RSECopyQR,RSEOpenQR};
+    if (rseRegionTool(0) != RSESelect || rseRegionTool(12) != RSESelect ||
+        rustshot_macos_direct_region(NULL,0,0,1) != 2 || rustshot_macos_direct_region(NULL,0,1,12) != 1)
         return 560;
-    for (uint32_t mode=1; mode<=4; ++mode) {
+    for (uint32_t mode=1; mode<sizeof(expected)/sizeof(expected[0]); ++mode) {
         RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,320,240)];
         v.overlay = YES;
         v.displayID = 1;
@@ -7553,7 +7864,7 @@ static int rseSmokeDirectRegions(id source) {
         [v configure];
         [v layoutSubtreeIfNeeded];
         RSQOptions *snapshot = v.regionAction.options;
-        if (v.regionAction.output != expected[mode] || (snapshot != nil) != (mode == 4) ||
+        if (v.regionAction.output != expected[mode] || (snapshot != nil) != rseQuickOutput(expected[mode]) ||
             ![v.hint.stringValue isEqual:rseRegionHint(expected[mode])] || v.allowsSelectionSize ||
             [(NSButton *)[v.bar viewWithTag:RSERegions] isEnabled]) return 561;
         [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,40,70)];
@@ -7593,6 +7904,78 @@ static int rseSmokeDirectRegions(id source) {
             characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
         if (![v performKeyEquivalent:all] || v.regionAction || !NSEqualRects(v.selection,v.full) ||
             v.emissions != 2) return 570;
+    }
+    return 0;
+}
+
+static int rseSmokeFlowSources(id source) {
+    RSERegionMemory *memory = [RSERegionMemory new];
+    NSDictionary *layout = @{@7:@[@"A",@0,@640,@480],@8:@[@"B",@640]};
+    uint64_t generation = [memory observe:layout display:7];
+    if (!generation || [memory observe:layout display:8] != generation ||
+        [memory observe:layout display:6]) return 1450;
+    RSESaveProbe *view = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,640,480)];
+    view.overlay = YES;
+    view.displayID = 7;
+    view.source = source;
+    [view configure];
+    NSRect crop = NSMakeRect(32,64,128,96);
+    RSERegionAction *previous = rseRegionAction(RSECopy);
+    previous.source = RSELastRegion;
+    previous.generation = generation;
+    if (rsePrepareRegion(view,previous,memory)) return 1451;
+    for (NSValue *bad in @[[NSValue valueWithRect:view.full],[NSValue valueWithRect:NSZeroRect],
+        [NSValue valueWithRect:NSMakeRect(630,10,30,20)],[NSValue valueWithRect:NSMakeRect(1.5,2,100,60)]]) {
+        [memory remember:bad.rectValue size:view.full.size display:7];
+        if (memory.display) return 1452;
+    }
+    [memory remember:crop size:view.full.size display:7];
+    if (rsePrepareRegion(view,previous,memory) ||
+        !NSIsEmptyRect([memory recover:8 size:view.full.size]) ||
+        !NSIsEmptyRect([memory recover:7 size:NSMakeSize(1280,960)])) return 1453;
+    NSButton *done = (NSButton *)[view.bar viewWithTag:RSEComplete];
+    view.fixtureGeneration = memory.generation;
+    for (uint32_t origin=RSERegion; origin<=RSELastRegion; ++origin)
+        for (uint32_t mode=1; mode<=11; ++mode) for (int edit=0; edit<=1; ++edit) {
+            RSERegionAction *request = rseRegionAction(rseRegionTool(mode));
+            request.generation = memory.generation;
+            request.source = (RSESource)origin;
+            request.edit = edit;
+            request.privateFlow = YES;
+            view.emissions = 0;
+            if (!rsePrepareRegion(view,request,memory) || !view.privateFlow ||
+                view.flowOutput != request.output || !!view.regionAction == !!edit) return 1454;
+            [view refresh];
+            rseStartPreparedRegion(view);
+            rseStartPreparedRegion(view);
+            if (origin == RSERegion) {
+                if (view.emissions || !NSIsEmptyRect(view.selection)) return 1455;
+                view.rectanglePreview = crop;
+                [view finishSelection];
+            }
+            if (!NSEqualRects(view.selection,origin == RSECurrentScreen ? view.full : crop) ||
+                view.regionAction || view.emissions != (edit ? 0 : 1)) return 1456;
+            if (edit) {
+                [view refresh];
+                if (!done.enabled || ![done.toolTip containsString:rseFlowName(request.output)]) return 1457;
+                [view press:done];
+            }
+            if (view.emissions != 1 || view.command != request.output || view.directText != (mode == 3) ||
+                !!view.destination != !!rseQuickOutput(request.output)) return 1458;
+        }
+    previous.generation = memory.generation;
+    if (!rsePrepareRegion(view,previous,memory)) return 1459;
+    view.emissions = 0;
+    view.fixtureGeneration++;
+    rseStartPreparedRegion(view);
+    if (view.emissions || view.regionAction) return 1460;
+    for (NSDictionary *changed in @[@{@7:@[@"other",@0,@640,@480],@8:layout[@8]},
+        @{@7:@[@"A",@90,@640,@480],@8:layout[@8]},@{@7:layout[@7],@8:@[@"B",@860]}]) {
+        [memory observe:layout display:7];
+        [memory remember:crop size:view.full.size display:7];
+        previous.generation = memory.generation;
+        [memory observe:changed display:7];
+        if (memory.display || rsePrepareRegion(view,previous,memory)) return 1461;
     }
     return 0;
 }
@@ -8320,6 +8703,8 @@ static int rseSmokeFinishActions(id source) {
         [super renderTool:tool quickOptions:self.fixture directText:NO];
     else if (tool == RSECopyAndPin && !directText && self.board)
         [super renderTool:tool quickOptions:nil directText:NO];
+    else if ((tool == RSESaveAndPin || tool == RSECopySaveAndPin) && !directText && self.board && self.fixture)
+        [super renderTool:tool quickOptions:self.fixture directText:NO];
 }
 @end
 
@@ -8388,6 +8773,95 @@ static int rseSmokeCopyPin(id source) {
         window.delegate = nil;
         if (window && rseWindow == window) { rseWindow = nil; [window close]; }
         [board releaseGlobally];
+    }
+}
+
+static int rseSmokeSavePinFlow(id source, BOOL copy) {
+    if (rseWindow || rsqBusy()) return 1462;
+    char path[] = "/private/tmp/eaclip-flow-XXXXXX";
+    if (!mkdtemp(path)) return 1463;
+    int dir = open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    NSPasteboard *board = nil;
+    RSEWindow *window = nil;
+    @try {
+        if (dir < 0) return 1464;
+        NSString *root = [NSString stringWithUTF8String:path];
+        NSString *name = [root stringByAppendingPathComponent:@"Pair_128x96.png"];
+        board = [NSPasteboard pasteboardWithUniqueName];
+        window = [[RSEWindow alloc] initWithContentRect:NSMakeRect(0,0,880,600)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        if (!window || !board) return 1465;
+        window.releasedWhenClosed = NO;
+        RSECopySaveProbe *v = [[RSECopySaveProbe alloc] initWithFrame:window.contentView.bounds];
+        v.source = source;
+        v.board = board;
+        v.overlay = v.privateFlow = YES;
+        v.flowOutput = copy ? RSECopySaveAndPin : RSESaveAndPin;
+        v.fixture = rsqCopySaveFixture([root stringByAppendingPathComponent:@"missing"]);
+        [v configure];
+        window.contentView = v;
+        window.delegate = v;
+        rseWindow = window;
+        [v commitRectangle:NSMakeRect(40,30,128,96)];
+        [v commit:rseEffectFixture(RSECover,NSMakePoint(54,42),NSMakePoint(86,62))];
+        NSButton *done = (NSButton *)[v.bar viewWithTag:RSEComplete];
+        if (!done.enabled || !v.fixture || window.visible || ![window makeFirstResponder:v]) return 1466;
+        RSERegionAction *request = rseRegionAction(v.flowOutput);
+        request.guardBoard = copy;
+        request.clipboardVersion = board.changeCount;
+        [board clearContents];
+        if (![board setString:@"during selection" forType:NSPasteboardTypeString]) return 1467;
+        NSInteger version = board.changeCount;
+        if (copy) {
+            [v runRegion:request];
+            if (v.working || v.pinRequests || v.boardRequests != 1 || v.copiedOutput ||
+                board.changeCount != version || [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL].count)
+                return 1468;
+            request.clipboardVersion = version;
+        }
+        // First save fails. A copy, if requested, must already be complete.
+        [v runRegion:request];
+        if (!rseWaitForCopySave(v) || v.pinRequests || v.copiedOutput.copied != copy ||
+            v.copiedOutput.published || v.boardRequests != (copy ? 2 : 0) ||
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL].count) return 1469;
+        NSData *clipboardPNG = copy ? [board dataForType:NSPasteboardTypePNG] : nil;
+        if (copy ? ![clipboardPNG isEqualToData:v.copiedOutput.png] : board.changeCount != version) return 1470;
+        [board clearContents];
+        if (![board setString:@"preserve" forType:NSPasteboardTypeString]) return 1471;
+        version = board.changeCount;
+        v.fixture = rsqCopySaveFixture(root);
+        [v press:done];
+        [v press:done]; // repeated while rendering
+        if (!rseWaitForCopySave(v) || !v.copiedOutput.published || !v.copiedOutput.verified ||
+            v.pinRequests != 1 || !v.protectedPin || v.boardRequests != (copy ? 2 : 0) ||
+            board.changeCount != version || rseWindow != window) return 1472;
+        NSData *saved = [NSData dataWithContentsOfFile:name];
+        struct stat file, final;
+        if (fstatat(dir,"Pair_128x96.png",&file,AT_SYMLINK_NOFOLLOW) ||
+            ![saved isEqualToData:v.pinPNG] || (copy && ![saved isEqualToData:clipboardPNG]) ||
+            !rseEffectPixel(v.pinData,24,20,0,0,0) || !rseEffectPixel(v.pinData,24,76,255,255,255))
+            return 1473;
+        // Pin failed after a successful save. Retry only the last step.
+        v.acceptPin = YES;
+        [v press:done];
+        if (!rseWaitForCopySave(v) || v.pinRequests != 2 || !v.protectedPin || v.copiedOutput ||
+            board.changeCount != version || v.boardRequests != (copy ? 2 : 0) ||
+            ![[board stringForType:NSPasteboardTypeString] isEqual:@"preserve"] ||
+            ![rseFinishPixels(rseDecode(saved)) isEqualToData:v.pinData] ||
+            fstatat(dir,"Pair_128x96.png",&final,AT_SYMLINK_NOFOLLOW) || file.st_ino != final.st_ino ||
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL].count != 1)
+            return 1474;
+        return 0;
+    } @finally {
+        window.delegate = nil;
+        if (window && rseWindow == window) { rseWindow = nil; [window close]; }
+        [board releaseGlobally];
+        if (dir >= 0) {
+            unlinkat(dir,"Pair_128x96.png",0);
+            unlinkat(dir,"Pair_128x96 (1).png",0);
+            close(dir);
+        }
+        rmdir(path);
     }
 }
 
@@ -9094,7 +9568,8 @@ static int rseSmokeFinish(id source) {
     const uint8_t *p = styled.bytes, *masked = p+((pad+20)*w+pad+24)*4;
     if (masked[0] || masked[1] || masked[2] || masked[3]!=255 ||
         p[3] || !p[((pad-3)*w+pad+60)*4+3] || p[((pad-3)*w+pad+60)*4+3]==255) return 547;
-    for (NSNumber *tool in @[@(RSESave),@(RSEQuickSave),@(RSECopyAndSave),@(RSECopyAndPin),@(RSECopy),@(RSEPin),@(RSEApplyPin),
+    for (NSNumber *tool in @[@(RSESave),@(RSEQuickSave),@(RSECopyAndSave),@(RSECopyAndPin),@(RSESaveAndPin),
+                             @(RSECopySaveAndPin),@(RSECopy),@(RSEPin),@(RSEApplyPin),
                              @(RSERecognize),@(RSECode),@(RSETable)]) {
         BOOL analyze = tool.integerValue==RSERecognize || tool.integerValue==RSECode || tool.integerValue==RSETable;
         id result = rseFinalPixels(original,crop,@[cover],nil,stamp,framed,tool.integerValue);
@@ -10960,6 +11435,15 @@ int rustshot_macos_canvas_smoke(void) {
             if (marquee) return marquee;
             int directRegions = rseSmokeDirectRegions(source);
             if (directRegions) return directRegions;
+            int recognition = rseDirectRecognitionSmoke();
+            if (recognition) return recognition;
+            int flowSources = rseSmokeFlowSources(source);
+            if (flowSources) return flowSources;
+            for (int copy=0; copy<2; ++copy) {
+                int flow = rseSmokeSavePinFlow(source,copy);
+                if (flow) return flow;
+            }
+            puts("Region flows checked screen identity, edit confirmation and resumable copy, save and pin actions.");
             int copySave = rseSmokeCopySave(source);
             if (copySave) return copySave;
             int finishActions = rseSmokeFinishActions(source);
