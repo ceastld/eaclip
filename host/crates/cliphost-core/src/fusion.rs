@@ -81,6 +81,14 @@ impl HostState {
         wait_for_windows(&handles)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn prepare_favorite_capture(&self) -> Result<(), String> {
+        let menu = self.fusion_super_menu_handle();
+        self.dismiss_native_window("super-menu");
+        self.prepare_fusion_capture(false)?;
+        wait_for_windows(&[menu])
+    }
+
     pub fn launch_fusion(&self, action: &str) -> Result<(), String> {
         self.launch_fusion_action(action, false)
     }

@@ -35,6 +35,15 @@ pub(super) fn dispatch() -> Option<ExitCode> {
     let Ok(args) = args else {
         return Some(ExitCode::FAILURE);
     };
+    // A direct favorite receives only a verified PNG result, never clipboard output.
+    match rustshot::capture_result_dispatch(&args) {
+        Ok(Some(code)) => return Some(if code == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("EaClip capture result: {error}");
+            return Some(ExitCode::FAILURE);
+        }
+    }
     let result = rustshot::embedded::run(&args);
     Some(match result {
         Ok(()) => ExitCode::SUCCESS,

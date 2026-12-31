@@ -4251,6 +4251,11 @@ impl HostState {
         [inner.host_hwnd, main, inner.panel_hwnd]
     }
 
+    #[cfg(all(windows, feature = "fusion"))]
+    pub(crate) fn fusion_super_menu_handle(&self) -> isize {
+        self.inner.lock().super_menu_hwnd
+    }
+
     pub fn window_hide(&self) -> Value {
         // C# `HandleWindowHide` → `ClipWindowManager.HideWindow()` → `{ ok: true }`.
         {
@@ -10612,6 +10617,7 @@ impl HostState {
                 text_actions: inner.text_actions.clone(),
                 favor_menu: inner.extras.favor_menu.clone(),
                 user_icon: inner.extras.favor.user_icon.clone(),
+                favorite_capture: cfg!(all(windows, feature = "fusion")) && self.capture_enabled(),
                 reopen_undo: inner.reopen.menu_undo.clone(),
                 ..Default::default()
             }, inner.store.clone(), inner.extras.user.re_open_menu_limit as usize)
@@ -11776,6 +11782,16 @@ impl HostState {
             Some("favor-add-clipboard") => self.collect_menu_favorite(
                 &node.payload, MenuFavoriteSource::Clipboard, native,
             ),
+            #[cfg(all(windows, feature = "fusion"))]
+            Some("favor-capture") => {
+                self.menu_native_check(native)?;
+                let parent = favor_parent_from_payload(&node.payload).unwrap_or_default();
+                if let Err(error) = self.capture_favorite_png(&parent) {
+                    self.show_host_toast(&error, "error", None, Some(4000), None);
+                    return Err(error);
+                }
+                Ok(invoke_ok(true, "None", Value::Null))
+            }
             Some("favor-add-dirs") => {
                 // C# FavorItemAdder.AddDirs → FileUtils.SelectDirectories + InsertAndSave.
                 let picked = self.pick_directories_menu(&json!({}), native);
