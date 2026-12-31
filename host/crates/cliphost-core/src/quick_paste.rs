@@ -375,7 +375,7 @@ pub struct QuickPasteMachine {
     action_keys: [u32; 7],
     // Win may be absent from GetAsyncKeyState while a swallowed system chord
     // is active. Keep the observed physical Down until its actual hook Up.
-    observed_win_down: bool,
+    observed_win_down: u8,
     #[allow(dead_code)]
     last_mod_down_ms: Option<u64>,
     last_mod_up_ms: Option<u64>,
@@ -419,7 +419,7 @@ impl QuickPasteMachine {
             paste_enter_armed: false,
             paste_enter_shortcut_enabled: true,
             action_keys: QuickPasteKeys::default().resolved(trigger_vk),
-            observed_win_down: false,
+            observed_win_down: 0,
             last_mod_down_ms: None,
             last_mod_up_ms: None,
             trigger_vk,
@@ -453,7 +453,7 @@ impl QuickPasteMachine {
         self.trigger_release_owned = false;
         self.session_keys_down.clear();
         self.passed_session_keys_down.clear();
-        self.observed_win_down = false;
+        self.observed_win_down = 0;
     }
 
     /// C# `QuickPasteCommitPolicy.ShouldSwallowTriggerKeyUp`.
@@ -483,7 +483,7 @@ impl QuickPasteMachine {
     /// physical hold latched until its hard timeout.
     pub(crate) fn release_win_while_suspended(&mut self, ev: &KeyEvent) -> bool {
         if self.require_win && !ev.down && matches!(ev.vk, VK_LWIN | VK_RWIN) {
-            self.observed_win_down = false;
+            self.observed_win_down = 0;
             return self.phase != QuickPastePhase::Idle;
         }
         false
@@ -528,7 +528,6 @@ impl QuickPasteMachine {
         let passed_session_keys_down = std::mem::take(&mut self.passed_session_keys_down);
         let paste_enter_shortcut_enabled = self.paste_enter_shortcut_enabled;
         let action_keys = self.action_keys;
-        let observed_win_down = self.observed_win_down;
         *self = Self::with_required(
             self.trigger_vk,
             self.require_ctrl,
@@ -541,7 +540,6 @@ impl QuickPasteMachine {
         self.passed_session_keys_down = passed_session_keys_down;
         self.paste_enter_shortcut_enabled = paste_enter_shortcut_enabled;
         self.action_keys = action_keys;
-        self.observed_win_down = observed_win_down;
     }
 
     pub fn begin_mouse_session(&mut self) {
@@ -596,7 +594,7 @@ impl QuickPasteMachine {
         // A swallowed bare trigger is not observable through GetAsyncKeyState.
         // Its hook Up commits directly; an input gap cancels the uncertain press.
         if !self.has_required_modifiers()
-            || (self.require_win && self.observed_win_down)
+            || (self.require_win && self.observed_win_down != 0)
             || self.phase != QuickPastePhase::SessionActive
             || !self.trigger_released_during_session
         {
@@ -610,11 +608,21 @@ impl QuickPasteMachine {
 
     pub fn handle(&mut self, mut ev: KeyEvent) -> (HookVerdict, QuickPasteCommand) {
         if self.require_win && matches!(ev.vk, VK_LWIN | VK_RWIN) {
-            self.observed_win_down = ev.down;
+            let bit = if ev.vk == VK_LWIN { 1 } else { 2 };
+            if ev.down {
+                self.observed_win_down |= bit;
+            } else {
+                self.observed_win_down &= !bit;
+                if self.observed_win_down != 0 {
+                    // Releasing one side is not a release of the required
+                    // Win modifier while the other physical side remains held.
+                    return (HookVerdict::Pass, QuickPasteCommand::None);
+                }
+            }
         }
-        // A genuine release follows the existing commit/cancel path below.
+        // A genuine final release follows the existing commit/cancel path.
         // Never infer a new Win gesture from this latch while idle.
-        if self.require_win && self.observed_win_down && self.phase != QuickPastePhase::Idle {
+        if self.require_win && self.observed_win_down != 0 && self.phase != QuickPastePhase::Idle {
             ev.win = true;
         }
         if self.is_required_modifier(ev.vk) {
@@ -1830,6 +1838,34 @@ mod tests {
             (HookVerdict::Pass, QuickPasteCommand::Commit { paste_enter: true }));
         assert_eq!(machine.handle(ev_mods(VK_D, true, false, false, false, true, 9)), (HookVerdict::Pass, QuickPasteCommand::None));
         assert_eq!(machine.phase, QuickPastePhase::Idle);
+    }
+
+
+    #[test]
+    fn both_win_keys_require_last_release_and_abnormal_reset_retires_hold() {
+        let mut machine = QuickPasteMachine::with_required(0x56, false, false, false, true);
+        machine.handle(ev_mods(VK_LWIN, true, false, false, false, false, 1));
+        machine.handle(ev_mods(VK_RWIN, true, false, false, false, true, 2));
+        assert_eq!(machine.handle(ev_mods(0x56, true, false, false, false, true, 3)).1,
+            QuickPasteCommand::BeginSession);
+        machine.on_session_ui_ready();
+        assert_eq!(machine.handle(ev_mods(VK_LWIN, false, false, false, false, false, 4)),
+            (HookVerdict::Pass, QuickPasteCommand::None));
+        assert_eq!(machine.handle(ev_mods(VK_E, true, false, false, false, false, 5)),
+            (HookVerdict::Swallow, QuickPasteCommand::ArmPasteEnter));
+        assert_eq!(machine.handle(ev_mods(VK_RWIN, false, false, false, false, false, 6)),
+            (HookVerdict::Pass, QuickPasteCommand::Commit { paste_enter: true }));
+        assert_eq!(machine.observed_win_down, 0);
+        machine.handle(ev_mods(VK_RWIN, true, false, false, false, false, 7));
+        assert_ne!(machine.observed_win_down, 0);
+        machine.forget_held_keys_after_input_gap();
+        assert_eq!(machine.observed_win_down, 0);
+        machine.handle(ev_mods(VK_LWIN, true, false, false, false, false, 8));
+        machine.reset_session();
+        assert_eq!(machine.observed_win_down, 0, "timeout and cancellation retire physical state");
+        machine.handle(ev_mods(VK_RWIN, true, false, false, false, false, 9));
+        let replaced = QuickPasteMachine::with_required(0x56, false, false, false, true);
+        assert_eq!(replaced.observed_win_down, 0, "reconfigured binding starts clean");
     }
 
     #[test]
