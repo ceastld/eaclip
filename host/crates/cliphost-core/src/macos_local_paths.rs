@@ -15,6 +15,7 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn eaclip_history_leaf_presence(parent: i32, name: *const c_char) -> i32;
     fn eaclip_open_local_child(
         parent: i32,
         name: *const c_char,
@@ -112,6 +113,33 @@ fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File>
         parent = Some(unsafe { File::from_raw_fd(fd) });
     }
     parent
+}
+
+/// History checks are passive. Avoid even walking known mount points and
+/// cloud paths. If the parent disappeared, the entire mount may be offline.
+pub(crate) fn macos_history_presence(path: &Path) -> crate::file_history::Presence {
+    use crate::file_history::Presence;
+    if !["/Users", "/private/var", "/private/tmp"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        || cloud_path(path)
+    {
+        return Presence::Unknown;
+    }
+    let Some(name) = path
+        .file_name()
+        .and_then(|s| CString::new(s.as_bytes()).ok())
+    else {
+        return Presence::Unknown;
+    };
+    let Some(parent) = path.parent().and_then(|p| open_local(p, true, true)) else {
+        return Presence::Unknown;
+    };
+    match unsafe { eaclip_history_leaf_presence(parent.as_raw_fd(), name.as_ptr()) } {
+        1 => Presence::Present,
+        0 => Presence::Missing,
+        _ => Presence::Unknown,
+    }
 }
 
 pub(super) fn open_image_library(path: &Path) -> Option<File> {
@@ -358,6 +386,32 @@ mod tests {
             .join(".tmp");
         fs::create_dir_all(&root).unwrap();
         tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[test]
+    fn macos_history_probe_requires_local_parent_and_never_follows_links() {
+        use crate::file_history::{local_presence, Presence};
+        let root = tempfile::tempdir_in("/private/tmp").unwrap();
+        let file = root.path().join("local.txt");
+        assert_eq!(local_presence(&file), Presence::Missing);
+        fs::write(&file, b"local").unwrap();
+        assert_eq!(local_presence(&file), Presence::Present);
+        let link = root.path().join("redirect");
+        symlink(root.path(), &link).unwrap();
+        for path in [
+            link.join("missing"),
+            link,
+            root.path().join("gone/missing"),
+            root.path().join(".hidden.icloud"),
+            root.path().join("Library/CloudStorage/drive/missing"),
+            root.path().join("Library/Mobile Documents/file"),
+            "/System/Volumes/Data/Volumes/disk/offline".into(),
+            "/Volumes/disk/offline".into(),
+            "/Network/Home/offline".into(),
+            "/net/server/offline".into(),
+        ] {
+            assert_eq!(local_presence(&path), Presence::Unknown, "{path:?}");
+        }
     }
 
     #[test]

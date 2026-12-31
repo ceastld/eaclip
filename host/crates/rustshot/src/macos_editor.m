@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 extern void rustshot_edit_selection_size(NSWindow *, NSSize, NSRect, void (^)(NSRect));
-extern void rustshot_start_multiscreen(void (^)(id, NSString *));
+extern void rustshot_start_selection(uint32_t, void (^)(id, NSString *));
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_macos_copy_png(const uint8_t *, size_t, int64_t);
 extern void rustshot_start_scroll(uint32_t, CGRect, CGSize, BOOL, BOOL, void (^)(id, NSString *));
@@ -56,7 +56,7 @@ typedef NS_ENUM(NSInteger, RSEObjectAction) {
     RSEObjectFront, RSEObjectBack, RSEObjectDelete,
     RSEObjectGroup, RSEObjectUngroup, RSEObjectEnter, RSEObjectExit, RSEObjectRoot,
     RSEObjectLeft15, RSEObjectRight15, RSEObjectLeft90, RSEObjectRight90,
-    RSEObjectHalfTurn, RSEObjectResetAngle
+    RSEObjectHalfTurn, RSEObjectResetAngle, RSEObjectSelectAll
 };
 #import "macos_editor_toolbar.h"
 #import "macos_editor_finish.h"
@@ -1790,6 +1790,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) RSECanvas *parked;
 @end
 
+@class RSEMarquee;
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
 @property(strong) id opaqueSource;
@@ -1806,6 +1807,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
+@property(strong) RSEMarquee *marquee;
 @property BOOL bending, dashed;
 @property RSEGrip resizeGrip;
 @property NSPoint resizePointer;
@@ -2107,13 +2109,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.draft.tool == RSEFillBrush) [self invoke:RSECancel];
     if (self.eraseJob) [self finishErase:NO];
     if (self.erasePointerVisible) { self.erasePointerVisible = NO; self.needsDisplay = YES; }
-    if (self.resizeGrip) [self finishDrag:NO];
+    if (self.resizeGrip || self.marquee) [self finishDrag:NO];
 }
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds cursor:self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
+    self.marquee = nil;
     self.regionAction = nil;
     self.selecting = NO;
     self.renderCancelled = YES;
@@ -2440,8 +2443,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         @[rseBarText(@"",@"checkmark.circle"), rseBarText(@"应用",@"Apply"),
           rseBarText(@"应用选区和标注到原贴图 ⌘↩",@"Apply the selection and annotations to the original pin ⌘↩")],
         @[@"square.3.layers.3d", rseBarText(@"对象",@"Objects"),
-          rseBarText(@"对象 · 旋转 ⌥[ / ⌥]，复位 ⌥0，组合 ⌘G，拆分 ⇧⌘G，双击进入组内，复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序",
-              @"Rotate ⌥[ / ⌥], reset ⌥0, group ⌘G, ungroup ⇧⌘G, double-click to enter, duplicate ⌘D, copy/paste ⇧⌘C / ⇧⌘V or reorder")],
+          rseBarText(@"对象 · 拖框选择，⌘A 全选标注，旋转 ⌥[ / ⌥]，复位 ⌥0，组合 ⌘G，拆分 ⇧⌘G，双击进入组内，复制一份 ⌘D，画布内复制 / 粘贴 ⇧⌘C / ⇧⌘V，调整图层顺序",
+              @"Drag to select, ⌘A select all annotations, rotate ⌥[ / ⌥], reset ⌥0, group ⌘G, ungroup ⇧⌘G, double-click to enter, duplicate ⌘D, copy/paste ⇧⌘C / ⇧⌘V or reorder")],
         @[rseBarText(@"",@"seal"), rseBarText(@"水印",@"Watermark"),
           rseBarText(@"添加、编辑或移除选区内的文字和图片水印",@"Add, edit or remove a text or image watermark")],
         @[@"scope", rseBarText(@"聚光",@"Spotlight"),
@@ -2678,7 +2681,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 effect == RSELens ? @"%lu×" : @"%lu%%",(unsigned long)[self levelFor:effect]];
         }
         if (i == RSEObjects) button.enabled &= self.tool == RSEEdit && !self.editingDrag &&
-            !self.draft && !self.selecting && (self.picks.count || self.copiedMarks.count || self.groupScope.count);
+            !self.draft && !self.selecting && (self.marks.count || self.copiedMarks.count || self.groupScope.count);
         if (i == RSECancel && self.fillJob) button.enabled = !self.fillJob.cancelled;
         if (i == RSEUndo) button.enabled &= self.history.count != 0;
         if (i == RSERedo) button.enabled &= self.undone.count != 0;
@@ -2815,8 +2818,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             [NSString stringWithFormat:rseBarText(@"已选 %lu 项    ⇧ 点选增减    方向键微调    ⌥[ / ⌥] 旋转    ⌘D 复制一份    ⌘[ / ] 调层    Delete 删除",
                 @"%lu selected    ⇧-click to toggle    Arrows to move    ⌥[ / ⌥] Rotate    ⌘D Duplicate    ⌘[ / ] Reorder    Delete Remove"),
              (unsigned long)self.picks.count] :
-            rseBarText(@"点选标注，⇧ 点选多个，双击改文字    ·    遮盖、打码、模糊和局部填充已锁定",
-                @"⇧-click to select more. Double-click to edit text. Covers, mosaics, blurs and fills are locked.");
+            rseBarText(@"空白处拖框    ⇧ 点选或拖框增减    ⌘A 全选可编辑标注    双击改文字    保护区域已锁定",
+                @"Drag on blank space to select. ⇧ toggles. ⌘A Select all editable marks. Double-click text to edit. Protected areas locked.");
     }
     if (self.shape && !draft && self.tool == RSESelect) {
         self.hint.stringValue = rseBarText(@"拖动选择新矩形，松开后替换原选区",@"Drag a rectangle and release to replace the selection.");
@@ -3080,7 +3083,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     // Selection chrome belongs only to the view. Exports render the marks directly.
     if (self.draft.tool == RSEPolyline) [self drawVertices:self.draft context:c];
-    for (RSEMark *mark in (self.preview ?: self.picks)) {
+    NSArray *shown = self.marquee.selected ? nil : (self.preview ?: self.picks);
+    for (RSEMark *mark in shown) {
         CGFloat unit = 1/self.scale;
         CGRect box = CGRectInset(rseInkBounds(mark),-3*unit,-3*unit);
         CGContextSetLineDash(c,0,NULL,0);
@@ -3102,7 +3106,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             CGContextStrokeEllipseInRect(c,handle);
         }
     }
-    [self drawResizeGrips:c marks:self.preview ?: self.picks];
+    if (self.marquee.selected) rseDrawMarquee(c,self.marquee,1/self.scale);
+    else [self drawResizeGrips:c marks:shown];
     if (self.erasePointerVisible && self.eraseTracking) [self drawEraserCursor:c];
     CGContextRestoreGState(c);
     if (shape) return;
@@ -4151,7 +4156,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     else [next addObjectsFromArray:unit];
     self.picks = next;
 }
-- (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle {
+- (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle allowMarquee:(BOOL)allow {
     self.movingVertex = 0;
     if (!rseTextSelectionSafe(self.picks,self.marks)) self.picks = nil;
     RSEMark *hit = rseGroupHit(self,p);
@@ -4199,6 +4204,16 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [self refresh];
         return;
     }
+    // Give resize handles, vertices, curves, double-clicks and all direct
+    // object hits priority. A click alone retains the old deselect behavior.
+    if (allow && !twice && !hit && self.marks.count && [self containsSelectedPoint:p] &&
+        !rseTouchesMask(rseDab(p,1),self.marks,nil)) {
+        self.marquee = [[RSEMarquee alloc] initWithView:self toggle:toggle];
+        self.anchor = p;
+        self.editingDrag = YES;
+        [self refresh];
+        return;
+    }
     BOOL text = !toggle && twice && hit.tool == RSEText;
     if (toggle) {
         if (!hit) return;
@@ -4211,6 +4226,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self refresh];
     if (text) [self editText:self.picked replacing:YES];
 }
+- (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle {
+    [self pickAt:p doubleClick:twice toggle:toggle allowMarquee:NO];
+}
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice {
     [self pickAt:p doubleClick:twice toggle:NO];
 }
@@ -4219,6 +4237,22 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)dragPickTo:(NSPoint)p shift:(BOOL)shift {
     CGFloat dx = p.x-self.anchor.x, dy = p.y-self.anchor.y;
+    if (self.marquee) {
+        RSEMarquee *box = self.marquee;
+        if (![box current:self]) { [self finishDrag:NO]; return; }
+        if (!box.boxes) {
+            if (hypot(dx,dy)*self.scale < 3) return;
+            [box prepare:self];
+        }
+        CGPoint a = self.anchor;
+        p.x = MIN(NSMaxX(box.crop),MAX(NSMinX(box.crop),p.x));
+        p.y = MIN(NSMaxY(box.crop),MAX(NSMinY(box.crop),p.y));
+        [box selectIn:CGRectStandardize(CGRectMake(a.x,a.y,p.x-a.x,p.y-a.y))];
+        self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"框选 %lu 项    松开确认    Esc 取消",
+            @"%lu selected    Release to select    Esc Cancel"),(unsigned long)box.selected.count];
+        self.needsDisplay = YES;
+        return;
+    }
     if (self.resizeGrip) {
         self.resizePointer = p;
         self.preview = nil;
@@ -4268,6 +4302,17 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.needsDisplay = YES;
 }
 - (void)finishDrag:(BOOL)commit {
+    if (self.marquee) {
+        RSEMarquee *box = self.marquee;
+        self.marquee = nil;
+        self.editingDrag = NO;
+        if (commit && [box current:self]) {
+            if (box.selected) self.picks = box.selected.count ? [self.marks objectsAtIndexes:box.selected] : nil;
+            else if (!box.toggle) self.picks = nil;
+        }
+        [self refresh];
+        return;
+    }
     NSArray *next = self.preview;
     if (self.resizeGrip && commit) {
         if (self.toggleAfterGrip) [self togglePicked:rseGroupHit(self,self.anchor)];
@@ -4572,7 +4617,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     if (self.tool == RSEEdit) {
         if (NSPointInRect(viewPoint,self.frameForImage))
-            [self pickAt:p doubleClick:event.clickCount == 2 toggle:(event.modifierFlags & NSEventModifierFlagShift) != 0];
+            [self pickAt:p doubleClick:event.clickCount == 2 toggle:(event.modifierFlags & NSEventModifierFlagShift) != 0
+                 allowMarquee:event.clickCount == 1];
         else { self.picks = nil; [self refresh]; }
         return;
     }
@@ -5222,6 +5268,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed {
     if (self.window.attachedSheet || self.saving || self.scrolling) return;
+    if (self.marquee) {
+        if (tool == RSECancel) [self finishDrag:NO];
+        return;
+    }
     if (self.eraseJob) {
         if (tool == RSECancel) [self finishErase:NO];
         return;
@@ -5437,6 +5487,16 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)editObjects:(RSEObjectAction)action {
     if (![self canEditObjects]) return;
+    if (action == RSEObjectSelectAll) {
+        RSEMarquee *pool = [[RSEMarquee alloc] initWithView:self toggle:NO];
+        [pool prepare:self];
+        [pool selectIn:CGRectNull];
+        self.picks = pool.selected.count ? [self.marks objectsAtIndexes:pool.selected] : nil;
+        [self refresh];
+        if (!self.picks.count) self.hint.stringValue = rseBarText(@"当前范围没有完整可见且未被保护的普通标注",
+            @"No fully visible, unprotected annotations in this scope.");
+        return;
+    }
     if (action >= RSEObjectLeft15) {
         if (!rseCanTurn(self)) {
             self.hint.stringValue = rseBarText(@"请选择选区内未被遮挡的普通标注，不能旋转放大框或聚光灯",
@@ -5558,6 +5618,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         if (m.rotation != self.picked.rotation) sameAngle = NO;
     }
     NSArray *snapshot = @[@(self.editRevision),self.groupScope ?: @[],self.picks ?: @[],self.copiedMarks ?: @[]];
+    NSMenuItem *all = [menu addItemWithTitle:self.groupScope.count ?
+        rseBarText(@"全选组内标注    ⌘A",@"Select All in Group    ⌘A") :
+        rseBarText(@"全选标注    ⌘A",@"Select All Annotations    ⌘A")
+        action:@selector(chooseObjectAction:) keyEquivalent:@""];
+    all.tag = RSEObjectSelectAll;
+    all.target = self;
+    all.representedObject = snapshot;
+    all.enabled = self.marks.count > 0;
+    [menu addItem:NSMenuItem.separatorItem];
     for (NSInteger i=0; i<(NSInteger)titles.count; ++i) {
         if (i == RSEObjectRaise || i == RSEObjectDelete || i == RSEObjectGroup || i == RSEObjectLeft15)
             [menu addItem:NSMenuItem.separatorItem];
@@ -5642,7 +5711,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             if (!event.isARepeat) [self editColour];
         } else [self editSelectionSize:nil];
     } else if ([k isEqualToString:@"a"]) {
-        if (!self.working && !self.draft && !self.selecting && !self.editingDrag && !self.shapeDraft) {
+        if (self.tool == RSEEdit && !NSIsEmptyRect(self.selection)) {
+            if (!event.isARepeat && !(event.modifierFlags & (NSEventModifierFlagShift |
+                    NSEventModifierFlagOption|NSEventModifierFlagControl))) [self editObjects:RSEObjectSelectAll];
+        } else if (!self.working && !self.draft && !self.selecting && !self.editingDrag && !self.shapeDraft) {
             self.regionAction = nil;
             [self commitRectangle:self.full];
             [self refresh];
@@ -5955,12 +6027,34 @@ static void rseLoad(NSData *bytes, NSURL *url, uint32_t display, RSERegionAction
     });
 }
 
+// Only the composited selection crosses the host boundary. This path never
+// creates a document or invokes any copy, pin, gallery or Quick Save action.
+NSData *rustshot_favorite_encode(id selection) {
+    NSData *png = rseEncode(selection);
+    return png.length <= 32 * 1024 * 1024 ? png : nil;
+}
+
+typedef void (*RSEFavoriteReply)(uint64_t, int, const uint8_t *, size_t);
+int rustshot_macos_favorite_region(uint32_t display, uint64_t token, RSEFavoriteReply finish) {
+    if (!display || !token || !finish || !NSThread.isMainThread) return 4;
+    if (rustshot_macos_editor_active()) return 3;
+    rseOpening = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        rustshot_start_selection(display, ^(id result, NSString *error) {
+            rseOpening = NO;
+            NSData *png = [result isKindOfClass:NSData.class] ? result : nil;
+            finish(token,error || (result && !png.length) ? 4 : 0,png.bytes,png.length);
+        });
+    });
+    return 0;
+}
+
 int rustshot_macos_multiscreen(void) {
     if (!NSThread.isMainThread) return 4;
     if (rseWindow || rseOpening) return 3;
     rseOpening = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
-        rustshot_start_multiscreen(^(id image, NSString *error) {
+        rustshot_start_selection(0, ^(id image, NSString *error) {
             rseOpening = NO;
             if (!image && !error) return;
             if (image) {
@@ -9260,6 +9354,118 @@ static int rseSmokeStitch(id source) {
     }
 }
 
+static void rseSmokeShiftDrag(RSECanvas *v, CGPoint start, CGPoint end) {
+    NSPoint location = rseLassoEvent(v,NSEventTypeLeftMouseDown,start.x,start.y).locationInWindow;
+    [v mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:location
+        modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:0 context:nil
+        eventNumber:1 clickCount:1 pressure:1]];
+    // The final position may arrive only on mouseUp, after Shift is released.
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,end.x,end.y)];
+}
+
+static int rseSmokeMarquee(id source) {
+    RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,620)];
+    v.source = source;
+    [v configure];
+    NSRect crop = NSMakeRect(20,20,550,390);
+    v.selection = crop;
+    RSEMark *a = rseEffectFixture(RSEBox,CGPointMake(70,85),CGPointMake(124,125));
+    RSEMark *b = rseEffectFixture(RSELine,CGPointMake(180,105),CGPointMake(250,105));
+    RSEMark *c = rseEffectFixture(RSEBox,CGPointMake(200,190),CGPointMake(260,240));
+    RSEMark *vertical = rseEffectFixture(RSELine,CGPointMake(280,80),CGPointMake(360,160));
+    for (int i=0; i<3; ++i) vertical = rseTurned(@[vertical],RSEObjectRight15).firstObject;
+    RSEMark *clipped = rseEffectFixture(RSEBox,CGPointMake(8,210),CGPointMake(45,245));
+    RSEMark *sibling = rseEffectFixture(RSEBox,CGPointMake(410,210),CGPointMake(435,240));
+    RSEMark *hidden = rseEffectFixture(RSEBox,CGPointMake(475,205),CGPointMake(510,241));
+    sibling.groupPath = hidden.groupPath = @[@100];
+    RSEMark *cover = rseEffectFixture(RSECover,CGPointMake(473,208),CGPointMake(495,220));
+    for (RSEMark *m in @[a,b,c,vertical,clipped,sibling,hidden,cover]) [v commit:m];
+    [v invoke:RSEEdit];
+    [v layoutSubtreeIfNeeded];
+    NSArray *before = v.marks;
+    NSUInteger depth = v.history.count;
+    CGImageRef input = (__bridge CGImageRef)source;
+    NSData *pixels = rseFinishPixels(rseRender(input,crop,before));
+    NSMenuItem *stale = [v.objectMenu itemWithTag:RSEObjectSelectAll];
+    if (before.count != 8 || !stale.enabled || !pixels || v.picked) return 960;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,266,145)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,40,55)];
+    if (!v.editingDrag || v.marquee.selected.count != 2 || v.picked || v.preview || v.marks != before ||
+        ![pixels isEqual:rseFinishPixels(rseRender(input,crop,v.marks))]) return 961;
+    CGContextRef ctx = rseBitmap(640,480);
+    if (!ctx) return 962;
+    CGContextClearRect(ctx,CGRectMake(0,0,640,480));
+    rseDrawMarquee(ctx,v.marquee,1);
+    CGContextFlush(ctx);
+    const uint8_t *bytes = CGBitmapContextGetData(ctx);
+    NSUInteger painted = 0;
+    for (NSUInteger i=3; i<640*480*4; i+=4) if (bytes[i]) ++painted;
+    CGContextRelease(ctx);
+    if (painted < 18000 || painted > 25000) return 963;
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,40,55)];
+    [v chooseObjectAction:stale];
+    if (v.marquee || v.editingDrag || ![v.picks isEqualToArray:@[a,b]] || v.history.count != depth ||
+        !NSEqualRects(v.selection,crop)) return 964;
+    // A real object hit still moves the whole selection in a single edit.
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,70,105)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,80,115)];
+    if (v.history.count != depth+1 || !CGPointEqualToPoint(v.marks[0].offset,CGPointMake(10,10)) ||
+        !CGPointEqualToPoint(v.marks[1].offset,CGPointMake(10,10)) || v.marks[2] != c) return 965;
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:before] || ![v.picks isEqualToArray:@[a,b]]) return 966;
+    [v editObjects:RSEObjectGroup];
+    rseSmokeShiftDrag(v,CGPointMake(48,70),CGPointMake(253,137));
+    if (v.picked || !v.marks[0].groupPath.count) return 967; // group toggled only once
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,32,62)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,75,90)];
+    if (v.picks.count != 2 || v.picks[1] != v.marks[1]) return 968;
+    rseSmokeShiftDrag(v,CGPointMake(170,182),CGPointMake(270,255));
+    if (v.picks.count != 3 || v.picked != c) return 969;
+    [v editObjects:RSEObjectGroup];
+    [v pickAt:CGPointMake(70,105) doubleClick:YES];
+    if (v.groupScope.count != 1 || v.picks.count != 2) return 970;
+    [v chooseObjectAction:[v.objectMenu itemWithTag:RSEObjectSelectAll]];
+    if (v.picks.count != 3 || v.picked != v.marks[2]) return 971;
+    [v editObjects:RSEObjectExit];
+    if (v.groupScope.count || !rseSmokeObjectKey(v,@"a",0,NO) || v.picks.count != 4 ||
+        v.picked != vertical || !NSEqualRects(v.selection,crop) || v.history.count != depth+2) return 972;
+    [v editKey:53 shift:NO];
+    // The rotated diagonal now runs vertically. Its old bounds must not hit.
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,264,90)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,280,115)];
+    if (v.picked) return 973;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,295,86)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,329,118)];
+    if (v.picks.count != 1 || v.picked != vertical) return 974;
+    for (int i=0; i<3; ++i) {
+        [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,40,55)];
+        [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,266,145)];
+        if (v.marquee.selected.count != 3 || v.picked != vertical) return 975;
+        if (!i) [v editKey:53 shift:NO];
+        else if (i == 1) [v rightMouseDown:nil];
+        else [v windowDidResignKey:nil];
+        [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,266,145)];
+        if (v.marquee || v.editingDrag || v.picked != vertical || v.history.count != depth+2) return 976;
+    }
+    rseSmokeShiftDrag(v,CGPointMake(295,86),CGPointMake(296,86));
+    if (v.picked != vertical || v.marquee || v.editingDrag) return 980;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,295,86)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,296,86)];
+    if (v.picked || v.marquee || v.editingDrag || v.history.count != depth+2) return 981;
+    [v invoke:RSERegions];
+    [v stepShape:RSRemoveArea value:NSMakeRect(314,149,12,15)];
+    if (![v finishShape]) return 977;
+    [v invoke:RSEEdit];
+    RSShape *shape = v.shape;
+    depth = v.history.count;
+    if (!shape || !rseSmokeObjectKey(v,@"a",0,NO) || v.shape != shape || v.history.count != depth ||
+        !NSEqualRects(v.selection,crop) || ![v.picks isEqualToArray:@[v.marks[0],v.marks[1],v.marks[2]]]) return 978;
+    [v invoke:RSESelect];
+    if (!rseSmokeObjectKey(v,@"a",0,NO) || v.shape || !NSEqualRects(v.selection,v.full)) return 979;
+    puts("Annotation marquee selection, scoped Select All and protected groups passed.");
+    return 0;
+}
+
 static void rseSmokeTurnKey(RSECanvas *v, NSString *key, unsigned short code) {
     NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
         modifierFlags:NSEventModifierFlagOption timestamp:0 windowNumber:0 context:nil
@@ -9794,6 +10000,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (groups) return groups;
             int rotation = rseSmokeRotation(source);
             if (rotation) return rotation;
+            int marquee = rseSmokeMarquee(source);
+            if (marquee) return marquee;
             int directRegions = rseSmokeDirectRegions(source);
             if (directRegions) return directRegions;
             int lasso = rseSmokeLasso(source);

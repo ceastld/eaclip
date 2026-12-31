@@ -53,6 +53,125 @@ static BOOL rseGroupedPositions(RSECanvas *v, NSArray<RSEMark *> *items) {
     return !members || rseGroupSafe(v,members);
 }
 
+// editor.rs selects intersecting bounds. For a diagonal stroke turned
+// upright, rotating the old bounding box would include the empty corners.
+// Use the transformed path for picking, but keep the larger bounds for
+// privacy checks. This is computed only once for each drag.
+static CGRect rseMarqueeBounds(RSEMark *m) {
+    if (!m.rotation) return rseInkBounds(m);
+    CGAffineTransform t = rsePlacement(m);
+    CGPoint a = CGPointApplyAffineTransform(m.start,t), b = CGPointApplyAffineTransform(m.end,t);
+    if (rseArrowTool(m.tool)) {
+        CGSize bend = CGSizeApplyAffineTransform(CGSizeMake(m.bend.x,m.bend.y),t);
+        RSEAxis axis = {a,b,CGPointMake(bend.width,bend.height)};
+        RSEArrowPaths paths = rseaPaths(axis,rseKind(m),m.weight);
+        CGRect box = rseaBounds(paths,m.weight);
+        rseaRelease(paths);
+        return box;
+    }
+    if (m.tool != RSEPen && m.tool != RSEHighlight && m.tool != RSEPolyline) return rseInkBounds(m);
+    CGRect box = CGRectUnion((CGRect){a,CGSizeZero},(CGRect){b,CGSizeZero});
+    CGAffineTransform trace = CGAffineTransformConcat(rseTrace(m),t);
+    for (NSValue *v in m.path)
+        box = CGRectUnion(box,(CGRect){CGPointApplyAffineTransform(v.pointValue,trace),CGSizeZero});
+    return CGRectInset(box,-rseInkWidth(m)/2,-rseInkWidth(m)/2);
+}
+
+// A marquee never modifies the document, the region or even the current
+// picks until mouse-up. The same pool serves Select All in the active scope.
+@interface RSEMarquee : NSObject
+@property(nonatomic) BOOL toggle;
+@property(nonatomic) CGRect rect, crop;
+@property(nonatomic) NSUInteger revision;
+@property(nonatomic,strong) RSShape *shape;
+@property(nonatomic,copy) NSArray *scope, *units;
+@property(nonatomic,copy) NSArray<RSEMark *> *marks, *prior;
+@property(nonatomic,copy) NSArray<NSValue *> *boxes;
+@property(nonatomic,copy) NSIndexSet *selected;
+- (instancetype)initWithView:(RSECanvas *)v toggle:(BOOL)toggle;
+- (BOOL)current:(RSECanvas *)v;
+- (void)prepare:(RSECanvas *)v;
+- (void)selectIn:(CGRect)rect;
+@end
+
+@implementation RSEMarquee
+- (instancetype)initWithView:(RSECanvas *)v toggle:(BOOL)toggle {
+    if (!(self = [super init])) return nil;
+    _marks = v.marks;
+    _prior = v.picks;
+    _revision = v.editRevision;
+    _crop = v.selection;
+    _shape = v.shape;
+    _scope = v.groupScope;
+    _toggle = toggle;
+    return self;
+}
+- (BOOL)current:(RSECanvas *)v {
+    return v.tool == RSEEdit && _revision == v.editRevision && _marks == v.marks &&
+           _shape == v.shape && CGRectEqualToRect(_crop,v.selection) &&
+           [(_scope ?: @[]) isEqual:(v.groupScope ?: @[])] &&
+           [(_prior ?: @[]) isEqual:(v.picks ?: @[])];
+}
+- (void)prepare:(RSECanvas *)v {
+    // Closed children are indivisible. One unsafe member blocks only its
+    // own unit, even if a disjoint sibling is the only one inside the box.
+    NSMutableArray *keys = [NSMutableArray array], *boxes = [NSMutableArray array];
+    NSMutableSet *blocked = [NSMutableSet set];
+    for (RSEMark *m in _marks) {
+        id key = rseGroupChild(m,_scope) ?: (id)m;
+        BOOL safe = rseInGroup(m,_scope) && !rseProtected(m) && rseLayer(m) == 2 &&
+                    rseMarkOpacity(m) && rseGroupSafe(v,@[m]);
+        if (!safe) [blocked addObject:key];
+        [keys addObject:key];
+        [boxes addObject:[NSValue valueWithRect:safe ? rseMarqueeBounds(m) : CGRectNull]];
+    }
+    for (NSUInteger i=0; i<keys.count; ++i)
+        if ([blocked containsObject:keys[i]]) keys[i] = NSNull.null;
+    _units = [keys copy];
+    _boxes = [boxes copy];
+}
+- (void)selectIn:(CGRect)rect {
+    _rect = rect;
+    NSMutableSet *hits = [NSMutableSet set];
+    for (NSUInteger i=0; i<_marks.count; ++i) {
+        if (_units[i] == NSNull.null) continue;
+        CGRect b = _boxes[i].rectValue;
+        if (CGRectIsNull(rect) || (CGRectGetMinX(b) <= CGRectGetMaxX(rect) && CGRectGetMaxX(b) >= CGRectGetMinX(rect) &&
+                                   CGRectGetMinY(b) <= CGRectGetMaxY(rect) && CGRectGetMaxY(b) >= CGRectGetMinY(rect)))
+            [hits addObject:_units[i]];
+    }
+    // Toggle once per unit, retaining paint order for copy, group and undo.
+    NSMutableIndexSet *indices = [NSMutableIndexSet indexSet];
+    NSSet *prior = _toggle ? [NSSet setWithArray:_prior ?: @[]] : nil;
+    for (NSUInteger i=0; i<_marks.count; ++i)
+        if (_units[i] != NSNull.null && [hits containsObject:_units[i]] != [prior containsObject:_marks[i]])
+            [indices addIndex:i];
+    _selected = [indices copy];
+}
+@end
+
+static void rseDrawMarquee(CGContextRef c, RSEMarquee *box, CGFloat unit) {
+    CGContextSaveGState(c);
+    CGContextClipToRect(c,box.crop);
+    if (box.shape) { CGContextAddPath(c,box.shape.path); CGContextClip(c); }
+    CGContextSetRGBFillColor(c,.04,.65,.93,.13);
+    CGContextFillRect(c,box.rect);
+    CGContextSetLineWidth(c,unit);
+    CGContextSetLineDash(c,0,NULL,0);
+    CGContextSetRGBStrokeColor(c,1,1,1,.95);
+    CGContextStrokeRect(c,box.rect);
+    CGFloat dash[] = {4*unit,3*unit};
+    CGContextSetLineDash(c,0,dash,2);
+    CGContextSetRGBStrokeColor(c,.03,.31,.61,1);
+    CGContextStrokeRect(c,box.rect);
+    CGContextSetLineDash(c,0,NULL,0);
+    CGContextSetRGBStrokeColor(c,.05,.75,.96,1);
+    [box.selected enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+        CGContextStrokeRect(c,CGRectInset(box.boxes[i].rectValue,-2*unit,-2*unit));
+    }];
+    CGContextRestoreGState(c);
+}
+
 // Scope is transient navigation. Never keep the group alive by retaining a
 // child pointer, or let a selection restored by undo address a hidden sibling.
 static NSArray<RSEMark *> *rseGroupSelection(RSECanvas *v, NSArray<RSEMark *> *seeds) {

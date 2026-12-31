@@ -13,6 +13,10 @@ use std::{
 #[path = "macos_favorite_image.rs"]
 mod local_image;
 
+#[path = "macos_favorite_capture.rs"]
+mod capture;
+pub use capture::MacFavoriteCapture;
+
 #[cfg(test)]
 #[path = "macos_favorite_clipboard_tests.rs"]
 mod tests;
@@ -43,6 +47,7 @@ fn failed() -> String {
 
 struct Selection {
     clipboard: Option<(FavoriteBoard, i64)>,
+    capture: Option<capture::Binding>,
     page: NativeClipboardActionRequest,
     _hold: NativeRevealRequest,
     expires: Instant,
@@ -237,6 +242,7 @@ impl Selection {
         }
         let selection = Self {
             clipboard: None,
+            capture: None,
             page: ticket.clone(),
             _hold: host
                 .hold_native_reveal(ticket.clone(), None)
@@ -257,6 +263,9 @@ impl Selection {
     }
 
     fn verify_page(&self, host: &HostState, inner: &HostInner) -> Result<(), String> {
+        if let Some(capture) = &self.capture {
+            capture.verify(inner)?;
+        }
         if Instant::now() >= self.expires
             || inner.macos_isolated_core
             || inner.ui.clipboard_route.split(['?', '#']).next() != Some("/favorites")
@@ -333,8 +342,15 @@ impl MacClipboardFavorite {
                     selection.verify(host)?;
                     let asset =
                         Asset::publish(directory.clone(), &paths.image_library, *gif, bytes)?;
-                    let title =
-                        format!("{} {}", tr("剪贴板图片", "Clipboard image"), rows.len() + 1);
+                    let title = if selection.capture.is_some() {
+                        format!(
+                            "{} {}",
+                            tr("截图", "Screenshot"),
+                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                        )
+                    } else {
+                        format!("{} {}", tr("剪贴板图片", "Clipboard image"), rows.len() + 1)
+                    };
                     rows.push(image_row(&asset, title, selection));
                     images.push(asset);
                 }

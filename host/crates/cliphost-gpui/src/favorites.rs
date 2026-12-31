@@ -4458,12 +4458,28 @@ impl NativeFavoritesView {
                 button("favorite-add", "plus", false, tr("添加", "Add"))
                     .on_click(cx.listener(|this, _, _, cx| this.add_menu(cx))),
             )
-            .when(cfg!(all(windows, feature = "fusion")) && self.host.capture_enabled(), |footer| {
+            .when(cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) && self.host.capture_enabled(), |footer| {
                 #[cfg(all(windows, feature = "fusion"))]
                 let footer = footer.child(
                     button("favorite-capture", "capture", false, tr("截图收藏", "Capture to favorites"))
                         .on_click(cx.listener(|this, _, _, cx| this.capture_to_folder(cx)))
                 );
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                let footer = footer.when(crate::macos_capture_feature::enabled(), |footer| {
+                    let rendered = crate::macos_capture_feature::epoch();
+                    let session = self.native_session;
+                    let tip = if self.folder.is_some() {
+                        tr("截图收藏到当前收藏夹", "Capture to current favorites folder")
+                    } else {
+                        tr("截图收藏到总目录", "Capture to Favorites root")
+                    };
+                    footer.child(button("favorite-capture", "capture", false, tip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if window.is_window_active() {
+                                this.capture_macos_to_folder(session, rendered, cx);
+                            }
+                        })))
+                });
                 footer
             })
             .child(button("favorite-sort", "sort", self.sort_title, sort_tip).on_click(

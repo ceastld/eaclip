@@ -209,6 +209,11 @@ unsafe extern "C" {
     fn rustshot_macos_editor(bytes: *const u8, length: usize, display: u32) -> i32;
     fn rustshot_macos_editor_open(clipboard: bool) -> i32;
     fn rustshot_macos_multiscreen() -> i32;
+    fn rustshot_macos_favorite_region(
+        display: u32,
+        token: u64,
+        finish: unsafe extern "C" fn(u64, i32, *const u8, usize),
+    ) -> i32;
     fn rustshot_quick_save_install(root: *const u8, len: usize) -> i32;
     fn rustshot_quick_save_choose() -> i32;
     fn rustshot_save_settings() -> i32;
@@ -282,6 +287,109 @@ pub fn edit(bytes: &[u8], display: Option<u32>) -> Result<(), EditorError> {
 /// Start only after the user has explicitly requested all displays.
 pub fn capture_multiscreen() -> Result<(), EditorError> {
     check(unsafe { rustshot_macos_multiscreen() })
+}
+
+type FavoriteResult = Result<Option<Vec<u8>>, EditorError>;
+type FavoriteReply = Box<dyn FnOnce(FavoriteResult)>;
+
+// Both entry points run on the AppKit thread. Never hand the native panel a
+// pointer to a Rust closure. Late callbacks can only name the original request.
+thread_local! {
+    static NEXT_REGION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static REGION: std::cell::RefCell<Option<(u64, FavoriteReply)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_region(token: u64) -> Option<FavoriteReply> {
+    REGION.with(|slot| {
+        slot.borrow_mut()
+            .take_if(|(id, _)| *id == token)
+            .map(|(_, reply)| reply)
+    })
+}
+
+unsafe extern "C" fn finish_region(token: u64, status: i32, bytes: *const u8, len: usize) {
+    let Some(reply) = take_region(token) else {
+        return;
+    };
+    let result = check(status).and_then(|()| {
+        if len == 0 && bytes.is_null() {
+            return Ok(None);
+        }
+        if bytes.is_null() || len == 0 || len > 32 * 1024 * 1024 {
+            return Err(EditorError::InvalidImage);
+        }
+        // The native NSData is held for the duration of this call only.
+        let png = unsafe { std::slice::from_raw_parts(bytes, len) };
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(EditorError::InvalidImage);
+        }
+        Ok(Some(png.to_vec()))
+    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reply(result)));
+}
+
+/// Capture a selection on one specified screen. Cancellation returns None.
+/// The caller owns the result and decides whether the destination is current.
+pub fn capture_favorite_region(
+    display: u32,
+    reply: impl FnOnce(FavoriteResult) + 'static,
+) -> Result<(), EditorError> {
+    if display == 0 {
+        return Err(EditorError::NoScreen);
+    }
+    if REGION.with(|slot| slot.borrow().is_some()) {
+        return Err(EditorError::Busy);
+    }
+    let token = NEXT_REGION.with(|next| {
+        let token = next.get().wrapping_add(1).max(1);
+        next.set(token);
+        token
+    });
+    REGION.with(|slot| *slot.borrow_mut() = Some((token, Box::new(reply))));
+    let result = check(unsafe { rustshot_macos_favorite_region(display, token, finish_region) });
+    if result.is_err() {
+        drop(take_region(token));
+    }
+    result
+}
+
+#[test]
+fn macos_favorite_region_delivers_only_the_current_result_once() {
+    use std::{cell::RefCell, ptr, rc::Rc};
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let png = b"\x89PNG\r\n\x1a\ndata";
+    for (token, status, data, size) in [
+        (1, 0, png.as_ptr(), png.len()),
+        (2, 0, ptr::null(), 0),
+        (3, 4, ptr::null(), 0),
+        (4, 0, ptr::null(), 4),
+        (5, 0, png.as_ptr(), 3),
+    ] {
+        let out = events.clone();
+        REGION.with(|slot| {
+            *slot.borrow_mut() = Some((token, Box::new(move |event| out.borrow_mut().push(event))))
+        });
+        assert_eq!(capture_favorite_region(1, |_| {}), Err(EditorError::Busy));
+        unsafe {
+            finish_region(token - 1, 0, ptr::null(), 0);
+            finish_region(token, status, data, size);
+            finish_region(token, 0, png.as_ptr(), png.len());
+        }
+    }
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            Ok(Some(png.to_vec())),
+            Ok(None),
+            Err(EditorError::Unavailable),
+            Err(EditorError::InvalidImage),
+            Err(EditorError::InvalidImage),
+        ]
+    );
+    assert_eq!(
+        capture_favorite_region(0, |_| {}),
+        Err(EditorError::NoScreen)
+    );
 }
 
 /// Bind the profile's output settings only in an interactive desktop session.

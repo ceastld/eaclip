@@ -618,6 +618,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)replaceText:(NSString *)text operation:(RSPinOperation)op;
 - (void)recover:(id)sender;
 - (void)copyContent:(id)sender;
+- (void)duplicatePin:(id)sender;
 - (void)toggleVisible:(id)sender;
 - (void)concealManagerPreview;
 - (void)closePin:(id)sender;
@@ -689,6 +690,8 @@ static void pinAttachDocument(RSPinPanel *pin, RSEPinDocument *document, NSUInte
 @end
 
 static NSMenuItem *menuAction(NSMenu *, NSString *, id, SEL);
+static BOOL pinCanDuplicate(RSPinPanel *pin);
+static int pinDuplicate(RSPinPanel *pin);
 
 #import "macos_pin_direct.h"
 #import "macos_pin_find.h"
@@ -696,16 +699,20 @@ static NSMenuItem *menuAction(NSMenu *, NSString *, id, SEL);
 
 // No reload or reconstruction. The editor attaches a document only for
 // ordinary, fully contained ink on an independent rectangular crop.
-static CGImageRef pinComparisonBase(RSPinPanel *pin) {
+static CGImageRef pinLayerBase(RSPinPanel *pin) {
     RSEPinDocument *doc = pin.history.document;
     if (!pin.picture || !pin.png || pin.text || pin.input || pin.privacy.current || pin.redacting ||
-        pin.locked || pin.compact || pin.ignoresMouseEvents || pin.finishingPin || !pin.visible ||
+        pin.locked || pin.ignoresMouseEvents || pin.finishingPin || !pin.visible ||
         ![doc isMemberOfClass:RSEPinDocument.class] || !pinDocumentFits(doc,pin.history.documentBytes) ||
         (pin.comparison && pin.comparison != doc)) return NULL;
     CGImageRef image = (__bridge CGImageRef)doc.basePixels;
     if (!image || CGImageGetWidth(image) != pin.picture.size.width ||
         CGImageGetHeight(image) != pin.picture.size.height) return NULL;
     return image;
+}
+
+static CGImageRef pinComparisonBase(RSPinPanel *pin) {
+    return pin.compact ? NULL : pinLayerBase(pin);
 }
 
 static BOOL pinCanCompare(RSPinPanel *pin) {
@@ -1233,6 +1240,10 @@ static NSDictionary *textStyle(CGFloat size) {
         }
         if (plain && [key isEqual:@"c"]) { if (!event.isARepeat) [pin copyContent:self]; return YES; }
         if (self.tool || pin.working || shelf().confirming) return [super performKeyEquivalent:event];
+        if (plain && [key isEqual:@"d"] && pinCanDuplicate(pin)) {
+            if (!event.isARepeat) [pin duplicatePin:self];
+            return YES;
+        }
         if (pin.text && !pin.picture && flags == (NSEventModifierFlagCommand|NSEventModifierFlagShift) &&
             [key isEqual:@"c"]) {
             if (!event.isARepeat) [pin copyTextImage:self];
@@ -2299,6 +2310,22 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     }
     [self copyHex:nil];
 }
+- (void)duplicatePin:(id)sender {
+    if ([sender isKindOfClass:NSMenuItem.class]) {
+        NSMenuItem *item = sender;
+        if (!item.enabled || item.target != self || item.action != _cmd ||
+            ![item.representedObject isEqual:@[@(shelf().generation),@(self.contentEpoch)]]) return;
+    } else if (sender != self.contentView || !self.keyWindow) return;
+    if (!pinCanDuplicate(self)) return;
+    int status = PinUnavailable;
+    @try { status = pinDuplicate(self); }
+    @catch (NSException *e) {}
+    if (status == PinOK || !pinCanDuplicate(self)) return;
+    [shelf() report:status == PinLimit ?
+        label(@"贴图数量或内存已达上限。请关闭部分贴图后重试。",
+              @"Pin count or memory limit reached. Close some pins and try again.") :
+        label(@"未能再贴一张，原贴图未变。",@"Could not duplicate this pin. The original is unchanged.")];
+}
 - (void)copyHex:(NSString *)hex {
     @try {
         NSPasteboard *board = NSPasteboard.generalPasteboard;
@@ -2886,6 +2913,14 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     }
     menuAction(menu,self.comparison ? label(@"复制带标注图片",@"Copy Annotated Image") :
         label(@"复制", @"Copy"),self,@selector(copyContent:)).enabled = !self.working;
+    NSMenuItem *duplicate = menuAction(menu,label(@"再贴一张  ⌘D",@"Pin Another Copy  ⌘D"),self,@selector(duplicatePin:));
+    duplicate.representedObject = @[@(shelf().generation),@(self.contentEpoch)];
+    duplicate.enabled = pinCanDuplicate(self);
+    duplicate.toolTip = duplicate.enabled ?
+        label(@"新贴图可单独编辑，不复制撤销记录，不改变剪贴板。",
+              @"Edit the copy independently. It starts without undo history and leaves the clipboard unchanged.") :
+        label(@"请先退出编辑、对照或其他工具。锁定或受保护时无法再贴一张。",
+              @"Finish editing, comparing or using other tools. Locked or protected pins cannot be duplicated.");
     menuAction(menu, label(@"保存副本…  ⌘S", @"Save a Copy…  ⌘S"), self, @selector(saveCopy:)).enabled = !self.working;
     if (self.png)
         menuAction(menu, rsqQuickTitle(rsqCurrent(),NO), self, @selector(quickSave:)).enabled = !self.working;
@@ -3430,13 +3465,13 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     }];
 }
 
+- (Class)panelClass { return RSPinPanel.class; }
 - (int)buildPanel:(RSPinPanel **)output text:(NSString *)text image:(CGImageRef)image
-              png:(NSData *)png screen:(NSScreen *)screen {
-    if (!screen) return PinNoScreen;
+              png:(NSData *)png backing:(CGFloat)scale {
     NSUInteger cost = text.length * 2 + png.length;
     if (image) cost += CGImageGetBytesPerRow(image) * CGImageGetHeight(image);
     if (cost > pinSpaceAfterTrim(self,nil) || self.pins.count >= MaxPins) return PinLimit;
-    RSPinPanel *panel = [[RSPinPanel alloc] initWithContentRect:NSMakeRect(0, 0, 128, 64)
+    RSPinPanel *panel = [[self.panelClass alloc] initWithContentRect:NSMakeRect(0, 0, 128, 64)
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     if (!panel) return PinUnavailable;
@@ -3458,13 +3493,17 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         panel.png = png;
         panel.picture = [[NSImage alloc] initWithCGImage:image size:pixels];
         if (!panel.picture) return PinInvalid;
-        CGFloat scale = MAX(1, screen.backingScaleFactor);
         panel.natural = NSMakeSize(pixels.width / scale, pixels.height / scale);
     } else {
         [panel setPlainText:text];
     }
     *output = panel;
     return PinOK;
+}
+- (int)buildPanel:(RSPinPanel **)output text:(NSString *)text image:(CGImageRef)image
+              png:(NSData *)png screen:(NSScreen *)screen {
+    if (!screen) return PinNoScreen;
+    return [self buildPanel:output text:text image:image png:png backing:MAX(1,screen.backingScaleFactor)];
 }
 - (int)presentText:(NSString *)text image:(CGImageRef)image png:(NSData *)png
             ticket:(NSUInteger)ticket document:(RSEPinDocument *)document requireVisible:(BOOL)requireVisible {
@@ -3641,6 +3680,78 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 
 #import "macos_pin_session.h"
 #import "macos_pin_resume.h"
+
+static BOOL pinCanDuplicate(RSPinPanel *pin) {
+    RSPinShelf *owner = shelf();
+    RSPinCanvas *view = (RSPinCanvas *)pin.contentView;
+    if (!pin || ![owner.pins containsObject:pin] || !resumeIdle(owner) || resumePending ||
+        !pin.visible || pin.finishingPin || pin.working || pin.input || pin.editingAccess ||
+        pin.comparison || pin.locked || pin.ignoresMouseEvents || pin.redacting || pin.privacy.current ||
+        pin.attachedSheet || pin.scan || ![view isKindOfClass:RSPinCanvas.class] || view.tool ||
+        view.find || view.textTracking || view.readingRequest || view.reading) return NO;
+    return pin.text ? !pin.picture && !pin.png && !pin.history.document : pin.picture && pin.png.length;
+}
+
+// Only the committed content crosses this boundary. The flattened CGImage
+// and optional immutable attachment are safe to reference from both panels.
+// The NSImage, undo stacks, OCR state and editor access belong to one pin.
+static int pinDuplicate(RSPinPanel *pin) {
+    RSPinShelf *owner = shelf();
+    NSUInteger generation = owner.generation, epoch = pin.contentEpoch;
+    if (owner.pins.count >= MaxPins) return PinLimit;
+    RSEPinDocument *document = pin.history.document;
+    if (document && !pinLayerBase(pin)) return PinInvalid;
+    NSData *png = pin.png;
+    __attribute__((objc_precise_lifetime)) RSSessionPin *snapshot = sessionCaptureOne(pin);
+    if (!snapshot) return PinInvalid;
+    RSSessionLayout m = snapshot.layout;
+    CGImageRef image = (__bridge CGImageRef)snapshot.pixels;
+    if (image && (CGImageGetWidth(image) != pin.picture.size.width ||
+                  CGImageGetHeight(image) != pin.picture.size.height)) return PinInvalid;
+    NSUInteger cost = image ? pinReplacementCost(image,png.length) : snapshot.text.length*2;
+    if (!cost || !isfinite(m.backing) || m.backing < 1 || m.backing > 8 ||
+        !isfinite(m.zoom) || m.zoom <= 0 || m.zoom > 5) return PinInvalid;
+    // Reserve the complete copy or nothing. In particular, making a new
+    // pin may not evict an editable layer from an existing pin's undo stack.
+    if (cost + document.cost > pinAvailable(owner,nil)) return PinLimit;
+    NSRect work = pin.editorBounds, frame = pin.frame;
+    if (NSIsEmptyRect(work)) return PinNoScreen;
+    NSPoint center = NSMakePoint(m.x + (NSMaxX(frame)+24 <= NSMaxX(work) ? 24 : -24),
+                                 m.y + (NSMinY(frame)-24 >= NSMinY(work) ? -24 : 24));
+    BOOL (^current)(void) = ^BOOL{
+        return owner == pinShelf && generation == owner.generation && epoch == pin.contentEpoch &&
+            pin.png == png && pin.history.document == document && pinCanDuplicate(pin);
+    };
+    RSPinPanel *panel = nil;
+    BOOL committed = NO;
+    @try {
+        int status = [owner buildPanel:&panel text:snapshot.text image:image png:png backing:m.backing];
+        if (status != PinOK) return status;
+        if (document) pinAttachDocument(panel,document,pinAvailable(owner,nil));
+        if (panel.history.document != document) return PinLimit;
+        panel.pinGroup = m.group;
+        panel.alphaValue = m.opacity;
+        panel.compact = pin.compact;
+        panel.zoom = MIN(m.zoom,MIN(NSWidth(work)/panel.natural.width,NSHeight(work)/panel.natural.height));
+        [panel setFrame:pinFrame(panel.natural,panel.zoom,center,work,panel.compact) display:NO];
+        if (!current()) return PinUnavailable;
+        if (owner.pins.count >= MaxPins || panel.cost > pinAvailable(owner,nil)) return PinLimit;
+        [owner.pins addObject:panel];
+        [panel orderFrontRegardless];
+        if (!panel.visible || ![owner.pins containsObject:panel] || !current()) return PinUnavailable;
+        if (pin.keyWindow) [panel makeKeyWindow];
+        if (!current() || !panel.visible || ![owner.pins containsObject:panel]) return PinUnavailable;
+        [owner refresh];
+        committed = YES;
+        return PinOK;
+    } @finally {
+        if (!committed && panel) {
+            [owner.pins removeObjectIdenticalTo:panel];
+            [panel orderOut:nil];
+            [panel close];
+        }
+    }
+}
 
 // Unlike quitting, disabling would remove the controls for hidden and
 // click-through pins. Do not instantiate a shelf or load startup preferences.
@@ -4482,6 +4593,193 @@ static int pinComparisonSmoke(void) {
         [owner.pins removeAllObjects];
         pin.simulatedVisible = NO;
         [pin close];
+        pinShelf = previous;
+    }
+}
+
+// Drive the real panel builder, menu, keyboard and edit callbacks. Only the
+// window ordering and work area are synthetic. No display or clipboard I/O.
+@interface RSPinDuplicateShelf : RSPinShelf
+@property(nonatomic) BOOL failShow;
+@property(nonatomic) NSUInteger errors;
+@end
+@interface RSPinDuplicateFixture : RSPinPanel
+@property(nonatomic) BOOL shown;
+@end
+@implementation RSPinDuplicateFixture
+- (BOOL)isKeyWindow { return self.shown; }
+- (void)makeKeyWindow {}
+- (BOOL)isVisible { return self.shown; }
+- (NSRect)editorBounds { return NSMakeRect(-1000,-700,1000,700); }
+- (void)orderFrontRegardless { self.shown = !((RSPinDuplicateShelf *)shelf()).failShow; }
+- (void)orderOut:(id)sender { self.shown = NO; [super orderOut:sender]; }
+- (void)refit {
+    [self setFrame:pinFrame(self.natural,self.zoom,NSMakePoint(-500,-350),
+                           self.editorBounds,self.compact) display:NO];
+}
+@end
+@implementation RSPinDuplicateShelf
+- (Class)panelClass { return RSPinDuplicateFixture.class; }
+- (void)report:(NSString *)message { if (message.length) ++self.errors; }
+@end
+
+static NSMenuItem *pinDuplicateItem(RSPinPanel *pin) {
+    NSMenu *menu = pin.pinMenu;
+    NSInteger i = [menu indexOfItemWithTarget:pin andAction:@selector(duplicatePin:)];
+    return i < 0 ? nil : [menu itemAtIndex:i];
+}
+static BOOL pinDuplicateKey(RSPinPanel *pin, NSEventModifierFlags extra, BOOL repeat) {
+    return [pin.contentView performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown
+        location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand|extra timestamp:0 windowNumber:0
+        context:nil characters:@"d" charactersIgnoringModifiers:@"d" isARepeat:repeat keyCode:2]];
+}
+
+static int pinDuplicateSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinDuplicateShelf *owner = [RSPinDuplicateShelf new];
+    pinShelf = owner;
+    NSUInteger pending = pendingPinEdits;
+    @try {
+        NSString *full = [@"原稿 " stringByPaddingToLength:2500 withString:@"字" startingAtIndex:0];
+        RSPinPanel *text = nil;
+        if ([owner buildPanel:&text text:@"first" image:NULL png:nil backing:1]) return 600;
+        [owner.pins addObject:text];
+        [text orderFrontRegardless];
+        text.zoom = .75;
+        text.alphaValue = .70;
+        text.pinGroup = 2;
+        text.compact = YES;
+        NSMenuItem *old = pinDuplicateItem(text);
+        if (!old.enabled || ![old.title containsString:@"⌘D"]) return 601;
+        [text replaceText:full operation:RSNone];
+        [text duplicatePin:old];
+        pinDuplicateKey(text,NSEventModifierFlagShift,NO);
+        pinDuplicateKey(text,NSEventModifierFlagOption,NO);
+        pinDuplicateKey(text,0,YES);
+        if (owner.pins.count != 1 || text.history.past.count != 1 || [text.preview isEqual:full]) return 602;
+        if (!pinDuplicateKey(text,0,NO) || owner.pins.count != 2) return 603;
+        RSPinPanel *copy = owner.pins.lastObject;
+        if (copy == text || copy.contentView == text.contentView || ![copy.text isEqual:full] ||
+            copy.history || !copy.compact || copy.zoom != text.zoom || copy.pinGroup != 2 ||
+            fabs(copy.alphaValue-text.alphaValue) > .001 || copy.cost != 2*full.length ||
+            !NSContainsRect(text.editorBounds,copy.frame) ||
+            fabs(NSMidX(copy.frame)-NSMidX(text.frame)-24) > 1 ||
+            fabs(NSMidY(copy.frame)-NSMidY(text.frame)+24) > 1) return 604;
+        [copy beginTextAt:nil];
+        if (!copy.input || ![copy.input.string isEqual:full] || pinDuplicateItem(copy)) return 605;
+        [copy.input insertText:@"副本" replacementRange:NSMakeRange(0,full.length)];
+        pinDuplicateKey(copy,0,NO);
+        if (!copy.input.dirty || owner.pins.count != 2) return 606;
+        [copy applyText:nil];
+        if (![copy.text isEqual:@"副本"] || ![text.text isEqual:full] ||
+            copy.history == text.history || pendingPinEdits != pending) return 607;
+        [copy moveHistory:RSUndo];
+        [text moveHistory:RSUndo];
+        if (![copy.text isEqual:full] || ![text.text isEqual:@"first"] ||
+            ![copy.history.future.lastObject.text isEqual:@"副本"]) return 608;
+        [copy finishCloseRemembering:NO];
+        [text finishCloseRemembering:NO];
+        if (owner.pins.count || owner.recent.count) return 609;
+
+        NSData *red = nil, *blue = nil;
+        __attribute__((objc_precise_lifetime)) id a = CFBridgingRelease(decodeImage(pinBatchFixture(1,0),NO,&red));
+        __attribute__((objc_precise_lifetime)) id b = CFBridgingRelease(decodeImage(pinBatchFixture(0,1),NO,&blue));
+        RSPinPanel *image = nil;
+        if (!a || !b || [owner buildPanel:&image text:nil image:(__bridge CGImageRef)a png:red backing:2])
+            return 610;
+        [owner.pins addObject:image];
+        [image orderFrontRegardless];
+        image.zoom = 1.5;
+        NSRect work = image.editorBounds;
+        NSPoint bottomRight = NSMakePoint(NSMaxX(work),NSMinY(work));
+        [image setFrame:pinFrame(image.natural,image.zoom,bottomRight,work,NO) display:NO];
+        RSEPinDocument *doc = [RSEPinDocument new];
+        [doc setValue:b forKey:@"basePixels"];
+        [doc setValue:@8192 forKey:@"cost"];
+        pinAttachDocument(image,doc,MaxResident);
+        NSMenuItem *menu = pinDuplicateItem(image);
+        if (!menu.enabled || !pinCanCompare(image)) return 611;
+        [image toggleComparison:nil];
+        pinDuplicateKey(image,0,NO);
+        if (pinDuplicateItem(image).enabled || image.comparison != doc) return 612;
+        [image endComparison];
+        [image duplicatePin:menu];
+        image.locked = YES;
+        pinDuplicateKey(image,0,NO);
+        image.locked = NO;
+        image.ignoresMouseEvents = YES;
+        pinDuplicateKey(image,0,NO);
+        image.ignoresMouseEvents = NO;
+        RSEPinAccess *access = [RSEPinAccess new];
+        image.editingAccess = access;
+        pinDuplicateKey(image,0,NO);
+        if (image.editingAccess != access || owner.pins.count != 1) return 613;
+        image.editingAccess = nil;
+        owner.pending = 1;
+        pinDuplicateKey(image,0,NO);
+        owner.pending = 0;
+        if (owner.pins.count != 1 || owner.errors) return 614;
+        NSUInteger cost = image.cost;
+        RSSessionPin *pixels = sessionCaptureOne(image);
+        if (!pixels.pixels) return 623;
+        NSUInteger copyCost = pinReplacementCost((__bridge CGImageRef)pixels.pixels,red.length) + doc.cost;
+        owner.textImageBudget = MaxResident - cost - copyCost + 1;
+        pinDuplicateKey(image,0,NO);
+        owner.textImageBudget = 0;
+        if (owner.pins.count != 1 || owner.errors != 1 || image.cost != cost || image.history.document != doc)
+            return 615;
+        while (owner.pins.count < MaxPins) [owner.pins addObject:image];
+        pinDuplicateKey(image,0,NO);
+        [owner.pins removeObjectsInRange:NSMakeRange(1,MaxPins-1)];
+        if (owner.errors != 2 || owner.pins.count != 1) return 616;
+        owner.failShow = YES;
+        pinDuplicateKey(image,0,NO);
+        owner.failShow = NO;
+        if (owner.errors != 3 || owner.pins.count != 1 || owner.recent.count) return 617;
+        [image duplicatePin:pinDuplicateItem(image)];
+        RSPinPanel *second = owner.pins.lastObject;
+        if (owner.pins.count != 2 || second.picture == image.picture || second.history == image.history ||
+            second.history.document != doc || second.history.past.count || second.history.future.count ||
+            ![second.png isEqual:red] || !pinCanCompare(second) || second.cost != copyCost ||
+            !NSEqualSizes(second.natural,image.natural) || !NSContainsRect(image.editorBounds,second.frame) ||
+            NSMinX(second.frame) >= NSMinX(image.frame) || NSMinY(second.frame) <= NSMinY(image.frame))
+            return 618;
+        RSEDocumentApply apply = second.editorCallback;
+        if (apply((__bridge CGImageRef)b,blue,nil,NO) || ![second.png isEqual:blue] ||
+            second.history.past.lastObject.document != doc || image.history.document != doc ||
+            image.history.past.count || ![image.png isEqual:red]) return 619;
+        // A flattened revision has no layers. Do not resurrect its earlier
+        // document, even when that attachment remains in the source's undo.
+        pinDuplicateKey(second,0,NO);
+        RSPinPanel *flat = owner.pins.lastObject;
+        if (owner.pins.count != 3 || flat.history || ![flat.png isEqual:blue] ||
+            flat.picture == second.picture || pinCanCompare(flat)) return 622;
+        [flat finishCloseRemembering:NO];
+        NSMenuItem *beforeClose = pinDuplicateItem(second);
+        [second finishCloseRemembering:YES];
+        [second duplicatePin:beforeClose];
+        RSSessionPin *closed = [owner.recent entryWithID:owner.recent.shortcutID];
+        if (![closed.png isEqual:blue] || !closed.pixels ||
+            closed.residentCost != pinReplacementCost((__bridge CGImageRef)closed.pixels,blue.length) ||
+            second.history || owner.pins.count != 1 || image.history.document != doc) return 620;
+        // Cancelling a privacy review can leave the same picture on screen.
+        // Even an old menu targeting that picture must not create a clean copy.
+        menu = pinDuplicateItem(image);
+        image.history = pinProtectHistory(image.history);
+        image.cost = image.history.cost;
+        [image duplicatePin:menu];
+        pinDuplicateKey(image,0,NO);
+        if (pinDuplicateItem(image).enabled || owner.pins.count != 1 || !image.privacy.current ||
+            image.history.document || pendingPinEdits != pending) return 621;
+        puts("Duplicate pins kept editable text and layers independent and blocked stale or private copies.");
+        return 0;
+    } @finally {
+        for (RSPinPanel *pin in owner.pins.copy) {
+            [pin detachInput];
+            [pin orderOut:nil];
+            [pin close];
+        }
+        [owner.pins removeAllObjects];
         pinShelf = previous;
     }
 }
@@ -5385,6 +5683,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (layers) return layers;
             int comparison = pinComparisonSmoke();
             if (comparison) return comparison;
+            int duplicate = pinDuplicateSmoke();
+            if (duplicate) return duplicate;
             int direct = pinDirectSelectionSmoke();
             if (direct) return direct;
             int resume = pinResumeSmoke();

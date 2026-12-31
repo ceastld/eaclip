@@ -4,7 +4,7 @@ use crate::model::{ClipKind, ClipRecord};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     time::{Duration, Instant},
 };
 
@@ -115,6 +115,19 @@ pub(crate) fn local_presence(path: &Path) -> Presence {
             _ => {}
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        crate::host::macos_history_presence(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        local_metadata_presence(path)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn local_metadata_presence(path: &Path) -> Presence {
+    use std::path::PathBuf;
     #[cfg(windows)]
     {
         use std::{os::windows::ffi::OsStrExt, path::Prefix};
@@ -266,11 +279,16 @@ mod tests {
     #[test]
     fn metadata_probe_preserves_unknown_paths_and_detects_local_missing() {
         let dir = tempfile::tempdir().unwrap();
+        // The macOS temporary directory may use the /var symlink.
+        #[cfg(target_os = "macos")]
+        let root = dir.path().canonicalize().unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let root = dir.path();
         assert_eq!(
-            local_presence(&dir.path().join("missing.png")),
+            local_presence(&root.join("missing.png")),
             Presence::Missing
         );
-        assert_eq!(local_presence(dir.path()), Presence::Present);
+        assert_eq!(local_presence(&root), Presence::Present);
         assert_eq!(local_presence(Path::new("relative.png")), Presence::Unknown);
         assert_eq!(
             local_presence(&dir.path().join("OneDrive/absent.png")),
