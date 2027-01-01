@@ -3,14 +3,15 @@
 use crate::{
     capture::Image,
     selection_finish::{
-        FinishPreset, SelectionFinishStyle, MAX_BORDER_THICKNESS, MAX_CORNER_RADIUS, MAX_SHADOW_BLUR,
+        FinishLooks, FinishPreset, SelectionFinishStyle, MAX_BORDER_THICKNESS, MAX_CORNER_RADIUS,
+        MAX_SHADOW_BLUR,
     },
 };
 use std::ffi::c_void;
 
 // Keep in sync with RSFStyle. Radius, thickness and blur are in source pixels.
 // Zero turns the corresponding effect off. Colours are opaque 0xAARRGGBB.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 struct Style {
     radius: u32,
@@ -55,6 +56,10 @@ extern "C" fn rustshot_finish_preset(index: u32) -> Style {
         .copied()
         .unwrap_or_default()
         .defaults();
+    style_fields(s)
+}
+
+fn style_fields(s: SelectionFinishStyle) -> Style {
     Style {
         radius: if s.corner_enabled {
             s.corner_radius as u32
@@ -76,6 +81,115 @@ extern "C" fn rustshot_finish_preset(index: u32) -> Style {
         border: s.border_color,
         shadow: s.shadow_color,
     }
+}
+
+// Plain never takes a snapshot. Editing it chooses a slot by the enabled
+// effects. Once a slot is selected, even turning off every effect stays there.
+#[no_mangle]
+extern "C" fn rustshot_finish_slot(selected: u32, style: Style) -> u32 {
+    let Some(preset) = FinishPreset::ALL.get(selected as usize) else {
+        return u32::MAX;
+    };
+    match style.model() {
+        Some(style) => preset.settle(style) as u32,
+        None => u32::MAX,
+    }
+}
+
+const LOOK_LIMIT: usize = 4096;
+type Slots = [Style; FinishPreset::ALL.len()];
+
+// Only the four adjustable slots go on disk. There is no active preset,
+// geometry, image or capture reference. Do not silently replace a newer
+// schema or a damaged file with defaults.
+fn decode_looks(bytes: &[u8]) -> Option<Slots> {
+    let mut looks = FinishLooks::default();
+    if !bytes.is_empty() {
+        let file: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let entries = file.get("looks")?.as_object()?;
+        if file.as_object()?.len() != 2
+            || file.get("version")?.as_u64()? != 1
+            || entries.len() != FinishPreset::ALL.len() - 1
+        {
+            return None;
+        }
+        for preset in FinishPreset::ALL.into_iter().skip(1) {
+            let [radius, thickness, inside, blur, opacity, border, shadow]: [u32; 7] =
+                serde_json::from_value(entries.get(preset.key())?.clone()).ok()?;
+            let fields = Style {
+                radius,
+                thickness,
+                inside,
+                blur,
+                opacity,
+                border,
+                shadow,
+            };
+            if border >> 24 != 255 || shadow >> 24 != 255 {
+                return None;
+            }
+            // Keep the blur slider's value when opacity is zero. The
+            // compositor still disables the shadow in Style::model.
+            let mut style = fields.model()?;
+            style.shadow_enabled = blur > 0;
+            looks.set(preset, style);
+        }
+    }
+    Some(FinishPreset::ALL.map(|p| style_fields(looks.get(p))))
+}
+
+fn encode_looks(slots: &Slots) -> Option<Vec<u8>> {
+    let mut entries = serde_json::Map::new();
+    for (p, s) in FinishPreset::ALL.into_iter().zip(slots).skip(1) {
+        let values = [
+            s.radius, s.thickness, s.inside, s.blur, s.opacity, s.border, s.shadow,
+        ];
+        entries.insert(p.key().into(), serde_json::json!(values));
+    }
+    let bytes = serde_json::to_vec(&serde_json::json!({"version": 1, "looks": entries})).ok()?;
+    (decode_looks(&bytes)? == *slots).then_some(bytes)
+}
+
+// AppKit supplies five consecutive styles. A zero-length read is used
+// exclusively for a new profile. No caller output is touched on failure.
+#[no_mangle]
+unsafe extern "C" fn rustshot_finish_read_looks(
+    input: *const u8,
+    len: usize,
+    out: *mut Slots,
+) -> bool {
+    if out.is_null() || len > LOOK_LIMIT || (len > 0 && input.is_null()) {
+        return false;
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, len) }
+    };
+    let Some(slots) = decode_looks(bytes) else {
+        return false;
+    };
+    unsafe { out.write(slots) };
+    true
+}
+
+#[no_mangle]
+unsafe extern "C" fn rustshot_finish_write_looks(
+    slots: *const Slots,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if slots.is_null() || out.is_null() {
+        return 0;
+    }
+    let Some(bytes) = encode_looks(unsafe { &*slots }) else {
+        return 0;
+    };
+    if bytes.len() > capacity.min(LOOK_LIMIT) {
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+    bytes.len()
 }
 
 fn bounded(width: u32, height: u32) -> bool {
@@ -200,6 +314,66 @@ unsafe extern "C" fn rustshot_finish_render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_finish_looks_keep_separate_slots_and_plain_start() {
+        let mut slots = decode_looks(&[]).unwrap();
+        for (i, s) in slots.iter().enumerate() {
+            assert_eq!(*s, rustshot_finish_preset(i as u32));
+            assert_eq!(rustshot_finish_slot(0, *s), i as u32);
+        }
+        slots[1].radius = 31;
+        slots[2].opacity = 0;
+        slots[3].thickness = 5;
+        slots[4].shadow = 0xff27_77ee;
+        // A card that no longer has a visible shadow still belongs to Card.
+        assert_eq!(rustshot_finish_slot(2, slots[2]), 2);
+        assert_eq!(rustshot_finish_slot(0, slots[2]), 1);
+        assert_eq!(rustshot_finish_slot(5, slots[2]), u32::MAX);
+        let mut restored = decode_looks(&[]).unwrap();
+        let mut buf = [0u8; LOOK_LIMIT];
+        unsafe {
+            assert_eq!(rustshot_finish_write_looks(&slots, buf.as_mut_ptr(), 1), 0);
+            assert_eq!(buf[0], 0);
+            let len = rustshot_finish_write_looks(&slots, buf.as_mut_ptr(), buf.len());
+            assert!(len > 0 && len < buf.len());
+            assert!(rustshot_finish_read_looks(buf.as_ptr(), len, &mut restored));
+        }
+        assert_eq!(restored, slots);
+        assert_eq!(restored[0], rustshot_finish_preset(0));
+    }
+
+    #[test]
+    fn macos_finish_looks_reject_invalid_profiles_without_partial_updates() {
+        let mut slots = decode_looks(&[]).unwrap();
+        let original = slots;
+        let bytes = encode_looks(&slots).unwrap();
+        let mut profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for bad in [serde_json::json!(-1), serde_json::json!(61), serde_json::json!(true)] {
+            profile["looks"]["window"][0] = bad;
+            let invalid = serde_json::to_vec(&profile).unwrap();
+            assert!(!unsafe {
+                rustshot_finish_read_looks(invalid.as_ptr(), invalid.len(), &mut slots)
+            });
+            assert_eq!(slots, original);
+        }
+        profile["looks"]["window"][0] = 10.into();
+        profile["version"] = 2.into();
+        assert!(decode_looks(&serde_json::to_vec(&profile).unwrap()).is_none());
+        profile["version"] = 1.into();
+        profile["looks"]["raw"] = serde_json::json!([]);
+        assert!(decode_looks(&serde_json::to_vec(&profile).unwrap()).is_none());
+        assert!(!unsafe { rustshot_finish_read_looks(std::ptr::null(), 10, &mut slots) });
+        assert!(!unsafe {
+            rustshot_finish_read_looks(bytes.as_ptr(), LOOK_LIMIT + 1, &mut slots)
+        });
+        slots[3].border = 0;
+        assert!(encode_looks(&slots).is_none());
+        slots[3] = original[3];
+        slots[3].opacity = 101;
+        assert_eq!(rustshot_finish_slot(3, slots[3]), u32::MAX);
+        assert!(encode_looks(&slots).is_none());
+    }
 
     #[test]
     fn macos_finish_presets_match_shared_output_and_preserve_holes() {

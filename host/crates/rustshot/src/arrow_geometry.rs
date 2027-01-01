@@ -1,8 +1,22 @@
 //! 箭头的轴线、裁切箭杆和闭合填充统一生成，不依赖 UI 或位图。
+#[cfg(windows)]
+pub(crate) use crate::annotation::Style;
 use crate::{
-    annotation::{Point, Style},
+    geometry::Point,
     vector_path::{Span, VectorPath},
 };
+
+// AppKit keeps the rest of each annotation in RSEMark. Only these fields
+// feed the shared preset transitions and geometry.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Style {
+    pub width: f32,
+    pub arrow_start: bool,
+    pub arrow_end: bool,
+    pub arrow_head: ArrowHead,
+    pub dashed: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArrowHead {
@@ -29,6 +43,7 @@ impl ArrowPreset {
         Self::FilledDouble,
         Self::Dart,
     ];
+    #[cfg(windows)]
     pub fn id(self) -> &'static str {
         match self {
             Self::Line => "line",
@@ -39,6 +54,7 @@ impl ArrowPreset {
             Self::Dart => "dartarrow",
         }
     }
+    #[cfg(windows)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Line => tr!("直线", "Line"),
@@ -181,7 +197,7 @@ impl Axis {
             y: 2. * ((1. - t0) * (self.c.y - self.a.y) + t0 * (self.b.y - self.c.y)),
         };
         let c = offset(a, derivative, (t1 - t0) / 2.);
-        if crate::annotation::distance_to_segment(c, a, b) < 0.0001 {
+        if crate::geometry::distance_to_segment(c, a, b) < 0.0001 {
             Span::Line { start: a, end: b }
         } else {
             Span::Cubic {
@@ -253,6 +269,18 @@ fn stop_radius(depth: f32, half: f32, width: f32) -> f32 {
     let bury = desired.min(contained);
     (depth.max(1.25 * width) - bury).max(depth * 0.12)
 }
+pub(crate) fn preview(mut style: Style, width: f32, height: f32) -> VectorPath {
+    style.width = 2.;
+    style.dashed = false;
+    let y = height / 2.;
+    path(
+        Point { x: 3., y },
+        Point { x: width - 3., y },
+        Point { x: width / 2., y },
+        style,
+    )
+}
+
 pub fn path(a: Point, b: Point, mid: Point, s: Style) -> VectorPath {
     if a.distance(b) < 1.
         || ![a.x, a.y, b.x, b.y, mid.x, mid.y, s.width]

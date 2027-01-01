@@ -2,7 +2,6 @@
 //! 弹层圆角 10、内边距 12、行距 10；菜单内边距 4、行高 32。
 use crate::{
     annotation::{HighlighterBlend, HighlighterShape, Style, Tool},
-    arrow_geometry::ArrowPreset,
     capture_toolbar::Palette,
     capture_view::{Action, CaptureView},
     property_items::{self as items, PropertyContext},
@@ -72,7 +71,7 @@ impl CaptureView {
             ToolbarPanel::TextBackgroundStyle => (252., 24. + 32. + 10. + 28. + 2. * 38.),
             ToolbarPanel::TextFormat => (236., 116.),
             ToolbarPanel::FontFamily => (240., 320.),
-            ToolbarPanel::Arrow => (196., ArrowPreset::ALL.len() as f32 * 33. + 8.),
+            ToolbarPanel::Arrow => choice::ARROW_SIZE,
             ToolbarPanel::CustomColor(_) => (
                 crate::capture_color_dialog::PICKER_WIDTH + 24.,
                 crate::capture_color_dialog::PICKER_HEIGHT + 24.,

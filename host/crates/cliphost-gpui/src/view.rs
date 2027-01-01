@@ -268,6 +268,14 @@ fn macos_history_pin_key(key: &str, modifiers: &gpui::Modifiers, repeat: bool) -
     key == "p" && *modifiers == gpui::Modifiers::command() && !repeat
 }
 
+fn macos_history_editor_enabled(editor_open: bool, current_rows: bool, selected_id: &str) -> bool {
+    editor_open || (current_rows && !selected_id.is_empty())
+}
+
+fn history_editor_selection_hint() -> &'static str {
+    tr("请先选择一条历史记录", "Select a history item first")
+}
+
 // A tab switch, fold or edge tuck can conceal history while the clipboard
 // window remains open. Track that window even while another tab is active.
 fn should_clear_filters_on_hide(
@@ -1966,7 +1974,11 @@ impl ClipboardPreview {
         let Some(host) = self.model.host() else {
             return;
         };
-        if id.is_empty() || self.exit_pending {
+        if self.exit_pending { return; }
+        if id.is_empty() {
+            if cfg!(target_os = "macos") && !favorite {
+                self.show_notice(history_editor_selection_hint().into(), cx);
+            }
             return;
         }
         // Editing from a hover/menu button selects that row too, so the next
@@ -2071,9 +2083,23 @@ impl ClipboardPreview {
         });
     }
 
+    fn history_editor_enabled(&self, editor_open: bool) -> bool {
+        !cfg!(target_os = "macos") || macos_history_editor_enabled(
+            editor_open,
+            self.page_generation == self.generation && !self.page.rows.is_empty(),
+            &self.selected_id,
+        )
+    }
+
     fn toggle_editor(&mut self, cx: &mut Context<Self>) {
         if self.exit_pending { return; }
-        if !self.editor_is_open(cx) {
+        let editor_open = self.editor_is_open(cx);
+        // A search may have retired the selection since the button was drawn.
+        if !self.history_editor_enabled(editor_open) {
+            self.show_notice(history_editor_selection_hint().into(), cx);
+            return;
+        }
+        if !editor_open {
             self.open_editor(self.selected_id.clone(), false, cx);
             return;
         }
@@ -8108,6 +8134,7 @@ impl Render for ClipboardPreview {
         });
         let favorite_feedback = self.favorite_feedback_view(window, &tokens, cx);
         let editor_open = self.editor_is_open(cx);
+        let editor_enabled = self.history_editor_enabled(editor_open);
         let lan_open = self.lan_companion_is_open(cx);
         let footer = rsx! {
             <div h={px(l.footer_height)} flex_none flex gap={px(l.chrome_button_gap)}
@@ -8169,8 +8196,15 @@ impl Render for ClipboardPreview {
             .child(
                 self.tool_button("history-edit", "panel-right", color(if editor_open { &t.text } else { &t.text_muted }), false, t)
                     .when(editor_open, |button| button.bg(neutral))
-                    .tooltip(preference_tooltip(if editor_open { tr("关闭编辑", "Close editor") } else { tr("打开编辑", "Open editor") }.into(), t.clone()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_editor(cx))),
+                    .when(!editor_enabled, |button| button.opacity(0.4).cursor_default())
+                    .tooltip(preference_tooltip(if editor_open {
+                        tr("关闭编辑", "Close editor")
+                    } else if editor_enabled {
+                        tr("打开编辑", "Open editor")
+                    } else {
+                        history_editor_selection_hint()
+                    }.into(), t.clone()))
+                    .when(editor_enabled, |button| button.on_click(cx.listener(|this, _, _, cx| this.toggle_editor(cx)))),
             )
             .child(
                 self.tool_button("super-menu", "grid", color(&t.text_muted), false, t)
@@ -8960,6 +8994,17 @@ mod tests {
                 &mut query, &mut advanced, &mut process, &mut category, &tabs,
             ));
         }
+    }
+
+    #[test]
+    fn macos_history_editor_requires_selection_only_when_opening() {
+        assert!(!macos_history_editor_enabled(false, false, ""));
+        assert!(!macos_history_editor_enabled(false, true, ""));
+        assert!(!macos_history_editor_enabled(false, false, "stale"));
+        assert!(macos_history_editor_enabled(false, true, "current"));
+        assert!(macos_history_editor_enabled(true, false, ""));
+        assert!(macos_history_editor_enabled(true, true, ""));
+        assert!(macos_history_editor_enabled(true, false, "stale"));
     }
 
     #[test]

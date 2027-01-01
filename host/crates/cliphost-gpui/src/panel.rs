@@ -566,6 +566,8 @@ fn panel_icon_revision(item: &Value, tree: &Value) -> Value {
 enum Dialog {
     #[cfg(windows)]
     OpenPages(open_pages::OpenPages),
+    #[cfg(target_os = "macos")]
+    AddLink { parent: Option<String> },
     Rename {
         id: String,
         revision: String,
@@ -1461,6 +1463,9 @@ impl PanelWindow {
         let body_subscription =
             cx.subscribe_in(&body, window, |this, _, event, window, cx| match event {
                 MultilineEvent::Save => this.submit_dialog(window, cx),
+                #[cfg(target_os = "macos")]
+                MultilineEvent::Submit if matches!(this.dialog, Some(Dialog::AddLink { .. })) =>
+                    this.submit_dialog(window, cx),
                 MultilineEvent::Escape => this.close_dialog(window, cx),
                 MultilineEvent::Changed(_)
                 | MultilineEvent::Submit
@@ -2813,6 +2818,7 @@ impl PanelWindow {
                     MenuAction::tile(
                         "add-link",
                         if cfg!(windows) { tr("打开的页面…", "Open pages…") }
+                        else if cfg!(target_os = "macos") { tr("添加网址…", "Add URL…") }
                         else { tr("添加当前打开网址", "Add current URL") },
                     ),
                     MenuAction::tile("add-files", tr("文件", "Files")),
@@ -2967,7 +2973,14 @@ impl PanelWindow {
                             match key {
                                 #[cfg(windows)]
                                 "add-link" => this.pick_open_page(window, cx),
-                                #[cfg(not(windows))]
+                                #[cfg(target_os = "macos")]
+                                "add-link" => this.open_dialog(
+                                    Dialog::AddLink {
+                                        parent: (this.root != ORPHANS).then(|| text(&this.page, "currentFavorId")),
+                                    },
+                                    String::new(), window, cx,
+                                ),
+                                #[cfg(not(any(windows, target_os = "macos")))]
                                 "add-link" => {
                                     let parent = text(&this.page, "currentFavorId");
                                     this.run(true, cx, move |host| host.favor_add_link(&json!({"parentId":parent})));
@@ -3041,6 +3054,9 @@ impl PanelWindow {
         }
         self.close_menu(cx);
         self.dialog_generation = self.dialog_generation.wrapping_add(1);
+        #[cfg(target_os = "macos")]
+        crate::favorites::macos_favorite_link::configure(&self.name, &self.body,
+            matches!(dialog, Dialog::AddLink { .. }), self.tokens.typography.font_size, cx);
         #[cfg(windows)]
         self.name.update(cx, |input, cx| {
             let placeholder = if matches!(dialog, Dialog::OpenPages(_)) {
@@ -3065,7 +3081,10 @@ impl PanelWindow {
             }
             match this.request_focus(window) {
                 Ok(()) => {
-                    if matches!(this.dialog, Some(Dialog::AddText { .. })) {
+                    let focus_body = matches!(this.dialog, Some(Dialog::AddText { .. }));
+                    #[cfg(target_os = "macos")]
+                    let focus_body = focus_body || matches!(this.dialog, Some(Dialog::AddLink { .. }));
+                    if focus_body {
                         this.body.read(cx).focus_handle().focus(window);
                     } else {
                         this.name.read(cx).focus_handle().focus(window);
@@ -3210,6 +3229,10 @@ impl PanelWindow {
                         host.favor_folder_create(&json!({"parentId":parent,"title":title}))
                     })
                 }
+                #[cfg(target_os = "macos")]
+                Some(Dialog::AddLink { parent }) => Box::new(move |host| {
+                    crate::favorites::macos_favorite_link::save(&host, parent.as_deref(), &title, &body)
+                }),
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
                 Some(Dialog::AddText { clipboard: Some(plan), .. }) if !body.trim().is_empty() => {
                     Box::new(move |host| host.macos_commit_panel_clipboard_text(&plan, body))
@@ -4240,6 +4263,8 @@ impl PanelWindow {
             Dialog::OpenPages(_) => tr("从打开的页面添加", "Add from open pages"),
             Dialog::Rename { .. } => tr("编辑标题", "Edit title"),
             Dialog::AddFolder { .. } => tr("添加收藏夹", "Add folder"),
+            #[cfg(target_os = "macos")]
+            Dialog::AddLink { .. } => tr("添加网址", "Add URL"),
             Dialog::AddText { batch: true, .. } => tr("批量添加文本", "Add text lines"),
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             Dialog::AddText { clipboard: Some(_), .. } =>
@@ -4265,6 +4290,8 @@ impl PanelWindow {
             Dialog::Rename { .. } | Dialog::AddFolder { .. } => {
                 card = card.child(self.name.clone())
             }
+            #[cfg(target_os = "macos")]
+            Dialog::AddLink { .. } => card = card.child(self.body.clone()).child(self.name.clone()),
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             Dialog::AddText { clipboard: Some(_), .. } => {
                 card = card.child(self.body.clone()).child(

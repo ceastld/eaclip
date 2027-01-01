@@ -3,7 +3,7 @@ use crate::{
     annotation::Tool,
     capture_view::{Action, CaptureView},
     editor::Editor,
-    interaction::{Hover, Parameter},
+    interaction::{rustshot_capture_right_click, CaptureRightClick, Hover, Parameter},
     toolbar_layout::{PanelRect, ToolbarPanel},
 };
 use gpui::{prelude::*, Context, CursorStyle, ScrollDelta, ScrollWheelEvent, Window};
@@ -12,18 +12,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
+fn capture_right_click(editor: &Editor, point: (i32, i32), hidden: bool) -> CaptureRightClick {
+    let inside = editor.crop.is_some_and(|crop| {
+        crop.valid(editor.canvas.width, editor.canvas.height) && crop.contains(point)
+    });
+    rustshot_capture_right_click(
+        editor.crop.is_some(),
+        inside,
+        matches!(editor.tool, Tool::Crop | Tool::Edit),
+        hidden,
+    )
+}
+
 /// 普通截图专用的最终右键路线；调用前先处理工具、草稿与其它宿主的右键合同。
 pub(crate) fn screenshot_right_click_action(editor: &Editor, point: (i32, i32)) -> Option<Action> {
-    match editor.crop {
-        None => Some(Action::Cancel),
-        Some(crop)
-            if crop.valid(editor.canvas.width, editor.canvas.height)
-                && crop.contains(point)
-                && !matches!(editor.tool, Tool::Crop | Tool::Edit) =>
-        {
-            None
-        }
-        Some(_) => Some(Action::Reselect),
+    match capture_right_click(editor, point, false) {
+        CaptureRightClick::Cancel => Some(Action::Cancel),
+        CaptureRightClick::Reselect => Some(Action::Reselect),
+        CaptureRightClick::Keep | CaptureRightClick::ToolbarMenu => None,
     }
 }
 
@@ -61,12 +67,9 @@ pub(crate) fn screenshot_toolbar_menu_ready(
     busy: bool,
 ) -> bool {
     ordinary
-        && !toolbar_shown
         && !busy
         && screenshot_toolbar_menu_editor_idle(editor)
-        && editor.crop.is_some_and(|crop| {
-            crop.valid(editor.canvas.width, editor.canvas.height) && crop.contains(point)
-        })
+        && capture_right_click(editor, point, !toolbar_shown) == CaptureRightClick::ToolbarMenu
 }
 
 fn screenshot_toolbar_menu_editor_idle(editor: &Editor) -> bool {

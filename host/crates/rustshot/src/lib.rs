@@ -39,6 +39,10 @@ mod pencil;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // GPUI uses the additional shape and flattening helpers.
 mod vector_path;
+#[cfg(target_os = "macos")]
+mod arrow_geometry;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_arrow;
 #[cfg(any(windows, target_os = "macos"))]
 mod spotlight_contours;
 #[cfg(any(windows, target_os = "macos"))]

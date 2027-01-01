@@ -12,6 +12,13 @@ typedef struct {
     size_t length;
 } RSFOutput;
 extern RSFStyle rustshot_finish_preset(uint32_t index);
+enum { RSFCount = 5, RSFMaxBytes = 4096 };
+extern uint32_t rustshot_finish_slot(uint32_t, RSFStyle);
+extern bool rustshot_finish_read_looks(const uint8_t *, size_t, RSFStyle *);
+extern size_t rustshot_finish_write_looks(const RSFStyle *, uint8_t *, size_t);
+extern NSData *rsfReadFile(NSString *, int, id *);
+extern BOOL rsfWriteFile(id, NSData *);
+static dispatch_queue_t rsepQueue(void);
 extern bool rustshot_finish_render(RSFStyle, uint32_t, uint32_t, const void *,
                                    bool (*)(const void *, uint8_t *, size_t), RSFOutput *);
 
@@ -88,6 +95,47 @@ static const uint32_t rsfPalette[] = {
     0xffffffff,0xff9aa5b1,0xff000000,0xff2777ee,0xffd54439,0xff268258
 };
 
+// Shared only on the main thread. Each sheet edits a copy of the five
+// presets. Cancel, stale sheets and undo never publish a preference.
+@interface RSFLookProfile : NSObject {
+    @public RSFStyle slots[RSFCount];
+}
+@property(nonatomic,strong) id storage;
+@end
+@implementation RSFLookProfile
+- (instancetype)init {
+    if ((self = [super init])) rustshot_finish_read_looks(NULL,0,slots);
+    return self;
+}
+@end
+
+static BOOL rsfKnownColor(uint32_t color) {
+    for (size_t i=0; i<sizeof rsfPalette/sizeof *rsfPalette; i++)
+        if (rsfPalette[i] == color) return YES;
+    return NO;
+}
+
+static RSFLookProfile *rsfLoad(NSString *root, int dir) {
+    RSFLookProfile *profile = [RSFLookProfile new];
+    @try {
+        id token = nil;
+        NSData *data = rsfReadFile(root,dir,&token);
+        RSFStyle decoded[RSFCount];
+        if (!data || !rustshot_finish_read_looks(data.bytes,data.length,decoded)) return profile;
+        // Both menus must be able to display the exact stored colors.
+        for (size_t i=0; i<RSFCount; i++)
+            if (!rsfKnownColor(decoded[i].border) || !rsfKnownColor(decoded[i].shadow)) return profile;
+        memcpy(profile->slots,decoded,sizeof decoded);
+        profile.storage = token;
+    } @catch (NSException *error) {}
+    return profile;
+}
+
+static RSFLookProfile *rsfProfile;
+static void rsfInstall(NSString *root, int dir) {
+    rsfProfile = rsfLoad(root,dir);
+}
+
 // The queue holds a weak request. Closing a sheet releases a large pending
 // source immediately, even if an older composition is still finishing.
 @interface RSFRequest : NSObject
@@ -98,10 +146,14 @@ static const uint32_t rsfPalette[] = {
 @implementation RSFRequest
 @end
 
-@interface RSFFinishPanel : NSWindowController
+@interface RSFFinishPanel : NSWindowController {
+    RSFStyle _slots[RSFCount];
+    uint32_t _selected, _dirty;
+}
+@property(nonatomic,strong) RSFLookProfile *profile;
 @property(nonatomic,strong) RSFPreview *preview;
 @property(nonatomic,strong) NSPopUpButton *presets, *borderColor, *shadowColor;
-@property(nonatomic,strong) NSButton *inside, *detail, *apply;
+@property(nonatomic,strong) NSButton *inside, *detail, *apply, *restore;
 @property(nonatomic,strong) NSArray<NSSlider *> *sliders;
 @property(nonatomic,strong) NSArray<NSTextField *> *values;
 @property(nonatomic,strong) NSTextField *status;
@@ -111,6 +163,8 @@ static const uint32_t rsfPalette[] = {
 @property(nonatomic) BOOL closed;
 @property(nonatomic) RSFStyle style;
 - (instancetype)initWithHeight:(CGFloat)height initial:(RSFStyle)initial;
+- (instancetype)initWithHeight:(CGFloat)height initial:(RSFStyle)initial profile:(RSFLookProfile *)profile;
+- (void)rememberLooks;
 - (void)requestPreview;
 - (void)discardPreview;
 @end
@@ -158,11 +212,14 @@ static const uint32_t rsfPalette[] = {
     }
     _inside.enabled = _borderColor.enabled = _style.thickness > 0;
     _shadowColor.enabled = _sliders[3].enabled = _style.blur > 0;
-    NSInteger index = 5;
-    for (int i=0; i<5; ++i) if (rsfEqual(_style,rustshot_finish_preset(i))) { index=i; break; }
-    [_presets selectItemAtIndex:index];
+    [_presets selectItemAtIndex:_selected];
+    _restore.enabled = _selected != 0 && !rsfEqual(_style,rustshot_finish_preset(_selected));
 }
 - (instancetype)initWithHeight:(CGFloat)height initial:(RSFStyle)initial {
+    if (!rsfProfile) rsfProfile = [RSFLookProfile new];
+    return [self initWithHeight:height initial:initial profile:rsfProfile];
+}
+- (instancetype)initWithHeight:(CGFloat)height initial:(RSFStyle)initial profile:(RSFLookProfile *)profile {
     CGFloat h = MAX(310,MIN(510,height));
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,440,h)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
@@ -173,12 +230,14 @@ static const uint32_t rsfPalette[] = {
     panel.restorable = NO;
     _presets = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [_presets addItemsWithTitles:@[rseBarText(@"原样",@"Plain"),rseBarText(@"圆角",@"Rounded"),
-        rseBarText(@"卡片",@"Card"),rseBarText(@"描边",@"Outline"),rseBarText(@"窗口",@"Window"),
-        rseBarText(@"自定义",@"Custom")]];
+        rseBarText(@"卡片",@"Card"),rseBarText(@"描边",@"Outline"),rseBarText(@"窗口",@"Window")]];
     _presets.target = self;
     _presets.action = @selector(preset:);
-    _presets.toolTip = rseBarText(@"仅用于本次编辑，数值设为 0 可关闭对应效果",
-        @"For this edit only. Set a value to zero to turn an effect off.");
+    _presets.toolTip = profile.storage ?
+        rseBarText(@"应用后分别记住各样式的调整。新截图仍从原样开始。设为 0 可关闭对应效果。",
+            @"Apply remembers changes to each preset. New captures start plain. Zero turns an effect off.") :
+        rseBarText(@"本次运行期间分别记住各样式的调整。新截图仍从原样开始。",
+            @"Presets are kept for this session. New captures start plain.");
     [self add:_presets x:12 y:h-37 w:152 h:28];
     _detail = [NSButton checkboxWithTitle:rseBarText(@"查看左上角原尺寸",@"Inspect upper-left corner at 1:1")
         target:self action:@selector(toggleDetail:)];
@@ -210,15 +269,31 @@ static const uint32_t rsfPalette[] = {
     _shadowColor = [self colors:rseBarText(@"阴影",@"Shadow") x:282];
     _status = [self label:@"" x:16 y:48 width:410];
     _status.font = [NSFont systemFontOfSize:12];
-    NSButton *reset = [NSButton buttonWithTitle:rseBarText(@"恢复原样",@"Reset") target:self action:@selector(reset:)];
-    [self add:reset x:10 y:8 w:109 h:32];
+    NSButton *reset = [NSButton buttonWithTitle:rseBarText(@"原样",@"Plain") target:self action:@selector(reset:)];
+    [self add:reset x:10 y:8 w:76 h:32];
+    _restore = [NSButton buttonWithTitle:rseBarText(@"重置此样式",@"Reset preset") target:self action:@selector(restorePreset:)];
+    _restore.toolTip = rseBarText(@"将当前样式恢复为默认值",@"Restore the selected preset to its defaults");
+    [self add:_restore x:88 y:8 w:128 h:32];
     NSButton *cancel = [NSButton buttonWithTitle:rseBarText(@"取消",@"Cancel") target:self action:@selector(cancel:)];
     cancel.keyEquivalent = @"\033";
     [self add:cancel x:220 y:8 w:104 h:32];
     _apply = [NSButton buttonWithTitle:rseBarText(@"应用",@"Apply") target:self action:@selector(accept:)];
     _apply.keyEquivalent = @"\r";
     [self add:_apply x:324 y:8 w:106 h:32];
-    [self loadStyle:rsfEnabled(initial) ? initial : rustshot_finish_preset(0)];
+    _profile = profile;
+    memcpy(_slots,profile->slots,sizeof _slots);
+    // Blank captures never inherit the previous screenshot's effects.
+    // Reopening an edited or undone document must keep its actual pixels.
+    if (rsfEnabled(initial)) {
+        _selected = rustshot_finish_slot(0,initial);
+        if (_selected >= RSFCount) return nil;
+        if (!rsfEqual(initial,_slots[_selected])) {
+            for (uint32_t i=1; i<RSFCount; ++i)
+                if (rsfEqual(initial,_slots[i])) { _selected=i; break; }
+        }
+        _slots[_selected] = initial;
+    }
+    [self loadStyle:_slots[_selected]];
     return self;
 }
 - (void)toggleDetail:(NSButton *)sender {
@@ -227,12 +302,21 @@ static const uint32_t rsfPalette[] = {
 }
 - (void)preset:(id)sender {
     NSInteger index = _presets.indexOfSelectedItem;
-    if (index < 0 || index >= 5) return;
-    [self loadStyle:rustshot_finish_preset((uint32_t)index)];
+    if (index < 0 || index >= RSFCount) return;
+    _selected = (uint32_t)index;
+    [self loadStyle:_slots[_selected]];
     [self requestPreview];
 }
 - (void)reset:(id)sender {
-    [self loadStyle:rustshot_finish_preset(0)];
+    _selected = 0;
+    [self loadStyle:_slots[0]];
+    [self requestPreview];
+}
+- (void)restorePreset:(id)sender {
+    if (!_selected) return;
+    _slots[_selected] = rustshot_finish_preset(_selected);
+    _dirty |= 1u << _selected;
+    [self loadStyle:_slots[_selected]];
     [self requestPreview];
 }
 - (void)changed:(id)sender {
@@ -240,8 +324,41 @@ static const uint32_t rsfPalette[] = {
         (uint32_t)(_inside.state == NSControlStateValueOn),(uint32_t)_sliders[2].integerValue,
         (uint32_t)_sliders[3].integerValue,[_borderColor.selectedItem.representedObject unsignedIntValue],
         [_shadowColor.selectedItem.representedObject unsignedIntValue]};
+    uint32_t slot = rustshot_finish_slot(_selected,_style);
+    if (slot >= RSFCount) { [self loadStyle:_slots[_selected]]; return; }
+    if (slot) {
+        _slots[slot] = _style;
+        _dirty |= 1u << slot;
+    }
+    _selected = slot;
     [self updateControls];
     [self requestPreview];
+}
+- (void)rememberLooks {
+    if (!_dirty || !NSThread.isMainThread) return;
+    RSFStyle merged[RSFCount];
+    memcpy(merged,_profile->slots,sizeof merged);
+    for (uint32_t i=1; i<RSFCount; ++i)
+        if (_dirty & (1u << i)) merged[i] = _slots[i];
+    _dirty = 0;
+    if (!memcmp(merged,_profile->slots,sizeof merged)) return;
+    uint8_t bytes[RSFMaxBytes];
+    size_t count = rustshot_finish_write_looks(merged,bytes,sizeof bytes);
+    if (!count) return;
+    memcpy(_profile->slots,merged,sizeof merged);
+    RSFLookProfile *profile = _profile;
+    id token = profile.storage;
+    if (!token) return;
+    NSData *snapshot = [NSData dataWithBytes:bytes length:count];
+    dispatch_async(rsepQueue(),^{
+        @autoreleasepool {
+            BOOL saved = NO;
+            @try { saved = rsfWriteFile(token,snapshot); } @catch (NSException *error) {}
+            if (!saved) dispatch_async(dispatch_get_main_queue(),^{
+                if (profile.storage == token) profile.storage = nil;
+            });
+        }
+    });
 }
 - (void)accept:(id)sender {
     if (_closed || !_apply.enabled) return;
@@ -316,3 +433,83 @@ static const uint32_t rsfPalette[] = {
     });
 }
 @end
+
+#ifdef RUSTSHOT_SMOKE
+// Inject an isolated profile into every panel. Never touch the installed
+// settings or submit real pixels to the compositor in this smoke.
+static int rsfSmokeLooks(void) {
+    char folder[] = "/private/tmp/eaclip-looks-XXXXXX";
+    const char *leaf = "RustShotFinishLooks.json";
+    if (!NSThread.isMainThread || !mkdtemp(folder)) return 4560;
+    int dir = open(folder,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    RSFFinishPanel *first = nil, *second = nil;
+    @try {
+        if (dir < 0) return 4561;
+        NSString *root = [NSString stringWithUTF8String:folder];
+        RSFLookProfile *profile = rsfLoad(root,dir);
+        if (!profile.storage) return 4562;
+        RSFStyle plain = rustshot_finish_preset(0);
+        first = [[RSFFinishPanel alloc] initWithHeight:310 initial:plain profile:profile];
+        if (!first || first.presets.numberOfItems != RSFCount || first.presets.indexOfSelectedItem ||
+            first.restore.enabled || NSIntersectsRect(first.restore.frame,first.apply.frame)) return 4563;
+        // Editing Plain routes to Rounded. Changing a second slot and
+        // returning to the first must preserve both drafts.
+        first.sliders[0].integerValue = 27;
+        [first changed:nil];
+        if (first.presets.indexOfSelectedItem != 1 || !first.restore.enabled) return 4564;
+        [first.presets selectItemAtIndex:2];
+        [first preset:nil];
+        first.sliders[2].integerValue = 32;
+        first.sliders[3].integerValue = 61;
+        [first.shadowColor selectItemAtIndex:3];
+        [first changed:nil];
+        [first.presets selectItemAtIndex:1];
+        [first preset:nil];
+        if (first.style.radius != 27 || first.style.blur || profile->slots[1].radius == 27) return 4565;
+        [first reset:nil];
+        if (first.presets.indexOfSelectedItem || rsfEnabled(first.style)) return 4566;
+        struct stat info;
+        if (!fstatat(dir,leaf,&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 4567;
+        [first discardPreview];
+        [first rememberLooks];
+        dispatch_sync(rsepQueue(),^{});
+        RSFLookProfile *reloaded = rsfLoad(root,dir);
+        if (!reloaded.storage || !rsfEqual(reloaded->slots[0],plain) ||
+            reloaded->slots[1].radius != 27 || reloaded->slots[2].blur != 32 ||
+            reloaded->slots[2].opacity != 61 || reloaded->slots[2].shadow != rsfPalette[3] ||
+            !rsfEqual(reloaded->slots[3],rustshot_finish_preset(3)) ||
+            !rsfEqual(reloaded->slots[4],rustshot_finish_preset(4))) return 4568;
+        second = [[RSFFinishPanel alloc] initWithHeight:510 initial:(RSFStyle){0} profile:reloaded];
+        if (!second || second.presets.indexOfSelectedItem || rsfEnabled(second.style)) return 4569;
+        [second.presets selectItemAtIndex:2];
+        [second preset:nil];
+        if (!rsfEqual(second.style,reloaded->slots[2]) || second.shadowColor.indexOfSelectedItem != 3)
+            return 4570;
+        [second restorePreset:nil];
+        if (!rsfEqual(second.style,rustshot_finish_preset(2)) || second.restore.enabled) return 4571;
+        // Cancel does not call rememberLooks. It leaves both memory and
+        // the on-disk profile untouched.
+        [second discardPreview];
+        if (reloaded->slots[2].blur != 32 || rsfLoad(root,dir)->slots[2].blur != 32) return 4572;
+        // A replaced file invalidates our publication token. Corrupt files
+        // must stay untouched and allow memory-only changes.
+        if (unlinkat(dir,leaf,0)) return 4573;
+        int fd = openat(dir,leaf,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+        if (fd < 0) return 4574;
+        ssize_t written = write(fd,"!",1);
+        close(fd);
+        if (written != 1 || rsfLoad(root,dir).storage ||
+            rsfWriteFile(reloaded.storage,[NSData dataWithBytes:"{}" length:2]) ||
+            fstatat(dir,leaf,&info,AT_SYMLINK_NOFOLLOW) || info.st_size != 1) return 4575;
+    } @finally {
+        [first discardPreview];
+        [second discardPreview];
+        [first close];
+        [second close];
+        if (dir >= 0) { unlinkat(dir,leaf,0); close(dir); }
+        rmdir(folder);
+    }
+    puts("The five screenshot appearance presets kept their individual settings.");
+    return 0;
+}
+#endif

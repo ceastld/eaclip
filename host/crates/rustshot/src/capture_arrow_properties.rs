@@ -11,19 +11,7 @@ use gpui::{canvas, div, point, prelude::*, px, rgb, Context, PathBuilder};
 
 /// 箭头端点示意：用真实箭头几何画一条 `width`×`height` 的水平线。
 pub(crate) fn arrow_preview(style: Style, width: f32, height: f32, color: u32) -> impl IntoElement {
-    let style = Style {
-        width: 2.,
-        color,
-        dashed: false,
-        ..style
-    };
-    let y = height / 2.;
-    let path = crate::arrow_geometry::path(
-        Point { x: 3., y },
-        Point { x: width - 3., y },
-        Point { x: width / 2., y },
-        style,
-    );
+    let path = crate::arrow_geometry::preview(style, width, height);
     canvas(
         |_, _, _| (),
         move |bounds, _, w, _| {

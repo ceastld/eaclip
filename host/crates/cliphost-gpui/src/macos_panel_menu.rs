@@ -36,6 +36,7 @@ pub(crate) fn shell_entries(undo: bool) -> Vec<MenuEntry> {
     ];
     entries.extend(clipboard_choices().map(|(key, label)| MenuAction::row(key, label)));
     entries.extend([
+        MenuAction::row("add-link", tr("添加网址…", "Add URL…")),
         MenuAction::row("add-files", tr("添加文件引用…", "Add File References…")),
         MenuAction::row("add-directories", tr("添加文件夹引用…", "Add Folder Reference…")),
         MenuEntry::Separator,
@@ -389,7 +390,7 @@ mod tests {
         }
         assert_eq!(clipboard::is_text_import("add-clipboard-text"), Some(true));
         assert_eq!(clipboard::is_text_import("add-clipboard-media"), Some(false));
-        for key in ["", "add-clipboard", "clipboard-files", "add-text", "add-directories"] {
+        for key in ["", "add-clipboard", "clipboard-files", "add-text", "add-link", "add-directories"] {
             assert_eq!(clipboard::is_text_import(key), None);
         }
     }
@@ -452,7 +453,7 @@ mod tests {
         assert_eq!(keys(panel_folder_entries(true)), ["new-folder", "new-root-folder"]);
         assert_eq!(keys(panel_folder_entries(false)), ["rename", "new-folder", "new-root-folder", "delete"]);
         assert_eq!(keys(shell_entries(false)), ["add-text", "new-folder", "add-batch-text",
-            "add-clipboard-text", "add-clipboard-media", "add-files", "add-directories", "refresh"]);
+            "add-clipboard-text", "add-clipboard-media", "add-link", "add-files", "add-directories", "refresh"]);
         assert_eq!(keys(shell_entries(true)).last(), Some(&"undo-drag"));
     }
 }

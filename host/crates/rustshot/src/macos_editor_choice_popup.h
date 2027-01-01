@@ -5,15 +5,23 @@
 - (NSMenu *)propertyChoices:(NSInteger)tag {
     if (tag == RSEBarBlend || tag == RSEBarStroke)
         return [self highlighterMenu:tag == RSEBarStroke];
-    if (tag == RSEArrowStyle && !self.canStyleArrows) return self.arrowMenu;
-    if (tag != RSEBarFillChoice) return nil;
-    NSMenu *shapes = self.figureMenu;
+    NSMenu *source;
+    NSArray<NSNumber *> *keys;
+    if (tag == RSEArrowStyle || tag == RSEBarArrowPreset) {
+        if (!self.canStyleLines || (tag == RSEBarArrowPreset && !self.canStyleArrows)) return nil;
+        source = self.arrowMenu;
+        keys = tag == RSEArrowStyle ? @[@(RSEASolid),@(RSEADashed)] :
+            @[@(RSEALine),@(RSEASingle),@(RSEADouble),@(RSEAFilled),@(RSEAFilledDouble),@(RSEADart)];
+    } else if (tag == RSEBarFillChoice) {
+        source = self.figureMenu;
+        keys = @[@(RSEOutline),@(RSEFilled)];
+    } else return nil;
     NSMenu *choices = [NSMenu new];
     choices.autoenablesItems = NO;
-    for (NSNumber *key in @[@(RSEOutline),@(RSEFilled)]) {
-        NSMenuItem *entry = [shapes itemWithTag:key.integerValue];
+    for (NSNumber *key in keys) {
+        NSMenuItem *entry = [source itemWithTag:key.integerValue];
         if (!entry) return nil;
-        [shapes removeItem:entry];
+        [source removeItem:entry];
         [choices addItem:entry];
     }
     return choices;
@@ -29,7 +37,7 @@
 
 - (void)applyPropertyChoice:(RSEChoiceRow *)row {
     RSEStrip *bar = self.captureBar, *panel = bar.flyout;
-    if (!panel || panel.propertyKind != RSEPopupChoice || row.superview != panel ||
+    if (!panel || (panel.propertyKind != RSEPopupChoice && panel.propertyKind != RSEPopupArrow) || row.superview != panel ||
         ![row isKindOfClass:RSEChoiceRow.class] || row.target != self) return;
     NSInteger owner = bar.flyoutOwner.tag;
     BOOL valid = [self currentPropertyPopup:panel] && row.enabled && !row.hidden &&
@@ -37,9 +45,9 @@
     NSMenu *menu = valid ? [self propertyChoices:owner] : nil;
     NSMenuItem *entry = [menu itemWithTag:row.tag];
     [bar dismiss];
-    if (!entry.enabled || entry.target != self || menu.numberOfItems != 2) return;
+    if (!entry.enabled || entry.target != self || menu.numberOfItems != (owner == RSEBarArrowPreset ? 6 : 2)) return;
     if (owner == RSEBarFillChoice) [self chooseFigure:entry];
-    else if (owner == RSEArrowStyle) [self chooseArrow:entry];
+    else if (owner == RSEArrowStyle || owner == RSEBarArrowPreset) [self chooseArrow:entry];
     else [self chooseHighlighterBlend:entry];
 }
 
@@ -47,19 +55,22 @@
     if (self.captureBar.properties.hidden || anchor.superview != self.captureBar.properties ||
         ![[anchor.cell representedObject] isEqual:self.annotationContext]) return;
     NSMenu *menu = [self propertyChoices:anchor.tag];
-    if (menu.numberOfItems != 2) return;
-    RSEStrip *popup = [self propertyPopupFor:anchor kind:RSEPopupChoice];
+    BOOL arrows = anchor.tag == RSEBarArrowPreset;
+    if (menu.numberOfItems != (arrows ? 6 : 2)) return;
+    uint32_t kind = arrows ? RSEPopupArrow : RSEPopupChoice;
+    RSEStrip *popup = [self propertyPopupFor:anchor kind:kind];
     if (!popup) {
         if (self.window) [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:anchor];
         return;
     }
     NSArray *state = self.propertyChoiceState;
-    for (uint32_t i=0;i<2;i++) {
+    for (uint32_t i=0;i<menu.numberOfItems;i++) {
         NSMenuItem *entry = [menu itemAtIndex:i];
         float rect[8];
-        if (!rustshot_property_choice_row(i,rect)) return;
+        if (!rustshot_property_choice_row(kind,i,rect)) return;
         RSEChoiceRow *row = [[RSEChoiceRow alloc] initWithFrame:NSMakeRect(rect[0],rect[1],rect[2],rect[3])];
         row.iconX = rect[4];
+        row.iconWidth = arrows ? 30 : rect[7];
         row.labelX = rect[5];
         row.checkX = rect[6];
         row.glyphSize = rect[7];
@@ -72,7 +83,10 @@
         row.allowsMixedState = YES;
         row.state = entry.state;
         row.selectedTool = entry.state == NSControlStateValueOn;
-        if (anchor.tag == RSEBarFillChoice) {
+        if (arrows) {
+            row.title = entry.title;
+            row.image = rseArrowPreview(entry.tag);
+        } else if (anchor.tag == RSEBarFillChoice) {
             row.title = i ? rseBarText(@"填充",@"Fill") : rseBarText(@"描边",@"Outline");
             row.image = rseSharedIcon(@(i ? RSEBarSolidShape : RSEBarOutlineShape));
         } else if (anchor.tag == RSEArrowStyle) {
@@ -94,20 +108,29 @@
 
 - (BOOL)routePropertyChoiceKey:(NSEvent *)event {
     RSEStrip *popup = self.captureBar.flyout;
-    if (popup.propertyKind != RSEPopupChoice || popup.subviews.count != 2 ||
+    if ((popup.propertyKind != RSEPopupChoice && popup.propertyKind != RSEPopupArrow) ||
         (event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagOption|NSEventModifierFlagControl)) ||
         (self.window && self.window.firstResponder != self)) return NO;
-    RSEChoiceRow *first = (RSEChoiceRow *)popup.subviews.firstObject;
-    RSEChoiceRow *last = (RSEChoiceRow *)popup.subviews.lastObject;
-    RSEChoiceRow *active = first.keyboardFocus ? first : last.keyboardFocus ? last :
-        first.selectedTool ? first : last.selectedTool ? last : nil;
+    NSArray<RSEChoiceRow *> *rows = (NSArray *)popup.subviews;
+    NSInteger count = rows.count;
+    if (count != (popup.propertyKind == RSEPopupArrow ? 6 : 2)) return NO;
+    RSEChoiceRow *active = nil;
+    for (RSEChoiceRow *row in rows) {
+        if (row.keyboardFocus) { active = row; break; }
+        if (row.selectedTool) active = row;
+    }
     switch (event.keyCode) {
         case 125: case 126: {
-            RSEChoiceRow *next = active ? (active == first ? last : first) : event.keyCode == 125 ? first : last;
-            if (!next.enabled) next = next == first ? last : first;
-            first.keyboardFocus = next == first && first.enabled;
-            last.keyboardFocus = next == last && last.enabled;
-            first.needsDisplay = last.needsDisplay = YES;
+            NSInteger step = event.keyCode == 125 ? 1 : -1;
+            NSInteger index = active ? (NSInteger)[rows indexOfObjectIdenticalTo:active] : step > 0 ? -1 : 0;
+            for (NSInteger i=0;i<count;i++) {
+                index = (index + step + count) % count;
+                if (rows[index].enabled) break;
+            }
+            for (RSEChoiceRow *row in rows) {
+                row.keyboardFocus = row.enabled && row == rows[index];
+                row.needsDisplay = YES;
+            }
             return YES;
         }
         case 36: case 76: case 49:

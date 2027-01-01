@@ -183,7 +183,7 @@ pub(crate) fn color_size(with_opacity: bool) -> (f32, f32) {
     (236., if with_opacity { 198. } else { 160. })
 }
 
-/// Two-option property menus use the same spacing on both platforms.
+/// Compact property menus use the same spacing on both platforms.
 pub(crate) mod choice {
     pub(crate) const PADDING: f32 = 4.;
     pub(crate) const ROW_HEIGHT: f32 = 32.;
@@ -192,6 +192,9 @@ pub(crate) mod choice {
     pub(crate) const RIGHT: f32 = 8.;
     pub(crate) const ITEM_GAP: f32 = 6.;
     pub(crate) const SIZE: (f32, f32) = (164., 2. * (ROW_HEIGHT + ROW_GAP + PADDING));
+    pub(crate) const ARROWS: usize = crate::arrow_geometry::ArrowPreset::ALL.len();
+    pub(crate) const ARROW_SIZE: (f32, f32) =
+        (196., ARROWS as f32 * (ROW_HEIGHT + ROW_GAP) + 2. * PADDING);
 }
 
 /// Row rectangle in panel coordinates, then the icon, label and check x
@@ -201,14 +204,19 @@ pub(crate) mod choice {
 /// A non-null output must hold eight floats. Reject stale indices without writing.
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(target_os = "macos", no_mangle)]
-unsafe extern "C" fn rustshot_property_choice_row(index: u32, out: *mut f32) -> bool {
-    if index >= 2 || out.is_null() {
+unsafe extern "C" fn rustshot_property_choice_row(kind: u32, index: u32, out: *mut f32) -> bool {
+    let (size, count, glyph) = match kind {
+        3 => (choice::SIZE, 2, 16.),
+        5 => (choice::ARROW_SIZE, choice::ARROWS as u32, 30.),
+        _ => return false,
+    };
+    if index >= count || out.is_null() {
         return false;
     }
     // CaptureView::panel has a 1 pt border. The generic GPUI menu row
     // centers its 16 pt glyph in a 30 pt slot and trails a 16 pt check.
     let inset = 1. + choice::PADDING;
-    let width = choice::SIZE.0 - 2. * inset;
+    let width = size.0 - 2. * inset;
     let slot = 30.;
     let icon = 16.;
     let values = [
@@ -216,7 +224,7 @@ unsafe extern "C" fn rustshot_property_choice_row(index: u32, out: *mut f32) -> 
         inset + index as f32 * (choice::ROW_HEIGHT + choice::ROW_GAP),
         width,
         choice::ROW_HEIGHT,
-        choice::LEFT + (slot - icon) / 2.,
+        choice::LEFT + (slot - glyph) / 2.,
         choice::LEFT + slot + choice::ITEM_GAP,
         width - choice::RIGHT - icon,
         icon,
@@ -442,6 +450,7 @@ unsafe extern "C" fn rustshot_property_popup(
         2 => (color_size(false), None),
         3 => (choice::SIZE, None),
         4 => (color_size(true), None),
+        5 => (choice::ARROW_SIZE, None),
         _ => return false,
     };
     if result.is_null()
@@ -763,16 +772,33 @@ mod tests {
     fn shared_toolbar_popup_choice_rows_match_the_two_desktop_options() {
         let mut row = [-1.; 8];
         for (index, y) in [(0, 5.), (1, 38.)] {
-            assert!(unsafe { rustshot_property_choice_row(index, row.as_mut_ptr()) });
+            assert!(unsafe { rustshot_property_choice_row(3, index, row.as_mut_ptr()) });
             assert_eq!(row, [5., y, 154., 32., 11., 40., 130., 16.]);
             assert!(row[1] + row[3] <= choice::SIZE.1 - choice::PADDING);
         }
         let valid = row;
         for index in [2, u32::MAX] {
-            assert!(!unsafe { rustshot_property_choice_row(index, row.as_mut_ptr()) });
+            assert!(!unsafe { rustshot_property_choice_row(3, index, row.as_mut_ptr()) });
             assert_eq!(row, valid);
         }
-        assert!(!unsafe { rustshot_property_choice_row(0, ptr::null_mut()) });
+        assert!(!unsafe { rustshot_property_choice_row(3, 0, ptr::null_mut()) });
+    }
+
+    #[test]
+    fn shared_toolbar_popup_arrow_rows_fit_the_six_preview_slots() {
+        assert_eq!(choice::ARROW_SIZE, (196., 206.));
+        let mut row = [-1.; 8];
+        for i in 0..6 {
+            assert!(unsafe { rustshot_property_choice_row(5, i, row.as_mut_ptr()) });
+            let y = 5. + i as f32 * 33.;
+            assert_eq!(row, [5., y, 186., 32., 4., 40., 162., 16.]);
+            assert!(row[1] + row[3] <= choice::ARROW_SIZE.1 - choice::PADDING);
+        }
+        let valid = row;
+        for (kind, index) in [(5, 6), (3, 2), (4, 0), (6, 0)] {
+            assert!(!unsafe { rustshot_property_choice_row(kind, index, row.as_mut_ptr()) });
+            assert_eq!(row, valid);
+        }
     }
 
     #[test]
@@ -806,6 +832,7 @@ mod tests {
             (2, color_size(false)),
             (3, choice::SIZE),
             (4, color_size(true)),
+            (5, choice::ARROW_SIZE),
         ] {
             assert_eq!(property(kind, (480., 260.), true, bar, props, anchor), None);
             assert_eq!(
@@ -819,7 +846,7 @@ mod tests {
                 assert_eq!(property(kind, size, true, narrow, row, anchor), None);
             }
         }
-        assert_eq!(property(5, (800., 720.), true, bar, props, anchor), None);
+        assert_eq!(property(6, (800., 720.), true, bar, props, anchor), None);
     }
 
     #[test]
