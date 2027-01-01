@@ -187,7 +187,7 @@ impl ContextMenuPopup {
         let row = if folder { ("Favorites", true) } else { ("Image", false) };
         let items = crate::favorites::macos_favorites::choices(Some(row), true, false, None);
         let labels: Vec<_> = items.iter().map(|item| item.1.to_owned()).collect();
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         let lease = crate::menu::next_lease();
         let handle = cx
             .update(|app| {
@@ -249,11 +249,12 @@ impl ContextMenuPopup {
         } else {
             Self::exercise_child_click(handle, "image-measure", "favorites-menu-light.png", cx).await;
         }
-        let (index, version, _) = rx.try_recv().unwrap().unwrap();
+        let (index, version, _) = Self::exercise_reply(handle, lease, rx, cx, |_| {
+            host.native_context_menu_is_current(lease)
+        }).await.unwrap().unwrap();
         assert_eq!(items[index].0, if folder { "open-panel" } else { "measure" });
         assert_eq!(version, -1);
         assert!(host.release_native_context_menu(lease));
-        cx.update(|app| Self::hide(handle, app)).unwrap();
         if folder {
             println!("Shared GPUI favorites menu opened the folder command on Metal without touching the clipboard.");
         } else {

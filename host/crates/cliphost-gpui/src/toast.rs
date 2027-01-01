@@ -1435,18 +1435,14 @@ impl CopyToastOverlay {
             self.host.release_native_context_menu(lease);
             self.update_pause(cx);
         }
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
     }
 
     fn menu_selected(&mut self, lease: u64, key: &'static str, cx: &mut Context<Self>) {
         let Some((_, card_key)) = self.menu_lease.take_if(|(current, _)| *current == lease) else {
             return;
         };
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
         let released = self.host.release_native_context_menu(lease);
         self.update_pause(cx);
         if !released {

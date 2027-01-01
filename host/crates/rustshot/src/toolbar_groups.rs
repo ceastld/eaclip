@@ -1,9 +1,7 @@
 //! 主栏工具分组与数字快捷键：同类工具合并为一个按钮，数字按可见槽位分配。
 //! 纯模型，不依赖 GPUI；按键解析与界面读取同一组槽位。
 use crate::{annotation::Tool, i18n::Text};
-use std::time::Duration;
 
-pub(crate) use crate::toolbar_popup::{HOVER_CLOSE_DELAY, HOVER_OPEN_DELAY};
 pub(crate) use crate::toolbar_primary::{GRIP_WIDTH, TOOL_WIDTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -288,93 +286,13 @@ impl RecognizeMode {
     }
 }
 
-/// 悬停展开状态机：进入按钮短暂停留后展开，离开按钮与气泡一段时间后收起。
-/// 每次进出都会让旧定时器失效，定时器触发时只按最新悬停状态求值。
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct FlyoutHover {
-    open: Option<Flyout>,
-    pending: Option<Flyout>,
-    over_root: Option<Flyout>,
-    over_panel: bool,
-    generation: u64,
-}
-impl FlyoutHover {
-    pub(crate) fn open(&self) -> Option<Flyout> {
-        self.open
-    }
-    /// 单击可直接展开，无需等悬停计时；已经悬停展开时保持打开。
-    pub(crate) fn show(&mut self, flyout: Flyout) {
-        self.close();
-        self.open = Some(flyout);
-    }
-    fn timer(&mut self) -> (u64, Duration) {
-        self.generation = self.generation.wrapping_add(1);
-        let delay = if self.pending.is_some() {
-            HOVER_OPEN_DELAY
-        } else {
-            HOVER_CLOSE_DELAY
-        };
-        (self.generation, delay)
-    }
-    /// `allowed` 为 false（拖动、绘制或已有其它弹层）时只记录悬停，不排队展开。
-    pub(crate) fn enter_root(&mut self, flyout: Flyout, allowed: bool) -> Option<(u64, Duration)> {
-        self.over_root = Some(flyout);
-        if self.open == Some(flyout) {
-            return None;
-        }
-        if !allowed {
-            return None;
-        }
-        self.pending = Some(flyout);
-        Some(self.timer())
-    }
-    pub(crate) fn leave_root(&mut self, flyout: Flyout) -> Option<(u64, Duration)> {
-        if self.over_root == Some(flyout) {
-            self.over_root = None;
-        }
-        if self.pending == Some(flyout) {
-            self.pending = None;
-        }
-        self.open.is_some().then(|| self.timer())
-    }
-    pub(crate) fn enter_panel(&mut self) {
-        self.over_panel = true;
-    }
-    pub(crate) fn leave_panel(&mut self) -> Option<(u64, Duration)> {
-        self.over_panel = false;
-        self.open.is_some().then(|| self.timer())
-    }
-    /// 返回是否需要重绘。
-    pub(crate) fn fire(&mut self, generation: u64) -> bool {
-        if generation != self.generation {
-            return false;
-        }
-        if let Some(pending) = self.pending.take() {
-            if self.over_root == Some(pending) {
-                self.open = Some(pending);
-                self.over_panel = false;
-                return true;
-            }
-        }
-        if self.open.is_some() && self.over_root != self.open && !self.over_panel {
-            self.open = None;
-            return true;
-        }
-        false
-    }
-    /// 返回之前是否有展开的气泡。
-    pub(crate) fn close(&mut self) -> bool {
-        self.pending = None;
-        self.over_panel = false;
-        self.generation = self.generation.wrapping_add(1);
-        self.open.take().is_some()
-    }
-}
+pub(crate) type FlyoutHover = crate::toolbar_popup::FlyoutHover<Flyout>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::toolbar_config::{AVAILABLE_TOOLS, DEFAULT_TOOLS};
+    use crate::toolbar_popup::{HOVER_CLOSE_DELAY, HOVER_OPEN_DELAY};
 
     #[test]
     fn default_pin_flyouts_cover_all_drawing_tools_once_without_a_more_button() {

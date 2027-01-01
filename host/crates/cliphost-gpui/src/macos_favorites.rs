@@ -943,7 +943,7 @@ impl NativeFavoritesView {
                     .collect::<Vec<_>>();
                 let clipboard = clipboard_indices(&items, &id, scope.full_page);
                 if let Some(anchor) = anchor {
-                    let (tx, mut rx) = oneshot::channel();
+                    let (tx, rx) = oneshot::channel();
                     let shown = this.update(cx, |view, cx| {
                         let handle = ContextMenuPopup::show_mac_favorites(
                             &host, lease, anchor, &items, &labels, clipboard,
@@ -956,23 +956,11 @@ impl NativeFavoritesView {
                     // A changed folder, mask or retired lease must also dismiss an
                     // idle panel. Do not leave its URL or previous target visible.
                     if let Some(handle) = shown {
-                        let answer = loop {
-                            tokio::select! {
-                                result = &mut rx => break result.ok().flatten(),
-                                _ = gpui::Timer::after(std::time::Duration::from_millis(80)) => {
-                                    if !host.native_context_menu_is_current(lease)
-                                        || !host.is_native_clipboard_action_current(&ticket)
-                                        || !current(cx)
-                                    {
-                                        break None;
-                                    }
-                                }
-                            }
-                        };
-                        // Drop our own panel even if the owner went away. The
-                        // lease is still needed for the dialogs below, and a
-                        // replacement may already own the view's menu field.
-                        let _ = cx.update(|app| ContextMenuPopup::hide(handle, app));
+                        let answer = ContextMenuPopup::wait_for_selection(handle, lease, rx, cx, |cx| {
+                            host.native_context_menu_is_current(lease)
+                                && host.is_native_clipboard_action_current(&ticket)
+                                && current(cx)
+                        }).await.flatten();
                         let _ = this.update(cx, |view, cx| {
                             if view.menu_lease.as_ref().is_some_and(|(active, _)| *active == lease) {
                                 view.menu = None;

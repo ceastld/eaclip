@@ -319,6 +319,31 @@ fn command_choice(selection: MenuSelection) -> Option<&'static str> {
 }
 
 impl ContextMenuPopup {
+    /// Wait for this presentation only. An idle menu can outlive its
+    /// owner, clipboard snapshot or selection. Check again even when a
+    /// reply wins the race with invalidation. The caller retains its host
+    /// lease for follow-up dialogs and validation of the chosen command.
+    pub(crate) async fn wait_for_selection<T>(
+        handle: WindowHandle<Self>,
+        lease: u64,
+        mut reply: oneshot::Receiver<T>,
+        cx: &mut gpui::AsyncApp,
+        current: impl Fn(&mut gpui::AsyncApp) -> bool,
+    ) -> Option<T> {
+        let answer = loop {
+            tokio::select! {
+                result = &mut reply => break result.ok().filter(|_| current(cx)),
+                _ = Timer::after(Duration::from_millis(60)) => {
+                    if !current(cx) { break None; }
+                }
+            }
+        };
+        // A destroyed owner cannot clean up its children. Use the captured
+        // handle, never the owner's potentially newer menu field.
+        let closed = cx.update(|app| Self::hide_matching(handle, Some(lease), app)).unwrap_or(false);
+        if closed { answer } else { None }
+    }
+
     pub(crate) fn show_mac_history_commands(
         host: &HostState,
         lease: u64,
@@ -581,7 +606,7 @@ impl ContextMenuPopup {
             .unwrap();
             (handle, lease, rx)
         };
-        let (handle, lease, mut rx) = cx.update(|app| create(app, 0)).unwrap();
+        let (handle, lease, rx) = cx.update(|app| create(app, 0)).unwrap();
         let draw = |app: &mut App| {
             AnyWindowHandle::from(handle)
                 .update(app, |_, window, cx| {
@@ -614,10 +639,12 @@ impl ContextMenuPopup {
         })
         .unwrap();
         Self::exercise_child_click(handle, "image-pdf", "history-menu-light.png", cx).await;
-        assert_eq!(rx.try_recv().unwrap().0, Some(ExportPdf));
+        let picked = Self::exercise_reply(handle, lease, rx, cx, |_| {
+            host.native_context_menu_is_current(lease)
+        }).await.unwrap();
+        assert_eq!(picked.0, Some(ExportPdf));
         assert!(host.release_native_context_menu(lease));
         cx.update(|app| {
-            Self::hide(handle, app);
             let (handle, lease, mut rx) = create(app, 0);
             assert!(host.release_native_context_menu(lease));
             assert!(!Self::handle_history_key(handle, lease, "delete", app));
@@ -679,6 +706,20 @@ impl ContextMenuPopup {
         Self::exercise_mac_gallery(host, tokens, cx).await;
     }
 
+    // Bound fixture failures without imposing an idle timeout on actual menus.
+    async fn exercise_reply<T>(
+        handle: WindowHandle<Self>,
+        lease: u64,
+        rx: oneshot::Receiver<T>,
+        cx: &mut gpui::AsyncApp,
+        current: impl Fn(&mut gpui::AsyncApp) -> bool,
+    ) -> Option<T> {
+        tokio::select! {
+            answer = Self::wait_for_selection(handle, lease, rx, cx, current) => answer,
+            _ = Timer::after(Duration::from_secs(3)) => panic!("menu failed to finish"),
+        }
+    }
+
     async fn exercise_mac_commands(
         host: &HostState,
         tokens: &DesignTokens,
@@ -704,7 +745,7 @@ impl ContextMenuPopup {
             }).unwrap();
             (handle, lease, rx)
         };
-        let (handle, lease, mut rx) = cx.update(&create).unwrap();
+        let (handle, lease, rx) = cx.update(&create).unwrap();
         cx.update(|app| {
             handle.update(app, |view, window, cx| {
                 let history = view.history.as_ref().unwrap();
@@ -718,16 +759,34 @@ impl ContextMenuPopup {
         Self::exercise_card_click(
             handle, Target::Action("add-text"), "history-commands-light.png", cx,
         ).await;
-        assert_eq!(rx.try_recv().unwrap(), Some("add-text"));
+        let picked = Self::exercise_reply(handle, lease, rx, cx, |_| {
+            host.native_context_menu_is_current(lease)
+        }).await;
+        assert_eq!(picked, Some(Some("add-text")));
         assert!(host.release_native_context_menu(lease));
+        // No input will ever arrive for A. Its owner has gone away and
+        // B already holds the host lease when A's idle check runs.
+        let (old, previous, old_rx) = cx.update(&create).unwrap();
+        assert!(host.release_native_context_menu(previous));
+        let (next, active, mut next_rx) = cx.update(&create).unwrap();
+        assert!(!cx.update(|app| Self::handle_history_key(old, previous, "enter", app)).unwrap());
+        assert!(Self::exercise_reply(old, previous, old_rx, cx, |_| {
+            host.native_context_menu_is_current(previous)
+        }).await.is_none());
         cx.update(|app| {
-            Self::hide(handle, app);
-            let (handle, lease, mut rx) = create(app);
-            assert!(host.release_native_context_menu(lease));
-            assert!(!Self::handle_history_key(handle, lease, "enter", app));
-            assert!(rx.try_recv().is_err());
-            Self::hide(handle, app);
+            assert!(old.update(app, |view, _, _| view.history.is_none()).unwrap_or(true));
+            assert!(!Self::hide_matching(next, Some(previous), app));
+            assert!(host.native_context_menu_is_current(active));
+            assert!(next_rx.try_recv().is_err());
+            assert!(Self::handle_history_key(next, active, "enter", app));
         }).unwrap();
+        // The owner can change between the click and processing its reply.
+        // The queued result must not reach the old selection in that case.
+        Timer::after(Duration::from_millis(30)).await;
+        assert!(!next_rx.is_empty());
+        assert!(Self::exercise_reply(next, active, next_rx, cx, |_| false).await.is_none());
+        assert!(host.release_native_context_menu(active));
+        println!("Shared GPUI menus retired a stale popup, preserved its replacement and rejected a late selection on Metal.");
         println!("Shared GPUI history commands rendered and ignored a retired command on Metal.");
     }
 

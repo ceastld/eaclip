@@ -221,7 +221,7 @@ impl ContextMenuPopup {
             (handle, rx, expected)
         };
         let lease = crate::menu::next_lease();
-        let (handle, mut rx, expected) = cx
+        let (handle, rx, expected) = cx
             .update(|app| {
                 host.request_show();
                 assert!(host.acquire_native_context_menu(lease, "clipboard"));
@@ -229,12 +229,14 @@ impl ContextMenuPopup {
             })
             .unwrap();
         Self::exercise_child_click(handle, "gallery-gif", "gallery-menu-light.png", cx).await;
-        assert_eq!(rx.try_recv().unwrap(), Some(expected));
+        let picked = Self::exercise_reply(handle, lease, rx, cx, |_| {
+            host.native_context_menu_is_current(lease)
+        }).await;
+        assert_eq!(picked, Some(Some(expected)));
         let settings = Arc::new(());
-        let (local_handle, mut local_reply, local_expected) = cx
+        let local = crate::menu::next_lease();
+        let (local_handle, local_reply, local_expected) = cx
             .update(|app| {
-                Self::hide(handle, app);
-                let local = crate::menu::next_lease();
                 let result = make(app, local, Some(Arc::downgrade(&settings)));
                 result
                     .0
@@ -247,11 +249,11 @@ impl ContextMenuPopup {
                 result
             })
             .unwrap();
-        Timer::after(Duration::from_millis(30)).await;
-        assert_eq!(local_reply.try_recv().unwrap(), Some(local_expected));
+        let valid = Arc::downgrade(&settings);
+        let answer = Self::exercise_reply(local_handle, local, local_reply, cx, |_| valid.upgrade().is_some()).await;
+        assert_eq!(answer, Some(Some(local_expected)));
         drop(settings);
         cx.update(|app| {
-            Self::hide(local_handle, app);
             // A separate settings window cannot consume or retire this lease.
             let owner = Arc::new(());
             let local = crate::menu::next_lease();

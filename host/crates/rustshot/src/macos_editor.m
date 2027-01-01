@@ -9780,6 +9780,55 @@ static int rseSmokeToolbar(id source) {
             if (bar.selectionStrip.hidden || ![screen visibleCommand:RSEToolbarMore] ||
                 ![screen visibleCommand:RSEPolygon] || ![screen visibleCommand:RSERegions] ||
                 !bar.properties.hidden) return 1663;
+            {
+                // No window or wall clock: deliver the real tracking callbacks and
+                // the timers' generation tickets, including out-of-order delivery.
+                RSEBarButton *draw = (RSEBarButton *)[screen commandForTag:RSEPen];
+                RSEBarButton *scan = (RSEBarButton *)[screen commandForTag:RSERecognize];
+                if (!draw.over || !scan.over) return 3200;
+                draw.over(draw,YES);
+                uint64_t skim = bar.hover.generation;
+                if (bar.flyout || bar.hover.pending != rseHoverKey(draw)) return 3201;
+                draw.over(draw,NO);
+                [screen stripHover:RSEHoverTimer key:0 timer:skim];
+                if (bar.flyout || bar.hover.pending) return 3202;
+                draw.over(draw,YES);
+                [screen stripHover:RSEHoverTimer key:0 timer:bar.hover.generation];
+                RSEStrip *panel = bar.flyout;
+                void (^track)(BOOL) = panel.overPanel;
+                if (!track || bar.flyoutOwner != draw || ![panel viewWithTag:RSEHighlight]) return 3203;
+                draw.over(draw,NO);
+                uint64_t gap = bar.hover.generation;
+                track(YES);
+                [screen stripHover:RSEHoverTimer key:0 timer:gap];
+                if (!bar.hover.overPanel || bar.flyout != panel) return 3204;
+                track(NO);
+                uint64_t leave = bar.hover.generation;
+                scan.over(scan,YES);
+                uint64_t dwell = bar.hover.generation;
+                [screen stripHover:RSEHoverTimer key:0 timer:leave];
+                if (bar.flyout != panel || dwell == leave) return 3205;
+                [screen stripHover:RSEHoverTimer key:0 timer:dwell];
+                if (bar.flyoutOwner != scan || ![bar.flyout viewWithTag:RSETable]) return 3206;
+                track(YES); // queued event from the detached drawing panel
+                scan.over(scan,NO);
+                [screen stripHover:RSEHoverTimer key:0 timer:bar.hover.generation];
+                if (bar.flyout || bar.hover.open) return 3207;
+                draw.over(draw,YES);
+                uint64_t hidden = bar.hover.generation;
+                bar.hidden = YES;
+                bar.hidden = NO;
+                draw.over(draw,YES);
+                uint64_t moved = bar.hover.generation;
+                [screen stripHover:RSEHoverTimer key:0 timer:hidden];
+                if (bar.flyout || bar.hover.pending != rseHoverKey(draw)) return 3208;
+                NSRect original = draw.frame;
+                draw.frame = NSOffsetRect(original,1,0);
+                [screen layoutCaptureStrips:screen.orderedButtons];
+                [screen stripHover:RSEHoverTimer key:0 timer:moved];
+                if (bar.flyout || bar.hover.pending || !NSEqualRects(draw.frame,original)) return 3209;
+                if (lang) puts("Shared toolbar hover passed dwell, gap crossing, group switch and stale timer checks.");
+            }
             [screen showStripOptions:[screen commandForTag:RSEPen]];
             RSEBarButton *choice = (RSEBarButton *)[bar.flyout viewWithTag:RSEHighlight];
             if (!choice.enabled || !NSContainsRect(screen.bounds,bar.flyout.frame)) return 1664;

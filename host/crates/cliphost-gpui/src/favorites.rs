@@ -3200,15 +3200,7 @@ impl NativeFavoritesView {
         if let Some((lease, _)) = self.menu_lease.take() {
             self.host.release_native_context_menu(lease);
         }
-        if let Some(menu) = self.menu {
-            // Attached panels are retired with their lease. Only the Windows
-            // popup can be presented again using the previous window handle.
-            #[cfg(all(target_os = "macos", feature = "fusion"))]
-            {
-                self.menu = None;
-            }
-            ContextMenuPopup::hide(menu, cx);
-        }
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
     }
 
     fn open_menu(&mut self, id: String, entries: Vec<MenuEntry>, cx: &mut Context<Self>) {
@@ -3372,9 +3364,7 @@ impl NativeFavoritesView {
         let Some((_, id)) = self.menu_lease.take_if(|(current, _)| *current == lease) else {
             return;
         };
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
         if !self.host.release_native_context_menu(lease) || !self.actions_presented() {
             return;
         }

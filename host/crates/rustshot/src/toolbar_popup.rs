@@ -1,5 +1,4 @@
-//! Toolbar flyout geometry in window points, with the origin at top left.
-//! Both the GPUI and AppKit hosts supply actual button positions.
+//! Shared GPUI/AppKit flyout behavior and geometry in top-left window points.
 use crate::toolbar_primary::{primary_height, TOOL_WIDTH};
 use std::time::Duration;
 
@@ -11,6 +10,147 @@ pub(crate) const FLYOUT_TIP_HEIGHT: f32 = 8.;
 /// 悬停展开与离开收起的延时：快速掠过不弹出，移入气泡不闪断。
 pub(crate) const HOVER_OPEN_DELAY: Duration = Duration::from_millis(60);
 pub(crate) const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(120);
+
+/// 悬停展开状态机：进入按钮短暂停留后展开，离开按钮与气泡一段时间后收起。
+/// 定时器触发时只按最新悬停状态求值。两端只负责调度和重绘。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlyoutHover<T> {
+    open: Option<T>,
+    pending: Option<T>,
+    over_root: Option<T>,
+    over_panel: bool,
+    generation: u64,
+}
+impl<T> Default for FlyoutHover<T> {
+    fn default() -> Self {
+        Self {
+            open: None,
+            pending: None,
+            over_root: None,
+            over_panel: false,
+            generation: 0,
+        }
+    }
+}
+
+impl<T: Copy + Eq> FlyoutHover<T> {
+    pub(crate) fn open(&self) -> Option<T> {
+        self.open
+    }
+    /// 单击可直接展开，无需等悬停计时；已经悬停展开时保持打开。
+    pub(crate) fn show(&mut self, flyout: T) {
+        self.close();
+        self.open = Some(flyout);
+    }
+    fn timer(&mut self) -> (u64, Duration) {
+        self.generation = self.generation.wrapping_add(1);
+        let delay = if self.pending.is_some() {
+            HOVER_OPEN_DELAY
+        } else {
+            HOVER_CLOSE_DELAY
+        };
+        (self.generation, delay)
+    }
+    /// `allowed` 为 false（拖动、绘制或已有其它弹层）时只记录悬停，不排队展开。
+    pub(crate) fn enter_root(&mut self, flyout: T, allowed: bool) -> Option<(u64, Duration)> {
+        self.over_root = Some(flyout);
+        if self.open == Some(flyout) {
+            return None;
+        }
+        if !allowed {
+            return None;
+        }
+        self.pending = Some(flyout);
+        Some(self.timer())
+    }
+    pub(crate) fn leave_root(&mut self, flyout: T) -> Option<(u64, Duration)> {
+        if self.over_root == Some(flyout) {
+            self.over_root = None;
+        }
+        if self.pending == Some(flyout) {
+            self.pending = None;
+        }
+        self.open.is_some().then(|| self.timer())
+    }
+    pub(crate) fn enter_panel(&mut self) {
+        self.over_panel = true;
+    }
+    pub(crate) fn leave_panel(&mut self) -> Option<(u64, Duration)> {
+        self.over_panel = false;
+        self.open.is_some().then(|| self.timer())
+    }
+    /// 返回是否需要重绘。
+    pub(crate) fn fire(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if let Some(pending) = self.pending.take() {
+            if self.over_root == Some(pending) {
+                self.open = Some(pending);
+                self.over_panel = false;
+                return true;
+            }
+        }
+        if self.open.is_some() && self.over_root != self.open && !self.over_panel {
+            self.open = None;
+            return true;
+        }
+        false
+    }
+    /// 返回之前是否有展开的气泡。
+    pub(crate) fn close(&mut self) -> bool {
+        self.pending = None;
+        self.over_panel = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.open.take().is_some()
+    }
+}
+
+// AppKit stores the value on its toolbar. Option<NonZeroU32> has the ABI of
+// uint32_t, with 0 for None and tag + 1 for a button. No native view crosses FFI.
+#[cfg(any(target_os = "macos", test))]
+type NativeHover = FlyoutHover<std::num::NonZeroU32>;
+
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+struct HoverReply {
+    state: NativeHover,
+    delay_ms: u32,
+    changed: u32,
+}
+
+/// Keep event numbers in sync with macos_editor_strip.h. A zero delay
+/// schedules nothing; otherwise use the generation in the returned state.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_popup_hover(
+    mut state: NativeHover,
+    event: u32,
+    key: u32,
+    generation: u64,
+) -> HoverReply {
+    let mut timer = None;
+    let mut changed = false;
+    match (event, std::num::NonZeroU32::new(key)) {
+        (1, Some(root)) => timer = state.enter_root(root, true),
+        (2, Some(root)) => timer = state.leave_root(root),
+        (3, Some(root)) if state.open() == Some(root) => state.enter_panel(),
+        (4, Some(root)) if state.open() == Some(root) => timer = state.leave_panel(),
+        (5, Some(root)) => {
+            state.show(root);
+            changed = true;
+        }
+        (6, _) => changed = state.close(),
+        (7, _) => changed = state.fire(generation),
+        _ => {}
+    }
+    HoverReply {
+        state,
+        delay_ms: timer.map_or(0, |(_, delay)| delay.as_millis() as u32),
+        changed: u32::from(changed),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelRect {
@@ -230,6 +370,61 @@ mod tests {
             assert_eq!(out, [-1.; 6]);
         }
         ok.then_some(out)
+    }
+
+    #[test]
+    fn shared_toolbar_popup_hover_crosses_gap_and_switches_after_dwell() {
+        let step = rustshot_popup_hover;
+        let first = step(NativeHover::default(), 1, 1, 0);
+        assert_eq!(first.delay_ms, 60);
+        let show = step(first.state, 7, 0, first.state.generation);
+        assert_eq!(show.changed, 1);
+        let gap = step(show.state, 2, 1, 0);
+        assert_eq!(gap.delay_ms, 120);
+        let panel = step(gap.state, 3, 1, 0);
+        let keep = step(panel.state, 7, 0, gap.state.generation);
+        assert_eq!(keep.changed, 0);
+        assert_eq!(keep.state.open().unwrap().get(), 1);
+
+        let close = step(keep.state, 4, 1, 0);
+        let next = step(close.state, 1, 2, 0);
+        assert_eq!((close.delay_ms, next.delay_ms), (120, 60));
+        let stale = step(next.state, 7, 0, close.state.generation);
+        assert_eq!(stale.changed, 0);
+        assert_eq!(stale.state.open().unwrap().get(), 1);
+        let switch = step(stale.state, 7, 0, next.state.generation);
+        assert_eq!(switch.state.open().unwrap().get(), 2);
+        let exit = step(switch.state, 2, 2, 0);
+        let old_panel = step(exit.state, 3, 1, 0);
+        let hide = step(old_panel.state, 7, 0, exit.state.generation);
+        assert_eq!(hide.changed, 1);
+        assert!(hide.state.open().is_none());
+    }
+
+    #[test]
+    fn shared_toolbar_popup_hover_discards_skims_and_stale_timers() {
+        assert_eq!(std::mem::size_of::<NativeHover>(), 24);
+        assert_eq!(std::mem::size_of::<HoverReply>(), 32);
+        let step = rustshot_popup_hover;
+        let initial = NativeHover::default();
+        assert_eq!(step(initial, 1, 0, 0).delay_ms, 0);
+        assert_eq!(step(initial, u32::MAX, 1, 0).changed, 0);
+        let skim = step(initial, 1, 3, 0);
+        let left = step(skim.state, 2, 3, 0);
+        assert_eq!(left.delay_ms, 0);
+        assert_eq!(step(left.state, 7, 0, skim.state.generation).changed, 0);
+        let pending = step(left.state, 1, 3, 0);
+        let click = step(pending.state, 5, 4, 0);
+        let stale = step(click.state, 7, 0, pending.state.generation);
+        assert_eq!(stale.changed, 0);
+        assert_eq!(stale.state.open().unwrap().get(), 4);
+        let before_hide = step(stale.state, 1, 3, 0);
+        let hidden = step(before_hide.state, 6, 0, 0);
+        assert!(hidden.state.open().is_none() && hidden.state.pending.is_none());
+        let again = step(hidden.state, 1, 3, 0);
+        let old = step(again.state, 7, 0, before_hide.state.generation);
+        assert_eq!(old.changed, 0);
+        assert_eq!(step(old.state, 7, 0, again.state.generation).changed, 1);
     }
 
     #[test]

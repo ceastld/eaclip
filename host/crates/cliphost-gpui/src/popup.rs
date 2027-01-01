@@ -18,6 +18,27 @@ pub(crate) fn passive_options() -> WindowOptions {
     }
 }
 
+/// A detached AppKit child is removed when it closes. A desktop popup
+/// keeps its window for the next presentation. Retire the owner's slot
+/// before touching native UI so a callback cannot clear a replacement.
+pub(crate) fn handle_for_dismissal<T: Copy>(slot: &mut Option<T>) -> Option<T> {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    { slot.take() }
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    { *slot }
+}
+
+#[test]
+fn macos_tool_popup_retains_only_reusable_handles_after_dismissal() {
+    let mut slot = None;
+    assert_eq!(handle_for_dismissal(&mut slot), None);
+    slot = Some(31);
+    assert_eq!(handle_for_dismissal(&mut slot), Some(31));
+    assert_eq!(slot, (!cfg!(all(target_os = "macos", feature = "fusion"))).then_some(31));
+    slot = Some(32);
+    assert_eq!(handle_for_dismissal(&mut slot), Some(32));
+}
+
 pub(crate) fn options(display: Option<DisplayId>, rect: (i32, i32, i32, i32)) -> WindowOptions {
     use gpui::{point, px, size, Bounds, WindowBounds};
     WindowOptions {

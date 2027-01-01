@@ -385,7 +385,7 @@ impl ClipboardPreview {
                     && host.is_native_clipboard_action_current(&ticket)
             };
             let choice = if let Some(anchor) = anchor {
-                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = tokio::sync::oneshot::channel();
                 let shown = this.update(cx, |view, cx| {
                     if !current(view, cx) { return None; }
                     let handle = ContextMenuPopup::show_mac_history_commands(
@@ -396,18 +396,9 @@ impl ClipboardPreview {
                     Some(handle)
                 }).ok().flatten();
                 if let Some(handle) = shown {
-                    let result = loop {
-                        tokio::select! {
-                            reply = &mut rx => break reply.ok().flatten(),
-                            _ = gpui::Timer::after(std::time::Duration::from_millis(100)) => {
-                                if !this.update(cx, |view, app| current(view, app)).unwrap_or(false) {
-                                    break None;
-                                }
-                            }
-                        }
-                    };
-                    let _ = cx.update(|app| ContextMenuPopup::hide(handle, app));
-                    result
+                    ContextMenuPopup::wait_for_selection(handle, lease, rx, cx, |cx| {
+                        this.update(cx, |view, app| current(view, app)).unwrap_or(false)
+                    }).await.flatten()
                 } else {
                     None
                 }
@@ -1091,7 +1082,7 @@ impl ClipboardPreview {
             let recipients = (anchor.is_some() && !masked && actions.contains(&ItemAction::SendToDevice))
                 .then(|| host.macos_history_recipients(&request, lease, &item.ids))
                 .flatten();
-            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let summary = displayed_summary(item.summary, masked);
             let target_name = target.as_ref().map(|target| target.name.as_str());
             let site = link.as_ref().map(|url| url.site());
@@ -1106,20 +1097,20 @@ impl ClipboardPreview {
                         paired: true,
                     }).collect();
                 let shown = this.update(cx, |this, cx| {
-                    let Some(handle) = crate::menu::ContextMenuPopup::show_mac_history(
+                    let handle = crate::menu::ContextMenuPopup::show_mac_history(
                         &host, lease, anchor, &actions, &submenu, target_name, site, summary, peers,
                         this.tokens.clone(), this.dark, tx, cx,
-                    ) else { return false };
+                    )?;
                     this.menu = Some(handle);
                     this.menu_lease = Some((lease, item.ids.clone()));
                     cx.notify();
-                    true
-                }).unwrap_or(false);
-                if !shown {
+                    Some(handle)
+                }).ok().flatten();
+                if shown.is_none() {
                     host.release_native_context_menu(lease);
                     return;
                 }
-                true
+                shown
             } else {
                 // Non-pointer invocations have no attached screen position.
                 macos_pin::history_item_menu(
@@ -1128,35 +1119,28 @@ impl ClipboardPreview {
                         let _ = tx.send((action, std::time::Instant::now(), None));
                     },
                 );
-                false
+                None
             };
-            let answer = loop {
-                tokio::select! {
-                    picked = &mut rx => break picked.ok(),
-                    _ = gpui::Timer::after(std::time::Duration::from_millis(100)), if attached => {
-                        if !host.native_context_menu_is_current(lease)
-                            || !host.is_native_clipboard_action_current(&request)
-                            || !this.update(cx, |view, app| {
-                                view.menu_lease.as_ref().is_some_and(|(active, _)| *active == lease)
-                                    && macos_menu_url::masked(app) == masked
-                            }).unwrap_or(false)
-                        {
-                            break None;
-                        }
-                    }
-                }
+            let answer = if let Some(handle) = attached {
+                crate::menu::ContextMenuPopup::wait_for_selection(handle, lease, rx, cx, |cx| {
+                    host.native_context_menu_is_current(lease)
+                        && host.is_native_clipboard_action_current(&request)
+                        && this.update(cx, |view, app| {
+                            view.menu_lease.as_ref().is_some_and(|(active, _)| *active == lease)
+                                && macos_menu_url::masked(app) == masked
+                        }).unwrap_or(false)
+                }).await
+            } else {
+                rx.await.ok()
             };
             let (choice, clicked, recipient_index) =
                 answer.unwrap_or_else(|| (None, std::time::Instant::now(), None));
-            if attached {
-                // Close the view while retaining the original host lease.
-                // Prepared file, link and return offers revalidate it below.
+            if attached.is_some() {
+                // Prepared file, link and return offers revalidate the host lease below.
                 let current = this.update(cx, |this, cx| {
                     if this.menu_lease.as_ref().map(|(id, _)| *id) != Some(lease) { return false; }
                     this.menu_lease = None;
-                    if let Some(handle) = this.menu.take() {
-                        crate::menu::ContextMenuPopup::hide(handle, cx);
-                    }
+                    this.menu = None;
                     cx.notify();
                     this.macos_selection(cx).as_ref() == Some(&item)
                         && macos_menu_url::masked(cx) == masked
