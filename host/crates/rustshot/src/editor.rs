@@ -1454,7 +1454,7 @@ impl Editor {
                     .filter(|c| c.position.distance(point) <= tolerance)
                 {
                     let pivot = control.pivot;
-                    let angle = (point.y - pivot.y).atan2(point.x - pivot.x).to_degrees();
+                    let angle = crate::selection_rotation::bearing(pivot, point);
                     self.begin_group(
                         point,
                         crate::selection_transform::Manipulation::Rotate { pivot, angle },
@@ -1657,16 +1657,7 @@ impl Editor {
             Some(Gesture::Group {
                 mode: crate::selection_transform::Manipulation::Rotate { pivot, angle },
                 ..
-            }) => {
-                let (dx, dy) = (p.x - pivot.x, p.y - pivot.y);
-                let delta = dy.atan2(dx).to_degrees() - angle;
-                let next = (angle + (delta / 15.).round() * 15.).to_radians();
-                let radius = dx.hypot(dy);
-                Point {
-                    x: pivot.x + radius * next.cos(),
-                    y: pivot.y + radius * next.sin(),
-                }
-            }
+            }) => crate::selection_rotation::snapped(*pivot, *angle, p),
             Some(Gesture::Draw(a) | Gesture::ArrowPending(a)) if a.tool == Tool::Arrow => {
                 snap_angle(a.points[0], p)
             }

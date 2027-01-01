@@ -7,6 +7,7 @@ enum { RSEBarDeleteVertex = 48100, RSEBarEditText, RSEBarClearMarks };
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
 enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp };
+enum { RSEBarAngle = 48140, RSEBarAngleCaret, RSEBarAngleFirst = 48150 };
 static BOOL rseHighlighterCommand(NSInteger tag) {
     return (tag >= RSEBarMultiply && tag <= RSEBarBlend) ||
         (tag >= RSEBarFreehand && tag <= RSEBarStroke);
@@ -136,6 +137,8 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEViewGuides):@"guides", @(RSEViewHelp):@"keyboard",
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
+            @(RSEBarAngle):@"rotate-right", @(RSEBarAngleCaret):@"chevron",
+            @(RSEBarAngleFirst+5):@"rotate-left", @(RSEBarAngleFirst+6):@"rotate-right",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),
             @(RSEBarItalic):rseGlyphName(RSEBarItalic,NO), @(RSEBarUnderline):rseGlyphName(RSEBarUnderline,NO),
             @(RSEBarStrike):rseGlyphName(RSEBarStrike,NO)

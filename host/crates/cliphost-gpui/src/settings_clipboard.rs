@@ -62,6 +62,8 @@ pub(super) fn caption(key: &str) -> Option<&'static str> {
 pub(super) fn field_icon(key: &str) -> Option<&'static str> {
     Some(match key {
         "ClipListTabMode" => "all",
+        #[cfg(target_os = "macos")]
+        "MacClipboardWindowLocation" => "desktop",
         "MaxItemSize" => "history",
         "ClipListSeparatePinnedUi" => "pin",
         "ClearFilterWhileHide" | "IgnoreWhiteSpace" | "BlackList" => "filter",

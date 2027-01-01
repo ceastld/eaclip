@@ -156,6 +156,69 @@ fn while_blocked(path: &Path, work: impl FnOnce()) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_clipboard_placement_saves_independently_of_windows_and_recent_colors() {
+    use crate::window_place::ShowWindowLocation as At;
+    let (_dir, host) = fixture();
+    let paths = host.inner.lock().paths.clone();
+    let prefs = paths.data_root.join(UI_PREFERENCES_FILE);
+    let clip = paths.configs.join("ClipConfig.json");
+    let baseline = fs::read(&clip).unwrap();
+    let current = |host: &HostState| {
+        let form = host.settings_form_get(&json!({"configId":"clip"})).unwrap();
+        let row = form["fields"].as_array().unwrap().iter()
+            .find(|row| row["key"] == "MacClipboardWindowLocation").unwrap();
+        row["value"].clone()
+    };
+    let update = |host: &HostState, key: &str| host.settings_form_update(&json!({
+        "configId":"clip", "values":{"MacClipboardWindowLocation":key}
+    }));
+    assert_eq!(current(&host), "na");
+    assert_eq!(host.take_main_show_location(), Some(At::Na));
+    host.push_recent_color("#123456").unwrap();
+    let old: Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+    assert!(old.get("macClipboardWindowLocation").is_none());
+    let mut invalid = old.clone();
+    invalid["macClipboardWindowLocation"] = json!(42);
+    let parsed: UiPreferences = serde_json::from_value(invalid).unwrap();
+    assert!(parsed.mac_clipboard_window_location.is_none());
+    assert_eq!(parsed.recent_colors, vec!["#FF123456"]);
+    for (key, location) in [
+        ("centerscreen", At::CenterScreen), ("mouserightbottom", At::MouseRightBottom),
+        ("na", At::Na), ("mousearound", At::MouseAround),
+    ] {
+        update(&host, key).unwrap();
+        assert_eq!(current(&host), key);
+        assert_eq!(host.macos_clipboard_location(), location);
+        assert_eq!(host.take_main_show_location(), Some(location));
+    }
+    assert!(update(&host, "TopLeft").is_err());
+    while_blocked(&prefs, || assert!(update(&host, "na").is_err()));
+    assert_eq!(current(&host), "mousearound");
+    host.inner.lock().ui.pending_show_loc = Some("m2".into());
+    assert_eq!(host.macos_clipboard_location(), At::MouseAround);
+    assert_eq!(host.take_main_show_location(), Some(At::MouseRightBottom));
+    assert_eq!(host.take_main_show_location(), Some(At::MouseAround));
+    host.push_recent_color("#008844").unwrap();
+    assert_eq!(fs::read(&clip).unwrap(), baseline);
+    assert!(host.config_get().get("macClipboardWindowLocation").is_none());
+    drop(host);
+    let host = HostState::open(paths, 28965).unwrap();
+    assert_eq!(current(&host), "mousearound");
+    assert_eq!(host.recent_colors(), vec!["#FF008844", "#FF123456"]);
+    host.settings_form_update(&json!({"configId":"clip","values":{
+        "MacClipboardWindowLocation":"centerscreen","RememberClipboardTab":true
+    }})).unwrap();
+    assert_eq!(current(&host), "centerscreen");
+    assert_eq!(host.config_get()["rememberClipboardTab"], true);
+    let old: Value = serde_json::from_slice(&baseline).unwrap();
+    let new: Value = serde_json::from_slice(&fs::read(&clip).unwrap()).unwrap();
+    for key in ["showWindowLocation","showWindowLocation2","showWindowLocation3","usePerTriggerShowWindowLocation"] {
+        assert_eq!(old[key], new[key]);
+    }
+}
+
 #[test]
 fn auto_scroll_to_top_list_presentation_requires_an_expanded_visible_window() {
     let (_dir, host) = fixture();

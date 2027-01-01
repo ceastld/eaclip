@@ -1,6 +1,7 @@
 //! Place clipboard, workspace and tool windows before the first GPUI paint.
 //! GPUI's Mac backend takes coordinates relative to the selected screen, in
 //! points. The visible area has already excluded the menu bar and Dock.
+use cliphost_core::window_place::ShowWindowLocation;
 use uuid::Uuid;
 
 #[repr(C)]
@@ -101,15 +102,17 @@ fn restore(
     })
 }
 
-fn panel_frame(
+// All coordinates, including the pointer, are local to their display in
+// screen points. Both retained list windows use the same work-area bounds.
+fn positioned_frame(
     screens: &[(u32, Area)],
     primary: u32,
     pointer: Option<(u32, (i32, i32))>,
     saved: Option<Position>,
-    location: cliphost_core::window_place::ShowWindowLocation,
+    location: ShowWindowLocation,
     size: (f64, f64),
 ) -> Option<Frame> {
-    use cliphost_core::window_place::{compute, ShowWindowLocation};
+    use cliphost_core::window_place::compute;
     if matches!(location, ShowWindowLocation::Na | ShowWindowLocation::InScreen) && saved.is_some() {
         return restore(screens, primary, saved, size.0, size.1);
     }
@@ -124,6 +127,23 @@ fn panel_frame(
         frame.y = y.into();
     }
     Some(frame)
+}
+
+fn clipboard_frame(
+    location: ShowWindowLocation,
+    screen: u32,
+    work: Area,
+    point: (i32, i32),
+    expanded: (f64, f64),
+) -> Option<Frame> {
+    // Auto leaves a retained window exactly where the user put it. A folded
+    // title bar is never an expanded size, even during an asynchronous show.
+    if matches!(location, ShowWindowLocation::Na | ShowWindowLocation::InScreen)
+        || expanded.1 < 80. || screen == 0
+    {
+        return None;
+    }
+    positioned_frame(&[(screen, work)], screen, Some((screen, point)), None, location, expanded)
 }
 
 // Opening the list by keyboard with the pointer parked in another app
@@ -222,6 +242,23 @@ mod native {
         unsafe { eaclip_list_area(id, &mut value) }.then_some(value)
     }
 
+    fn pointer_position() -> Option<(u32, (i32, i32))> {
+        if cliphost_core::is_headless() {
+            return None;
+        }
+        let mut local = [0.; 2];
+        let screen = unsafe { eaclip_tool_pointer(local.as_mut_ptr()) };
+        (screen != 0 && local.iter().all(|p| p.is_finite()))
+            .then_some((screen, (local[0].round() as i32, local[1].round() as i32)))
+    }
+
+    fn apply_position(window: &Window, frame: Option<&Frame>) -> bool {
+        // Passing no frame retires a queued move without changing geometry.
+        crate::platform::popup::with_view(window, |view| unsafe {
+            eaclip_place_tool_window(view, frame.map_or(std::ptr::null(), std::ptr::from_ref))
+        }) == Some(true)
+    }
+
     pub(crate) fn tool_work_area(
         cx: &App,
     ) -> Option<(cliphost_core::window_place::OverlayWorkArea, DisplayId)> {
@@ -254,13 +291,16 @@ mod native {
                 Some((id, area(id)?))
             })
             .collect();
-        let frame = restore(
-            &areas,
-            primary,
-            host.macos_clipboard_position(),
-            width.into(),
-            height.into(),
-        )?;
+        let expanded = (width.into(), height.into());
+        let location = host.macos_clipboard_location();
+        let frame = if matches!(location, ShowWindowLocation::Na | ShowWindowLocation::InScreen) {
+            None
+        } else {
+            pointer_position().and_then(|(id, point)| {
+                let (_, work) = areas.iter().find(|(screen, _)| *screen == id)?;
+                clipboard_frame(location, id, *work, point, expanded)
+            })
+        }.or_else(|| restore(&areas, primary, host.macos_clipboard_position(), expanded.0, expanded.1))?;
         let display = displays
             .iter()
             .find(|d| u32::from(d.id()) == frame.screen)?
@@ -295,19 +335,10 @@ mod native {
                 let id = u32::from(d.id());
                 Some((id, area(id)?))
             }).collect();
-            // Headless fixtures must never sample a user's pointer.
-            let pointer = if cliphost_core::is_headless() { None } else {
-                let mut p = [0.; 2];
-                let screen = unsafe { eaclip_tool_pointer(p.as_mut_ptr()) };
-                (screen != 0).then_some((screen, (p[0].round() as i32, p[1].round() as i32)))
-            };
             let _ = host.restored_host_window_rect("panel");
-            let frame = panel_frame(&screens, primary, pointer, host.macos_panel_position(),
+            let frame = positioned_frame(&screens, primary, pointer_position(), host.macos_panel_position(),
                 host.take_panel_show_location(), preferred).ok_or_else(unavailable)?;
-            let applied = crate::platform::popup::with_view(window, |view| unsafe {
-                eaclip_place_tool_window(view, &frame)
-            });
-            if applied != Some(true) { return Err(unavailable()); }
+            if !apply_position(window, Some(&frame)) { return Err(unavailable()); }
             self.last = None;
             Ok(())
         }
@@ -338,6 +369,48 @@ mod native {
     }
 
     impl ClipboardWindow {
+        pub(crate) fn cancel_position(window: &Window) {
+            apply_position(window, None);
+        }
+
+        // Sample once per explicit Show, never on ordinary focus changes,
+        // hover expansion, automatic recovery, or a background frame tick.
+        pub(crate) fn present(window: &Window, host: &HostState, explicit: bool) {
+            let _ = Self::present_at(window, host, explicit, pointer_position);
+        }
+
+        fn present_at(
+            window: &Window,
+            host: &HostState,
+            explicit: bool,
+            pointer: impl FnOnce() -> Option<(u32, (i32, i32))>,
+        ) -> Option<Frame> {
+            let location = host.take_main_show_location();
+            let frame = location.and_then(|location| {
+                let state = host.hide_snapshot();
+                if !explicit || !state.visible || state.is_collapsed
+                    || matches!(location, ShowWindowLocation::Na | ShowWindowLocation::InScreen)
+                {
+                    return None;
+                }
+                let (id, point) = pointer()?;
+                clipboard_frame(location, id, area(id)?, point, host.clipboard_window_size(false))
+            });
+            if apply_position(window, frame.as_ref()) { frame } else { None }
+        }
+
+        #[cfg(debug_assertions)]
+        pub fn check_position_at(
+            window: &Window,
+            host: &HostState,
+            display: DisplayId,
+            point: (i32, i32),
+        ) -> Option<(f64, f64)> {
+            assert!(cliphost_core::is_headless());
+            Self::present_at(window, host, true, || Some((display.into(), point)))
+                .map(|f| (f.x, f.y))
+        }
+
         fn pointer(window: &Window, collapsed: bool, point: Option<[f64; 2]>) -> Option<bool> {
             let handle = HasWindowHandle::window_handle(window).ok()?;
             let RawWindowHandle::AppKit(app) = handle.as_raw() else {
@@ -467,6 +540,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_placement_clipboard_uses_pointer_display_insets_and_expanded_dimensions() {
+        use cliphost_core::window_place::ShowWindowLocation as At;
+        let [(id, area), (other, second)] = screens();
+        let frame = |location, point| clipboard_frame(location, id, area, point, (420., 560.)).unwrap();
+        let center = frame(At::CenterScreen, (24, 5));
+        assert_eq!((center.screen, center.x, center.y), (id, 570., 208.));
+        let near = frame(At::MouseAround, (830, 500));
+        assert_eq!((near.x, near.y), (620., 220.));
+        let edge = frame(At::MouseRightBottom, (1496, 936));
+        assert_eq!((edge.x, edge.y), (1080., 378.));
+        let menu = frame(At::MouseRightBottom, (0, 0));
+        assert_eq!((menu.x, menu.y), (60., 38.));
+        let large = clipboard_frame(At::MouseAround, other, second, (980, 480), (2048., 1500.)).unwrap();
+        assert_eq!((large.screen, large.x, large.y, large.width, large.height),
+            (other, 0., 24., 1920., 1040.));
+    }
+
+    #[test]
+    fn macos_placement_clipboard_auto_fold_and_missing_screen_leave_the_window_alone() {
+        use cliphost_core::window_place::ShowWindowLocation as At;
+        let (id, area) = screens()[0];
+        for location in [At::Na, At::InScreen] {
+            assert!(clipboard_frame(location, id, area, (640, 430), (420., 520.)).is_none());
+        }
+        assert!(clipboard_frame(At::MouseAround, id, area, (640, 430), (420., 36.)).is_none());
+        assert!(clipboard_frame(At::MouseAround, 0, area, (640, 430), (420., 520.)).is_none());
+        assert!(clipboard_frame(At::MouseAround, id, Area::default(), (640, 430), (420., 520.)).is_none());
+    }
+
+    #[test]
     fn macos_placement_panel_honors_pointer_insets_and_separate_saved_display() {
         use cliphost_core::window_place::ShowWindowLocation as At;
         let screen = Uuid::new_v4();
@@ -474,7 +577,7 @@ mod tests {
             (1, Area { x: 0., y: 25., width: 900., height: 690., uuid: *screen.as_bytes() }),
             (2, Area { x: 56., y: 32., width: 1050., height: 760., ..Area::default() }),
         ];
-        let place = |screens: &[(u32, Area)], location| panel_frame(
+        let place = |screens: &[(u32, Area)], location| positioned_frame(
             screens, 1, Some((2, (1090, 785))), Some((Some(screen), 20.5, 42.75)),
             location, (420., 520.),
         ).unwrap();

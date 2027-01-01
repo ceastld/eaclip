@@ -94,6 +94,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 matches!(
                     key,
                     "ClipListTabMode"
+                        | "MacClipboardWindowLocation"
                         | "DismissBehavior"
                         | "FilterItems"
                         | "MaxItemSize"
@@ -460,6 +461,29 @@ mod tests {
             .iter()
             .find(|f| f["key"] == key)
             .unwrap()
+    }
+
+    #[test]
+    fn macos_settings_clipboard_placement_is_searchable_without_windows_trigger_slots() {
+        let key = "MacClipboardWindowLocation";
+        let form = project_schema("clip", json!({"fields":[
+            {"key":key,"label":"剪贴板窗口打开位置","inputType":"enum","value":"mousearound"},
+            {"key":"ShowWindowLocation","value":"na"},
+            {"key":"ShowWindowLocation1","value":"centerscreen"}
+        ]}));
+        assert_eq!(form["fields"].as_array().unwrap().len(), 1);
+        assert_eq!(field(&form, key)["value"], "mousearound");
+        assert!(ordinary_settings_choice("clip", key));
+        let mut index = SettingsSearchIndex::default();
+        index_settings_schema(&mut index, "clip", "", &form);
+        assert!(index.matches(key, &["clip".to_owned()]).iter().any(|hit| hit.field_keys.contains(key)));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(ClipboardPage::for_key(key).id, "history");
+            let live = project_schema("clip", schema("clip", &Default::default()));
+            assert_eq!(field(&live, key)["value"], "na");
+            assert_eq!(field(&live, key)["options"], json!(["na","centerscreen","mousearound","mouserightbottom"]));
+        }
     }
 
     #[test]

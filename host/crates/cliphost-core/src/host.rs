@@ -1107,6 +1107,7 @@ struct HostChromeRuntime {
     close_behavior: String,
     show_tray_icon: bool,
     recent_colors: Vec<String>,
+    mac_clipboard_window_location: Option<String>,
     panel_visible: bool,
     panel_can_go_back: bool,
     panel_folder_id: Option<String>,
@@ -1788,6 +1789,7 @@ impl HostState {
                     keyboard_focus_host: None,
                     close_behavior: ui_prefs.close_behavior,
                     show_tray_icon: ui_prefs.show_tray_icon,
+                    mac_clipboard_window_location: ui_prefs.mac_clipboard_window_location,
                     recent_colors: {
                         // Hand-edited files may hold bad, duplicate or excess entries.
                         let mut colors = Vec::new();
@@ -5492,7 +5494,7 @@ impl HostState {
             location.override_path()?.map(|p| p.display().to_string()).unwrap_or_default()
         } else { String::new() };
         let inner = self.inner.lock();
-        Ok(settings_form::build_form(
+        let form = settings_form::build_form(
             &id,
             &inner.config,
             &inner.qp_config,
@@ -5500,7 +5502,10 @@ impl HostState {
             &root,
             &inner.extras,
             &inner.filters,
-        ))
+        );
+        #[cfg(target_os = "macos")]
+        let form = settings_form::with_mac_clipboard_location(form, inner.ui.mac_clipboard_window_location.as_deref());
+        Ok(form)
     }
 
     pub fn settings_form_update(&self, params: &Value) -> Result<Value, String> {
@@ -5514,7 +5519,28 @@ impl HostState {
             "clip" => {
                 let filters = values.get("FilterItems").map(crate::clip_filter::parse_form_value);
                 let files = filters.as_ref().map(|filters| vec![(self.inner.lock().paths.configs.join("ClipFilterConfig.json"), json!({ "FilterItems": filters, "RustUrlFilterDefaultAdded": true }))]).unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                let (files, placement) = if let Some(value) = values.get("MacClipboardWindowLocation") {
+                    let location = value.as_str().and_then(settings_form::mac_clipboard_location)
+                        .ok_or_else(|| tr("无效的剪贴板窗口位置。", "Invalid clipboard window position.").to_owned())?;
+                    let (path, mut prefs) = self.ui_preferences_snapshot();
+                    prefs.mac_clipboard_window_location = Some(location.as_str().into());
+                    if values.as_object().is_some_and(|fields| fields.len() == 1) {
+                        // A position-only change must not rewrite ClipConfig or
+                        // revoke an active clipboard session.
+                        save_json(&path, &prefs)?;
+                        self.inner.lock().ui.mac_clipboard_window_location = prefs.mac_clipboard_window_location;
+                        return self.settings_form_get(params);
+                    }
+                    let mut files = files;
+                    files.push((path, serde_json::to_value(&prefs).map_err(|e| e.to_string())?));
+                    (files, prefs.mac_clipboard_window_location)
+                } else {
+                    (files, None)
+                };
                 self.apply_clip_config_with_files(&values, ClipConfigApply::Settings, files)?;
+                #[cfg(target_os = "macos")]
+                if placement.is_some() { self.inner.lock().ui.mac_clipboard_window_location = placement; }
                 if let Some(filters) = filters { self.inner.lock().filters = filters; }
             }
             "global" | "homeGlobal" => {
@@ -11349,22 +11375,24 @@ impl HostState {
         })
     }
 
+    // Caller holds the settings gate. Preserve the other platform's private
+    // preferences if a data root is moved between computers.
+    fn ui_preferences_snapshot(&self) -> (std::path::PathBuf, UiPreferences) {
+        let inner = self.inner.lock();
+        (inner.paths.data_root.join(UI_PREFERENCES_FILE), UiPreferences {
+            close_behavior: inner.ui.close_behavior.clone(),
+            show_tray_icon: inner.ui.show_tray_icon,
+            auto_check_updates: self.auto_check_updates(),
+            recent_colors: inner.ui.recent_colors.clone(),
+            mac_clipboard_window_location: inner.ui.mac_clipboard_window_location.clone(),
+        })
+    }
+
     fn save_ui_preferences(&self, patch: impl FnOnce(&mut UiPreferences)) -> Result<(), String> {
         // Serialize patches through the same gate as other settings. File I/O
         // must not hold the host state lock or expose a change before it is saved.
         let _operation = self.settings_operation.lock();
-        let (path, mut prefs) = {
-            let inner = self.inner.lock();
-            (
-                inner.paths.data_root.join(UI_PREFERENCES_FILE),
-                UiPreferences {
-                    close_behavior: inner.ui.close_behavior.clone(),
-                    show_tray_icon: inner.ui.show_tray_icon,
-                    auto_check_updates: self.auto_check_updates(),
-                    recent_colors: inner.ui.recent_colors.clone(),
-                },
-            )
-        };
+        let (path, mut prefs) = self.ui_preferences_snapshot();
         patch(&mut prefs);
         save_json(&path, &prefs)?;
         if self.auto_check_updates() != prefs.auto_check_updates {
@@ -13736,18 +13764,26 @@ impl HostState {
         crate::window_place::place_for_cursor_logical(location, width, height)
     }
 
-    fn take_main_show_location(&self) -> Option<crate::window_place::ShowWindowLocation> {
-        let (override_loc, config_loc) = {
-            let mut inner = self.inner.lock();
-            let override_loc = inner.ui.pending_show_loc.take();
-            (override_loc, inner.config.show_window_location.clone())
-        };
-        let location = match override_loc.as_deref().and_then(crate::window_place::ShowWindowLocation::parse_cli) {
-            Some(loc) => loc,
-            None if override_loc.is_some() => return None,
-            None => crate::window_place::ShowWindowLocation::parse(&config_loc),
-        };
-        Some(location)
+    /// Read the cold-start preference without consuming a pending Show.
+    #[cfg(target_os = "macos")]
+    pub fn macos_clipboard_location(&self) -> crate::window_place::ShowWindowLocation {
+        self.inner.lock().ui.mac_clipboard_window_location.as_deref()
+            .and_then(settings_form::mac_clipboard_location)
+            .unwrap_or(crate::window_place::ShowWindowLocation::Na)
+    }
+
+    /// Consume an explicit location once, before sampling the target screen.
+    pub fn take_main_show_location(&self) -> Option<crate::window_place::ShowWindowLocation> {
+        use crate::window_place::ShowWindowLocation;
+        let mut inner = self.inner.lock();
+        if let Some(value) = inner.ui.pending_show_loc.take() {
+            return ShowWindowLocation::parse_cli(&value);
+        }
+        #[cfg(target_os = "macos")]
+        return Some(inner.ui.mac_clipboard_window_location.as_deref()
+            .and_then(settings_form::mac_clipboard_location).unwrap_or(ShowWindowLocation::Na));
+        #[cfg(not(target_os = "macos"))]
+        Some(ShowWindowLocation::parse(&inner.config.show_window_location))
     }
 
     /// C# `PanelWindowPlacementSettings.ResolveShowLocation` then `WindowHelper.MoveWindow`.
@@ -17710,6 +17746,16 @@ struct UiPreferences {
     /// Newest first `#AARRGGBB`; written by the GPUI color picker only.
     #[serde(default)]
     recent_colors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_mac_placement")]
+    mac_clipboard_window_location: Option<String>,
+}
+
+// An invalid optional position must not reset close behavior or update preferences.
+fn read_mac_placement<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
+    Ok(match <Value as serde::Deserialize>::deserialize(decoder)? {
+        Value::String(key) => Some(key),
+        _ => None,
+    })
 }
 
 /// Recent colors kept per data root (newest first).
@@ -17745,6 +17791,7 @@ fn load_ui_preferences(paths: &AppPaths) -> UiPreferences {
         show_tray_icon: default_enabled(),
         auto_check_updates: default_enabled(),
         recent_colors: Vec::new(),
+        mac_clipboard_window_location: None,
     })
 }
 

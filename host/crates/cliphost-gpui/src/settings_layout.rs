@@ -85,11 +85,13 @@ fn layout() -> &'static Layout {
         }) {
             list.keys.push("EnableDeleteShortcut".into());
         }
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        #[cfg(target_os = "macos")]
         if let Some(tabs) = layout.sections.get_mut("clip").and_then(|sections| {
             sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ClipListTabMode"))
         }) {
+            #[cfg(feature = "fusion")]
             tabs.keys.push("RememberClipboardTab".into());
+            tabs.keys.push("MacClipboardWindowLocation".into());
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if let Some(recognition) = layout.sections.get_mut("clip").and_then(|sections| {

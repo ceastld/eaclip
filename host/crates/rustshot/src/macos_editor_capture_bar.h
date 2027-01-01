@@ -186,12 +186,15 @@
     return menu;
 }
 
+#import "macos_editor_angle.h"
+
 - (void)pressStripButton:(RSEBarButton *)item {
     RSEStrip *bar = self.captureBar;
     if (!item.enabled || bar.hidden || self.window.attachedSheet || !item.superview ||
         (item.superview != bar.flyout && item.superview != bar.properties && item.superview != bar.selectionStrip))
         return;
     self.finishClick = (RSEFinishClick){0};
+    if (item.tag == RSEBarAngle) { [self toggleAnglePopup:item]; return; }
     [bar dismiss];
     if (item.tag >= RSEBarFamily && item.tag <= RSEBarTypography) {
         if (item.superview != bar.properties || !self.canStyleText) return;
@@ -240,6 +243,7 @@
 }
 - (RSEBarButton *)stripButton:(NSInteger)tag size:(CGFloat)size {
     RSEBarButton *item = tag == RSEBarDeleteVertex ? [[RSEVertexButton alloc] initWithFrame:NSZeroRect] :
+        tag == RSEBarAngle ? [[RSEAngleButton alloc] initWithFrame:NSZeroRect] :
         [[RSEBarButton alloc] initWithFrame:NSZeroRect];
     item.target = self;
     item.action = @selector(pressStripButton:);
@@ -302,6 +306,13 @@
         }
         item.accessibilityLabel = item.toolTip = state == NSControlStateValueMixed ?
             [label stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : label;
+    } else if (tag == RSEBarAngle) {
+        [item.cell setRepresentedObject:self.annotationContext];
+        item.enabled = self.canOpenAngle;
+        item.title = self.stripAngleTitle;
+        NSString *name = self.picks.count > 1 ? rseBarText(@"主项角度",@"Primary angle") :
+                                                rseBarText(@"角度",@"Angle");
+        item.accessibilityLabel = item.toolTip = [NSString stringWithFormat:@"%@  %@",name,item.title];
     } else if (tag == RSEBarEditText) {
         item.enabled = self.canReopenText;
         [item.cell setRepresentedObject:self.annotationContext];
@@ -351,6 +362,14 @@
     }
     return item;
 }
+- (CGFloat)stripItemWidth:(NSInteger)tag height:(CGFloat)height {
+    if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
+    return tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
+        tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
+        tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
+        tag == RSEBoxRadius || tag == RSEBarBlend || tag == RSEBarStroke ? 54 : height-6;
+}
+
 // The main toolbar, the selection row and the active tool's properties
 // have independent hit areas. The canvas between them remains editable.
 - (void)fillStrip:(RSEStrip *)panel tags:(NSArray<NSNumber *> *)tags height:(CGFloat)height {
@@ -361,10 +380,7 @@
     for (NSNumber *entry in tags) {
         NSInteger tag = entry.integerValue;
         RSEBarButton *item = [self stripButton:tag size:16];
-        CGFloat width = tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
-            tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
-            tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
-            tag == RSEBoxRadius || tag == RSEBarBlend || tag == RSEBarStroke ? 54 : side;
+        CGFloat width = [self stripItemWidth:tag height:height];
         if (tag == RSEBarSwatch) {
             NSUInteger i = index-1;
             item.swatch = self.palette[i];
@@ -374,9 +390,9 @@
             item.accessibilityLabel = item.toolTip;
             width = side-4;
         }
-        item.frame = NSMakeRect(x,3,width,side);
+        item.frame = tag == RSEBarAngle ? NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag && (tag != RSEBarEditText ||
+        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle) ||
             [[old.cell representedObject] isEqual:[item.cell representedObject]]) && (tag != RSEBarDeleteVertex ||
             ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
@@ -386,7 +402,7 @@
             old.image = item.image;
             old.swatch = item.swatch;
             old.accessibilityLabel = item.accessibilityLabel;
-            old.selectedTool = item.selectedTool;
+            old.selectedTool = item.selectedTool || (tag == RSEBarAngle && self.captureBar.flyoutOwner == old);
             old.needsDisplay = YES;
         } else if (old) [panel replaceSubview:old with:item];
         else [panel addSubview:item];
@@ -411,6 +427,10 @@
 - (void)stripHover:(uint32_t)event key:(uint32_t)key timer:(uint64_t)token {
     RSEStrip *bar = self.captureBar;
     if (!bar || self.shortcutHelp) return;
+    if (bar.flyoutOwner.tag == RSEBarAngle) {
+        if (event != RSEHoverShow) return;
+        [bar dismiss];
+    }
     RSEHoverReply reply = rustshot_popup_hover(bar.hover,event,key,token);
     bar.hover = reply.state;
     if (reply.delayMS && self.window) {
@@ -579,6 +599,9 @@
 - (void)updateStripProperties:(BOOL)valid {
     RSEStrip *bar = self.captureBar;
     CGFloat width = NSWidth(self.bounds);
+    if (bar.flyoutOwner.tag == RSEBarAngle &&
+        (!valid || !self.canOpenAngle || ![[bar.flyoutOwner.cell representedObject] isEqual:self.annotationContext]))
+        [bar dismiss];
     NSMutableArray *properties = [NSMutableArray array];
     if (valid) {
         RSETool tool = self.picked ? self.picked.tool : self.tool;
@@ -608,20 +631,25 @@
         if (self.hasSmoothTarget) [properties addObject:@(RSEBarSmooth)];
         if (self.hasCornerTarget) [properties addObject:@(RSEBoxRadius)];
         if (rseSinglePolyline(self)) [properties addObject:@(RSEBarDeleteVertex)];
+        if (self.picks.count && self.tool == RSEEdit && rseCanTurn(self)) [properties addObject:@(RSEBarAngle)];
         if (self.picks.count) [properties addObject:@(RSEObjects)];
     }
     // Reserve the real controls first. A mixed selection can show line,
     // shape and object menus together even on a narrow monitor.
+    CGFloat required = 8;
+    for (NSNumber *tag in properties) required += [self stripItemWidth:tag.integerValue height:42]+2;
+    NSUInteger font = [properties indexOfObject:@(RSEBarFamily)];
+    if (required > width-24 && font != NSNotFound) {
+        NSUInteger count = self.lastGlyph-RSEBarFamily+1;
+        [properties replaceObjectsInRange:NSMakeRange(font,count) withObjectsFromArray:@[@(RSEBarTypography)]];
+        required -= 114+(count-1)*38-38;
+    }
+    if (required > width-24 && [properties containsObject:@(RSEBarAngle)]) {
+        // Very narrow mixed selections keep the existing Object menu.
+        [properties removeObject:@(RSEBarAngle)];
+        required -= [self stripItemWidth:RSEBarAngle height:42]+2;
+    }
     if ([properties.firstObject integerValue] == RSEColour) {
-        CGFloat required = 8;
-        for (NSNumber *tag in properties) {
-            NSInteger key = tag.integerValue;
-            required += key == RSEBarFamily ? 114 :
-                key == RSEBarMultiply || key == RSEBarAlpha || key == RSEBarFreehand ||
-                key == RSEBarStraight || key == RSEColour ||
-                key == RSEObjects || key == RSEBarDeleteVertex || key == RSEBarEditText ||
-                (key >= RSEBarBold && key <= RSEBarSmooth) ? 38 : 56;
-        }
         for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
             [properties insertObject:@(RSEBarSwatch) atIndex:1];
             required += 34;
@@ -629,6 +657,7 @@
     }
     RSEStrip *props = bar.properties;
     [self fillStrip:props tags:properties height:42];
+    if (bar.flyout && (!bar.flyoutOwner || !bar.flyoutOwner.superview)) [bar dismiss];
 }
 - (void)layoutCaptureStrips:(NSArray<NSButton *> *)ordered {
     RSEStrip *bar = self.captureBar;
@@ -685,6 +714,7 @@
             [selection setFrameOrigin:NSMakePoint(sx,y)];
         }
     }
+    [self syncAnglePopup];
     [bar syncPropertiesVisibility];
     // Keep dynamic error and operation hints live. The selection controls
     // already display size, so suppress the normal duplicate status line.

@@ -94,7 +94,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         !rsePinPoint(m.start) || !rsePinPoint(m.end) || !rsePinPoint(m.offset) ||
         m.mosaic || m.fillRuns || m.cut || m.filled || !m.colour ||
         !rseMarkOpacity(m) || !(m.weight > 0) || !isfinite(m.weight) ||
-        m.rotation < -180 || m.rotation > 180 || m.rotation % 15 ||
+        m.rotation < -180 || m.rotation > 180 ||
         (m.rotation && !m.rotationCount) || m.rotationCount > 256 ||
         (m.rotationCount && (!isfinite(m.rotationPivot.x) || !isfinite(m.rotationPivot.y)))) return nil;
     // A text background can obscure the original. Never retain it underneath

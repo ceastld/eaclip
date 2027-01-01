@@ -23,7 +23,8 @@ extern size_t rustshot_image_toolbar_layout(size_t,float,float,bool,const float 
 extern bool rustshot_image_toolbar_viewport(float,float,float,float *);
 extern bool rustshot_image_commands(float,bool,RSEBarItem *,size_t);
 
-enum { RSEBackground, RSEForeground, RSEMuted, RSEBorder, RSEHover, RSESelected, RSEAccent };
+enum { RSEBackground, RSEForeground, RSEMuted, RSEBorder, RSEHover, RSESelected, RSEAccent,
+       RSETrack, RSETrackHover };
 
 static NSColor *rseBarColour(NSView *host, NSUInteger index) {
     BOOL light = ![[host.effectiveAppearance bestMatchFromAppearancesWithNames:
@@ -164,6 +165,44 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 }
 @end
 
+// The angle field and presets follow toolbar_widgets::value_field and
+// capture_property_popups::preset_button, including their 28 pt hit area.
+@interface RSEAngleButton : RSEBarButton
+@end
+@implementation RSEAngleButton
+- (void)scrollWheel:(NSEvent *)event {} // Angle has no wheel parameter.
+- (void)drawRect:(NSRect)dirty {
+    BOOL field = self.tag == RSEBarAngle;
+    BOOL active = self.selectedTool && !field;
+    BOOL hover = self.enabled && (self.hovered || [self.cell isHighlighted]);
+    NSRect b = self.bounds;
+    [rseBarColour(self,active ? RSESelected : hover ? RSETrackHover : RSETrack) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:b xRadius:6 yRadius:6] fill];
+    if (field && self.selectedTool) {
+        [rseBarColour(self,RSEAccent) setStroke];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b,.5,.5) xRadius:5.5 yRadius:5.5] stroke];
+    }
+    NSColor *ink = rseBarColour(self,active ? RSEAccent : RSEForeground);
+    NSColor *muted = rseBarColour(self,RSEMuted);
+    if (!self.enabled) {
+        ink = [ink colorWithAlphaComponent:.4];
+        muted = [muted colorWithAlphaComponent:.4];
+    }
+    NSDictionary *attrs = @{NSFontAttributeName:[NSFont systemFontOfSize:12], NSForegroundColorAttributeName:ink};
+    NSSize label = [self.title sizeWithAttributes:attrs];
+    CGFloat x = (NSWidth(b)-label.width)/2;
+    if (field) {
+        if (NSWidth(b) >= 80) rseDrawIcon(self.image,NSMakeRect(7,6,16,16),muted);
+        x = NSWidth(b)-20-label.width;
+        rseDrawIcon(rseSharedIcon(@(RSEBarAngleCaret)),NSMakeRect(NSWidth(b)-15,9,9,9),muted);
+    } else if (self.image) {
+        rseDrawIcon(self.image,NSMakeRect(floor(x-10),6,16,16),ink);
+        x += 10;
+    }
+    [self.title drawAtPoint:NSMakePoint(floor(x),floor((NSHeight(b)-label.height)/2)) withAttributes:attrs];
+}
+@end
+
 @interface RSEOverlayHint : NSTextField
 @end
 @implementation RSEOverlayHint
@@ -215,6 +254,10 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
     [self detachFlyout];
 }
 - (void)detachFlyout {
+    if (self.flyoutOwner.tag == RSEBarAngle) {
+        ((RSEBarButton *)self.flyoutOwner).selectedTool = NO;
+        self.flyoutOwner.needsDisplay = YES;
+    }
     self.flyout.overPanel = nil;
     [self.flyout removeFromSuperview];
     self.flyout = nil;
