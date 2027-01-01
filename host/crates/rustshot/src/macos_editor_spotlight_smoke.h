@@ -53,10 +53,14 @@ static int rseSmokeSpotlightEditor(id source) {
     if (v.history.count != 2 || v.marks[0].spotRadius != 17.5 || !rseSameSpotStyle(v.marks[0],v.marks[1]))
         return 3927;
     BOOL (^wheel)(CGFloat,NSEventModifierFlags,double) = ^BOOL(CGFloat delta,NSEventModifierFlags flags,double time) {
+        BOOL barHidden = v.bar.hidden, hintHidden = v.hint.hidden;
         v.bar.hidden = v.hint.hidden = YES;
         NSRect frame = v.frameForImage;
-        return [v routeToolWheelAt:NSMakePoint(NSMidX(frame),NSMidY(frame)) delta:NSMakePoint(0,delta)
+        BOOL handled = [v routeToolWheelAt:NSMakePoint(NSMidX(frame),NSMidY(frame)) delta:NSMakePoint(0,delta)
             precise:NO flags:flags time:time phase:NSEventPhaseNone momentum:NSEventPhaseNone];
+        v.bar.hidden = barHidden;
+        v.hint.hidden = hintHidden;
+        return handled;
     };
     RSEMark *draft = draw(210);
     if (!wheel(3,0,1) || draft.level != 40 || v.marks[0].level != 37.25 || v.history.count != 2) return 3928;
