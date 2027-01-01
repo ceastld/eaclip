@@ -112,7 +112,7 @@ fn command(
         Reveal if summary.count > 1 => ("reveal-file", tr("定位文件", "Reveal")),
         RevealFolder if summary.count > 1 => ("reveal-folder", tr("打开目录", "Folder")),
         Reveal => ("reveal-file", tr("在 Finder 中显示", "Show in Finder")),
-        RevealFolder => ("reveal-folder", tr("打开所在文件夹", "Open folder")),
+        RevealFolder => ("reveal-folder", tr("打开文件夹", "Open folder")),
         PreviewFiles => (
             "preview-files",
             tr("选择文件预览…", "Choose file to preview…"),

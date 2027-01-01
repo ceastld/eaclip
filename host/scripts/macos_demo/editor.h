@@ -511,6 +511,12 @@ int rustshot_editor_demo(void) {
         [guide layoutSubtreeIfNeeded];
         if (!guide.shortcutHelp || !guide.guideX.hidden || !guide.guideY.hidden) return 45;
         ecDemoFrame(guide,@"help",1,NSMakePoint(980,82),NO);
+        // Composite over the poster. A copy fill would punch a hole through
+        // the capture window instead of dimming the frozen screenshot.
+        NSString *frames = NSProcessInfo.processInfo.environment[@"EACLIP_DEMO_FRAMES"];
+        NSData *output = [NSData dataWithContentsOfFile:[frames stringByAppendingPathComponent:@"help-0001.png"]];
+        NSBitmapImageRep *rendered = [NSBitmapImageRep imageRepWithData:output];
+        if (!rendered || [rendered colorAtX:1000 y:300].alphaComponent < .99) return 47;
         [guide closeShortcutHelp:nil];
         if (guide.shortcutHelp || window.visible) return 46;
         return frame == 228 ? 0 : 9;

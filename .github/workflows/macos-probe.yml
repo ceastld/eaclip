@@ -1004,6 +1004,7 @@ jobs:
           grep -F 'macos_foreground_filter_follows_external_apps_without_exposing_identity ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_foreground_filter_updates_browsing_and_cached_search_without_copying ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_opens_only_the_first_checked_parent_and_rejects_replacements ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_history_folder_opens_directory_itself_and_keeps_bundle_barrier ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_delete_consumes_only_the_visible_original_revision ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_quick_delete_transaction_rolls_back_after_a_late_cancel ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_transfer_roundtrip_preserves_shared_order_and_clears_provenance ... ok' "$RUNNER_TEMP/core-tests.txt"

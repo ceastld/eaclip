@@ -7770,7 +7770,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     for (int i=0; i<4; ++i) {
         box.origin.x = i&1 ? NSWidth(self.bounds)-290 : 12;
         box.origin.y = i&2 ? 12 : NSHeight(self.bounds)-88;
-        if (NSIntersectsRect(box,self.bar.frame) || NSIntersectsRect(box,self.hint.frame) ||
+        if (NSIntersectsRect(box,NSInsetRect(self.bar.frame,-8,-8)) || NSIntersectsRect(box,self.hint.frame) ||
             (!self.captureBar.selectionStrip.hidden && NSIntersectsRect(box,self.captureBar.selectionStrip.frame)))
             continue;
         if (!self.keyCard) {
@@ -7918,7 +7918,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         NSString *name = rseDrawingTools()[tag] ? rseToolLabel(tag) : button.accessibilityLabel ?: button.title;
         [keys addObject:[NSString stringWithFormat:@"%@  %@",pair.firstObject,name]];
     }
+    NSUInteger keyStart = text.length;
     row(NO,[keys componentsJoinedByString:@"     "]);
+    [text addAttribute:RSEShortcutPairs value:keys.copy range:NSMakeRange(keyStart,text.length-keyStart-1)];
     row(YES,rseBarText(@"V · 编辑标注",@"V · Edit annotations"));
     row(NO,rseBarText(@"拖框或 ⇧ 点选  多选    ⌘A  全选标注    F2  编辑单条文字    方向键  微调",
         @"Marquee or ⇧ click  Multi-select    ⌘A  Select annotations    F2  Edit one label    Arrows  Nudge"));

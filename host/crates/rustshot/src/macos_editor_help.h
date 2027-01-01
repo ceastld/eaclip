@@ -71,9 +71,44 @@ static NSArray<NSArray *> *rseDrawingShortcuts(void) {
 }
 @end
 
+// Preserve whole key + tool pairs when Chinese text would otherwise wrap
+// at an arbitrary glyph. Measure against the scroll view's actual content.
+static NSString *const RSEShortcutPairs = @"RSEShortcutPairs";
+static NSAttributedString *rseWrapShortcutPairs(NSAttributedString *text, CGFloat width) {
+    NSMutableAttributedString *result = [text mutableCopy];
+    [text enumerateAttribute:RSEShortcutPairs inRange:NSMakeRange(0,text.length)
+        options:NSAttributedStringEnumerationReverse usingBlock:^(id value, NSRange range, BOOL *stop) {
+        if (!value) return;
+        NSFont *font = [text attribute:NSFontAttributeName atIndex:range.location effectiveRange:NULL];
+        NSDictionary *attributes = @{NSFontAttributeName:font};
+        NSString *gap = @"     ";
+        CGFloat space = [gap sizeWithAttributes:attributes].width;
+        CGFloat used = 0;
+        NSMutableString *lines = [NSMutableString string];
+        for (NSString *pair in value) {
+            CGFloat length = [pair sizeWithAttributes:attributes].width;
+            if (used > 0) {
+                if (used+space+length > width-4) {
+                    [lines appendString:@"\n"];
+                    used = 0;
+                } else {
+                    [lines appendString:gap];
+                    used += space;
+                }
+            }
+            [lines appendString:pair];
+            used += length;
+        }
+        [result replaceCharactersInRange:range withString:lines];
+    }];
+    return result;
+}
+
 @interface RSEHelpOverlay : NSView
 @property(strong) NSScrollView *scroll;
 @property(strong) RSEHelpBody *body;
+@property(copy) NSAttributedString *originalText;
+@property CGFloat wrappedWidth;
 @property(strong) NSButton *closeButton;
 @property NSRect card;
 - (void)reload:(NSAttributedString *)text;
@@ -96,6 +131,8 @@ static NSArray<NSArray *> *rseDrawingShortcuts(void) {
     return self;
 }
 - (void)reload:(NSAttributedString *)text {
+    self.originalText = text;
+    self.wrappedWidth = 0;
     self.body.text = text;
     self.body.accessibilityLabel = text.string;
     self.body.needsDisplay = YES;
@@ -112,13 +149,18 @@ static NSArray<NSArray *> *rseDrawingShortcuts(void) {
     self.scroll.frame = NSMakeRect(NSMinX(f)+18,NSMinY(f)+49,MAX(1,w-30),MAX(1,h-63));
     [self.scroll tile];
     CGFloat width = MAX(1,self.scroll.contentSize.width-6);
+    if (self.originalText && self.wrappedWidth != width) {
+        self.wrappedWidth = width;
+        self.body.text = rseWrapShortcutPairs(self.originalText,width);
+        self.body.needsDisplay = YES;
+    }
     NSRect measured = [self.body.text boundingRectWithSize:NSMakeSize(width,CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingUsesFontLeading];
     self.body.frame = NSMakeRect(0,0,width,ceil(NSHeight(measured))+4);
 }
 - (void)drawRect:(NSRect)dirty {
     [[NSColor colorWithWhite:0 alpha:.32] setFill];
-    NSRectFill(dirty);
+    NSRectFillUsingOperation(dirty,NSCompositingOperationSourceOver);
     NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:self.card xRadius:12 yRadius:12];
     [rseBarColour(self,RSEBackground) setFill];
     [box fill];

@@ -850,6 +850,34 @@ fn macos_finder_routes_record_only_to_reveal_with_literal_paths() {
 }
 
 #[test]
+fn macos_finder_history_folder_opens_directory_itself_and_keeps_bundle_barrier() {
+    let (root, host) = fixture();
+    let folder = root.path().join("项目 目录");
+    let next = root.path().join("other.md");
+    let bundle = root.path().join("Blocked.app");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&bundle).unwrap();
+    fs::write(&next, "ok").unwrap();
+    let ticket = host.capture_native_reveal().unwrap();
+    for paths in [vec![path_str(&folder)], vec![path_str(&folder), path_str(&next)]] {
+        let entry = files(&host, paths);
+        host.reveal_with_finder(Source::ContainingFolder(&entry.id), &ticket, || {}, |cmd| {
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), [
+                OsStr::new("-b"), OsStr::new("com.apple.finder"), folder.as_os_str(),
+            ]);
+            Ok(())
+        }).unwrap();
+    }
+    let package = files(&host, vec![path_str(&bundle)]);
+    assert!(host.reveal_with_finder(Source::ContainingFolder(&package.id), &ticket, || {}, reject).is_err());
+    let entry = files(&host, vec![path_str(&folder)]);
+    assert!(host.reveal_with_finder(Source::ContainingFolder(&entry.id), &ticket, || {
+        fs::rename(&folder, root.path().join("before")).unwrap();
+        fs::create_dir(&folder).unwrap();
+    }, reject).is_err());
+}
+
+#[test]
 fn macos_finder_opens_only_the_first_checked_parent_and_rejects_replacements() {
     let (root, host) = fixture();
     let folder = root.path().join("资料 # $x");

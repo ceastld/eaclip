@@ -910,19 +910,16 @@ impl HostState {
             pinned.iter().map(macos_local_paths::Stamp::read).collect::<Result<Vec<_>, _>>()
         };
         let before = (member.is_some() || menu.is_some()).then(stamps).transpose()?;
-        // Only history intentionally chooses the first parent of a group.
-        // A single directory reference opens that directory, not its parent.
-        let parent = if matches!(&source, Source::ContainingFolder(_)) {
-            Some(Self::pin_finder_folder(
-                selected.files.first().ok_or_else(unavailable)?,
-            )?)
-        } else if let Some(kind) = folder_for {
+        // Match the desktop folder command. A history group uses its first
+        // checked member. Favorites also bind the type shown by their menu.
+        let parent = if matches!(&source, Source::ContainingFolder(_)) || folder_for.is_some() {
+            let path = files.first().ok_or_else(unavailable)?;
             let directory = pinned[0].metadata().map_err(|_| unavailable())?.is_dir();
-            Some(match (kind, selected.kind, directory) {
-                ("Directory", ClipKind::FileClipItem, true) => Self::pin_finder_directory(&files[0])?,
-                ("File", ClipKind::FileClipItem, false) | ("Image", ClipKind::ImageClipItem, false) => {
-                    Self::pin_finder_folder(&files[0])?
-                }
+            Some(match (folder_for, selected.kind, directory) {
+                (None | Some("Directory"), ClipKind::FileClipItem, true)
+                    if can_reveal_member(path.trim_end_matches('/')) => Self::pin_finder_directory(path)?,
+                (None | Some("File"), ClipKind::FileClipItem, false)
+                | (None | Some("Image"), ClipKind::ImageClipItem, false) => Self::pin_finder_folder(path)?,
                 _ => return Err(unavailable()),
             })
         } else {
