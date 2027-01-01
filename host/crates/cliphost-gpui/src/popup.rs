@@ -305,7 +305,10 @@ mod native {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn fixture_snapshot(window: &Window, filename: &'static str) {
+    pub(crate) fn fixture_snapshot(
+        window: &Window,
+        filename: &'static str,
+    ) -> Option<std::path::PathBuf> {
         assert!(cliphost_core::is_headless());
         assert_eq!(std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(), Ok("1"));
         if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
@@ -324,8 +327,11 @@ mod native {
                 .status()
                 .unwrap();
             assert!(
-                status.success() && std::fs::metadata(file).unwrap().len() > 1500
+                status.success() && std::fs::metadata(&file).unwrap().len() > 1500
             );
+            Some(file)
+        } else {
+            None
         }
     }
 

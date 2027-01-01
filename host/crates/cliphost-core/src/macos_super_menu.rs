@@ -50,6 +50,8 @@ fn project(settings: &MenuGlobalSettings) -> MenuGlobalSettings {
 impl HostInner {
     fn accepts_list_menu(&self) -> bool {
         self.window_visible
+            && !self.is_collapsed
+            && !self.edge_tucked
             && is_clipboard_chrome_route(&self.ui.clipboard_route)
             && !self.config.mask_sensitive_text
             && !self.spa_modal_open
@@ -130,6 +132,7 @@ impl HostState {
             return Err(stale());
         }
         self.retire_macos_list_menu(&mut inner);
+        begin_clipboard_popup(&mut inner);
         let settings = project(&inner.extras.menu_global);
         let categories = menu_categories(&settings.visible_categories);
         let action = inner
@@ -439,6 +442,40 @@ mod tests {
             host.super_menu_state_detail()["sessionId"],
             other["sessionId"]
         );
+    }
+
+    #[test]
+    fn macos_super_menu_keeps_owner_visible_and_retires_old_list_input() {
+        let (_root, host) = fixture();
+        assert!(!host.hide_snapshot().has_open_host_overlay);
+        let before = {
+            let inner = host.inner.lock();
+            (
+                inner.chrome_input_epochs[0].list,
+                inner.clipboard_escape_session,
+            )
+        };
+        let load = host.reserve_macos_list_menu().unwrap();
+        let opening = load.opening;
+        let snapshot = host.hide_snapshot();
+        assert!(snapshot.spa_modal_open && snapshot.has_open_host_overlay);
+        {
+            let inner = host.inner.lock();
+            assert!(clipboard_deactivation_snapshot(&inner).has_open_host_overlay);
+            assert_ne!(inner.chrome_input_epochs[0].list, before.0);
+            assert_ne!(inner.clipboard_escape_session, before.1);
+        }
+        host.load_macos_list_menu(load).unwrap();
+        assert!(host.hide_snapshot().has_open_host_overlay);
+        let next = host
+            .reserve_macos_category(&mut host.inner.lock(), "clipboard")
+            .unwrap();
+        assert!(host.hide_snapshot().has_open_host_overlay);
+        assert!(host.cancel_macos_list_super_menu(opening));
+        assert!(!host.hide_snapshot().has_open_host_overlay);
+        assert!(host.load_macos_list_menu(next).is_err());
+        host.inner.lock().is_collapsed = true;
+        assert!(host.reserve_macos_list_menu().is_err());
     }
 
     #[test]

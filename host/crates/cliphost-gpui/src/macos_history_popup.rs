@@ -829,7 +829,7 @@ impl ContextMenuPopup {
                         assert_eq!(history.card_regions.borrow().len(), if target.is_child() { 2 } else { 1 });
                         let rect = history.row_bounds.borrow()[&format!("{target:?}")];
                         assert!(rect.2 > 60. && rect.3 > 10.);
-                        popup::fixture_snapshot(window, filename);
+                        let _ = popup::fixture_snapshot(window, filename);
                         point(px(rect.0 + rect.2 / 2.), px(rect.1 + rect.3 / 2.))
                     })
                     .unwrap()

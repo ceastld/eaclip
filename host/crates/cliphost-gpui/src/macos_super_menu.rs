@@ -403,7 +403,7 @@ impl SuperMenuWindow {
                     + strip_tab_width(Category::Favor, icons)
                     + STRIP_TAB_GAP
                     + strip_tab_width(Category::Clipboard, icons) / 2.;
-                popup::fixture_snapshot(window, "super-favorites-light.png");
+                let _ = popup::fixture_snapshot(window, "super-favorites-light.png");
                 (
                     menu.session.clone(),
                     menu.value_presentation,
@@ -471,7 +471,27 @@ impl SuperMenuWindow {
                 let size = window.viewport_size();
                 let strip = menu.strip_rect((size.width.into(), size.height.into()));
                 assert_eq!((strip.x, strip.y, strip.width), initial);
-                popup::fixture_snapshot(window, "super-menu-light.png");
+                if let Some(file) = popup::fixture_snapshot(window, "super-menu-light.png") {
+                    // Synthetic input tests the GPUI hitboxes. Verify the actual
+                    // Metal pixels separately, including panels at screen y=0.
+                    let bitmap = image::open(file).unwrap().to_rgba8();
+                    let scale_x = bitmap.width() as f32 / f32::from(size.width);
+                    let scale_y = bitmap.height() as f32 / f32::from(size.height);
+                    assert!((scale_x - scale_y).abs() < 0.01);
+                    let hub = menu.column_rects.borrow()[&1];
+                    let opaque = |x: f32, y: f32| {
+                        bitmap.get_pixel((x * scale_x) as u32, (y * scale_y) as u32)[3] > 220
+                    };
+                    assert!(opaque(strip.x + 8., strip.y + strip.height * 0.5));
+                    assert!(opaque(strip.x + strip.width - 8., strip.y + strip.height * 0.5));
+                    let y = hub.y + hub.height * 0.5;
+                    for x in [hub.x, hub.x + hub.width] {
+                        let inset = if x == hub.x { 5. } else { -5. };
+                        assert!(opaque(x + inset, y) && !opaque(x - inset, y));
+                    }
+                    assert!(opaque(hub.x + hub.width * 0.5, hub.y + hub.height - 5.));
+                    println!("Super Menu painted its full GPUI click regions at the display backing scale.");
+                }
                 point(
                     px(strip.x + strip.width - STRIP_PADDING - 1. - STRIP_GEAR / 2.),
                     px(strip.y + strip.height / 2.),
