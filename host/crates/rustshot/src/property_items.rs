@@ -13,7 +13,7 @@ pub(crate) const GROUP_SEPARATOR: f32 = 17.;
 pub(crate) const BAR_INSET: f32 = 10.;
 pub(crate) const ICON_BUTTON: f32 = 28.;
 pub(crate) const SEGMENT: f32 = 26.;
-pub(crate) const SWATCH: f32 = 26.;
+pub(crate) use crate::toolbar_popup::SWATCH;
 /// 拆分开关、主栏分组右半的下拉角宽度。
 pub(crate) const CARET: f32 = 14.;
 /// 字体名超过这个宽度省略。
@@ -190,10 +190,10 @@ impl Item {
         match self {
             Self::Count(count) => text_width(&trf!("{count} 个对象", "{count} objects"), 12.) + 18.,
             Self::WatermarkInput(wide) => crate::watermark_input::field_width(wide) + 2. + ICON_BUTTON,
-            Self::Swatches => SWATCH * (SWATCHES.len() + 1) as f32,
+            Self::Swatches => crate::toolbar_popup::swatch_row_width(),
             Self::ColorButton(opacity) => {
                 // 描边 2 + 左 6 + 色点 18 + 5 + 下拉角 9 + 右 5；不透明度再加 5 + 数字。
-                let base = 43. + FIELD_BORDER;
+                let base = crate::toolbar_popup::COLOR_FIELD;
                 if opacity {
                     base + 5. + percent_text_width()
                 } else {

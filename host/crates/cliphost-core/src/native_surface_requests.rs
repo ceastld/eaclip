@@ -54,6 +54,16 @@ impl PanelCopyStamp {
     }
 }
 
+// A click on the Mac clipboard menu only authorizes one copy. The menu can
+// stay visible across other clipboard changes, so bind the board at the click.
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[derive(Debug, Clone)]
+struct MenuCopyClick {
+    clicked: Instant,
+    version: Option<i64>,
+    used: Arc<AtomicBool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeSuperMenuPasteRequest {
     owner: usize,
@@ -66,6 +76,8 @@ pub struct NativeSuperMenuPasteRequest {
     session_id: String,
     generation: i32,
     keyboard: Option<NativeSuperMenuKeyIdentity>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    menu_copy: Option<MenuCopyClick>,
 }
 
 #[derive(Debug, Clone)]
@@ -1175,6 +1187,19 @@ impl HostState {
         let target_hwnd = self.menus.with_session(session_id, |registry| {
             Ok(registry.session_target_handle(session_id))
         })? as isize;
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let menu_copy = if self.inner.lock().super_menu.macos_owner.is_some() {
+            if require_target || target_hwnd != 0 {
+                return Err(SUPER_MENU_INPUT_RETIRED.into());
+            }
+            Some(MenuCopyClick {
+                clicked: Instant::now(),
+                version: crate::clipboard_payload::pasteboard_version(),
+                used: Arc::new(AtomicBool::new(false)),
+            })
+        } else {
+            None
+        };
         let target = if target_hwnd == 0 {
             Err("找不到可接收输入的目标窗口。".to_string())
         } else {
@@ -1194,6 +1219,8 @@ impl HostState {
             session_id: session_id.to_string(),
             generation,
             keyboard: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            menu_copy,
         };
         self.verify_super_menu_lifecycle(&request)?;
         if require_target {
@@ -1231,6 +1258,10 @@ impl HostState {
                 .super_menu
                 .native_keyboard
                 .observe_foreground(foreground);
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if request.menu_copy.is_some() && !self.macos_menu_copy_current_locked(&inner, request) {
+            return Err(SUPER_MENU_INPUT_RETIRED.into());
         }
         Self::verify_super_menu_presentation(&inner, request, target)
     }
@@ -1275,6 +1306,79 @@ impl HostState {
     ) -> Result<(), String> {
         request.target.ok_or("找不到可接收输入的目标窗口。")?;
         Ok(())
+    }
+
+    // Called with the host lock held. The registry is checked separately,
+    // outside the lock, before reads and again at the pasteboard boundary.
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(super) fn macos_menu_copy_current_locked(
+        &self,
+        inner: &HostInner,
+        request: &NativeSuperMenuRequest,
+    ) -> bool {
+        request.owner == Arc::as_ptr(&self.inner) as usize
+            && request.menu_copy.is_some()
+            && request.keyboard.is_none()
+            && request.target.is_none()
+            && request.registry_target == 0
+            && !request.file_dialog_target
+            && !inner.ole_drag_active
+            && inner.native_incoming_drag.is_none()
+            && !inner.super_menu.loading
+            && inner.super_menu.macos_page.is_some()
+            && inner.macos_list_super_menu_owner_current()
+            && Self::verify_super_menu_presentation(inner, request, 0).is_ok()
+    }
+
+    /// History rows are not registry commands. A favorites ticket cannot
+    /// authorize a history ID, even if both records happen to share an ID.
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub fn macos_super_menu_copy_history(
+        &self,
+        id: &str,
+        request: &NativeSuperMenuRequest,
+    ) -> Result<Value, String> {
+        self.copy_macos_menu_record(id, false, request)?;
+        Ok(json!({ "ok": true }))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    fn copy_macos_menu_record(
+        &self,
+        id: &str,
+        favorite: bool,
+        request: &NativeSuperMenuRequest,
+    ) -> Result<(), String> {
+        use super::macos_list_paste::super_menu_copy_changed as changed;
+        self.require_external_effects("copy from the clipboard menu")?;
+        self.verify_super_menu_lifecycle(request)
+            .map_err(|_| changed())?;
+        let click = request.menu_copy.as_ref().ok_or_else(changed)?;
+        if click.used.swap(true, Ordering::AcqRel) {
+            return Err(changed());
+        }
+        let page = {
+            let inner = self.inner.lock();
+            let category = if favorite { "favor" } else { "clipboard" };
+            if !self.macos_menu_copy_current_locked(&inner, request)
+                || !inner
+                    .super_menu
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s["action"] == category)
+            {
+                return Err(changed());
+            }
+            inner.super_menu.macos_page.clone().ok_or_else(changed)?
+        };
+        self.copy_macos_super_menu_selection(
+            id,
+            favorite,
+            request,
+            page,
+            click.clicked,
+            click.version,
+        )
     }
 
     fn super_menu_action_guard(
@@ -1568,6 +1672,26 @@ impl HostState {
         let node = self.menus.node(&request.session_id, node_id)?;
         after_node();
         self.verify_super_menu_lifecycle(request)?;
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if request.menu_copy.is_some()
+            || node.payload["macosListMenu"] == true
+            || self.inner.lock().super_menu.macos_owner.is_some()
+        {
+            // Only the registered leaf can supply a favorite ID. Never let a
+            // folder, legacy file action or Quicker command fall through.
+            if !node.is_enabled
+                || node.has_children
+                || node.role.as_deref() != Some("favor")
+                || node.payload["macosListMenu"] != true
+            {
+                return Err(SUPER_MENU_INPUT_RETIRED.into());
+            }
+            let id = node.payload["favorId"]
+                .as_str()
+                .ok_or(SUPER_MENU_INPUT_RETIRED)?;
+            self.copy_macos_menu_record(id, true, request)?;
+            return Ok(invoke_ok(true, "None", Value::Null));
+        }
         let scoped = self.native_menu_scoped_host(request);
         let path = node
             .payload
@@ -2388,6 +2512,11 @@ fn verify_surface_foreground(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    mod macos_super_menu_copy_tests {
+        include!("macos_super_menu_copy_tests.rs");
+    }
 
     #[cfg(windows)]
     mod bookmark_delete_tests {

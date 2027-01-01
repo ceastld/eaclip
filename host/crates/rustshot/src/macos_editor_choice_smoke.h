@@ -39,6 +39,20 @@ static int rseSmokeChoicePanels(id source) {
         };
         v.tool = RSEPen;
         uint32_t color = rseColourRGB(v.activeInk);
+        RSEInkButton *ink = (RSEInkButton *)field(RSEColour);
+        if (![ink isKindOfClass:RSEInkButton.class] || ink.collapsed || NSWidth(ink.frame) != 26 ||
+            bar.properties.subviews.count < 9 || bar.properties.subviews[8] != ink) return 4440;
+        BOOL known = NO;
+        for (uint32_t i=0;i<8;++i) {
+            RSEBarButton *swatch = (RSEBarButton *)bar.properties.subviews[i];
+            uint32_t rgb = rustshot_property_swatch(i);
+            known |= rgb == color;
+            if (swatch.tag != RSEBarSwatch || rseColourRGB(swatch.swatch) != rgb ||
+                swatch.selectedTool != (rgb == color) || NSWidth(swatch.frame) != 26 ||
+                NSMaxX(swatch.frame) != NSMinX(bar.properties.subviews[i+1].frame)) return 4441;
+        }
+        if (known == ink.customRGB || rseColourRGB(ink.swatch) != color) return 4442;
+        RSEBarButton *retired = (RSEBarButton *)bar.properties.subviews[3];
         RSEStrip *popup = open(RSEBarOpacity);
         RSEParameterForm *form = (RSEParameterForm *)popup.subviews.firstObject;
         if (![form isKindOfClass:RSEParameterForm.class] || form.spec.kind != RSEWheelOpacity ||
@@ -97,6 +111,11 @@ static int rseSmokeChoicePanels(id source) {
         v.selection = NSInsetRect(v.full,4,4);
         if (!send(old) || bar.flyout || v.picked != box || v.history.count) return 4384;
         v.selection = v.full;
+        ink = (RSEInkButton *)field(RSEColour);
+        if (!ink.collapsed || bar.properties.subviews.firstObject != ink ||
+            [bar.properties viewWithTag:RSEBarSwatch] || !NSContainsRect(v.bounds,bar.properties.frame)) return 4443;
+        if (NSWidth(ink.frame) >= 76 && ![ink.title isEqual:@"44%"]) return 4444;
+        if (retired.superview || !send(retired) || v.history.count || v.picked != box) return 4445;
         if (field(RSEBarOpacity) || !open(RSEColour) || bar.flyout.propertyKind != RSEPopupColourOpacity)
             return 4385;
         NSButton *opacity = (NSButton *)[bar.flyout viewWithTag:RSEBarOpacity];
@@ -139,5 +158,6 @@ static int rseSmokeChoicePanels(id source) {
     }
     puts("Toolbar choices kept shared row geometry, mixed styles, keyboard actions and stale clicks on both canvases.");
     puts("Ink opacity moved between toolbar and palette without changing colors, size or redaction coverage.");
+    puts("The shared ink and watermark control kept eight complete swatches or one compact color field on both canvases.");
     return 0;
 }

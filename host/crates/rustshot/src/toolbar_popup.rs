@@ -231,6 +231,35 @@ pub(crate) const COLOR_PRESETS: [u32; 10] = [
     0xff4b5c, 0xff934f, 0xffd34d, 0x39c996, 0x2bb8c8, 0x5796ff, 0xbc8bff, 0xffffff, 0x8a94a0,
     0x161b22,
 ];
+// AppKit uses the same group as GPUI's Item::Swatches. There is no
+// partially populated row between the full palette and the color field.
+pub(crate) const SWATCH: f32 = 26.;
+pub(crate) const COLOR_FIELD: f32 = 45.;
+
+pub(crate) const fn swatch_row_width() -> f32 {
+    SWATCH * (SWATCHES.len() + 1) as f32
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+struct InkMetrics {
+    count: u32,
+    swatch: f32,
+    row: f32,
+    field: f32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_ink_metrics() -> InkMetrics {
+    InkMetrics {
+        count: SWATCHES.len() as u32,
+        swatch: SWATCH,
+        row: swatch_row_width(),
+        field: COLOR_FIELD,
+    }
+}
+
 pub(crate) const SWATCHES: [(&str, u32); 8] = [
     ("red", COLOR_PRESETS[0]),
     ("orange", COLOR_PRESETS[1]),
@@ -718,6 +747,16 @@ mod tests {
                 Some([352. - w, 120_f32.min(298. - h), w, h])
             );
         }
+    }
+
+    #[test]
+    fn shared_toolbar_popup_ink_metrics_include_the_custom_wheel() {
+        let metrics = rustshot_ink_metrics();
+        assert_eq!(metrics.count, 8);
+        assert_eq!(metrics.swatch, 26.);
+        assert_eq!(metrics.row, 234.);
+        assert_eq!(metrics.field, 45.);
+        assert_eq!(rustshot_property_swatch(metrics.count), u32::MAX);
     }
 
     #[test]

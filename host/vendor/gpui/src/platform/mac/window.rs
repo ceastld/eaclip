@@ -546,6 +546,18 @@ impl MacWindowState {
         get_scale_factor(self.native_window)
     }
 
+    fn sync_backing_surface(&mut self) {
+        let scale_factor = self.scale_factor();
+        let drawable_size = self.content_size().to_device_pixels(scale_factor);
+        unsafe {
+            let _: () = msg_send![
+                self.renderer.layer(),
+                setContentsScale: scale_factor as f64
+            ];
+        }
+        self.renderer.update_drawable_size(drawable_size);
+    }
+
     fn titlebar_height(&self) -> Pixels {
         unsafe {
             let frame = NSWindow::frame(self.native_window);
@@ -659,8 +671,22 @@ impl MacWindow {
                 NSSize::new(bounds.size.width.0 as f64, bounds.size.height.0 as f64),
             );
 
+            // A top-aligned popup must be on the target screen when its Metal
+            // view is attached. AppKit initializes from the bottom left of
+            // the target screen, while setFrameTopLeftPoint uses global points.
+            let content_rect = if matches!(kind, WindowKind::PopUp) {
+                NSRect::new(
+                    NSPoint::new(
+                        bounds.origin.x.0 as f64,
+                        screen_frame.size.height - bounds.origin.y.0 as f64 - window_rect.size.height,
+                    ),
+                    window_rect.size,
+                )
+            } else {
+                window_rect
+            };
             let native_window = native_window.initWithContentRect_styleMask_backing_defer_screen_(
-                window_rect,
+                content_rect,
                 style_mask,
                 NSBackingStoreBuffered,
                 NO,
@@ -857,6 +883,11 @@ impl MacWindow {
             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
             //  is different from the primary screen.
             NSWindow::setFrameTopLeftPoint_(native_window, window_rect.origin);
+            if matches!(kind, WindowKind::PopUp) {
+                // An offscreen panel can inherit the 2x fallback without a
+                // subsequent backing-change notification on a 1x display.
+                window.0.lock().sync_backing_surface();
+            }
             window.0.lock().move_traffic_light();
 
             pool.drain();
@@ -2083,17 +2114,7 @@ extern "C" fn view_did_change_backing_properties(this: &Object, _: Sel) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
 
-    let scale_factor = lock.scale_factor();
-    let size = lock.content_size();
-    let drawable_size = size.to_device_pixels(scale_factor);
-    unsafe {
-        let _: () = msg_send![
-            lock.renderer.layer(),
-            setContentsScale: scale_factor as f64
-        ];
-    }
-
-    lock.renderer.update_drawable_size(drawable_size);
+    lock.sync_backing_surface();
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();

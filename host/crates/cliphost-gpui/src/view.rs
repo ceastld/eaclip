@@ -478,6 +478,8 @@ pub struct ClipboardPreview {
     main_transition_pending: bool,
     pending_main_route: Option<(Option<String>, ChromeTask)>,
     super_menu: Option<gpui::WindowHandle<SuperMenuWindow>>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    super_menu_opening: Option<crate::super_menu::list::Opening>,
     panel_window: Option<gpui::WindowHandle<PanelWindow>>,
     ceabox_window: Option<gpui::WindowHandle<CeaBoxWindow>>,
     reopen_window: Option<gpui::WindowHandle<ReopenWindow>>,
@@ -859,6 +861,8 @@ impl ClipboardPreview {
             main_transition_pending: false,
             pending_main_route: None,
             super_menu: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            super_menu_opening: None,
             panel_window: None,
             ceabox_window: None,
             reopen_window: None,
@@ -3330,6 +3334,8 @@ impl ClipboardPreview {
                         if let Some(overlay) = this.quick_paste {
                             QuickPasteOverlay::maintain(overlay, &host, cx);
                         }
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        crate::super_menu::list::Opening::clear_expired(&mut this.super_menu_opening);
                         if let Some(menu) = this.super_menu {
                             SuperMenuWindow::maintain(menu, cx);
                         }
@@ -3652,21 +3658,30 @@ impl ClipboardPreview {
                         return;
                     }
                     let _permission = platform::guard_task(&host, task);
-                    let hover = None;
-                    #[cfg(windows)]
-                    let hover = match &this.model {
-                        UiModel::Live(service) => service.hover_service().ok(),
-                        _ => hover,
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    let result = SuperMenuWindow::show_list_menu(
+                        &mut this.super_menu, &mut this.super_menu_opening,
+                        host, this.tokens.clone(), this.dark, cx,
+                    );
+                    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+                    let result = {
+                        let hover = None;
+                        #[cfg(windows)]
+                        let hover = match &this.model {
+                            UiModel::Live(service) => service.hover_service().ok(),
+                            _ => hover,
+                        };
+                        SuperMenuWindow::show(
+                            &mut this.super_menu,
+                            host,
+                            hover,
+                            this.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false),
+                            this.tokens.clone(),
+                            this.dark,
+                            cx,
+                        )
                     };
-                    if let Err(error) = SuperMenuWindow::show(
-                        &mut this.super_menu,
-                        host,
-                        hover,
-                        this.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false),
-                        this.tokens.clone(),
-                        this.dark,
-                        cx,
-                    ) {
+                    if let Err(error) = result {
                         this.error = Some(error);
                         cx.notify();
                     }
@@ -3674,8 +3689,12 @@ impl ClipboardPreview {
                 });
             }
             ChromeCommand::HideSuperMenu => {
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                crate::super_menu::list::Opening::clear_expired(&mut self.super_menu_opening);
                 if let Some(menu) = self.super_menu {
                     SuperMenuWindow::hide(menu, cx);
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    { self.super_menu = None; }
                 }
             }
             ChromeCommand::ShowCeaBox => {
@@ -8156,10 +8175,19 @@ impl Render for ClipboardPreview {
             .child(
                 self.tool_button("super-menu", "grid", color(&t.text_muted), false, t)
                     .tooltip(preference_tooltip(tr("超级菜单", "Super menu").into(), t.clone()))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, _window, cx| {
                         this.cancel_native_hover();
                         this.close_menu(cx);
                         if let Some(host) = this.model.host() {
+                            #[cfg(all(target_os = "macos", feature = "fusion"))]
+                            {
+                                this.super_menu_opening = None;
+                                match crate::super_menu::list::Opening::capture(host, _window, cx) {
+                                    Ok(opening) => this.super_menu_opening = Some(opening),
+                                    Err(error) => this.error = Some(error),
+                                }
+                            }
+                            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
                             if let Err(error) = host.request_super_menu() { this.error = Some(error); }
                         }
                         cx.notify();

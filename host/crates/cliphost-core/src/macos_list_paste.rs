@@ -51,6 +51,15 @@ fn retired() -> String {
     .into()
 }
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(super) fn super_menu_copy_changed() -> String {
+    tr(
+        "菜单、所选内容或剪贴板已变化，请重新打开菜单。",
+        "The menu, selection or clipboard changed. Reopen the menu.",
+    )
+    .into()
+}
+
 fn unsupported() -> String {
     tr(
         "请选择可粘贴的文字、受管图片或本机文件。",
@@ -267,6 +276,11 @@ impl PanelSource {
 }
 
 enum Origin {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    SuperMenu {
+        request: Box<NativeSuperMenuRequest>,
+        page: MacHistoryShortcut,
+    },
     Panel(Box<PanelSource>),
     #[cfg(target_os = "macos")]
     PanelDrag {
@@ -311,6 +325,8 @@ impl Origin {
 
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
         match self {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            Self::SuperMenu { request, .. } => host.macos_menu_copy_current_locked(inner, request),
             #[cfg(target_os = "macos")]
             Self::PanelDrag { panel, lease, mask_epoch } => {
                 host.panel_drag_source_current(inner, &panel.request, *lease, *mask_epoch)
@@ -393,6 +409,29 @@ impl HostState {
 }
 
 impl MacHistoryShortcut {
+    // Visibility only. A concurrent read must not dismiss the menu. The
+    // worker always checks both counters before preparing a real operation.
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    pub(super) fn macos_super_menu_page_attached(&self, host: &HostState) -> bool {
+        let store = host.store();
+        if !self.store.ptr_eq(&Arc::downgrade(&store)) {
+            return false;
+        }
+        let db = store.try_lock();
+        db.is_none_or(|db| db.connection().local_change_count() == self.changes.0)
+    }
+
+    // Worker only. Include changes committed by other database connections.
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    pub(super) fn macos_super_menu_page_current(&self, host: &HostState) -> bool {
+        let store = host.store();
+        if !self.store.ptr_eq(&Arc::downgrade(&store)) {
+            return false;
+        }
+        let stamp = store.lock().change_stamp().ok();
+        stamp == Some(self.changes) && Arc::ptr_eq(&store, &host.store())
+    }
+
     // No SQL or blocking lock acquisition in a click/key handler.
     pub fn current(&self, host: &HostState) -> bool {
         host.inner.try_lock().is_some_and(|inner| {
@@ -729,7 +768,12 @@ impl Selection {
                 return Err(retired());
             }
         }
-        if let Some((page, _)) = self.text_page() {
+        let page = match &self.origin {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            Origin::SuperMenu { page, .. } => Some(page),
+            _ => self.text_page().map(|(page, _)| page),
+        };
+        if let Some(page) = page {
             if !page.store.ptr_eq(&Arc::downgrade(&self.store)) || before != page.changes {
                 return Err(retired());
             }
@@ -802,6 +846,14 @@ impl Selection {
     fn verify(&self, host: &HostState) -> Result<(), String> {
         if !self.current(host) || self.read()?.1 != self.revision || !self.current(host) {
             return Err(retired());
+        }
+        // The menu registry is separate from HostInner. Never lock it while
+        // holding either the database connection or the host lock.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Origin::SuperMenu { request, .. } = &self.origin {
+            if !host.native_super_menu_request_is_current(request) {
+                return Err(retired());
+            }
         }
         Ok(())
     }
@@ -1095,6 +1147,10 @@ mod native {
             begin: impl FnOnce() -> Result<(), String>,
             target: impl Fn(i64, bool, &dyn Fn() -> bool) -> Result<(), String>,
         ) -> Result<(), String> {
+            #[cfg(feature = "fusion")]
+            if matches!(self.selection.origin, Origin::SuperMenu { .. }) {
+                return Err(retired());
+            }
             if self.selection.origin.panel_source().is_some() || self.selection.time_copy() {
                 return Err(retired());
             }
@@ -1191,6 +1247,74 @@ mod native {
     include!("macos_drag_export.rs");
 
     impl HostState {
+        /// A menu selection has its own presentation and never acquires a
+        /// receiver. Reuse the checked file handles and full-record readback
+        /// used by other Mac copies without returning a paste-capable plan.
+        #[cfg(feature = "fusion")]
+        pub(in crate::host) fn copy_macos_super_menu_selection(
+            &self,
+            id: &str,
+            favorite: bool,
+            request: &NativeSuperMenuRequest,
+            page: MacHistoryShortcut,
+            clicked: Instant,
+            version: Option<i64>,
+        ) -> Result<(), String> {
+            use super::super_menu_copy_changed as changed;
+            let failure = |error: String| {
+                if error == retired() {
+                    changed()
+                } else {
+                    tr(
+                        "无法复制所选内容。请检查文字、图片或本机文件是否可用。",
+                        "Could not copy the selection. Check the text, image or local files.",
+                    )
+                    .to_owned()
+                }
+            };
+            // Tests create a fresh private board for each prepared batch.
+            #[cfg(not(test))]
+            if version.is_none() || pasteboard_version() != version {
+                return Err(changed());
+            }
+            let ids = [id.to_owned()];
+            validate_batch(&ids, favorite).map_err(failure)?;
+            let origin = Origin::SuperMenu {
+                request: Box::new(request.clone()),
+                page,
+            };
+            let (selection, mut rows) = Selection::capture_origin(
+                self,
+                &ids,
+                favorite,
+                false,
+                origin,
+                clicked + Duration::from_secs(10),
+            )
+            .map_err(failure)?;
+            // The standard link writer prepends the title if present. The
+            // menu copies just the link, while the revision covers both.
+            if rows[0].kind == ClipKind::LinkClipItem {
+                rows[0].title = None;
+            }
+            let prepared = MacListPaste::prepare(self, selection, &rows).map_err(failure)?;
+            #[cfg(test)]
+            let prepared = {
+                let mut checked = prepared;
+                if rows[0].kind == ClipKind::FileClipItem {
+                    checked
+                        .payload
+                        .expect_private_file_order(&rows[0].file_paths);
+                }
+                checked
+            };
+            if version.is_some_and(|v| v < 0 || prepared.version != v) {
+                return Err(changed());
+            }
+            let _settings = self.settings_operation.try_lock().ok_or_else(changed)?;
+            prepared.copy_guarded(self).map_err(failure)
+        }
+
         /// Worker only. Copy the complete selection in the panel's order.
         /// No activation, folder navigation, usage update or action execution.
         pub fn macos_copy_panel_favorites(

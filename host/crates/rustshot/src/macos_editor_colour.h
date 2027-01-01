@@ -36,6 +36,63 @@ static uint32_t rseColourRGB(NSColor *colour) {
            (uint32_t)lround(MAX(0,MIN(1,c.blueComponent))*255);
 }
 
+typedef struct { uint32_t count; float swatch, row, field; } RSEInkMetrics;
+extern RSEInkMetrics rustshot_ink_metrics(void);
+
+// In a full strip this is the ninth, custom swatch. In a compact strip
+// it shows the active RGB with a disclosure arrow, including legacy colours.
+@interface RSEInkButton : RSEBarButton
+@property BOOL collapsed, customRGB;
+@end
+
+@implementation RSEInkButton
+- (void)drawRect:(NSRect)dirty {
+    NSRect bounds = self.bounds;
+    BOOL hot = self.enabled && (self.hovered || [self.cell isHighlighted] || (self.collapsed && self.selectedTool));
+    if (self.collapsed || hot) {
+        [rseBarColour(self,self.collapsed ? (hot ? RSETrackHover : RSETrack) : RSEHover) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:6 yRadius:6] fill];
+    }
+    if (self.collapsed) {
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSWidth(bounds) < 40 ? 3 : 6,5,18,18)];
+        [self.swatch setFill]; [dot fill];
+        [rseBarColour(self,RSEBorder) setStroke]; [dot stroke];
+        if (self.title.length && NSWidth(bounds) >= 76) {
+            NSDictionary *attrs = @{NSFontAttributeName:[NSFont systemFontOfSize:12],
+                                     NSForegroundColorAttributeName:rseBarColour(self,RSEForeground)};
+            NSSize size = [self.title sizeWithAttributes:attrs];
+            [self.title drawAtPoint:NSMakePoint(NSWidth(bounds)-19-size.width,floor((28-size.height)/2))
+                     withAttributes:attrs];
+        }
+        rseDrawIcon(rseSharedIcon(@(RSEBarAngleCaret)),NSMakeRect(NSWidth(bounds)-15,9,9,9),
+            rseBarColour(self,RSEMuted));
+        return;
+    }
+    NSPoint center = NSMakePoint(NSMidX(bounds),NSMidY(bounds));
+    const uint32_t stops[] = {0,2,3,4,5,6,0};
+    for (int i=0;i<6;i++) {
+        NSColor *a = rseRGBColour(rustshot_property_colour(stops[i]));
+        NSColor *b = rseRGBColour(rustshot_property_colour(stops[i+1]));
+        for (int j=0;j<7;j++) {
+            CGFloat angle = (7*i+j)*360./42-90;
+            NSBezierPath *slice = [NSBezierPath bezierPath];
+            [slice moveToPoint:center];
+            [slice appendBezierPathWithArcWithCenter:center radius:9 startAngle:angle-.72 endAngle:angle+360./42+.72];
+            [[a blendedColorWithFraction:j/7. ofColor:b] setFill];
+            [slice fill];
+        }
+    }
+    [rseBarColour(self,RSEBackground) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,self.customRGB || self.selectedTool ? 15 : 10)] fill];
+    if (self.customRGB || self.selectedTool) {
+        [self.swatch setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,12)] fill];
+        [rseBarColour(self,RSEAccent) setStroke];
+        [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,24)] stroke];
+    }
+}
+@end
+
 static BOOL rseParseColour(NSString *text, uint32_t *out) {
     if (text.length > 64) return NO;
     NSString *digits = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];

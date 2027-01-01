@@ -304,6 +304,74 @@ mod native {
         with_view(window, |v| unsafe { eaclip_popup_fixture_panel_id(v) }).filter(|id| *id > 0)
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn fixture_snapshot(
+        window: &Window,
+        filename: &'static str,
+    ) -> Option<std::path::PathBuf> {
+        assert!(cliphost_core::is_headless());
+        assert_eq!(std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(), Ok("1"));
+        if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+            let id =
+                fixture_panel_id(window).expect("isolated GPUI menu panel");
+            let root =
+                std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap());
+            assert!(root.is_absolute() && id > 0);
+            let folder = root.join("mac-history");
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join(filename);
+            assert!(!file.exists());
+            let status = std::process::Command::new("/usr/sbin/screencapture")
+                .args(["-x", "-o", &format!("-l{id}")])
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(
+                status.success() && std::fs::metadata(&file).unwrap().len() > 1500
+            );
+            Some(file)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn fixture_click(
+        handle: gpui::AnyWindowHandle,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+        assert!(cliphost_core::is_headless());
+        assert_eq!(std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(), Ok("1"));
+        handle
+            .update(cx, |_, window, cx| {
+                for event in [
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    }),
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                ] {
+                    window.dispatch_input(event, cx);
+                    window.refresh();
+                    window.draw(cx).clear();
+                }
+            })
+            .unwrap();
+    }
+
     pub(crate) fn clear_keys(window: &Window) {
         let _ = with_view(window, |v| unsafe { eaclip_popup_clear_keys(v) });
     }

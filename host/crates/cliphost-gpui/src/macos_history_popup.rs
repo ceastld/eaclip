@@ -707,6 +707,7 @@ impl ContextMenuPopup {
         Self::exercise_mac_favorites(host, tokens, cx).await;
         Self::exercise_mac_commands(host, tokens, cx).await;
         Self::exercise_mac_gallery(host, tokens, cx).await;
+        crate::super_menu::SuperMenuWindow::exercise_mac_list_menu(host, tokens, cx).await;
         cx.update(|app| crate::editor::TextPin::exercise_mac(host.clone(), tokens.clone(), app))
             .unwrap();
     }
@@ -810,10 +811,7 @@ impl ContextMenuPopup {
         filename: &'static str,
         cx: &mut gpui::AsyncApp,
     ) {
-        use gpui::{
-            point, px, AnyWindowHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-            PlatformInput,
-        };
+        use gpui::{point, px, AnyWindowHandle};
         assert!(cliphost_core::is_headless());
         assert_eq!(std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(), Ok("1"));
         Timer::after(Duration::from_millis(420)).await;
@@ -831,56 +829,13 @@ impl ContextMenuPopup {
                         assert_eq!(history.card_regions.borrow().len(), if target.is_child() { 2 } else { 1 });
                         let rect = history.row_bounds.borrow()[&format!("{target:?}")];
                         assert!(rect.2 > 60. && rect.3 > 10.);
-                        if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-                            let id =
-                                popup::fixture_panel_id(window).expect("isolated GPUI menu panel");
-                            let root =
-                                std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap());
-                            assert!(root.is_absolute() && id > 0);
-                            let folder = root.join("mac-history");
-                            std::fs::create_dir_all(&folder).unwrap();
-                            let file = folder.join(filename);
-                            assert!(!file.exists());
-                            let status = std::process::Command::new("/usr/sbin/screencapture")
-                                .args(["-x", "-o", &format!("-l{id}")])
-                                .arg(&file)
-                                .status()
-                                .unwrap();
-                            assert!(
-                                status.success() && std::fs::metadata(file).unwrap().len() > 1500
-                            );
-                        }
+                        let _ = popup::fixture_snapshot(window, filename);
                         point(px(rect.0 + rect.2 / 2.), px(rect.1 + rect.3 / 2.))
                     })
                     .unwrap()
             })
             .unwrap();
-        AnyWindowHandle::from(handle)
-            .update(cx, |_, window, cx| {
-                for event in [
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position,
-                        ..Default::default()
-                    }),
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        position,
-                        button: MouseButton::Left,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        position,
-                        button: MouseButton::Left,
-                        click_count: 1,
-                        ..Default::default()
-                    }),
-                ] {
-                    window.dispatch_input(event, cx);
-                    window.refresh();
-                    window.draw(cx).clear();
-                }
-            })
-            .unwrap();
+        popup::fixture_click(AnyWindowHandle::from(handle), position, cx);
         Timer::after(Duration::from_millis(30)).await;
     }
 }

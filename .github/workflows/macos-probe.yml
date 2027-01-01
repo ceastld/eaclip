@@ -275,6 +275,7 @@ jobs:
           grep -F 'macos_highlight_radius_wheel_routes_shift_without_stealing_control ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_toolbar_popup_colors_match_the_grid_and_inline_swatches ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_toolbar_popup_choice_rows_match_the_two_desktop_options ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_toolbar_popup_ink_metrics_include_the_custom_wheel ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_toolbar_popup_choice_and_opacity_respect_the_image_header ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_parameter_opacity_uses_shared_presets_and_whole_percentages ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_toolbar_popup_parameters_and_colors_use_full_size_on_either_canvas ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -484,6 +485,7 @@ jobs:
           grep -F 'Anchored property panels kept numeric drafts separate and handled cancellation, stale input and undo.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Toolbar choices kept shared row geometry, mixed styles, keyboard actions and stale clicks on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Ink opacity moved between toolbar and palette without changing colors, size or redaction coverage.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'The shared ink and watermark control kept eight complete swatches or one compact color field on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Watermark colors shared the toolbar palette and protected custom drafts, cancellation and pin edits.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Color popup matched all ten presets, preserved opacity and undo, and rejected stale and protected edits.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Rounded highlighter pins preserved blend, transparency, geometry and undo without retaining protected pixels.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -730,6 +732,8 @@ jobs:
           grep -F 'GPUI gallery picking added images in order, rejected extra comparison targets and restored selection on Escape.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI gallery menu routed an ordered tool, preserved its independent settings scope and rejected stale clicks on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history devices chose an offline receiver on Metal without sending.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI Super Menu switched from favorites to history in one Metal window and rejected a retired row.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Super Menu painted its full GPUI click regions at the display backing scale.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorites menu opened the folder command on Metal without touching the clipboard.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI text pin drew on Metal and preserved draft edits, copy selection and close confirmation.' "$RUNNER_TEMP/list-search.txt"
@@ -823,6 +827,17 @@ jobs:
             ceabox::tests:: ceabox_matcher::tests:: \
             image_search_matches_filename_not_path_body_like_csharp image_file_names_keep_both_platforms_directories_out_of_search \
             --test-threads=1 | tee "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_favorites_keep_folders_and_copy_whole_records_without_shell_commands ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_projects_categories_without_changing_saved_settings ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_keeps_owner_visible_and_retires_old_list_input ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_folder_pages_ignore_cycles_and_keep_stable_ids_on_reset ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_native_request_uses_the_list_owner_and_excludes_generic_invocation ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_cancels_pending_opens_and_category_loads_without_closing_a_newer_menu ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_busy_database_keeps_window_attached_but_does_not_authorize_input ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_rejects_mask_and_owner_round_trips_and_changed_database ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_private_board_copies_favorites_without_input_or_shell ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_private_board_history_refuses_replay_and_category_changes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_super_menu_copy_rechecks_record_mask_window_and_click_age ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_image_preserves_png_jpeg_and_animated_gif_without_replacing_the_file_row ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_image_rejects_stale_menu_masked_hidden_and_deleted_sources ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_image_confirmation_rechecks_file_identity_capacity_and_rollback ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -1254,7 +1269,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
-            macos_input_ macos_history_pin_ macos_history_filter_ macos_text_action_pattern_whitespace_ macos_workspace_ macos_text_action_rtl_ macos_text_action_explicit_capture_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
+            macos_input_ macos_history_pin_ macos_super_menu_ macos_history_filter_ macos_text_action_pattern_whitespace_ macos_workspace_ macos_text_action_rtl_ macos_text_action_explicit_capture_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: macos_multi_select_ process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_has_five_continuous_sections_and_a_separate_image_menu clipboard_tabs_retain_their_own_selection_and_exclude_child_pages \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -1330,6 +1345,9 @@ jobs:
           grep -F 'macos_text_action_explicit_capture_editor_keeps_other_flags_and_rule_token ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_text_action_pattern_whitespace_editor_retains_compiled_preference ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_filter_clear_only_on_a_real_window_hide ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_super_menu_bounds_follow_the_opening_display_and_work_area ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_super_menu_primary_history_command_matches_its_label_and_scope ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_super_menu_preview_only_rows_never_trigger_copy ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_filter_hide_resets_transient_filters_and_keeps_saved_sort ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_open_has_no_path_fallback_or_clipboard_slot ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_favorites_menu_opens_the_first_member_by_original_index ... ok' "$RUNNER_TEMP/mac-actions.txt"
