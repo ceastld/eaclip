@@ -377,6 +377,41 @@ fn macos_hover_files_reveal_rejects_retired_cards_changed_rows_and_replaced_targ
 }
 
 #[test]
+fn macos_hover_panel_files_require_an_explicit_choice_and_retire_with_the_card() {
+    let (root, host) = fixture();
+    let folder = crate::panel::DETACHED_ORPHANS_FOLDER_ID;
+    let note = root.path().join("文档.md");
+    let paths = vec![path_str(&root.path().join("missing.txt")), path_str(&note)];
+    let id = favorite_ref(&host, paths.clone(), None);
+    {
+        let mut inner = host.inner.lock();
+        inner.panel_hwnd = 303;
+        inner.panel_web_view_ready = true;
+        inner.ui.panel_visible = true;
+        inner.ui.panel_folder_id = Some(folder.into());
+        inner.ui.panel_spa_overlay_open = false;
+        inner.window_visible = false;
+        inner.clipboard_web_view_ready = false;
+        inner.config.mask_sensitive_text = false;
+    }
+    let revision = host.favorite_drag_revision().unwrap();
+    let ticket = host.capture_macos_panel_hover(folder, &id, &revision).unwrap();
+    let group = host.macos_hover_files(&id, true, 2, &paths, false, &ticket).unwrap();
+    assert_eq!(group.paths(), paths);
+    assert!(host.macos_hover_files(&id, false, 2, &paths, false, &ticket).is_err());
+    // Neither file existed when the card opened. Only read the clicked one.
+    fs::write(&note, "only after click").unwrap();
+    assert!(matches!(host.preview_group_member(&group, 1), Ok(FileContents::Text(t)) if t == "only after click"));
+    host.reveal_hover_with(&group, 1, || {}, |cmd| {
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new("-R"), note.as_os_str()]);
+        Ok(())
+    }).unwrap();
+    assert!(host.reveal_hover_with(&group, 1, || ticket.retire(), reject).is_err());
+    assert!(host.preview_group_member(&group, 1).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
 fn macos_hover_files_bind_single_and_favorite_rows_before_explicit_read() {
     let (root, host) = fixture();
     let ticket = host.capture_native_clipboard_action(None).unwrap();
@@ -812,6 +847,34 @@ fn macos_finder_routes_record_only_to_reveal_with_literal_paths() {
     ] {
         assert!(Source::history(&malformed).is_err());
     }
+}
+
+#[test]
+fn macos_finder_history_folder_opens_directory_itself_and_keeps_bundle_barrier() {
+    let (root, host) = fixture();
+    let folder = root.path().join("项目 目录");
+    let next = root.path().join("other.md");
+    let bundle = root.path().join("Blocked.app");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&bundle).unwrap();
+    fs::write(&next, "ok").unwrap();
+    let ticket = host.capture_native_reveal().unwrap();
+    for paths in [vec![path_str(&folder)], vec![path_str(&folder), path_str(&next)]] {
+        let entry = files(&host, paths);
+        host.reveal_with_finder(Source::ContainingFolder(&entry.id), &ticket, || {}, |cmd| {
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), [
+                OsStr::new("-b"), OsStr::new("com.apple.finder"), folder.as_os_str(),
+            ]);
+            Ok(())
+        }).unwrap();
+    }
+    let package = files(&host, vec![path_str(&bundle)]);
+    assert!(host.reveal_with_finder(Source::ContainingFolder(&package.id), &ticket, || {}, reject).is_err());
+    let entry = files(&host, vec![path_str(&folder)]);
+    assert!(host.reveal_with_finder(Source::ContainingFolder(&entry.id), &ticket, || {
+        fs::rename(&folder, root.path().join("before")).unwrap();
+        fs::create_dir(&folder).unwrap();
+    }, reject).is_err());
 }
 
 #[test]

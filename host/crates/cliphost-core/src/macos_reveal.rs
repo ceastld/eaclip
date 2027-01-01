@@ -42,6 +42,7 @@ struct FavoriteMenu<'a> {
 enum FinderOrigin<'a> {
     Record(&'a NativeRevealRequest),
     Hover(&'a NativeRevealRequest, &'a FileGroup, usize),
+    PanelHover(&'a FileGroup, usize),
     Favorite(&'a NativeRevealRequest, FavoriteMenu<'a>),
     Panel(&'a NativePanelPasteRequest, &'a str, FavoriteMenu<'a>),
 }
@@ -223,7 +224,7 @@ impl HostState {
         lease: u64,
         request: &NativeClipboardActionRequest,
     ) -> Result<FileGroup, String> {
-        self.preview_file_snapshot(id, favorite, count, shown, FileOrigin::Menu(lease), request)
+        self.preview_file_snapshot(id, favorite, count, shown, FileOrigin::Menu(lease), &request.into())
     }
 
     /// Resolve the exact row and its remaining names from the local store.
@@ -235,14 +236,14 @@ impl HostState {
         count: usize,
         shown: &[String],
         masked: bool,
-        request: &NativeClipboardActionRequest,
+        request: impl Into<MacHoverRequest>,
     ) -> Result<FileGroup, String> {
         let origin = FileOrigin::Hover {
             masked,
             mask_epoch: self.inner.lock().macos_mask_epoch,
             retired: false.into(),
         };
-        self.preview_file_snapshot(id, favorite, count, shown, origin, request)
+        self.preview_file_snapshot(id, favorite, count, shown, origin, &request.into())
     }
 
     fn preview_file_snapshot(
@@ -252,11 +253,16 @@ impl HostState {
         count: usize,
         shown: &[String],
         origin: FileOrigin,
-        request: &NativeClipboardActionRequest,
+        request: &MacHoverRequest,
     ) -> Result<FileGroup, String> {
+        if !request.authorize(self, id, favorite) {
+            return Err(unavailable());
+        }
         let verify = || {
             let inner = self.inner.lock();
-            self.verify_native_clipboard_action_locked(&inner, request)?;
+            if !request.permits_locked(self, &inner, id, favorite) {
+                return Err(unavailable());
+            }
             if !owns_preview(&origin, &inner) || (!favorite && !macos_fifo::visible(&inner, id)) {
                 return Err(unavailable());
             }
@@ -281,7 +287,14 @@ impl HostState {
             updated,
             revision,
             ..
-        } = source.read(&self.store().lock(), None)?;
+        } = {
+            let store = self.store();
+            let db = store.lock();
+            if !request.matches_store(&db) {
+                return Err(unavailable());
+            }
+            source.read(&db, None)?
+        };
         let visible = if favorite {
             count
         } else {
@@ -481,7 +494,7 @@ impl HostState {
             id,
             favorite,
             PreviewChoice::Single(expected_path),
-            request,
+            &request.into(),
             kind,
             read,
         )
@@ -492,13 +505,15 @@ impl HostState {
         id: &str,
         favorite: bool,
         choice: PreviewChoice<'_>,
-        request: &NativeClipboardActionRequest,
+        request: &MacHoverRequest,
         kind: PreviewKind,
         read: impl FnOnce(&Path, &File) -> Result<T, String>,
     ) -> Result<(File, T), String> {
         let verify = || {
             let inner = self.inner.lock();
-            self.verify_native_clipboard_action_locked(&inner, request)?;
+            if !request.permits_locked(self, &inner, id, favorite) {
+                return Err(unavailable());
+            }
             if let PreviewChoice::Member(group, _) = &choice {
                 if !owns_preview(&group.origin, &inner) {
                     return Err(unavailable());
@@ -516,7 +531,14 @@ impl HostState {
             Source::History(id)
         };
         let store = self.store();
-        let selected = source.read(&store.lock(), None)?;
+        let read_row = || {
+            let db = store.lock();
+            if !request.matches_store(&db) {
+                return Err(unavailable());
+            }
+            source.read(&db, None)
+        };
+        let selected = read_row()?;
         verify()?;
         // Compare strings, not Path: Unicode, case and redundant separators
         // must match the row from which the user opened the menu exactly.
@@ -550,7 +572,7 @@ impl HostState {
         verify()?;
         let result = read(Path::new(raw), &pin)?;
         verify()?;
-        if selected != source.read(&store.lock(), None)? {
+        if selected != read_row()? {
             return Err(unavailable());
         }
         macos_local_paths::verify_pin(raw, &pin).map_err(|_| unavailable())?;
@@ -733,9 +755,12 @@ impl HostState {
         } else {
             Source::History(&group.id)
         };
-        let request = self.hold_native_reveal(group.request.clone(), None)?;
-        self.dispatch_finder(source, FinderOrigin::Hover(&request, group, index), after_read, run)
-            .map(|_| ())
+        if let Some(ticket) = group.request.list() {
+            let request = self.hold_native_reveal(ticket.clone(), None)?;
+            self.dispatch_finder(source, FinderOrigin::Hover(&request, group, index), after_read, run)
+        } else {
+            self.dispatch_finder(source, FinderOrigin::PanelHover(group, index), after_read, run)
+        }.map(|_| ())
     }
 
     fn reveal_in_finder(
@@ -766,7 +791,7 @@ impl HostState {
     ) -> Result<Value, String> {
         let (member, menu, panel) = match origin {
             FinderOrigin::Record(_) => (None, None, None),
-            FinderOrigin::Hover(_, group, index) => (Some((group, index)), None, None),
+            FinderOrigin::Hover(_, group, index) | FinderOrigin::PanelHover(group, index) => (Some((group, index)), None, None),
             FinderOrigin::Favorite(_, menu) => (None, Some(menu), None),
             FinderOrigin::Panel(_, folder, menu) => (None, Some(menu), Some(folder)),
         };
@@ -777,6 +802,13 @@ impl HostState {
         };
         let verify = || {
             match origin {
+                FinderOrigin::PanelHover(group, _) => {
+                    if !group.request.permits_locked(self, &self.inner.lock(), &group.id, group.favorite)
+                        || started.elapsed() >= Duration::from_secs(10)
+                    {
+                        return Err(unavailable());
+                    }
+                }
                 FinderOrigin::Panel(request, folder, _) => {
                     let inner = self.inner.lock();
                     if self.macos_panel_copy_folder_locked(&inner, request) != Some(folder)
@@ -819,6 +851,9 @@ impl HostState {
         };
         let read = || {
             let db = store.lock();
+            if member.is_some_and(|(group, _)| !group.request.matches_store(&db)) {
+                return Err(unavailable());
+            }
             if let Some((changes, _)) = &snapshot {
                 if db.change_stamp().map_err(|_| unavailable())? != *changes {
                     return Err(unavailable());
@@ -875,19 +910,16 @@ impl HostState {
             pinned.iter().map(macos_local_paths::Stamp::read).collect::<Result<Vec<_>, _>>()
         };
         let before = (member.is_some() || menu.is_some()).then(stamps).transpose()?;
-        // Only history intentionally chooses the first parent of a group.
-        // A single directory reference opens that directory, not its parent.
-        let parent = if matches!(&source, Source::ContainingFolder(_)) {
-            Some(Self::pin_finder_folder(
-                selected.files.first().ok_or_else(unavailable)?,
-            )?)
-        } else if let Some(kind) = folder_for {
+        // Match the desktop folder command. A history group uses its first
+        // checked member. Favorites also bind the type shown by their menu.
+        let parent = if matches!(&source, Source::ContainingFolder(_)) || folder_for.is_some() {
+            let path = files.first().ok_or_else(unavailable)?;
             let directory = pinned[0].metadata().map_err(|_| unavailable())?.is_dir();
-            Some(match (kind, selected.kind, directory) {
-                ("Directory", ClipKind::FileClipItem, true) => Self::pin_finder_directory(&files[0])?,
-                ("File", ClipKind::FileClipItem, false) | ("Image", ClipKind::ImageClipItem, false) => {
-                    Self::pin_finder_folder(&files[0])?
-                }
+            Some(match (folder_for, selected.kind, directory) {
+                (None | Some("Directory"), ClipKind::FileClipItem, true)
+                    if can_reveal_member(path.trim_end_matches('/')) => Self::pin_finder_directory(path)?,
+                (None | Some("File"), ClipKind::FileClipItem, false)
+                | (None | Some("Image"), ClipKind::ImageClipItem, false) => Self::pin_finder_folder(path)?,
                 _ => return Err(unavailable()),
             })
         } else {

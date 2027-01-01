@@ -89,6 +89,11 @@ mod macos_history_share;
 #[cfg(target_os = "macos")]
 pub use macos_history_share::{MacHistoryRecipients, MacHistoryShare};
 #[cfg(any(target_os = "macos", test))]
+#[path = "macos_hover_request.rs"]
+mod macos_hover_request;
+#[cfg(any(target_os = "macos", test))]
+pub use macos_hover_request::MacHoverRequest;
+#[cfg(any(target_os = "macos", test))]
 #[path = "macos_hover_link.rs"]
 mod macos_hover_link;
 #[cfg(target_os = "macos")]
@@ -8551,20 +8556,37 @@ impl HostState {
         image: bool,
         request: &NativeClipboardActionRequest,
     ) -> Result<Vec<u8>, String> {
+        self.macos_hover_item(id, favorite, image, &request.into())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_hover_item(
+        &self,
+        id: &str,
+        favorite: bool,
+        image: bool,
+        request: &MacHoverRequest,
+    ) -> Result<Vec<u8>, String> {
         self.require_external_effects("open desktop pin or image editor")?;
         if crate::clipboard::is_headless() || crate::NATIVE_ACCEPTANCE_BUILD
             || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
         {
             return Err("Isolated instances cannot open desktop pins.".into());
         }
-        let verify = || self.verify_native_clipboard_action_locked(&self.inner.lock(), request);
-        verify()?;
+        let verify = || request.permits_locked(self, &self.inner.lock(), id, favorite)
+            .then_some(()).ok_or_else(|| "预览窗口已变化。".to_owned());
+        if !request.authorize(self, id, favorite) {
+            return Err("预览记录已变化。".into());
+        }
         let (store, paths) = {
             let inner = self.inner.lock();
             (inner.store.clone(), inner.paths.clone())
         };
         let lookup = || -> Result<_, String> {
             let db = store.lock();
+            if !request.matches_store(&db) {
+                return Err("预览记录已变化。".into());
+            }
             if favorite {
                 let item = db.get_favor(id).map_err(favorite_not_found)?;
                 if item.is_folder { return Err("请选择一条收藏内容。".into()); }

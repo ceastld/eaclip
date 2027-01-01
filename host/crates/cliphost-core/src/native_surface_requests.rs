@@ -31,8 +31,8 @@ pub struct NativePanelPasteRequest {
     panel_copy: Option<PanelCopyStamp>,
 }
 
-// Only an explicit copy/navigation action (no keyboard queue or paste
-// target required) can supply the macOS panel's copy-only worker.
+// Display identity for non-input reads. Copy and navigation also enforce
+// a short click deadline. Hover and drag have their own scoped lifetimes.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
 struct PanelCopyStamp {
@@ -40,6 +40,18 @@ struct PanelCopyStamp {
     presentation: u64,
     mask_epoch: u64,
     clicked: Instant,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PanelCopyStamp {
+    fn capture(inner: &HostInner) -> Self {
+        Self {
+            store: Arc::downgrade(&inner.store),
+            presentation: inner.chrome_presentation_epochs[1],
+            mask_epoch: inner.macos_mask_epoch,
+            clicked: Instant::now(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -688,12 +700,7 @@ impl HostState {
             #[cfg(any(target_os = "macos", test))]
             {
                 panel_copy = (!require_target && task.is_none() && !inner.config.mask_sensitive_text)
-                    .then(|| PanelCopyStamp {
-                        store: Arc::downgrade(&inner.store),
-                        presentation: inner.chrome_presentation_epochs[1],
-                        mask_epoch: inner.macos_mask_epoch,
-                        clicked: Instant::now(),
-                    });
+                    .then(|| PanelCopyStamp::capture(&inner));
             }
             (
                 inner.panel_hwnd,
@@ -803,9 +810,42 @@ impl HostState {
         inner: &HostInner,
         request: &'a NativePanelPasteRequest,
     ) -> Option<&'a str> {
+        if request.panel_copy.as_ref()?.clicked.elapsed() >= Duration::from_secs(10) {
+            return None;
+        }
+        self.macos_panel_source_folder_locked(inner, request)
+    }
+
+    /// Capture the panel that owns a hover or drag without looking up any
+    /// foreground application or requesting a paste destination.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn capture_macos_panel_source(&self) -> Result<NativePanelPasteRequest, String> {
+        let inner = self.inner.lock();
+        let request = NativePanelPasteRequest {
+            owner: Arc::as_ptr(&self.inner) as usize,
+            source_hwnd: inner.panel_hwnd,
+            target: None,
+            input_epoch: inner.chrome_input_epochs[1],
+            folder_id: inner.ui.panel_folder_id.clone(),
+            no_focus: inner.ui.panel_no_focus_session,
+            fake_focus: inner.ui.panel_fake_focus,
+            keyboard_focus_host: inner.ui.keyboard_focus_host,
+            task: None,
+            panel_copy: Some(PanelCopyStamp::capture(&inner)),
+        };
+        self.macos_panel_source_folder_locked(&inner, &request)
+            .ok_or(PANEL_INPUT_RETIRED)?;
+        Ok(request)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn macos_panel_source_folder_locked<'a>(
+        &self,
+        inner: &HostInner,
+        request: &'a NativePanelPasteRequest,
+    ) -> Option<&'a str> {
         let stamp = request.panel_copy.as_ref()?;
         if request.task.is_some()
-            || stamp.clicked.elapsed() >= Duration::from_secs(10)
             || inner.config.mask_sensitive_text
             || stamp.mask_epoch != inner.macos_mask_epoch
             || stamp.presentation != inner.chrome_presentation_epochs[1]

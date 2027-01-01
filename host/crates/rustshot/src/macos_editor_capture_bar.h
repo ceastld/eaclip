@@ -58,6 +58,7 @@
             if (button.tag == RSEObjects) [menu addItem:[self annotationItem:RSEBarClearMarks]];
         }
     }
+    [self appendViewCommands:menu];
     return menu;
 }
 // Font-family menus build the names only when opened. The four glyph buttons
@@ -409,7 +410,7 @@
 }
 - (void)stripHover:(uint32_t)event key:(uint32_t)key timer:(uint64_t)token {
     RSEStrip *bar = self.captureBar;
-    if (!bar) return;
+    if (!bar || self.shortcutHelp) return;
     RSEHoverReply reply = rustshot_popup_hover(bar.hover,event,key,token);
     bar.hover = reply.state;
     if (reply.delayMS && self.window) {

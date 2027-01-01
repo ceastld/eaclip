@@ -22,7 +22,7 @@ fn stale() -> String {
 }
 
 struct Source {
-    ticket: NativeClipboardActionRequest,
+    ticket: MacHoverRequest,
     id: String,
     favorite: bool,
     mask: bool,
@@ -87,14 +87,14 @@ impl Source {
         id: &str,
         favorite: bool,
         mask: bool,
-        ticket: &NativeClipboardActionRequest,
+        ticket: impl Into<MacHoverRequest>,
     ) -> Option<Self> {
         let source = Self {
             id: id.into(),
             favorite,
             mask,
             mask_epoch: inner.macos_mask_epoch,
-            ticket: ticket.clone(),
+            ticket: ticket.into(),
         };
         source.current(host, inner).then_some(source)
     }
@@ -103,11 +103,14 @@ impl Source {
         if self.id.is_empty()
             || self.mask != inner.config.mask_sensitive_text
             || self.mask_epoch != inner.macos_mask_epoch
-            || host
-                .verify_native_clipboard_action_locked(inner, &self.ticket)
-                .is_err()
+            || !self.ticket.permits_locked(host, inner, &self.id, self.favorite)
         {
             return false;
+        }
+        if self.ticket.list().is_none() {
+            // The panel has no clipboard route. Its own folder and epoch
+            // were checked by permits_locked.
+            return true;
         }
         let route = &inner.ui.clipboard_route;
         if self.favorite {
@@ -145,6 +148,9 @@ impl MacHoverLink {
         {
             let store = host.inner.try_lock().ok_or_else(stale)?.store.clone();
             let db = store.try_lock().ok_or_else(stale)?;
+            if !self.source.ticket.matches_store(&db) {
+                return Err(stale());
+            }
             let row = snapshot(&db, &self.source.id, self.source.favorite).ok_or_else(stale)?;
             if row.revision != self.revision || row.address != self.address {
                 return Err(stale());
@@ -172,11 +178,19 @@ impl HostState {
         favorite: bool,
         shown: &str,
         mask: bool,
-        ticket: &NativeClipboardActionRequest,
+        ticket: impl Into<MacHoverRequest>,
     ) -> Option<MacHoverLink> {
         let address = validated_url(shown)?;
         let source = Source::capture(self, &self.inner.lock(), id, favorite, mask, ticket)?;
-        let row = snapshot(&self.store().lock(), id, favorite)?;
+        if !source.ticket.authorize(self, id, favorite) {
+            return None;
+        }
+        let row = {
+            let store = self.store();
+            let db = store.lock();
+            if !source.ticket.matches_store(&db) { return None; }
+            snapshot(&db, id, favorite)?
+        };
         if row.body != shown || !source.current(self, &self.inner.lock()) {
             return None;
         }

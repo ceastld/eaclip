@@ -762,12 +762,15 @@ mod native {
             id: &str,
             favorite: bool,
             body: &str,
-            request: &NativeClipboardActionRequest,
+            request: &MacHoverRequest,
         ) -> Option<String> {
             self.require_external_effects("preview rich text").ok()?;
+            if !request.authorize(self, id, favorite) {
+                return None;
+            }
             let current = || {
                 let inner = self.inner.lock();
-                self.verify_native_clipboard_action_locked(&inner, request).is_ok()
+                request.permits_locked(self, &inner, id, favorite)
                     && (favorite || visible(&inner, id))
             };
             if body.is_empty() || body.chars().nth(2048).is_some() || !current() {
@@ -775,7 +778,9 @@ mod native {
             }
             let store = self.store();
             let (kind, plain, html) = if favorite {
-                let item = store.lock().get_favor(id).ok()?;
+                let db = store.lock();
+                if !request.matches_store(&db) { return None; }
+                let item = db.get_favor(id).ok()?;
                 if item.is_folder {
                     return None;
                 }

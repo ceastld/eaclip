@@ -187,15 +187,22 @@ impl HostState {
         favorite: bool,
         image: bool,
         digest: blake3::Hash,
-        request: &NativeClipboardActionRequest,
+        request: &MacHoverRequest,
     ) -> Result<impl FnOnce() -> Result<(), String> + Send + 'static + use<>, String> {
-        self.verify_native_clipboard_action(request)?;
         let payload = crate::clipboard_payload::prepare_hover_snapshot(
-            || self.macos_rustshot_item(id, favorite, image, request), image, digest,
+            || self.macos_hover_item(id, favorite, image, request), image, digest,
         )?;
-        self.verify_native_clipboard_action(request)?;
         let host = self.clone();
-        let guard = self.native_clipboard_action_guard(request);
+        let ticket = request.clone();
+        let owner = host.clone();
+        let guard = Arc::new(move || {
+            if ticket.current(&owner) {
+                Ok(())
+            } else {
+                Err(CLIPBOARD_ACTION_RETIRED.to_owned())
+            }
+        });
+        guard()?;
         // The view rechecks ownership on the UI thread before running this
         // one-shot commit. No ID lookup or file read follows that check.
         Ok(move || host.run_clipboard_write_then_guarded(

@@ -777,7 +777,15 @@ pub(crate) fn activate_drag(drag: &ContentDrag, window: &mut Window, cx: &mut Ap
     cx.global_mut::<Routing>().current = Some((drag.clone(), window.window_handle()));
     #[cfg(all(target_os = "macos", feature = "fusion"))]
     if matches!(&drag.source, DragSource::Favorite { .. }) {
-        drag.prepare_export(None, cx);
+        // A detached panel must never fall back to the clipboard window's
+        // page ticket, even when the two happen to show the same favorite.
+        if surfaces.iter().any(|surface| {
+            surface.handle == window.window_handle() && surface.label == "panel"
+        }) {
+            drag.prepare_panel_export(cx);
+        } else {
+            drag.prepare_export(None, cx);
+        }
     }
     // Set by GPUI only while an `on_drag` constructor runs: the dragged row.
     let source = cx.drag_source_bounds();

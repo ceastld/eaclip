@@ -277,6 +277,23 @@ mod native {
     }
 
     impl ContentDrag {
+        pub(crate) fn prepare_panel_export(&self, cx: &mut App) {
+            let DragSource::Favorite { parent_id: Some(folder), revision } = &self.source else {
+                return;
+            };
+            let Some((host, lease)) = self.state.leases.lock().unwrap().first().cloned() else {
+                return;
+            };
+            if !macos_interactive() || !self.active() || cx.try_global::<gpui::TextPaintMask>().is_some() {
+                return;
+            }
+            let Some(ticket) = host.macos_panel_drag_ticket(lease, folder, &self.item_ids, revision) else {
+                *self.state.export.lock().unwrap() = Some(Err(changed()));
+                return;
+            };
+            self.queue_export(cx, move |_| host.prepare_macos_panel_drag_out(ticket));
+        }
+
         pub(crate) fn prepare_export(&self, history: Option<MacHistoryShortcut>, cx: &mut App) {
             let favorite = match &self.source {
                 DragSource::Favorite { revision, .. } => Some(revision.clone()),
@@ -296,19 +313,25 @@ mod native {
                 *self.state.export.lock().unwrap() = Some(Err(changed()));
                 return;
             };
+            self.queue_export(cx, move |drag| {
+                host.prepare_macos_drag_out(
+                    &drag.item_ids, history.as_ref(), favorite.as_deref(), lease, ticket,
+                )
+            });
+        }
+
+        fn queue_export(
+            &self,
+            cx: &mut App,
+            prepare: impl FnOnce(&ContentDrag) -> Result<MacDragExport, String> + Send + 'static,
+        ) {
             let drag = self.clone();
             cx.background_executor()
                 .spawn(async move {
                     if !drag.active() {
                         return;
                     }
-                    let payload = host.prepare_macos_drag_out(
-                        &drag.item_ids,
-                        history.as_ref(),
-                        favorite.as_deref(),
-                        lease,
-                        ticket,
-                    );
+                    let payload = prepare(&drag);
                     let mut slot = drag.state.export.lock().unwrap();
                     if drag.active() {
                         *slot = Some(
@@ -454,6 +477,29 @@ mod tests {
         assert!(!drag.active() && drag.went_native() && !drag.claim());
         drop(started);
         assert_eq!(drag.state.native.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn macos_drag_out_panel_handoff_keeps_internal_drop_or_commits_copy_once() {
+        let panel = || ContentDrag::favorite(
+            Some("guides".into()), vec!["leaf".into()], vec![vec!["guides".into(), "leaf".into()]],
+            "revision".into(), 7, 9, "Panel".into(),
+        );
+        let internal = panel();
+        let (tx, _rx) = oneshot::channel();
+        let pending = Handoff::new(internal.clone(), tx);
+        assert!(internal.claim());
+        assert!(!pending.begin() && !pending.current());
+        assert!(internal.is_claimed() && !internal.went_native());
+        let external = panel();
+        let (tx, mut rx) = oneshot::channel();
+        let committed = Handoff::new(external.clone(), tx);
+        assert!(committed.begin() && rx.try_recv().is_ok());
+        assert!(!external.claim() && !committed.begin());
+        assert_eq!(external.verb(false, true), tr("复制", "Copy"));
+        assert_eq!(external.verb(true, true), tr("复制", "Copy"));
+        drop(committed);
+        assert!(!external.active() && !external.is_claimed());
     }
 
     #[test]

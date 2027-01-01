@@ -96,6 +96,14 @@ static id ecEditorPoster(void) {
     }
 }
 
+// This demo owns a hidden window. Model its focus for guide placement
+// without activating the test runner or sampling its desktop.
+@interface ECDemoGuideCanvas : RSECanvas
+@end
+@implementation ECDemoGuideCanvas
+- (BOOL)helpFocused { return YES; }
+@end
+
 int rustshot_editor_demo(void) {
     if (!NSThread.isMainThread || ![NSApplication sharedApplication]) return 1;
     NSDictionary *profile = rseTestToolbarSettings;
@@ -487,6 +495,30 @@ int rustshot_editor_demo(void) {
         if (!family || stroke.marks.lastObject.tool != RSENumber) return 43;
         tip = NSMakePoint(NSMidX(family.bounds),NSMidY(family.bounds));
         ecDemoFrame(stroke,@"stroke",1,[family convertPoint:tip toView:stroke],NO);
+        RSECanvas *guide = [[ECDemoGuideCanvas alloc] initWithFrame:window.contentView.bounds];
+        guide.overlay = YES;
+        guide.source = v.source;
+        window.contentView = guide;
+        [guide configure];
+        [window makeFirstResponder:guide];
+        [guide layoutSubtreeIfNeeded];
+        guide.guides = YES;
+        NSPoint target = NSMakePoint(824,213);
+        [guide moveGuides:target];
+        if (!guide.guideX || !guide.guideY || guide.guideX.hidden || guide.guideY.hidden) return 44;
+        ecDemoFrame(guide,@"help",0,target,NO);
+        [guide showShortcutHelp];
+        [guide layoutSubtreeIfNeeded];
+        if (!guide.shortcutHelp || !guide.guideX.hidden || !guide.guideY.hidden) return 45;
+        ecDemoFrame(guide,@"help",1,NSMakePoint(980,82),NO);
+        // Composite over the poster. A copy fill would punch a hole through
+        // the capture window instead of dimming the frozen screenshot.
+        NSString *frames = NSProcessInfo.processInfo.environment[@"EACLIP_DEMO_FRAMES"];
+        NSData *output = [NSData dataWithContentsOfFile:[frames stringByAppendingPathComponent:@"help-0001.png"]];
+        NSBitmapImageRep *rendered = [NSBitmapImageRep imageRepWithData:output];
+        if (!rendered || [rendered colorAtX:1000 y:300].alphaComponent < .99) return 47;
+        [guide closeShortcutHelp:nil];
+        if (guide.shortcutHelp || window.visible) return 46;
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

@@ -4390,10 +4390,10 @@ static NSMenu *historyItemMenu(RSPinChoice *choice, uint64_t actions, uint64_t s
         [menu addItemWithTitle:tools.title action:NULL keyEquivalent:@""].submenu = tools;
     if (summary.count > 1) {
         add(131072, @"在 Finder 中显示首项", @"Show First Item in Finder");
-        add(1ull << 33, @"打开首项所在文件夹", @"Open Folder of First Item");
+        add(1ull << 33, @"打开首项文件夹", @"Open Folder of First Item");
     } else {
         add(131072, @"在 Finder 中显示", @"Show in Finder");
-        add(1ull << 33, @"打开所在文件夹", @"Open Containing Folder");
+        add(1ull << 33, @"打开文件夹", @"Open Folder");
     }
     add(32, @"编辑内容…", @"Edit Content…");
     add(8192, @"按行拆分", @"Split by Line");

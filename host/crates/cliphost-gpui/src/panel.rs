@@ -113,9 +113,34 @@ fn panel_drop(
     target: Option<DropTarget>,
     modifiers: &gpui::Modifiers,
 ) -> Option<(DropTarget, bool)> {
+    // An unfiled row may be copied out on Mac. Its synthetic parent is
+    // never a source for a tree move or an internal copy.
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    if matches!(&drag.source, DragSource::Favorite { parent_id: Some(id), .. } if id == ORPHANS) {
+        return None;
+    }
     let target = target?;
     let copy = crate::favorite_drag::copy_requested(modifiers);
     drag_support::valid_target(tree, drag, &target, copy).then_some((target, copy))
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "fusion")))]
+fn panel_export_matches(
+    drag: &ContentDrag,
+    tree: &Value,
+    folder: &str,
+    selected: &[String],
+    generation: u64,
+    session: u64,
+) -> bool {
+    let DragSource::Favorite { parent_id: Some(parent), revision } = &drag.source else {
+        return false;
+    };
+    drag.active() && drag.session == session && drag.generation == generation
+        && !folder.is_empty() && parent == folder
+        && !revision.is_empty() && tree["dragRevision"].as_str() == Some(revision.as_str())
+        && !selected.is_empty() && selected == drag.item_ids.as_slice()
+        && selected.iter().all(|id| tree["items"][id]["isFolder"].as_bool() == Some(false))
 }
 
 struct PanelTooltip {
@@ -139,6 +164,19 @@ impl Render for PanelTooltip {
 
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn panel_hover_item(tile: &Value, tree: &Value) -> Option<cliphost_core::dto::FavorItemDto> {
+    use serde::Deserialize;
+    let id = tile["id"].as_str()?;
+    if id.is_empty() || tile["isFolder"] != false || tree["dragRevision"].as_str()?.is_empty() {
+        return None;
+    }
+    let dto = cliphost_core::dto::FavorItemDto::deserialize(&tree["items"][id]).ok()?;
+    (!dto.is_folder && dto.id == id && Some(dto.kind.as_str()) == tile["kind"].as_str()
+        && Some(dto.summary.as_str()) == tile["summary"].as_str())
+        .then_some(dto)
 }
 
 fn panel_hover_plan(item: &Value) -> crate::hover::RowHoverContent {
@@ -606,6 +644,8 @@ pub struct PanelWindow {
     native_lifetime: Option<Lifetime>,
     #[cfg(windows)]
     native_hover_tickets: hover_binding::HoverBindings,
+    #[cfg(target_os = "macos")]
+    macos_hover: crate::view::macos_hover::Controller,
     native_dragging: bool,
     native_drag_over: Option<u64>,
     host: Arc<HostState>,
@@ -767,6 +807,8 @@ impl PanelWindow {
     }
 
     fn cancel_native_hover(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.macos_hover.clear();
         #[cfg(windows)]
         {
             if let Some(native) = &self.interactions {
@@ -940,7 +982,32 @@ impl PanelWindow {
                 cx.notify();
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            let Some(drag) = event.dragged_item().downcast_ref::<ContentDrag>() else { return };
+            if !drag.outside_for_export(&event.event, window)
+                || self.source_drag_operation.as_deref() != Some(&drag.operation_id)
+                || !self.dragging || !self.action_available() || self.refresh_needed
+                || self.dialog.is_some() || self.settings_forms.is_some() || self.menu_lease.is_some()
+                || self.drag_navigation.is_some() || self.search.read(cx).is_composing()
+                || self.selected.len() != drag.item_ids.len()
+                || !panel_export_matches(
+                    drag, &self.tree, &text(&self.page, "currentFavorId"), &self.selected_ids(true),
+                    self.page_generation, self.native_session,
+                )
+            {
+                return;
+            }
+            match drag.export_if_ready(window, cx) {
+                Ok(false) => return,
+                Ok(true) => {
+                    self.suppress_click_until = Some(Instant::now() + Duration::from_millis(300));
+                }
+                Err(error) => self.error = Some(error),
+            }
+            cx.notify();
+        }
+        #[cfg(not(any(windows, all(target_os = "macos", feature = "fusion"))))]
         let _ = (event, window, cx);
     }
     #[cfg(windows)]
@@ -1409,6 +1476,8 @@ impl PanelWindow {
             native_lifetime: None,
             #[cfg(windows)]
             native_hover_tickets: hover_binding::HoverBindings::default(),
+            #[cfg(target_os = "macos")]
+            macos_hover: crate::view::macos_hover::Controller::default(),
             native_dragging: false,
             native_drag_over: None,
             host,
@@ -1510,6 +1579,39 @@ impl PanelWindow {
             && visible(&snapshot)
             && snapshot_presentation(&snapshot) == self.presentation
             && snapshot["hwnd"].as_i64().unwrap_or(0) as isize == self.hwnd
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_hover_request(&self, id: &str) -> Option<cliphost_core::host::MacHoverRequest> {
+        self.host.capture_macos_panel_hover(
+            self.page["currentFavorId"].as_str()?,
+            id,
+            self.tree["dragRevision"].as_str()?,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hover_allowed(&self, cx: &App) -> bool {
+        self.active && self.initialized && !self.loading && !self.busy
+            && self.committed_scope.is_some() && !self.refresh_needed
+            && self.dialog.is_none() && self.settings_forms.is_none()
+            && self.menu_lease.is_none() && !self.picker_guard
+            && !self.dragging && !self.native_dragging
+            && cx.try_global::<gpui::TextPaintMask>().is_none()
+            && !self.search.read(cx).is_composing()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_hover_current(
+        &self, id: &str, index: usize, generation: u64, session: u64, image: bool, cx: &App,
+    ) -> bool {
+        self.page_generation == generation && self.native_session == session
+            && self.hover_allowed(cx) && self.current()
+            && (!image || self.config["clipListImageHoverPreviewEnabled"].as_bool() != Some(false))
+            && self.items.get(index).is_some_and(|item| {
+                item["id"].as_str() == Some(id) && item["isFolder"] == false
+                    && (item["kind"].as_str() == Some("Image")) == image
+            })
     }
 
     fn accepts(&self, lifetime: &Lifetime) -> bool {
@@ -2219,6 +2321,7 @@ impl PanelWindow {
             if !completed { self.expanded = expanded; }
         }
         self.suppress_click_until = Some(Instant::now() + Duration::from_millis(300));
+        #[cfg(not(target_os = "macos"))]
         self.host.apply_window_action_for(
             "setSpaOverlayOpen",
             self.dialog.is_some() || self.settings_forms.is_some(),
@@ -2245,6 +2348,10 @@ impl PanelWindow {
         self.cancel_native_hover();
         self.dragging = true;
         self.active_content_drag = Some(drag.clone());
+        // Mac uses the real panel drag lease for dismissal and key routing.
+        // Setting a modal overlay here would make acquisition reject this
+        // very gesture, preventing both in-panel drops and external copies.
+        #[cfg(not(target_os = "macos"))]
         self.host.apply_window_action_for("setSpaOverlayOpen", true, "panel");
         cx.notify();
     }
@@ -2423,6 +2530,12 @@ impl PanelWindow {
     }
 
     fn drag_hover_folder(&mut self, id: String, root: String, folder: Option<String>, navigate: bool, bounds: gpui::Bounds<gpui::Pixels>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.active_content_drag.as_ref().is_some_and(|drag| {
+            matches!(&drag.source, DragSource::Favorite { parent_id: Some(id), .. } if id == ORPHANS)
+        }) {
+            return;
+        }
         if self.drag_hover.as_ref().is_some_and(|hover| hover.id == id && hover.navigate == navigate) {
             self.drag_hover.as_mut().unwrap().bounds = bounds;
             return;
@@ -2435,6 +2548,12 @@ impl PanelWindow {
             self.search.update(cx, |input, cx| input.set_text(query, window, cx));
         }
         if !self.dragging { return; }
+        #[cfg(target_os = "macos")]
+        if !window.is_window_active() && self.active_content_drag.as_ref().is_some_and(ContentDrag::active) {
+            crate::favorite_drag::cancel_active(window, cx);
+            self.finish_drag(cx);
+            return;
+        }
         if self.active_content_drag.as_ref().is_some_and(|drag| !drag.active()) {
             self.drag_hover = None;
             self.drag_scroll = None;
@@ -3590,7 +3709,8 @@ impl PanelWindow {
             self.native_session, text(&item, "title"),
         );
         let drag_view = cx.weak_entity();
-        let can_drag = text(&self.page, "currentFavorId") != ORPHANS;
+        let can_drag = text(&self.page, "currentFavorId") != ORPHANS
+            || (cfg!(all(target_os = "macos", feature = "fusion")) && !folder && !masked);
         let target_parent = text(&self.page, "currentFavorId");
         let folder_root = self.root.clone();
         let row_colors = surfaces::row_colors(
@@ -3715,6 +3835,20 @@ impl PanelWindow {
                 });
             }
         }
+        // Tiles contain only the display summary. Use the same typed favorite
+        // as the full list, from the tree committed with this panel page.
+        #[cfg(target_os = "macos")]
+        let tile = tile.when(!folder && self.hover_allowed(cx), |tile| {
+            let Some(row) = panel_hover_item(&item, &self.tree) else { return tile };
+            tile.children(self.macos_hover.favorite(
+                self.host.clone(),
+                crate::view::macos_hover::Page::Panel(hover_owner.clone()),
+                &row,
+                (index, self.page_generation, hover_session),
+                self.config["clipListImageHoverPreviewEnabled"].as_bool() != Some(false),
+                &t,
+            ))
+        });
         let tile = tile
             .on_any_mouse_down(
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -4531,7 +4665,15 @@ impl Render for PanelWindow {
                     tr("收藏到", "Save to")
                 } else if crate::favorite_drag::copy_requested(&window.modifiers()) { tr("复制到", "Copy to") } else { tr("移动到", "Move to") };
                 format!("{verb} {name}")
-            }).unwrap_or_else(|| tr("此处不能放置；Esc 取消。切回原有顺序后可调整位置", "Cannot drop here; Esc cancels. Return to original order to reorder").into());
+            }).unwrap_or_else(|| {
+                if cfg!(all(target_os = "macos", feature = "fusion"))
+                    && self.page["currentFavorId"].as_str() == Some(ORPHANS)
+                {
+                    tr("拖到其他应用即可复制，按 Esc 取消", "Drag to another app to copy. Esc cancels.").into()
+                } else {
+                    tr("此处不能放置；Esc 取消。切回原有顺序后可调整位置", "Cannot drop here; Esc cancels. Return to original order to reorder").into()
+                }
+            });
             content = content.child(rsx! {
                 <div flex_none text_size={px(self.tokens.typography.small_font_size)}
                     text_color={color(&t.text_muted)}>
@@ -4659,6 +4801,38 @@ impl Render for PanelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_drag_out_panel_binds_visible_order_session_folder_and_leaf_rows() {
+        let mut tree = json!({"dragRevision":"fresh","items":{
+            "a":{"isFolder":false},"b":{"isFolder":false},"dest":{"isFolder":true}
+        }});
+        let ids = ["a".to_string(), "b".to_string()];
+        let drag = ContentDrag::favorite(
+            Some(ORPHANS.into()), ids.to_vec(), vec![], "fresh".into(), 5, 2, "text".into(),
+        );
+        assert!(panel_export_matches(&drag, &tree, ORPHANS, &ids, 5, 2));
+        assert!(!panel_export_matches(&drag, &tree, "other", &ids, 5, 2));
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &ids, 6, 2));
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &ids, 5, 4));
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &ids[..1], 5, 2));
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &["b".into(), "a".into()], 5, 2));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            let target = DropTarget {
+                parent_id: Some("dest".into()), anchor_id: None, placement: Placement::Into,
+            };
+            assert!(panel_drop(&tree, &drag, Some(target), &Default::default()).is_none());
+        }
+        tree["items"]["a"]["isFolder"] = json!(true);
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &ids, 5, 2));
+        tree["items"]["a"]["isFolder"] = json!(false);
+        tree["dragRevision"] = json!("another");
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &ids, 5, 2));
+        tree["dragRevision"] = json!("fresh");
+        drag.cancel();
+        assert!(!panel_export_matches(&drag, &tree, ORPHANS, &ids, 5, 2));
+    }
 
     #[test]
     fn macos_panel_drop_matches_the_preview_and_rechecks_copy_on_release() {
@@ -4806,6 +4980,31 @@ mod tests {
         assert_ne!(new_keys[0],edited_keys[0]);
         assert_eq!(new_keys[1],edited_keys[1]);
         assert_eq!(new_keys[0].members,edited_keys[0].members,"render identity remains stable after editing");
+    }
+
+    #[test]
+    fn macos_panel_hover_uses_matching_tree_metadata_and_rejects_recycled_tiles() {
+        let tile = json!({"id":"a", "kind":"File", "isFolder":false, "summary":"文档"});
+        let mut tree = json!({"dragRevision":"v1", "items":{"a":{
+            "id":"a", "parentId":"p", "title":"项目", "summary":"文档",
+            "kind":"File", "isFolder":false, "childrenCount":0,
+            "createTime":"2024-01-01T00:00:00Z", "updateTime":"2024-01-01T00:00:00Z",
+            "sourceProcessName":"test", "fileCount":2, "filePaths":["/a/课程.md","/b/课程.md"],
+            "imRichSegments":[]
+        }}});
+        let item = panel_hover_item(&tile, &tree).unwrap();
+        assert_eq!(item.file_count, 2);
+        assert_eq!(item.file_paths, ["/a/课程.md", "/b/课程.md"]);
+        for (key, value) in [
+            ("id", json!("b")), ("kind", json!("Text")),
+            ("summary", json!("其他")), ("isFolder", json!(true)),
+        ] {
+            let mut other = tile.clone();
+            other[key] = value;
+            assert!(panel_hover_item(&other, &tree).is_none());
+        }
+        tree["dragRevision"] = json!("");
+        assert!(panel_hover_item(&tile, &tree).is_none());
     }
 
     #[test]

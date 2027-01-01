@@ -27,7 +27,7 @@ pub struct FileGroup {
     pub(crate) id: String,
     pub(crate) favorite: bool,
     pub(crate) origin: FileOrigin,
-    pub(crate) request: crate::host::NativeClipboardActionRequest,
+    pub(crate) request: crate::host::MacHoverRequest,
     pub(crate) files: Vec<String>,
     pub(crate) updated: chrono::DateTime<chrono::Utc>,
     pub(crate) revision: Option<String>,

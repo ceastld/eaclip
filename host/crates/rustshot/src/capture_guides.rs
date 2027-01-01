@@ -1,53 +1,41 @@
 //! 普通截图裸 Alt 松开开关；快照、组合输入和失活不能伪造一次按键。
 use gpui::{ModifierKey, ModifierKeyPhase, ModifiersChangedEvent};
 
+#[path = "guide_gesture.rs"]
+mod gesture;
+
 #[derive(Default)]
 pub(crate) struct GuideToggleGesture {
-    pending: Option<ModifierKey>,
-    alt_held: bool,
+    gesture: gesture::GuideGesture,
 }
 
 impl GuideToggleGesture {
     pub(crate) fn reset(&mut self) {
-        self.pending = None;
+        self.gesture.reset();
     }
 
     pub(crate) fn reset_tracking(&mut self) {
-        self.reset();
-        self.alt_held = false;
+        self.gesture = Default::default();
     }
 
     pub(crate) fn observe(&mut self, event: &ModifiersChangedEvent, allowed: bool) -> bool {
-        let previously_held = self.alt_held;
-        self.alt_held = event.modifiers.alt;
+        let held = event.modifiers.alt;
         let Some(key) = event.physical_key else {
-            self.reset();
-            return false;
+            return self.gesture.observe(0, false, false, held, false);
         };
-        if !allowed || key.key == ModifierKey::Other {
-            self.reset();
-            return false;
-        }
-        match key.phase {
-            ModifierKeyPhase::Down => {
-                if !event.modifiers.alt || event.modifiers.number_of_modifiers() != 1 {
-                    self.reset();
-                } else if key.is_repeat {
-                    if self.pending != Some(key.key) {
-                        self.reset();
-                    }
-                } else {
-                    // 同侧重复 Down、双 Alt 和进入截图前已 held 的快照都不能重武装。
-                    self.pending = (!previously_held).then_some(key.key);
-                }
-                false
-            }
-            ModifierKeyPhase::Up => {
-                let toggle = self.pending == Some(key.key) && !event.modifiers.modified();
-                self.reset();
-                toggle
-            }
-        }
+        let side = match key.key {
+            ModifierKey::LeftAlt => 1,
+            ModifierKey::RightAlt => 2,
+            _ => 0,
+        };
+        let down = matches!(key.phase, ModifierKeyPhase::Down);
+        let alone = if down {
+            event.modifiers.number_of_modifiers() == 1
+        } else {
+            !event.modifiers.modified()
+        };
+        self.gesture
+            .observe(side, down, key.is_repeat, held, allowed && alone)
     }
 }
 
