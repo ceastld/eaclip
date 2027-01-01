@@ -511,7 +511,8 @@
     for (NSNumber *tag in options) {
         if (x+32 > out[2]-5) { x = 5; y += 35; }
         RSEBarButton *option = [self stripButton:tag.integerValue size:20];
-        option.selectedTool = tag.integerValue == button.tag;
+        option.selectedTool = self.tool == RSEWatermark && [options containsObject:@(RSEWatermark)] ?
+            tag.integerValue == RSEWatermark : tag.integerValue == button.tag;
         option.frame = NSMakeRect(x,y,32,32);
         [flyout addSubview:option];
         x += 35;
@@ -591,7 +592,8 @@
             (!NSEqualRects(button.frame,box) || !button.enabled || [self stripOptions:button].count < 2))
             [bar dismiss];
         button.frame = box;
-        button.selectedTool = button.tag == self.tool;
+        button.selectedTool = button.tag == self.tool ||
+            (self.tool == RSEWatermark && [[self stripOptions:button] containsObject:@(RSEWatermark)]);
         button.primaryAction = button.tag == RSEComplete;
         button.keyBadge = @{@(RSEEdit):@"0",@(RSEScroll):@"L",@(RSEMovie):@"G"}[@(button.tag)];
         if (item.kind == 3 && item.index < 9) button.keyBadge = @(item.index+1).stringValue;
@@ -626,6 +628,18 @@
     if (bar.flyoutOwner.tag == RSEBarAngle &&
         (!valid || !self.canOpenAngle || ![[bar.flyoutOwner.cell representedObject] isEqual:self.annotationContext]))
         [bar dismiss];
+    BOOL inlineText = valid && self.tool == RSEWatermark && !self.watermark.logo;
+    if (!inlineText || !self.watermarkRow.bound) [self.watermarkRow detach];
+    if (inlineText) {
+        if (!self.watermarkRow) {
+            for (NSView *v in bar.properties.subviews.copy) [v removeFromSuperview];
+            self.watermarkRow = [[RSEWatermarkRow alloc] initWithCanvas:self];
+            if (self.watermarkRow) [bar.properties addSubview:self.watermarkRow];
+        }
+        [self.watermarkRow arrange:width-24];
+        if (!self.watermarkRow) [bar.properties setFrameSize:NSZeroSize];
+        return;
+    }
     NSMutableArray *properties = [NSMutableArray array];
     if (valid) {
         RSETool tool = self.picked ? self.picked.tool : self.tool;

@@ -34,7 +34,9 @@ actions!(
         SelectHome,
         SelectEnd,
         DocumentHome,
-        DocumentEnd
+        DocumentEnd,
+        SelectDocumentHome,
+        SelectDocumentEnd
     ]
 );
 
@@ -55,6 +57,33 @@ fn macos_edit_bindings() -> [KeyBinding; 4] {
         KeyBinding::new("cmd-x", crate::input::Cut, context),
         KeyBinding::new("cmd-v", crate::input::Paste, context),
     ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_navigation_bindings() -> [KeyBinding; 8] {
+    let context = Some("ClipMultilineInput");
+    [
+        KeyBinding::new("cmd-left", Home, context),
+        KeyBinding::new("cmd-right", End, context),
+        KeyBinding::new("cmd-shift-left", SelectHome, context),
+        KeyBinding::new("cmd-shift-right", SelectEnd, context),
+        KeyBinding::new("cmd-up", DocumentHome, context),
+        KeyBinding::new("cmd-down", DocumentEnd, context),
+        KeyBinding::new("cmd-shift-up", SelectDocumentHome, context),
+        KeyBinding::new("cmd-shift-down", SelectDocumentEnd, context),
+    ]
+}
+
+// Both Home/End and Command+Left/Right use logical lines. Treat CRLF as
+// one separator even if a native selection ends between its two bytes.
+fn line_boundary(text: &str, cursor: usize, end: bool) -> usize {
+    if !end {
+        return text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    }
+    let Some(newline) = text[cursor..].find('\n').map(|i| cursor + i) else {
+        return text.len();
+    };
+    if text[..newline].ends_with('\r') { newline - 1 } else { newline }
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +113,17 @@ fn paste_target_matches(
     target.revision == revision && &target.selection == selection && !composing && !read_only
 }
 
+// The native editor uses Command+S on Mac. Keep plain Control+S for
+// existing multiline users without stealing capture or system shortcuts.
+fn multiline_save_shortcut(key: &gpui::Keystroke) -> bool {
+    crate::editor::save_shortcut(key)
+        || (key.key == "s" && key.modifiers.control && key.modifiers.number_of_modifiers() == 1)
+}
+
+fn accepts_input(held: bool, composing: bool, read_only: bool) -> bool {
+    !held && !composing && !read_only
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnterAction {
     Propagate,
@@ -106,7 +146,7 @@ fn enter_action(
         return EnterAction::Propagate;
     }
     // A held composition commit must not turn into a send or a new line.
-    if held || composing || read_only {
+    if !accepts_input(held, composing, read_only) {
         return EnterAction::Ignore;
     }
     if submit_on_enter && (plain_enter || control_enter) {
@@ -227,7 +267,10 @@ pub struct MultilineInput {
 impl EventEmitter<MultilineEvent> for MultilineInput {}
 
 impl MultilineInput {
-    pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn bind_keys_once(cx: &mut App) {
+        if cx.key_bindings().borrow().bindings_for_action(&Left).next().is_some() {
+            return;
+        }
         let context = Some("ClipMultilineInput");
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, context),
@@ -256,7 +299,14 @@ impl MultilineInput {
             KeyBinding::new("ctrl-v", Paste, context),
         ]);
         #[cfg(target_os = "macos")]
-        cx.bind_keys(macos_edit_bindings());
+        {
+            cx.bind_keys(macos_edit_bindings());
+            cx.bind_keys(macos_navigation_bindings());
+        }
+    }
+
+    pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::bind_keys_once(cx);
         Self {
             state: TextState::default(),
             focus: cx.focus_handle(),
@@ -517,16 +567,10 @@ impl MultilineInput {
     }
 
     fn navigate(&mut self, offset: usize, select: bool, cx: &mut Context<Self>) {
-        if self.is_composing() {
-            return;
+        if self.state.navigate(offset, select) {
+            self.reveal_caret = true;
+            cx.notify();
         }
-        if select {
-            self.state.select_to(offset);
-        } else {
-            self.state.move_to(offset);
-        }
-        self.reveal_caret = true;
-        cx.notify();
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -577,23 +621,7 @@ impl MultilineInput {
     }
 
     fn line_edge(&mut self, end: bool, select: bool, cx: &mut Context<Self>) {
-        let cursor = self.state.cursor();
-        let offset = if end {
-            self.state.text[cursor..]
-                .find('\n')
-                .map(|i| cursor + i)
-                .unwrap_or(self.state.text.len())
-        } else {
-            self.state.text[..cursor]
-                .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(0)
-        };
-        let offset = if end && offset > 0 && self.state.text.as_bytes()[offset - 1] == b'\r' {
-            offset - 1
-        } else {
-            offset
-        };
+        let offset = line_boundary(&self.state.text, self.state.cursor(), end);
         self.navigate(offset, select, cx);
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -613,6 +641,12 @@ impl MultilineInput {
     }
     fn document_end(&mut self, _: &DocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.navigate(self.state.text.len(), false, cx);
+    }
+    fn select_document_home(&mut self, _: &SelectDocumentHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(0, true, cx);
+    }
+    fn select_document_end(&mut self, _: &SelectDocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(self.state.text.len(), true, cx);
     }
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         if !self.is_composing() {
@@ -666,12 +700,15 @@ impl MultilineInput {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        if self.read_only && (key == "escape" || event.keystroke.modifiers.control && key == "s") {
+        if self.read_only && key == "escape" {
             return;
         }
-        if event.keystroke.modifiers.control && key == "s" {
+        if multiline_save_shortcut(&event.keystroke) {
+            if self.read_only && !cfg!(target_os = "macos") {
+                return;
+            }
             cx.stop_propagation();
-            if !event.is_held && !self.is_composing() {
+            if accepts_input(event.is_held, self.is_composing(), self.read_only) {
                 cx.emit(MultilineEvent::Save);
             }
         } else if matches!(key, "pageup" | "pagedown") {
@@ -1215,6 +1252,8 @@ impl Render for MultilineInput {
             .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::document_home))
             .on_action(cx.listener(Self::document_end))
+            .on_action(cx.listener(Self::select_document_home))
+            .on_action(cx.listener(Self::select_document_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -1234,6 +1273,69 @@ impl Render for MultilineInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_input_multiline_save_matches_editor_and_preserves_control() {
+        let saves = |key| multiline_save_shortcut(&gpui::Keystroke::parse(key).unwrap());
+        assert!(accepts_input(false, false, false));
+        assert!(!accepts_input(true, false, false));
+        assert!(!accepts_input(false, true, false));
+        assert!(!accepts_input(false, false, true));
+        assert!(saves("secondary-s"));
+        assert!(saves("ctrl-s"));
+        assert_eq!(saves("cmd-s"), cfg!(target_os = "macos"));
+        for key in ["s", "cmd-shift-s", "cmd-alt-s", "cmd-enter", "ctrl-enter"] {
+            assert!(!saves(key), "{key}");
+        }
+        if cfg!(target_os = "macos") {
+            for key in ["ctrl-cmd-s", "ctrl-alt-s", "ctrl-shift-s"] {
+                assert!(!saves(key), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn macos_input_multiline_command_arrows_keep_line_and_document_distinct() {
+        use gpui::Action;
+        let expected: [(&str, bool, &dyn Action); 8] = [
+            ("left", false, &Home), ("right", false, &End),
+            ("left", true, &SelectHome), ("right", true, &SelectEnd),
+            ("up", false, &DocumentHome), ("down", false, &DocumentEnd),
+            ("up", true, &SelectDocumentHome), ("down", true, &SelectDocumentEnd),
+        ];
+        for (binding, (key, shift, action)) in macos_navigation_bindings().iter().zip(expected) {
+            let [stroke] = binding.keystrokes() else { panic!() };
+            assert_eq!(stroke.key(), key);
+            assert!(stroke.modifiers().platform);
+            assert_eq!(stroke.modifiers().shift, shift);
+            assert_eq!(binding.action().name(), action.name());
+            assert!(binding.predicate().is_some());
+        }
+    }
+
+    #[test]
+    fn macos_input_multiline_edges_preserve_unicode_and_crlf() {
+        let text = "前\r\n中👩‍💻文\r\n\r\n末\n";
+        let mut state = TextState { text: text.into(), ..Default::default() };
+        let anchor = "前\r\n中".len();
+        let start = "前\r\n".len();
+        let end = "前\r\n中👩‍💻文".len();
+        state.move_to(anchor);
+        assert!(state.navigate(line_boundary(text, state.cursor(), false), true));
+        assert_eq!(state.selection, start..anchor);
+        assert!(state.reversed);
+        assert!(state.navigate(line_boundary(text, state.cursor(), true), true));
+        assert_eq!(state.selection, anchor..end);
+        assert_eq!(line_boundary(text, end + 1, true), end);
+        for edge in [false, true] {
+            assert_eq!(line_boundary(text, end + 2, edge), end + 2);
+            assert_eq!(line_boundary(text, text.len(), edge), text.len());
+        }
+        assert!(state.navigate(0, true));
+        assert_eq!(state.selection, 0..anchor);
+        assert!(state.navigate(text.len(), true));
+        assert_eq!(state.selection, anchor..text.len());
+    }
 
     #[test]
     fn macos_text_actions_multiline_uses_command_and_system_edit_menu_actions() {

@@ -2115,7 +2115,7 @@ typedef struct {
 #import "macos_editor_loupe.h"
 #import "macos_editor_help.h"
 
-@class RSETurnDrag;
+@class RSETurnDrag, RSEWatermarkRow;
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
 @property(strong) id opaqueSource;
@@ -2128,6 +2128,9 @@ typedef struct {
 @property(copy) NSArray<NSNumber *> *groupScope, *copiedScope;
 @property NSUInteger groupSerial;
 @property(strong) RSWatermark *watermark;
+@property(strong) RSEWatermarkRow *watermarkRow;
+- (void)recordChange:(RSEChange *)change;
+- (void)editWatermark;
 @property RSFStyle finishStyle;
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
@@ -2574,6 +2577,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return diagonal[index];
 }
 
+#import "macos_editor_watermark.h"
+
 @implementation RSECanvas
 @synthesize tool = _tool;
 
@@ -2593,6 +2598,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)setTool:(RSETool)tool {
     if (tool == _tool) return;
+    [self.watermarkRow detach];
     self.parameterWheel = nil;
     self.wheelRemainder = 0;
     _tool = tool;
@@ -2798,6 +2804,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.bar.hidden = self.hint.hidden = NO;
 }
 - (void)windowDidResignKey:(NSNotification *)note {
+    [self.watermarkRow finish];
     self.optionGesture = (RSEGuideGesture){0};
     self.temporaryGuides = NO;
     self.guideX.hidden = self.guideY.hidden = YES;
@@ -2841,6 +2848,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
+    [self.watermarkRow detach];
     if (self.guideTracking) [self removeTrackingArea:self.guideTracking];
     self.guideTracking = nil;
     [self.shortcutHelp removeFromSuperview];
@@ -3524,6 +3532,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if ([self layoutImageStrips:ordered]) return;
     }
     if (self.captureBar) {
+        [self.watermarkRow detach];
         // Multi-region stitching has its own wide return/confirm control.
         [self.captureBar dismiss];
         self.imageControls = NO;
@@ -4110,7 +4119,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     CGRect previewCrop = review ? review.crop : (self.selecting || self.shapeDraft ? CGRectZero : self.selection);
     rsePreparePen(self.draft);
     rseDraw(c,(__bridge CGImageRef)self.source,visible,self.draft,
-            previewCrop,self.watermark,review ?: self.shape,YES);
+            previewCrop,self.watermarkRow ? self.watermarkRow.displayStamp : self.watermark,review ?: self.shape,YES);
     RSShape *shape = self.selecting ? nil : (self.shapeDraft ?: self.shape);
     if (shape) {
         // Nonzero winding matches Rust's polygon coverage. Clear the selected
@@ -4294,7 +4303,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)editWatermark {
     NSWindow *parent = self.window;
-    if (!parent || parent.attachedSheet) return;
+    if (!parent || parent.contentView != self || !self.canArrangeTools || self.rendering ||
+        self.pinAccess.revoked || NSIsEmptyRect(self.selection)) return;
+    NSUInteger revision = self.editRevision;
     CGRect crop = self.selection;
     id source = self.source;
     RSShape *shape = self.shape;
@@ -4308,8 +4319,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         }
         rseDraw(ctx,(__bridge CGImageRef)source,marks,nil,crop,draft,shape,NO);
     }, ^(BOOL applied, RSWatermark *result) {
-        if (!applied || self.window != parent || self.source != source || self.watermark != initial ||
+        if (!applied || self.window != parent || parent.contentView != self || self.pinAccess.revoked ||
+            self.editRevision != revision || self.source != source || self.watermark != initial ||
             self.marks != marks || self.shape != shape || !CGRectEqualToRect(self.selection,crop)) return;
+        if (result.logo && self.tool == RSEWatermark) self.tool = RSEEdit;
         [self commitWatermark:result];
     });
     if (!opened) self.hint.stringValue = rseBarText(@"请先完成另一项水印操作",@"Finish the other watermark action first.");
@@ -6281,6 +6294,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     if (self.working || self.draft || self.selecting || self.regionDragging || self.editingDrag || self.window.attachedSheet) return;
+    if (self.tool == RSEWatermark) {
+        [self.watermarkRow finish];
+        [self.window makeFirstResponder:self];
+        return;
+    }
     NSPoint viewPoint = [self convertPoint:event.locationInWindow fromView:nil];
     if (!NSPointInRect(viewPoint,self.viewport)) return;
     NSPoint p = [self point:event];
@@ -7276,6 +7294,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)completeCapture {
     self.finishClick = (RSEFinishClick){0};
+    [self.watermarkRow finishCommand];
     if (!self.canArrangeTools || !self.source || self.regionAction || NSIsEmptyRect(self.selection) ||
         !NSContainsRect(self.full,self.selection) ||
         (self.window && (self.window.contentView != self || self.window.firstResponder != self))) return;
@@ -7296,6 +7315,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed {
     if (self.window.attachedSheet || self.saving || self.scrolling) return;
+    [self.watermarkRow finishCommand];
     if (self.marquee || self.textPress || self.movingVertex) {
         if (tool == RSECancel) [self finishDrag:NO];
         return;
@@ -7423,7 +7443,17 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
     if (tool == RSEStitch) { [self toggleStitch]; return; }
     if (NSIsEmptyRect(self.selection) && tool != RSEUndo && tool != RSERedo) return;
-    if (tool == RSEWatermark) { [self editWatermark]; return; }
+    if (tool == RSEWatermark) {
+        if (!self.canArrangeTools || self.rendering || self.pinAccess.revoked) return;
+        if (self.captureBar.legacy || self.watermark.logo) { [self editWatermark]; return; }
+        self.picks = nil;
+        self.groupScope = nil;
+        self.tool = RSEWatermark;
+        [self refresh];
+        [self layoutSubtreeIfNeeded];
+        [self.watermarkRow focus];
+        return;
+    }
     if (tool == RSEFinish) {
         if (!confirmed && owner.parked.hasResultEdits) {
             [self confirmStitch:rseBarText(@"预览原图不包含拼接成品上另加的遮盖和标注，可能显示原内容。",
@@ -10067,6 +10097,8 @@ static int rseSmokeMultiline(id source) {
     }
     return 0;
 }
+
+#import "macos_editor_watermark_smoke.h"
 
 static int rseSmokeWatermark(id source) {
     if (rswMake(@"  \n",nil,0,32,30,0,0,RSWTile) || rswMake(@"A",nil,0,257,30,0,0,RSWTile) ||
@@ -15220,6 +15252,10 @@ int rustshot_macos_canvas_smoke(void) {
             if (stitched) return stitched;
             int watermark = rseSmokeWatermark(source);
             if (watermark) return watermark;
+            int formSmoke = rswFormSmoke();
+            if (formSmoke) return formSmoke;
+            int watermarkRow = rseSmokeWatermarkRow(source);
+            if (watermarkRow) return watermarkRow;
             int finish = rseSmokeFinish(source);
             if (finish) return finish;
             int colour = rseSmokeColour(source);

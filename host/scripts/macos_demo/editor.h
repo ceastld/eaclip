@@ -591,6 +591,27 @@ int rustshot_editor_demo(void) {
         if (!spots.parameterCommit(border) || spots.marks[0].weight || spots.marks[2].weight) return 54;
         [spots layoutSubtreeIfNeeded];
         ecDemoFrame(spots,@"spot",1,NSMakePoint(674,380),NO);
+        for (NSUInteger mode=0; mode<2; mode++) {
+            RSECanvas *stamp = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+            stamp.overlay = mode == 0;
+            stamp.source = v.source;
+            window.contentView = stamp;
+            [stamp configure];
+            if (stamp.overlay) stamp.selection = NSMakeRect(76,42,1048,568);
+            [stamp refresh];
+            [stamp layoutSubtreeIfNeeded];
+            [stamp invoke:RSEWatermark];
+            RSEWatermarkRow *row = stamp.watermarkRow;
+            if (!row.ready || window.visible) return 55;
+            NSString *line = mode ? @"EaClip  ·  仅供预览" : @"内部预览";
+            [row input:line marked:NO at:1];
+            [row finish];
+            [stamp layoutSubtreeIfNeeded];
+            if (stamp.watermarkRow != row || ![row.field.stringValue isEqual:line] ||
+                ![stamp.watermark.text isEqual:line] || stamp.history.count != 1) return 56;
+            NSPoint caret = [row.field convertPoint:NSMakePoint(NSWidth(row.field.bounds)-12,13) toView:stamp];
+            ecDemoFrame(stamp,@"watermark",mode,caret,NO);
+        }
         int rotation = ecRotationDemo(window,v.source);
         if (rotation) return rotation;
         return frame == 228 ? 0 : 9;

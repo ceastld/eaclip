@@ -136,6 +136,19 @@ impl TextState {
         self.reversed = offset < anchor;
     }
 
+    /// Commands must leave the marked range (and the IME's selection) alone.
+    pub(crate) fn navigate(&mut self, offset: usize, select: bool) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        if select {
+            self.select_to(offset);
+        } else {
+            self.move_to(offset);
+        }
+        true
+    }
+
     pub(crate) fn previous(&self) -> usize {
         self.text
             .grapheme_indices(true)
@@ -281,8 +294,27 @@ pub struct SearchInput {
 impl EventEmitter<SearchEvent> for SearchInput {}
 impl EventEmitter<InputWindowDrag> for SearchInput {}
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_navigation_bindings() -> [KeyBinding; 8] {
+    let context = Some("ClipSearchInput");
+    [
+        KeyBinding::new("cmd-left", Home, context),
+        KeyBinding::new("cmd-right", End, context),
+        KeyBinding::new("cmd-shift-left", SelectHome, context),
+        KeyBinding::new("cmd-shift-right", SelectEnd, context),
+        KeyBinding::new("cmd-up", Home, context),
+        KeyBinding::new("cmd-down", End, context),
+        KeyBinding::new("cmd-shift-up", SelectHome, context),
+        KeyBinding::new("cmd-shift-down", SelectEnd, context),
+    ]
+}
+
 impl SearchInput {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn bind_keys_once(cx: &mut App) {
+        // All search and rename fields share this app-wide key context.
+        if cx.key_bindings().borrow().bindings_for_action(&Left).next().is_some() {
+            return;
+        }
         let context = Some("ClipSearchInput");
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, context),
@@ -300,6 +332,12 @@ impl SearchInput {
             KeyBinding::new("secondary-x", Cut, context),
             KeyBinding::new("secondary-v", Paste, context),
         ]);
+        #[cfg(target_os = "macos")]
+        cx.bind_keys(macos_navigation_bindings());
+    }
+
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::bind_keys_once(cx);
         Self {
             state: TextState::default(),
             focus: cx.focus_handle(),
@@ -472,12 +510,7 @@ impl SearchInput {
     }
 
     fn navigation(&mut self, offset: usize, select: bool, cx: &mut Context<Self>) {
-        if !self.is_composing() {
-            if select {
-                self.state.select_to(offset);
-            } else {
-                self.state.move_to(offset);
-            }
+        if self.state.navigate(offset, select) {
             cx.notify();
         }
     }
@@ -1102,6 +1135,44 @@ impl Render for SearchInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_input_single_line_edges_share_the_search_and_rename_actions() {
+        use gpui::Action;
+        let expected: [(&str, bool, &dyn Action); 8] = [
+            ("left", false, &Home), ("right", false, &End),
+            ("left", true, &SelectHome), ("right", true, &SelectEnd),
+            ("up", false, &Home), ("down", false, &End),
+            ("up", true, &SelectHome), ("down", true, &SelectEnd),
+        ];
+        for (binding, (key, shift, action)) in macos_navigation_bindings().iter().zip(expected) {
+            let [stroke] = binding.keystrokes() else { panic!() };
+            assert_eq!(stroke.key(), key);
+            assert!(stroke.modifiers().platform);
+            assert_eq!(stroke.modifiers().shift, shift);
+            assert_eq!(binding.action().name(), action.name());
+            assert!(binding.predicate().is_some());
+        }
+    }
+
+    #[test]
+    fn macos_input_edge_selection_reverses_without_disturbing_composition() {
+        let mut state = TextState { text: "中👨‍👩‍👧文".into(), ..Default::default() };
+        let end = state.text.len();
+        let anchor = "中".len();
+        state.move_to(anchor);
+        assert!(state.navigate(0, true));
+        assert!(state.reversed);
+        assert_eq!(state.selection, 0..anchor);
+        assert!(state.navigate(end, true));
+        assert!(!state.reversed);
+        assert_eq!(&state.text[state.selection.clone()], "👨‍👩‍👧文");
+        state.marked = Some(anchor..end);
+        assert!(!state.navigate(0, false));
+        assert!(!state.navigate(0, true));
+        assert_eq!(state.selection, anchor..end);
+        assert_eq!(state.marked, Some(anchor..end));
+    }
 
     #[test]
     fn window_drag_preserves_click_and_emits_only_once_after_threshold() {

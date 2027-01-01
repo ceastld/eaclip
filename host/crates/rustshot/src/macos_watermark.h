@@ -6,8 +6,21 @@ typedef NS_ENUM(NSInteger, RSWPlacement) {
     RSWTile, RSWCenter, RSWTopLeft, RSWTopRight, RSWBottomLeft, RSWBottomRight
 };
 @interface RSWatermark : NSObject
+@property(nonatomic,copy,readonly) NSString *text;
+@property(nonatomic,strong,readonly) id logo;
+@property(nonatomic,readonly) NSInteger size, opacity, angle, gap;
+@property(nonatomic,readonly) uint32_t rgb;
+@property(nonatomic,readonly) RSWPlacement placement;
 @property(nonatomic,readonly) NSUInteger bytes;
 @end
+
+// Mirrors the inline editor. Reject malformed UTF-16 and overlong input
+// rather than silently dropping a suffix. An empty draft remains empty.
+NSString *rswLine(NSString *text);
+
+#ifdef RUSTSHOT_SMOKE
+int rswFormSmoke(void);
+#endif
 
 // Exactly one of text or a retained, normalized CGImage is provided.
 // Text rasterization stays on the main thread. Geometry is in output pixels.
