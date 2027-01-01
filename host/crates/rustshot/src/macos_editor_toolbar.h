@@ -4,6 +4,7 @@
 // preferred tools and the active editor selection are all session-local.
 enum { RSEToolbarMore = 48000 };
 enum { RSEBarDeleteVertex = 48100, RSEBarEditText, RSEBarClearMarks };
+enum { RSEBarLineSolid = 48104, RSEBarLineDash };
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
 enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp };
@@ -137,6 +138,7 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEViewGuides):@"guides", @(RSEViewHelp):@"keyboard",
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
+            @(RSEBarLineSolid):@"line-solid", @(RSEBarLineDash):@"line-dash",
             @(RSEBarAngle):@"rotate-right", @(RSEBarAngleCaret):@"chevron",
             @(RSEBarAngleFirst+5):@"rotate-left", @(RSEBarAngleFirst+6):@"rotate-right",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),

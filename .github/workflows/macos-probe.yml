@@ -268,6 +268,8 @@ jobs:
           grep -F 'macos_spotlight_wheel_uses_the_shared_parameter_routes ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_spotlight_forms_allow_zero_fractional_and_scaled_values ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_watermark_line_preserves_composed_text_and_rejects_invalid_utf16 ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_stroke_dash_preserves_fractional_ink_and_gap_lengths ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_stroke_dash_rejects_unusable_widths ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_watermark_commits_use_the_windows_creation_and_grouping_boundaries ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_watermark_fields_isolate_marked_text_and_invalid_commands ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'watermark_input_single_line_keeps_word_boundaries_and_limit ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -468,6 +470,7 @@ jobs:
           grep -F 'Spotlight controls shared dimming, width and color, preserved local radii and rejected stale or protected edits.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Spotlight wheel bursts, draft cancellation, undo and fractional presets passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Watermark fields shared capture, image and pin controls, kept composition out of export and rejected stale edits.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Dashed shapes, pen and polylines kept continuous spacing, mixed edits, undo and layered pin styles.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Watermark dialogs retained bilingual drafts, validated ranges and ignored composition keys.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Layered pin comparison, output isolation and OCR guards passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Batch output names followed format, dimensions and naming controls.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -577,7 +580,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -593,7 +596,7 @@ jobs:
           for step in (66, 109):
               name = f"turn-{step:04}.png"
               shutil.copyfile(folder / name, preview / name)
-          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action", "parameter", "smooth", "blend", "stroke", "help", "wrap", "adjust", "spot", "watermark"):
+          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action", "parameter", "smooth", "blend", "stroke", "help", "wrap", "adjust", "spot", "watermark", "dash"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
           PY
@@ -703,6 +706,7 @@ jobs:
           grep -F 'GPUI copy notice editing selected the requested item and protected an unsaved draft.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'GPUI favorite popup kept explicit picks open, timed out hover and cancelled invalid panels on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history commands rendered and ignored a retired command on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI menus retired a stale popup, preserved its replacement and rejected a late selection on Metal.' "$RUNNER_TEMP/list-search.txt"
@@ -1344,6 +1348,8 @@ jobs:
           grep -F 'macos_quick_queue_preview_rejects_bad_progress_and_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_tool_popup_menus_and_previews_start_hidden_without_focus ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_tool_popup_retains_only_reusable_handles_after_dismissal ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_tool_popup_validates_initial_geometry_before_binding_the_owner ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_tool_popup_favorite_click_survives_leave_but_invalid_panel_always_closes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_popup_preserves_actions_visibility_and_device_confirmation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_popup_offers_editable_text_without_image_tools ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'pin_uses_the_full_body_and_retains_whitespace ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -520,9 +520,8 @@ impl ContextMenuPopup {
                 if !host.set_native_context_menu_hwnd(lease, platform::hwnd(window)?.0 as isize) {
                     return Err(tr("菜单已关闭。", "The menu has closed.").into());
                 }
-                platform::popup::present_desktop(
+                platform::popup::Target::Desktop(owner_hwnd).present(
                     window,
-                    owner_hwnd,
                     rect,
                     vec![(
                         0.0, 0.0,
@@ -551,14 +550,11 @@ impl ContextMenuPopup {
             if expected.is_some_and(|lease| lease != popup.lease) {
                 return false;
             }
-            let history = popup.retire();
-            #[cfg(all(target_os = "macos", feature = "fusion"))]
-            if history {
-                platform::popup::dismiss(window);
-                window.remove_window();
-                return true;
+            if popup.retire() {
+                platform::popup::close_menu(window);
+            } else {
+                let _ = platform::hide(window);
             }
-            let _ = platform::hide(window);
             true
         }).unwrap_or(false)
     }

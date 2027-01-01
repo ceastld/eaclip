@@ -601,6 +601,8 @@ impl ClipboardPreview {
         let scope = self.action_reply_sequence;
         let count = ids.len();
         cx.spawn(async move |this, cx| {
+            // Keep the issued handle even if the list is destroyed during the pick.
+            let mut presented = None;
             let result: Result<Option<(String, Option<String>)>, String> = async {
                 let stale = || {
                     tr(
@@ -638,6 +640,7 @@ impl ClipboardPreview {
                                 &host, lease, &ids, &view.tokens, view.dark, cx,
                             )?;
                             view.favorite_popup = handle;
+                            presented = handle;
                             Ok(answer)
                         }
                     }
@@ -677,13 +680,16 @@ impl ClipboardPreview {
             .await;
             Picker::close(lease);
             host.release_native_context_menu(lease);
+            if let Some(handle) = presented {
+                let _ = cx.update(|app| {
+                    crate::favorite_save::FavoriteSavePopup::hide_matching(handle, Some(lease), app);
+                });
+            }
             let _ = this.update(cx, |this, cx| {
                 if this.favorite_lease == Some(lease) {
                     this.favorite_lease = None;
                     this.favorite_trigger_id = None;
-                    if let Some(handle) = this.favorite_popup.take() {
-                        crate::favorite_save::FavoriteSavePopup::hide(handle, cx);
-                    }
+                    this.favorite_popup = None;
                     cx.notify();
                 }
                 if this.exit_pending || this.action_reply_sequence != scope {

@@ -141,6 +141,7 @@ fn stroke_mask_segments(
     let mut mask = vec![0; rect.width as usize * rect.height as usize];
     let radius = width / 2.;
     let mut distance = 0.;
+    let dash = crate::annotation_tool::rustshot_stroke_dash(width);
     for &(start, end) in segments {
         let left = (start.x.min(end.x) - radius - 1.)
             .floor()
@@ -167,7 +168,7 @@ fn stroke_mask_segments(
                     let along = ((p.x - start.x) * (end.x - start.x)
                         + (p.y - start.y) * (end.y - start.y))
                         / len;
-                    if (distance + along).rem_euclid(width * 5. + 4.) > width * 3. + 2. {
+                    if dash.period == 0. || (distance + along).rem_euclid(dash.period) > dash.paint {
                         continue;
                     }
                 }

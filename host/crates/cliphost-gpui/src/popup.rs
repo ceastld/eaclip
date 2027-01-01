@@ -18,17 +18,98 @@ pub(crate) fn passive_options() -> WindowOptions {
     }
 }
 
-/// Move the hidden window to its monitor before converting the DIP hit
-/// regions. Only show it after those regions have been installed.
-pub(crate) fn present_desktop(
-    window: &mut Window,
-    owner: isize,
-    rect: (i32, i32, i32, i32),
+/// A menu owns its attachment for one presentation. Windows uses an owner
+/// handle and physical screen bounds. AppKit uses a live anchor on a display.
+pub(crate) enum Target {
+    Desktop(isize),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    Context(DisplayId, ContextAnchor),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    Destination(DisplayId, u64),
+}
+
+fn initial_geometry(
+    (_, _, width, height): (i32, i32, i32, i32),
+    regions: &[(f32, f32, f32, f32)],
+) -> bool {
+    width > 0 && height > 0 && !regions.is_empty() &&
+        regions.iter().all(|&(x, y, w, h)| {
+            w > 0. && h > 0. && [x, y, w, h, x + w, y + h].into_iter().all(f32::is_finite)
+        })
+}
+
+impl Target {
+    pub(crate) fn present(
+        self,
+        window: &mut Window,
+        rect: (i32, i32, i32, i32),
+        regions: Vec<(f32, f32, f32, f32)>,
+    ) -> Result<(), String> {
+        // Reject an empty first frame before borrowing a native owner. Later
+        // overlay updates can still clear an existing hit region on Windows.
+        if !initial_geometry(rect, &regions) {
+            return Err(cliphost_core::i18n::tr(
+                "无法设置菜单位置或可点击区域。", "Invalid menu bounds or input regions.",
+            ).into());
+        }
+        // Move to the target monitor before converting DIP regions on Windows.
+        // AppKit queues orderFront for after GPUI releases the window borrow.
+        let desktop = match self {
+            Self::Desktop(owner) => {
+                super::set_geometry(window, Some((rect.0, rect.1)), None)?;
+                Some(owner)
+            }
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            attached => {
+                native::attach(window, attached, rect)?;
+                None
+            }
+        };
+        refresh_regions(window, regions)?;
+        if let Some(owner) = desktop {
+            super::overlay_show(window, owner, rect)?;
+        }
+        Ok(())
+    }
+}
+
+/// Keep native hit testing in sync with the visible submenu. A failed
+/// update retires the AppKit attachment so its previous targets cannot fire.
+pub(crate) fn refresh_regions(
+    window: &Window,
     regions: Vec<(f32, f32, f32, f32)>,
 ) -> Result<(), String> {
-    super::set_geometry(window, Some((rect.0, rect.1)), None)?;
-    super::overlay_set_regions(window, regions)?;
-    super::overlay_show(window, owner, rect)
+    let result = super::overlay_set_regions(window, regions);
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    if result.is_err() {
+        dismiss(window);
+    }
+    result
+}
+
+/// Retire callbacks and pending selections in the owner before calling this.
+pub(crate) fn close_menu(window: &mut Window) {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    {
+        dismiss(window);
+        window.remove_window();
+    }
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    let _ = super::hide(window);
+}
+
+#[test]
+fn macos_tool_popup_validates_initial_geometry_before_binding_the_owner() {
+    let frame = (-1230, -260, 420, 540);
+    let targets = [(-0.5, 1.25, 280., 441.5), (297., 30., 101., 250.)];
+    assert!(initial_geometry(frame, &targets));
+    assert!(!initial_geometry((0, 0, 0, 80), &targets));
+    assert!(!initial_geometry((1, 2, 1, -1), &targets));
+    assert!(!initial_geometry(frame, &[]));
+    for bad in [f32::NAN, f32::INFINITY, -1., 0.] {
+        assert!(!initial_geometry(frame, &[targets[0], (0., 0., 2., bad)]));
+    }
+    assert!(!initial_geometry(frame, &[(f32::MAX, 0., f32::MAX, 1.)]));
 }
 
 /// A detached AppKit child is removed when it closes. A desktop popup
@@ -136,6 +217,7 @@ mod native {
             display: u32,
             frame: Rect,
         ) -> bool;
+        fn eaclip_destination_attach(lease: u64, view: *mut c_void, display: u32, frame: Rect) -> bool;
         fn eaclip_popup_local_pointer(view: *mut c_void, x: *mut i32, y: *mut i32) -> bool;
         #[cfg(debug_assertions)]
         fn eaclip_popup_fixture_panel_id(view: *mut c_void) -> u32;
@@ -171,18 +253,28 @@ mod native {
         pub(crate) fn anchor(&self) -> Anchor {
             self.position
         }
+    }
 
-        pub(crate) fn attach(
-            &self,
-            window: &Window,
-            display: DisplayId,
-            (x, y, w, h): (i32, i32, i32, i32),
-        ) -> bool {
-            with_view(window, |v| unsafe {
-                eaclip_context_attach(self.native.as_ptr(), v, u32::from(display), Rect(x, y, w, h))
-            })
-            .unwrap_or(false)
-        }
+    pub(super) fn attach(
+        window: &Window,
+        target: Target,
+        (x, y, w, h): (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        with_view(window, |v| {
+            let frame = Rect(x, y, w, h);
+            match target {
+                Target::Context(display, anchor) => unsafe {
+                    eaclip_context_attach(anchor.native.as_ptr(), v, u32::from(display), frame)
+                },
+                Target::Destination(display, lease) => unsafe {
+                    eaclip_destination_attach(lease, v, u32::from(display), frame)
+                },
+                Target::Desktop(_) => false,
+            }
+        })
+        .unwrap_or(false)
+        .then_some(())
+        .ok_or_else(unavailable)
     }
 
     impl Drop for ContextAnchor {

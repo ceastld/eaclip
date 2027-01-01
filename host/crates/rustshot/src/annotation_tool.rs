@@ -1,4 +1,55 @@
 //! Shared annotation tool identities and geometry capabilities.
+
+/// Dash and gap distances in image pixels. Keeping the period explicit
+/// preserves the accumulated phase at every pen and polyline vertex.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StrokeDash {
+    pub paint: f32,
+    pub period: f32,
+}
+
+#[cfg_attr(target_os = "macos", no_mangle)]
+pub(crate) extern "C" fn rustshot_stroke_dash(width: f32) -> StrokeDash {
+    let paint = width * 3. + 2.;
+    let period = width * 5. + 4.;
+    if width.is_finite() && width > 0. && period.is_finite() && paint < period {
+        StrokeDash { paint, period }
+    } else {
+        StrokeDash {
+            paint: 0.,
+            period: 0.,
+        }
+    }
+}
+
+#[test]
+fn shared_stroke_dash_preserves_fractional_ink_and_gap_lengths() {
+    for (width, paint, gap) in [
+        (0.5, 3.5, 3.),
+        (1., 5., 4.),
+        (3.25, 11.75, 8.5),
+        (16., 50., 34.),
+    ] {
+        let dash = rustshot_stroke_dash(width);
+        assert_eq!(dash.paint, paint);
+        assert_eq!(dash.period - dash.paint, gap);
+    }
+}
+
+#[test]
+fn shared_stroke_dash_rejects_unusable_widths() {
+    for width in [f32::NAN, f32::INFINITY, f32::MAX, -0.5, 0.] {
+        assert_eq!(
+            rustshot_stroke_dash(width),
+            StrokeDash {
+                paint: 0.,
+                period: 0.
+            }
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
     Crop,

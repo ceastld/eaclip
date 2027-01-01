@@ -114,6 +114,17 @@ static BOOL rsePinCopyStroke(RSEMark *m, RSEMark *layer, CGRect crop) {
     return YES;
 }
 
+// Check the same stroke styles when exporting and reopening. A tapered
+// arrow has a filled outline and cannot carry a dashed shaft.
+static BOOL rsePinLineStyle(RSEMark *m) {
+    if (rseArrowTool(m.tool)) {
+        RSEArrowKind kind = rseKind(m);
+        if (kind < RSEAClassic || kind > RSEADart || !rsePinPoint(m.bend) ||
+            (kind == RSEADart && m.dashed)) return NO;
+    }
+    return !m.dashed || rseDashTool(m.tool);
+}
+
 // Whitelist both the tools and their fields. Never copy a filter texture,
 // an eraser mask, or text from a mark that no longer draws that text.
 static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
@@ -129,7 +140,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         default: return nil;
     }
     BOOL stroke = rsePinStroke(m.tool);
-    if ((!stroke && m.path) || m.path.count > 8192 ||
+    if (!rsePinLineStyle(m) || (!stroke && m.path) || m.path.count > 8192 ||
         (m.tool == RSEPolyline && m.path.count >= RSEMaxVertices) ||
         (rseHighlighter(m.tool) && rseMarkOpacity(m) == 100) ||
         !rsePinPoint(m.start) || !rsePinPoint(m.end) || !rsePinPoint(m.offset) ||
@@ -151,6 +162,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     if (!(colour.alphaComponent > 0)) return nil;
     RSEMark *layer = [RSEMark new];
     layer.tool = m.tool;
+    layer.dashed = m.dashed;
     if (m.tool == RSESpotlight) {
         layer.level = m.level;
         layer.spotRadius = m.spotRadius;
@@ -206,9 +218,8 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
                                 m.end.y + m.offset.y - crop.origin.y);
         if (stroke && !rsePinCopyStroke(m,layer,crop)) return nil;
         if (rseArrowTool(m.tool)) {
-            layer.arrowKind = m.arrowKind;
+            layer.arrowKind = rseKind(m);
             layer.bend = m.bend;
-            layer.dashed = m.dashed;
         }
     }
     // Validate the original footprint, including raw pen points and fitted
@@ -299,7 +310,9 @@ static BOOL rseResumePin(RSECanvas *canvas, RSEPinDocument *document) {
     // Rebuild only safe add operations in visible stacking order. Undo may
     // remove all visible ink, never undo the crop or resurrect deleted marks.
     NSUInteger high = 0;
-    if (!rseGroupTree(document.marks,&high) || !rsePinSpotlights(document.marks,canvas.selection)) return NO;
+    if (!rseGroupTree(document.marks,&high) ||
+        rseSensitivePin(document.marks,nil,NO,YES,canvas.selection,canvas.full)) return NO;
+    for (RSEMark *m in document.marks) if (!rsePinLineStyle(m)) return NO;
     NSArray<RSEMark *> *layers = [[NSArray alloc] initWithArray:document.marks copyItems:YES];
     NSMutableSet *included = [NSMutableSet set];
     NSArray<RSEMark *> *marks = @[];

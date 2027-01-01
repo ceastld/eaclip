@@ -612,6 +612,42 @@ int rustshot_editor_demo(void) {
             NSPoint caret = [row.field convertPoint:NSMakePoint(NSWidth(row.field.bounds)-12,13) toView:stamp];
             ecDemoFrame(stamp,@"watermark",mode,caret,NO);
         }
+        RSECanvas *dash = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        dash.overlay = YES;
+        dash.source = v.source;
+        dash.toolPresets = [RSEToolPresets new];
+        window.contentView = dash;
+        [dash configure];
+        dash.selection = NSMakeRect(76,42,1048,568);
+        RSEMark *date = rseEffectFixture(RSEBox,NSMakePoint(110,334),NSMakePoint(432,406));
+        date.weight = 4;
+        date.colour = ecPosterInk(0xdc4e33);
+        date.corners = (RSEBoxCorners){{14,14,14,14},1};
+        RSEMark *sun = rseEffectFixture(RSEOval,NSMakePoint(794,110),NSMakePoint(1063,379));
+        sun.colour = NSColor.whiteColor;
+        sun.weight = 4;
+        RSEMark *underline = rseEffectFixture(RSEPen,NSMakePoint(128,455),NSMakePoint(442,453));
+        underline.colour = date.colour;
+        underline.weight = 3;
+        underline.smooth = YES;
+        underline.path = [@[[NSValue valueWithPoint:NSMakePoint(222,448)],
+                            [NSValue valueWithPoint:NSMakePoint(341,458)],
+                            [NSValue valueWithPoint:underline.end]] mutableCopy];
+        for (RSEMark *mark in @[date,sun,underline]) [dash commit:mark];
+        [dash invoke:RSEEdit];
+        dash.picks = dash.marks;
+        [dash refresh];
+        [dash layoutSubtreeIfNeeded];
+        NSButton *pattern = [dash visibleCommand:RSEArrowStyle];
+        if (!pattern.enabled || dash.marks.count != 3 || window.visible) return 57;
+        NSPoint action = [pattern convertPoint:NSMakePoint(NSMidX(pattern.bounds),NSMidY(pattern.bounds)) toView:dash];
+        ecDemoFrame(dash,@"dash",0,action,NO);
+        [dash chooseArrow:[dash.arrowMenu itemWithTag:RSEADashed]];
+        for (RSEMark *mark in dash.marks) if (!mark.dashed) return 58;
+        [dash invoke:RSEBox];
+        [dash chooseArrow:[dash.arrowMenu itemWithTag:RSEADashed]];
+        [dash layoutSubtreeIfNeeded];
+        ecDemoFrame(dash,@"dash",1,NSMakePoint(468,389),NO);
         int rotation = ecRotationDemo(window,v.source);
         if (rotation) return rotation;
         return frame == 228 ? 0 : 9;

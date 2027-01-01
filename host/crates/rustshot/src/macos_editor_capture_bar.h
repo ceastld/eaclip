@@ -310,6 +310,19 @@
         }
         item.accessibilityLabel = item.toolTip = state == NSControlStateValueMixed ?
             [label stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : label;
+    } else if (tag == RSEArrowStyle) {
+        // Match the collapsed Windows property. The menu still exposes
+        // arrow ends, mixed state and straightening for curved arrows.
+        RSEMark *target = self.draft ?: self.picked;
+        if (self.picks.count && !rseDashTool(target.tool)) {
+            for (RSEMark *mark in self.picks) if (rseDashTool(mark.tool)) { target = mark; break; }
+        }
+        BOOL dashed = target ? target.dashed : self.dashed;
+        item.image = rseSharedIcon(@(dashed ? RSEBarLineDash : RSEBarLineSolid));
+        item.accessibilityLabel = item.toolTip = dashed ?
+            rseBarText(@"线型 · 虚线",@"Line style · Dashed") : rseBarText(@"线型 · 实线",@"Line style · Solid");
+    } else if (tag == RSEFigures && NSWidth(self.bounds) < 480) {
+        item.image = rseSharedIcon(@(self.picked ? self.picked.tool : self.tool)) ?: source.image;
     } else if (tag == RSEBarAngle) {
         [item.cell setRepresentedObject:self.annotationContext];
         item.enabled = self.canOpenAngle;
@@ -386,11 +399,18 @@
     return item;
 }
 - (CGFloat)stripItemWidth:(NSInteger)tag height:(CGFloat)height {
+    // Preserve the numeric angle field at the 360 pt minimum, including
+    // the separate smoothing and node actions for a selected polyline.
+    if (NSWidth(self.bounds) < 390) {
+        if (tag == RSEBarDeleteVertex || tag == RSEBarSmooth) return 30;
+        if (tag == RSEObjects) return 32;
+    }
+    if (tag == RSEArrowStyle || (tag == RSEFigures && NSWidth(self.bounds) < 480)) return height-6;
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
     if (tag == RSESpotRadius) return 76;
     return tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
         tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
-        tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
+        tag == RSEWeight || tag == RSEEffect || tag == RSEFigures ||
         tag == RSEBoxRadius || tag == RSEBarBlend || tag == RSEBarStroke ? 54 : height-6;
 }
 
