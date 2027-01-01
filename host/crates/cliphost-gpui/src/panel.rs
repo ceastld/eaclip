@@ -4291,7 +4291,9 @@ impl PanelWindow {
                 card = card.child(self.name.clone())
             }
             #[cfg(target_os = "macos")]
-            Dialog::AddLink { .. } => card = card.child(self.body.clone()).child(self.name.clone()),
+            Dialog::AddLink { .. } => {
+                card = crate::favorites::macos_favorite_link::fields(card, &self.name, &self.body, self.busy);
+            }
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             Dialog::AddText { clipboard: Some(_), .. } => {
                 card = card.child(self.body.clone()).child(

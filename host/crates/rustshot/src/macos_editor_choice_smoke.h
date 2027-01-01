@@ -155,6 +155,10 @@ static int rseSmokeChoicePanels(id source) {
         v.marks = v.picks = @[arrow];
         if (!field(RSEBarEndSingle).selectedTool || !field(RSEBarHeadOpen).selectedTool ||
             !field(RSEBarDashedLine).selectedTool || field(RSEBarArrowPreset)) return 4450;
+        NSArray<NSValue *> *tracks = bar.properties.segmentTracks;
+        if (tracks.count != 3 || NSWidth(tracks[0].rectValue) != 86 || NSWidth(tracks[1].rectValue) != 86 ||
+            NSWidth(tracks[2].rectValue) != 58 || NSIntersectsRect(tracks[0].rectValue,tracks[1].rectValue) ||
+            NSIntersectsRect(tracks[1].rectValue,tracks[2].rectValue)) return 4463;
         for (NSInteger tag=RSEBarEndNone;tag<=RSEBarDashedLine;tag++) {
             RSEBarButton *button = field(tag);
             if (!button.enabled || !button.image || !NSContainsRect(bar.properties.bounds,button.frame)) return 4451;
@@ -169,7 +173,7 @@ static int rseSmokeChoicePanels(id source) {
         if (v.picked != arrow || !v.picked.dashed || v.history.count) return 4454;
         [v setFrameSize:NSMakeSize(v.overlay ? 400 : 480,760)];
         RSEStrip *arrows = open(RSEBarArrowPreset);
-        if (arrows.propertyKind != RSEPopupArrow || arrows.subviews.count != 6 ||
+        if (bar.properties.segmentTracks.count || arrows.propertyKind != RSEPopupArrow || arrows.subviews.count != 6 ||
             !NSEqualSizes(arrows.bounds.size,NSMakeSize(196,206)) ||
             !NSContainsRect(v.bounds,arrows.frame) || NSIntersectsRect(bar.frame,arrows.frame) ||
             NSIntersectsRect(bar.properties.frame,arrows.frame)) return 4455;

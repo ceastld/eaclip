@@ -30,6 +30,50 @@ pub(crate) fn configure(
     });
 }
 
+// These two fields reuse the multiline text editor. Only a URL dialog
+// treats Tab and Shift-Tab as focus traversal rather than literal text.
+fn field_tab(key: &str, modifiers: &gpui::Modifiers) -> bool {
+    key == "tab" && modifiers.number_of_modifiers() == u8::from(modifiers.shift)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn fields(
+    card: gpui::Div,
+    title: &gpui::Entity<crate::input::SearchInput>,
+    body: &gpui::Entity<crate::multiline::MultilineInput>,
+    busy: bool,
+) -> gpui::Div {
+    use gpui::{InteractiveElement, ParentElement};
+    let title = title.clone();
+    let body = body.clone();
+    card.child(body.clone())
+        .child(title.clone())
+        .capture_key_down(move |event, window, cx| {
+            if !field_tab(&event.keystroke.key, &event.keystroke.modifiers) {
+                return;
+            }
+            let address = body.read(cx).focus_handle();
+            let name = title.read(cx).focus_handle();
+            let next = if address.is_focused(window) {
+                name
+            } else if name.is_focused(window) {
+                address
+            } else {
+                return;
+            };
+            window.prevent_default();
+            cx.stop_propagation();
+            if !busy
+                && !event.is_held
+                && window.is_window_active()
+                && !body.read(cx).is_composing()
+                && !title.read(cx).is_composing()
+            {
+                next.focus(window);
+            }
+        })
+}
+
 pub(crate) fn save(
     host: &HostState,
     parent: Option<&str>,
@@ -68,6 +112,29 @@ pub(crate) fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_favorite_link_tab_only_cycles_fields_without_command_modifiers() {
+        use gpui::Modifiers;
+        assert!(field_tab("tab", &Modifiers::default()));
+        assert!(field_tab(
+            "tab",
+            &Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            }
+        ));
+        assert!(!field_tab("tab", &Modifiers::command()));
+        assert!(!field_tab(
+            "tab",
+            &Modifiers {
+                alt: true,
+                shift: true,
+                ..Modifiers::default()
+            }
+        ));
+        assert!(!field_tab("enter", &Modifiers::default()));
+    }
 
     fn fixture() -> (tempfile::TempDir, HostState, cliphost_core::AppStore) {
         cliphost_core::force_headless(true);

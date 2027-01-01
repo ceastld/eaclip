@@ -7,6 +7,9 @@ extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float
 enum { RSEPopupAngle, RSEPopupNumber, RSEPopupColour, RSEPopupChoice, RSEPopupColourOpacity, RSEPopupArrow };
 extern bool rustshot_property_choice_row(uint32_t,uint32_t,float *);
 extern int32_t rustshot_arrow_segment(uint32_t,uint32_t);
+typedef struct { float width,height,padding,gap,outer,pair,triple; } RSESegmentMetrics;
+extern RSESegmentMetrics rustshot_segment_metrics(void);
+static BOOL rseArrowSegment(NSInteger tag) { return tag >= RSEBarEndNone && tag <= RSEBarDashedLine; }
 extern bool rustshot_property_popup(uint32_t,float,float,bool,const float *,const float *,float,float,float *);
 extern uint32_t rustshot_property_colour(uint32_t);
 extern uint32_t rustshot_property_swatch(uint32_t);
@@ -115,11 +118,12 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
         return;
     }
     BOOL strong = self.primaryAction && self.enabled;
+    BOOL segment = rseArrowSegment(self.tag);
     if (strong || self.selectedTool || (self.enabled && (self.hovered || [self.cell isHighlighted]))) {
-        [rseBarColour(self,strong ? RSEAccent : self.selectedTool ? RSESelected : RSEHover) setFill];
+        [rseBarColour(self,strong ? RSEAccent : self.selectedTool ? RSESelected : segment ? RSETrackHover : RSEHover) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:b xRadius:6 yRadius:6] fill];
     }
-    NSColor *ink = rseBarColour(self,self.selectedTool ? RSEAccent : RSEForeground);
+    NSColor *ink = rseBarColour(self,self.selectedTool ? RSEAccent : segment && !self.hovered ? RSEMuted : RSEForeground);
     if (strong) ink = rseBarColour(self,RSEBackground);
     if (!self.enabled && self.tag != RSEBarScale && self.tag != RSEBarDimensions)
         ink = [ink colorWithAlphaComponent:.3];
@@ -253,6 +257,7 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @interface RSEStrip : NSView
 @property NSRect grip;
 @property(strong) NSArray<NSValue *> *lines;
+@property(copy) NSArray<NSValue *> *segmentTracks;
 @property(copy) void (^moveBar)(NSPoint);
 @property(copy) void (^overPanel)(BOOL);
 @property(strong) NSTrackingArea *tracking;
@@ -365,6 +370,11 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
     }
     [rseBarColour(self,RSEBorder) setFill];
     for (NSValue *line in self.lines) NSRectFill(line.rectValue);
+    if (self.segmentTracks.count) {
+        [rseBarColour(self,RSETrack) setFill];
+        for (NSValue *v in self.segmentTracks)
+            [[NSBezierPath bezierPathWithRoundedRect:v.rectValue xRadius:8 yRadius:8] fill];
+    }
     if (!NSIsEmptyRect(self.grip)) {
         rseDrawIcon(rseSharedIcon(@(RSEBarGrip)),NSInsetRect(self.grip,2,6),rseBarColour(self,RSEMuted));
     }

@@ -4800,7 +4800,9 @@ impl NativeFavoritesView {
             }
             Dialog::CreateFolder | Dialog::Rename { .. } => card = card.child(self.name.clone()),
             #[cfg(target_os = "macos")]
-            Dialog::AddLink { .. } => card = card.child(self.body.clone()).child(self.name.clone()),
+            Dialog::AddLink { .. } => {
+                card = macos_favorite_link::fields(card, &self.name, &self.body, self.busy);
+            }
             Dialog::AddText { line_by_line } => {
                 let on = *line_by_line;
                 let hover = color(&t.hover);

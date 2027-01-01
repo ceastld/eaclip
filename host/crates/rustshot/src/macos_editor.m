@@ -3285,7 +3285,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         @[@"line.diagonal", rseBarText(@"直线",@"Line"),
           rseBarText(@"直线 · 在线型中切换虚实，⇧ 吸附到 45° 的倍数",@"Line · Set dashes in Line Style. Hold ⇧ to snap to 45° steps")],
         @[@"arrow.up.right", rseBarText(@"箭头",@"Arrow"),
-          rseBarText(@"箭头 · 在线型中切换箭头，⇧ 吸附到 45° 的倍数",@"Arrow · Set arrowheads in Line Style. Hold ⇧ to snap to 45° steps")],
+          rseBarText(@"箭头 · 在属性栏选择箭头样式，⇧ 吸附到 45° 的倍数",@"Arrow · Choose arrowheads in the property bar. Hold ⇧ to snap to 45° steps")],
         @[@"rectangle", rseBarText(@"方框",@"Rectangle"),
           rseBarText(@"矩形 · ⇧ 画正方形",@"Rectangle · Hold ⇧ to draw a square")],
         @[@"circle", rseBarText(@"圆形",@"Ellipse"),
@@ -3870,11 +3870,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             rseBarText(@"手绘    按住 ⇧ 起笔画吸附直线    选择拉直可连续画直线",
                 @"Freehand    Start with ⇧ for one snapped line    Choose Straight for consecutive lines");
     if (valid && !draft && rseArrowTool(self.tool))
-        self.hint.stringValue = rseBarText(@"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲",
-            @"Line Style sets arrows and dashes. Hold ⇧ to snap. Press V and drag the midpoint to bend.");
+        self.hint.stringValue = rseBarText(@"在属性栏选择箭头和线型    ⇧ 吸附角度    V 选中后拖动中点弯曲",
+            @"Choose arrowheads and dashes in the property bar. Hold ⇧ to snap. Press V and drag the midpoint to bend.");
     if (valid && !draft && self.picks.count == 1 && rseArrowTool(self.picked.tool))
-        self.hint.stringValue = rseBarText(@"拖方形端点调整长短    ⇧ 吸附方向    拖圆点弯曲    拖线身移动    线型切换箭头或拉直",
-            @"Drag a square to resize, the dot to bend, or the line to move. Hold ⇧ to snap. Line Style sets arrows or straightens.");
+        self.hint.stringValue = rseBarText(@"拖端点调长度    ⇧ 吸附方向    拖圆点弯曲    拖线身移动",
+            @"Drag either end to resize, the dot to bend, or the line to move. Hold ⇧ to snap.");
     if (valid && !draft && self.effectTool == RSESpotlight)
         self.hint.stringValue = self.overlay ?
             rseBarText(@"聚光灯 S    滚轮调暗度    ⌃ 边框    ⇧ 圆角    V 移动或删除",

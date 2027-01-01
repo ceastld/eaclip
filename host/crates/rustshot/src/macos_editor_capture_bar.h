@@ -510,7 +510,7 @@
         if (tag == RSEObjects) return 32;
     }
     if (tag == RSEBarArrowPreset) return 57;
-    if (rseArrowButton(tag)) return 27;
+    if (tag == RSEBarStraighten) return 28;
     if (tag == RSEArrowStyle || (tag == RSEFigures && NSWidth(self.bounds) < 480)) return height-6;
     if (tag == RSEBarOpacity) return 80;
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
@@ -528,6 +528,8 @@
     // Reuse buttons during a press. Rebuilding the hierarchy on every
     // tracking/layout pass would discard hover and mouse-up events.
     CGFloat x = 5, side = height-6;
+    RSESegmentMetrics segment = rustshot_segment_metrics();
+    NSMutableArray *tracks = nil;
     BOOL knownColour = NO;
     RSEInkMetrics ink = rustshot_ink_metrics();
     NSUInteger index = 0;
@@ -535,7 +537,20 @@
         NSInteger tag = entry.integerValue;
         RSEBarButton *item = [self stripButton:tag size:16];
         CGFloat width = [self stripItemWidth:tag height:height];
-        if (tag == RSEBarSwatch) {
+        CGFloat gap = tag == RSEBarSwatch ? 0 : 2;
+        if (rseArrowSegment(tag)) {
+            if (tag == RSEBarEndNone || tag == RSEBarHeadOpen || tag == RSEBarSolidLine) {
+                if (!tracks) tracks = [NSMutableArray array];
+                CGFloat w = tag == RSEBarSolidLine ? segment.pair : segment.triple;
+                CGFloat h = segment.height + 2*segment.padding;
+                [tracks addObject:[NSValue valueWithRect:NSMakeRect(x,(height-h)/2,w,h)]];
+                x += segment.padding;
+            }
+            width = segment.width;
+            BOOL last = tag == RSEBarEndBoth || tag == RSEBarHeadDart || tag == RSEBarDashedLine;
+            gap = last ? segment.padding + segment.outer : segment.gap;
+            item.frame = NSMakeRect(x,(height-segment.height)/2,width,segment.height);
+        } else if (tag == RSEBarSwatch) {
             NSUInteger i = index;
             [item.cell setRepresentedObject:self.annotationContext];
             item.swatch = rseRGBColour(rustshot_property_swatch((uint32_t)i));
@@ -586,9 +601,13 @@
         } else if (old) [panel replaceSubview:old with:item];
         else [panel addSubview:item];
         index++;
-        x += width + (tag == RSEBarSwatch ? 0 : 2);
+        x += width + gap;
     }
     while (panel.subviews.count > index) [panel.subviews.lastObject removeFromSuperview];
+    if (tracks || panel.segmentTracks) {
+        panel.segmentTracks = tracks;
+        panel.needsDisplay = YES;
+    }
     [panel setFrameSize:index ? NSMakeSize(x+3,height) : NSZeroSize];
     panel.hidden = !index || self.bar.hidden;
 }
@@ -869,10 +888,12 @@
         NSArray *segments = @[@(RSEBarEndNone),@(RSEBarEndSingle),@(RSEBarEndBoth),
                               @(RSEBarHeadOpen),@(RSEBarHeadSolid),@(RSEBarHeadDart),
                               @(RSEBarSolidLine),@(RSEBarDashedLine)];
-        CGFloat segment = [self stripItemWidth:RSEBarEndNone height:42]+2;
-        CGFloat extra = segments.count * segment - ([self stripItemWidth:RSEArrowStyle height:42]+2);
+        RSESegmentMetrics metrics = rustshot_segment_metrics();
+        CGFloat straighten = [self stripItemWidth:RSEBarStraighten height:42]+2;
+        CGFloat extra = 2*metrics.triple + metrics.pair + 3*metrics.outer -
+            ([self stripItemWidth:RSEArrowStyle height:42]+2);
         CGFloat compact = [self stripItemWidth:RSEBarArrowPreset height:42]+2;
-        if (self.picks.count <= 1 && room >= extra + (bent ? segment : 0) + fullPaletteExtra + 82) {
+        if (self.picks.count <= 1 && room >= extra + (bent ? straighten : 0) + fullPaletteExtra + 82) {
             [properties replaceObjectsInRange:NSMakeRange(arrow,1) withObjectsFromArray:segments];
             required += extra;
             arrow += segments.count;
@@ -884,9 +905,9 @@
             // All styles remain accessible through More on very narrow displays.
             bent = NO;
         }
-        if (bent && required+segment <= width-24) {
+        if (bent && required+straighten <= width-24) {
             [properties insertObject:@(RSEBarStraighten) atIndex:arrow];
-            required += segment;
+            required += straighten;
         }
     }
     if ([properties.firstObject integerValue] == RSEColour) {

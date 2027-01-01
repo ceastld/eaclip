@@ -239,6 +239,44 @@ pub(crate) const COLOR_PRESETS: [u32; 10] = [
     0xff4b5c, 0xff934f, 0xffd34d, 0x39c996, 0x2bb8c8, 0x5796ff, 0xbc8bff, 0xffffff, 0x8a94a0,
     0x161b22,
 ];
+// The GPUI widgets and the AppKit property row use the same track
+// padding, gaps and logical hit bounds.
+pub(crate) const SEGMENT: f32 = 26.;
+pub(crate) const SEGMENT_HEIGHT: f32 = 24.;
+pub(crate) const TRACK_INSET: f32 = 2.;
+pub(crate) const SEGMENT_GAP: f32 = 2.;
+pub(crate) const ITEM_GAP: f32 = 4.;
+
+pub(crate) fn segmented_width(count: usize) -> f32 {
+    SEGMENT * count as f32 + SEGMENT_GAP * count.saturating_sub(1) as f32 + 2. * TRACK_INSET
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+struct SegmentMetrics {
+    width: f32,
+    height: f32,
+    padding: f32,
+    gap: f32,
+    outer: f32,
+    pair: f32,
+    triple: f32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_segment_metrics() -> SegmentMetrics {
+    SegmentMetrics {
+        width: SEGMENT,
+        height: SEGMENT_HEIGHT,
+        padding: TRACK_INSET,
+        gap: SEGMENT_GAP,
+        outer: ITEM_GAP,
+        pair: segmented_width(2),
+        triple: segmented_width(3),
+    }
+}
+
 // AppKit uses the same group as GPUI's Item::Swatches. There is no
 // partially populated row between the full palette and the color field.
 pub(crate) const SWATCH: f32 = 26.;
@@ -756,6 +794,15 @@ mod tests {
                 Some([352. - w, 120_f32.min(298. - h), w, h])
             );
         }
+    }
+
+    #[test]
+    fn shared_toolbar_popup_segments_match_arrow_and_stroke_groups() {
+        let m = rustshot_segment_metrics();
+        assert_eq!(m.height + 2. * m.padding, 28.);
+        assert_eq!(m.pair, 2. * m.width + m.gap + 2. * m.padding);
+        assert_eq!(2. * m.triple + m.outer, 176.);
+        assert_eq!(m.pair, 58.);
     }
 
     #[test]

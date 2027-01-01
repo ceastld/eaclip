@@ -6,14 +6,12 @@ use crate::annotation::Tool;
 /// 二级栏行高、行距与控件间距（逻辑像素），与 toolbar_widgets 的绘制一致。
 pub(crate) const ROW_HEIGHT: f32 = 32.;
 pub(crate) const ROW_GAP: f32 = 4.;
-pub(crate) const ITEM_GAP: f32 = 4.;
+pub(crate) use crate::toolbar_popup::{segmented_width, ITEM_GAP, SEGMENT, SWATCH};
 /// 组间竖线 1 + 两侧外边距各 4 + 两侧控件间距各 4。
 pub(crate) const GROUP_SEPARATOR: f32 = 17.;
 /// 边框 1 + 内边距 4，左右（上下）合计。
 pub(crate) const BAR_INSET: f32 = 10.;
 pub(crate) const ICON_BUTTON: f32 = 28.;
-pub(crate) const SEGMENT: f32 = 26.;
-pub(crate) use crate::toolbar_popup::SWATCH;
 /// 拆分开关、主栏分组右半的下拉角宽度。
 pub(crate) const CARET: f32 = 14.;
 /// 字体名超过这个宽度省略。
@@ -25,9 +23,6 @@ pub(crate) const MAX_LEVEL: u8 = 3;
 /// 常用 8 色；自定义色块接在后面。
 pub(crate) use crate::toolbar_popup::SWATCHES;
 
-pub(crate) fn segmented_width(segments: usize) -> f32 {
-    SEGMENT * segments as f32 + 2. * segments.saturating_sub(1) as f32 + 4.
-}
 /// 数值框：描边 2 + 左 6 + 图标 16 + 5 + 数字 + 5 + 下拉角 9 + 右 5。
 pub(crate) fn value_field_width(text: f32) -> f32 {
     46. + FIELD_BORDER + text
