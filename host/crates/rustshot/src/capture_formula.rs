@@ -609,7 +609,7 @@ impl CaptureView {
                         .flex_shrink_0()
                         .px(px(12.))
                         .text_size(px(11.))
-                        .text_color(rgb(if session.failed { 0xff6777 } else { p.muted }))
+                        .text_color(rgb(if session.failed { p.danger } else { p.muted }))
                         .child(session.note.clone()),
                 )
                 .child(actions)

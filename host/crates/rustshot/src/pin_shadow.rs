@@ -1414,9 +1414,10 @@ mod tests {
         }
         let light = crate::capture_toolbar::Palette::new(true).muted;
         let dark = crate::capture_toolbar::Palette::new(false).muted;
-        assert_eq!(presentation_color(false, false, light), [0x82, 0x74, 0x66]);
-        assert_eq!(presentation_color(false, false, dark), [0xa6, 0x97, 0x89]);
+        assert_ne!(light, dark);
         for neutral in [light, dark] {
+            let [b, g, r, _] = neutral.to_le_bytes();
+            assert_eq!(presentation_color(false, false, neutral), [b, g, r]);
             assert_eq!(presentation_color(true, false, neutral), [205, 145, 70]);
             assert_eq!(presentation_color(false, true, neutral), [40, 135, 220]);
             assert_eq!(presentation_color(true, true, neutral), [40, 135, 220]);

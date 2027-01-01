@@ -28,10 +28,9 @@ impl SettingsGeometry {
     }
 
     pub(super) fn new(viewport_width: f32, settings: &SettingsTokens) -> Self {
-        // SettingsLayout.css uses max-width: 700px for the narrower sidebar
-        // and padding. The row container, not the viewport, controls stacking.
-        let narrow = viewport_width <= 700.0;
+        // Match the embedded capture pane for both sidebar widths.
         let sidebar_width = Self::sidebar_width(settings);
+        let narrow = viewport_width - sidebar_width <= 540.0;
         let content_padding = if narrow {
             14.0
         } else {
@@ -93,7 +92,7 @@ impl SettingsPalette {
             control_hover: to_hsla(hex_color(&theme.secondary)),
             control_hover_border: to_hsla(mix_color(accent, control_border, 0.3)),
             focus_border: to_hsla(accent),
-            selected: to_hsla(mix_color(accent, surface, 0.1)),
+            selected: to_hsla(hex_color(&theme.selected)),
             selected_border: to_hsla(mix_color(accent, control_border, 0.6)),
             description: to_hsla(hex_color(&theme.text_muted)),
             row_hover: to_hsla(fade_color(hex_color(&theme.secondary), 0.4)),

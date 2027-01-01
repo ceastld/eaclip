@@ -350,6 +350,12 @@ fn theme_tokens(palette: Palette) -> ThemeTokens {
     }
 }
 
+pub(crate) fn custom_colors(background: Option<&str>, foreground: Option<&str>) -> ThemeTokens {
+    let background = parse_persisted_color(background, WHITE);
+    let foreground = parse_persisted_color(foreground, BLACK);
+    theme_tokens(derive_palette(background, foreground))
+}
+
 /// Resolve from an immutable base on every authoritative config change.
 /// Both existing branches receive Custom colors; the window's light/dark
 /// decision remains separate. Non-Custom restores the original base exactly.
@@ -358,9 +364,7 @@ pub fn resolved_tokens(base: &DesignTokens, config: &Value) -> DesignTokens {
     if !is_custom_mode(config["uiThemeMode"].as_str().unwrap_or_default()) {
         return resolved;
     }
-    let background = parse_persisted_color(config["windowBackground"].as_str(), WHITE);
-    let foreground = parse_persisted_color(config["fontForeground"].as_str(), BLACK);
-    let theme = theme_tokens(derive_palette(background, foreground));
+    let theme = custom_colors(config["windowBackground"].as_str(), config["fontForeground"].as_str());
     resolved.themes.light = theme.clone();
     resolved.themes.dark = theme;
     resolved

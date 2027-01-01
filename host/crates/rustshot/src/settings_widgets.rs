@@ -16,67 +16,32 @@ pub(crate) struct Surface {
     pub card: u32,
     pub raised: u32,
     pub line: u32,
+    pub row_line: u32,
     pub track: u32,
     pub nav_hover: u32,
     pub nav_selected: u32,
     pub on_accent: u32,
 }
 
+pub(crate) use crate::theme::palette;
+use crate::ui_palette::{blend, metrics};
+
 pub(crate) fn surface(cx: &App) -> Surface {
-    let light = crate::theme::is_light(cx);
-    let base = surface_for(light);
-    if crate::theme::in_host(cx) {
-        return Surface {
-            page: if light { 0xf4f6fb } else { 0x1c1c1c },
-            card: if light { 0xffffff } else { 0x252525 },
-            line: if light { 0xd9e0ef } else { 0x383838 },
-            track: if light { 0xf4f6fb } else { 0x1c1c1c },
-            nav_selected: if light { 0xebf2ff } else { 0x2b333f },
-            on_accent: crate::theme::palette(cx).on_accent,
-            ..base
-        };
-    }
-    base
+    surface_for(palette(cx))
 }
 
-/// 主窗口的次要文字也会出现在侧栏、分段底色与整行悬停底色上。
-pub(crate) fn palette(cx: &App) -> Palette {
-    if crate::theme::in_host(cx) {
-        return crate::theme::palette(cx);
-    }
-    let light = crate::theme::is_light(cx);
-    Palette {
-        foreground: if light { 0x273340 } else { 0xe8edf3 },
-        muted: if light { 0x576575 } else { 0xa2aebe },
-        ..Palette::new(light)
-    }
-}
-
-fn surface_for(light: bool) -> Surface {
-    if light {
-        Surface {
-            page: 0xf7f8fa,
-            sidebar: 0xeff2f5,
-            card: 0xffffff,
-            raised: 0xffffff,
-            line: 0xdfe4e9,
-            track: 0xeff2f5,
-            nav_hover: 0xe5e9ee,
-            nav_selected: 0xd4ede4,
-            on_accent: 0xffffff,
-        }
-    } else {
-        Surface {
-            page: 0x16191e,
-            sidebar: 0x111418,
-            card: 0x20242b,
-            raised: 0x333a44,
-            line: 0x30363f,
-            track: 0x161a20,
-            nav_hover: 0x232830,
-            nav_selected: 0x17372f,
-            on_accent: 0x0d1f18,
-        }
+fn surface_for(p: Palette) -> Surface {
+    Surface {
+        page: p.page,
+        sidebar: blend(p.background, p.page, 35),
+        card: p.background,
+        raised: p.background,
+        line: blend(p.border, p.page, 25),
+        row_line: blend(p.border, p.background, 45),
+        track: p.page,
+        nav_hover: p.hover,
+        nav_selected: p.selected,
+        on_accent: p.on_accent,
     }
 }
 
@@ -111,8 +76,8 @@ pub(crate) fn text_width(
 pub(crate) fn section(title: impl Into<SharedString>, palette: Palette) -> Div {
     div().flex().flex_col().flex_shrink_0().gap_2().child(
         div()
-            .text_size(px(15.))
-            .line_height(px(24.))
+            .text_size(px(metrics().section))
+            .line_height(px(20.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(palette.foreground))
             .child(title.into()),
@@ -126,13 +91,13 @@ pub(crate) fn card(surface: Surface, rows: impl IntoIterator<Item = AnyElement>)
         .flex_col()
         .flex_shrink_0()
         .p_1()
-        .rounded(px(12.))
+        .rounded(px(metrics().card_radius))
         .border_1()
         .border_color(rgb(surface.line))
         .bg(rgb(surface.card));
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
-            card = card.child(div().h(px(1.)).mx_3().bg(rgb(surface.line)));
+            card = card.child(div().h(px(1.)).mx(px(10.)).bg(rgb(surface.row_line)));
         }
         card = card.child(row);
     }
@@ -173,7 +138,7 @@ fn row_text(title: SharedString, description: Option<SharedString>, palette: Pal
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(2.))
         .child(
             div()
                 .text_size(px(14.))
@@ -199,10 +164,10 @@ fn row_layout() -> Div {
         .flex()
         .items_center()
         .gap_4()
-        .min_h(px(56.))
-        .px_3()
-        .py(px(10.))
-        .rounded_lg()
+        .min_h(px(48.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(6.))
 }
 
 /// 纵向排列的表单块：小标题在上，输入或选项在下。
@@ -226,28 +191,35 @@ pub(crate) fn note(text: impl Into<SharedString>, palette: Palette) -> Div {
 
 /// 两种状态保持相同的滑块大小；切换由整行处理。
 pub(crate) fn switch(checked: bool, palette: Palette, surface: Surface) -> Div {
+    let m = metrics();
     div()
-        .relative()
-        .w(px(40.))
-        .h(px(22.))
+        .w(px(m.switch_width))
+        .h(px(m.switch_height))
         .flex_shrink_0()
+        .flex()
+        .items_center()
+        .when(checked, |d| d.justify_end())
+        .border_1()
+        .border_color(rgb(if checked {
+            palette.accent
+        } else {
+            surface.line
+        }))
+        .p(px(2.))
         .rounded_full()
         .bg(rgb(if checked {
             palette.accent
         } else {
-            palette.muted
+            palette.track_hover
         }))
         .child(
             div()
-                .absolute()
-                .top(px(3.))
-                .left(px(if checked { 21. } else { 3. }))
-                .size(px(16.))
+                .size(px(m.switch_height - 6.))
                 .rounded_full()
                 .bg(rgb(if checked {
                     surface.on_accent
                 } else {
-                    surface.page
+                    palette.muted
                 })),
         )
 }
@@ -268,10 +240,10 @@ pub(crate) fn segmented(surface: Surface) -> Div {
 
 /// 用主窗口的实际配色绘制缩略图。系统模式同时展示浅色侧栏与深色正文。
 fn theme_preview(mode: ThemeMode) -> Div {
-    let sidebar = surface_for(mode != ThemeMode::Dark);
-    let body = surface_for(mode == ThemeMode::Light);
     let nav_palette = Palette::new(mode != ThemeMode::Dark);
     let body_palette = Palette::new(mode == ThemeMode::Light);
+    let sidebar = surface_for(nav_palette);
+    let body = surface_for(body_palette);
     let bar = |width, color| {
         div()
             .w(gpui::relative(width))
@@ -457,7 +429,11 @@ pub(crate) fn button(
                 .bg(rgb(palette.accent))
                 .text_color(rgb(surface.on_accent))
                 .font_weight(FontWeight::SEMIBOLD)
-                .hover(|style| style.opacity(0.9))
+                .hover(move |style| {
+                    style
+                        .bg(rgb(palette.accent_hover))
+                        .border_color(rgb(palette.accent_hover))
+                })
         })
         .when(!primary, |button| {
             button
@@ -653,18 +629,9 @@ struct Hint(SharedString);
 impl gpui::Render for Hint {
     fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
-        let surface = surface(cx);
-        div()
+        crate::capture_toolbar::ui_kit::tip_panel(palette)
             .max_w(px(420.))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(surface.line))
-            .bg(rgb(surface.raised))
-            .text_size(px(12.))
             .line_height(px(18.))
-            .text_color(rgb(palette.foreground))
             .child(self.0.clone())
     }
 }

@@ -290,7 +290,7 @@ impl Render for PinToolFlyout {
                     .w_full()
                     .h(px(panel.height))
                     .p(px(FLYOUT_PADDING))
-                    .rounded_lg()
+                    .rounded(px(crate::ui_palette::metrics().card_radius))
                     .bg(rgb(p.background))
                     .border_1()
                     .border_color(rgb(p.border))

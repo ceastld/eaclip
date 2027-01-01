@@ -699,6 +699,12 @@ fn slider_domain(field: &Value) -> Option<SliderDomain> {
     SliderDomain::new(min, max, step)
 }
 
+fn settings_find_shortcut(event: &KeyDownEvent) -> bool {
+    let modifiers = &event.keystroke.modifiers;
+    let command = if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control };
+    command && modifiers.number_of_modifiers() == 1 && event.keystroke.key.eq_ignore_ascii_case("f")
+}
+
 fn settings_tab_direction(event: &KeyDownEvent) -> Option<bool> {
     let modifiers = &event.keystroke.modifiers;
     (event.keystroke.key.eq_ignore_ascii_case("tab")
@@ -4002,7 +4008,7 @@ impl SettingsForm {
         // A selected chip keeps the accepted GPUI look: no hover wash.
         let hover = self.hover_progress(&id, motion::SURFACE) * (1.0 - selected);
         let base_bg = if segmented {
-            mix_hsla(gpui::transparent_black(), palette.control_hover, selected)
+            mix_hsla(gpui::transparent_black(), palette.control, selected)
         } else {
             mix_hsla(palette.control, palette.selected, selected)
         };
@@ -4013,10 +4019,11 @@ impl SettingsForm {
         }
             .text_size(px(if self.compact { 12.0 } else { 13.0 }))
             .cursor_pointer()
-            .bg(mix_hsla(base_bg, palette.control_hover, hover))
+            .bg(mix_hsla(base_bg, if segmented { palette.selected } else { palette.control_hover }, hover))
             .border_color(mix_hsla(base_border, palette.control_hover_border, hover))
-            .when(segmented, |chip| chip.border_color(gpui::transparent_black())
-                .flex_1().rounded(px(5.0))
+            .when(segmented, |chip| chip
+                .border_color(mix_hsla(gpui::transparent_black(), palette.control_border, selected))
+                .justify_center().flex_1().rounded(px(5.0))
                 .when(active, |chip| chip.font_weight(FontWeight::SEMIBOLD)))
             .text_color(mix_hsla(
                 color(&t.text_secondary),
@@ -4056,12 +4063,18 @@ impl SettingsForm {
                 text_color={color(&t.text)} cursor_pointer />
         }
             .on_hover(Self::hover_listener(id, cx))
-            .child(widgets::theme_thumbnail(variant, t))
-            .child(rsx! {
-                <div text_size={px(12.0)} font_weight={FontWeight::MEDIUM}>
-                    {label}
-                </div>
+            .child(if variant == "custom" {
+                let value = |key| self.field(key).and_then(|field| field["value"].as_str());
+                let custom = crate::custom_theme::custom_colors(value("WindowBackgroundColor"), value("FontForegroundColor"));
+                widgets::theme_thumbnail(variant, &custom)
+            } else {
+                widgets::theme_thumbnail(variant, t)
             })
+            .child(div().flex().items_center().justify_between().gap(px(3.))
+                .text_size(px(12.)).font_weight(FontWeight::MEDIUM)
+                .child(div().min_w_0().truncate().child(label))
+                .when(active, |row| row.child(svg().path(self.tokens.icons["check"].clone())
+                    .size(px(14.)).flex_none().text_color(color(&t.accent)))))
     }
 
     fn small_button(
@@ -4311,7 +4324,7 @@ impl SettingsForm {
                                 size={px(knob)} rounded_full
                                 bg={mix_hsla(
                                 color(&t.text_muted),
-                                gpui::white(),
+                                color(&t.surface),
                                 on_progress,
                             )} />
                         },
@@ -4413,8 +4426,10 @@ impl SettingsForm {
                     .cloned()
                     .unwrap_or_default();
                 if !self.compact && full_width_settings_choice(&self.config_id, &key) {
-                    // app-shell-content includes the sidebar; match its 560px breakpoint.
-                    let columns = if f32::from(window.viewport_size().width) <= 560.0 { 2 } else { 4 };
+                    // Leave room for the selection tick beside a localized name.
+                    let min_card = if displayed_language() == LanguageMode::English { 132. } else { 102. };
+                    let columns = if widgets::row_width(f32::from(window.viewport_size().width), s)
+                        < 4. * min_card + 30. { 2 } else { 4 };
                     return rsx! {
                         <div w_full min_w_0 flex flex_col gap={px(10.0)} />
                     }
@@ -4991,7 +5006,22 @@ impl SettingsForm {
         let key = field["key"].as_str().unwrap_or_default();
         let clipboard = self.standalone_window && !self.compact && self.config_id == "clip";
         let caption = clipboard.then(|| settings_clipboard::caption(key)).flatten();
-        let field_icon = clipboard.then(|| settings_clipboard::field_icon(key)).flatten();
+        let field_icon = if clipboard {
+            settings_clipboard::field_icon(key)
+        } else if self.standalone_window && !self.compact {
+            match key {
+                "LaunchAtStartup" => Some("play"),
+                "RunAsAdministrator" => Some("desktop"),
+                "UiThemeMode" => Some("sliders"),
+                "UiLanguage" => Some("text"),
+                "WindowBackgroundImagePath" => Some("image"),
+                "PanelStyle" => Some("open-panel"),
+                "ShowWindowLocation1" => Some("layout-sidebar"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let inline_description = inline_settings_description(&self.config_id, key, self.compact);
         let field_label = field["key"].as_str()
             .filter(|_| self.standalone_window && !self.compact)
@@ -5145,6 +5175,12 @@ impl Render for SettingsForm {
         let t = tokens.theme(self.dark);
         let s = &tokens.settings;
         let palette = self.palette(t);
+        #[cfg(all(windows, feature = "fusion"))]
+        if self.config_id == "trigger" {
+            rustshot::embedded_view::ActionList::prepare_controls(
+                t, self.dark, cliphost_core::i18n::is_english(), cx,
+            );
+        }
         let mut root = rsx! {
             <div id={"settings-form"} w_full min_w_0 flex_none flex flex_col />
         }
@@ -5375,6 +5411,7 @@ pub struct SettingsWindow {
     schema_errors: HashMap<String, String>,
     window_message: Option<String>,
     last_nav_item: Option<(usize, Pixels)>,
+    window_focus: FocusHandle,
     clip_nav_focus: FocusHandle,
     scroll: ScrollHandle,
     scrollbar: ScrollbarState,
@@ -5652,6 +5689,20 @@ impl SettingsWindow {
         #[cfg(all(windows, feature = "fusion"))]
         if self.active == "trigger" && !self.search_query.is_active()
             && self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx)) {
+            return;
+        }
+        if settings_find_shortcut(event) && self.leave.is_none()
+            && !self.page_keys_blocked(window, cx) && self.projection_allowed(cx)
+        {
+            #[cfg(all(windows, feature = "fusion"))]
+            if capture_page(&self.active) && !self.search_query.is_active()
+                && self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx)) {
+                return;
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            self.search_input.read(cx).focus_handle().focus(window);
+            self.search_input.update(cx, |input, cx| input.select_all_text(cx));
             return;
         }
         if capture_page(&self.active) && !self.search_query.is_active() {
@@ -6315,6 +6366,7 @@ impl SettingsWindow {
             schema_errors: HashMap::new(),
             window_message: None,
             last_nav_item: None,
+            window_focus: cx.focus_handle(),
             clip_nav_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
@@ -7469,6 +7521,11 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Navigation blurs the previous editor. Keep window shortcuts available
+        // on pages without an active field, without focusing the search input.
+        if window.focused(cx).is_none() && self.leave.is_none() && !self.closed {
+            self.window_focus.focus(window);
+        }
         let tokens = self.tokens.clone();
         let t = tokens.theme(self.dark);
         let s = &tokens.settings;
@@ -7488,7 +7545,7 @@ impl Render for SettingsWindow {
         });
         let geometry = SettingsGeometry::new(f32::from(window.viewport_size().width), s);
         let close_hover = color(&t.tertiary);
-        let item_hover = palette.control_hover;
+        let item_hover = mix_hsla(palette.sidebar, palette.selected, 0.55);
         let close_id = SharedString::from("settings-close");
         let close_progress = self.hover_progress(&close_id);
         let matches = &self.search_results;
@@ -7509,8 +7566,12 @@ impl Render for SettingsWindow {
         if !super_menu_visible {
             self.super_menu_sections.clear_layout();
         }
+        let viewport = f32::from(window.viewport_size().width);
+        let search_width = (viewport * 0.40).clamp(236., 420.).min((viewport - sidebar_width - 70.).max(120.));
+        let search_start = ((viewport - search_width) * 0.5).max(sidebar_width);
+        let search_empty = self.search_input.read(cx).text().is_empty();
         let search_bar = rsx! {
-            <div id={"settings-titlebar-search"} w={px(260.0)} ml={px(padding)} min_w_0 flex_none
+            <div id={"settings-titlebar-search"} w={px(search_width)} ml={px(search_start - sidebar_width)} min_w_0 flex_none
                 flex items_center gap={px(8.0)} />
         }
             // 图标、边框留白和清除按钮也不能冒泡成标题栏拖动。
@@ -7521,7 +7582,7 @@ impl Render for SettingsWindow {
             .child(
                 rsx! {
                     <div flex flex_1 min_w_0 gap={px(4.0)} pl={px(10.0)} items_center
-                        rounded={px(8.0)} border_1 />
+                        rounded={px(6.0)} border_1 />
                 }
                     .border_color(
                         if self.search_input.read(cx).focus_handle().is_focused(window) {
@@ -7542,9 +7603,15 @@ impl Render for SettingsWindow {
                         <div flex_1 min_w_0>
                             {self.search_input.clone()}
                         </div>
-                    }),
+                    })
+                    .when(search_empty && search_width >= 260., |bar| bar.child(
+                        div().flex_none().mr(px(7.)).px(px(5.)).py(px(1.)).border_1()
+                            .border_color(palette.card_border).rounded(px(4.))
+                            .bg(palette.control_hover).text_color(palette.description)
+                            .text_size(px(11.)).child(if cfg!(target_os = "macos") { "⌘ F" } else { "Ctrl+F" })
+                    )),
             )
-            .when(!self.search_input.read(cx).text().is_empty(), |bar| {
+            .when(!search_empty, |bar| {
                 let clear_id = SharedString::from("settings-search-clear");
                 let clear_hover = self.hover_progress(&clear_id);
                 bar.child(
@@ -7575,7 +7642,7 @@ impl Render for SettingsWindow {
                     ))
                 });
             gpui::img(gpui::ImageSource::Image(std::sync::Arc::clone(&ICON)))
-                .size(px(l.chrome_icon_size))
+                .size(px(21.))
                 .flex_none()
         };
         #[cfg(not(all(windows, feature = "fusion")))]
@@ -7607,7 +7674,7 @@ impl Render for SettingsWindow {
             .child(
                 rsx! {
                     <div flex flex_none w={px(sidebar_width)} h_full px={px(16.0)} items_center
-                        gap={px(8.0)} text_size={px(13.0)} text_color={color(&t.text_secondary)}>
+                        gap={px(10.0)} text_size={px(15.0)} font_weight={FontWeight::MEDIUM} text_color={color(&t.text)}>
                         {product_icon}
                         {"EaClip"}
                     </div>
@@ -7615,9 +7682,24 @@ impl Render for SettingsWindow {
             )
             .child(search_bar)
             .child(div().flex_1().min_w_0().h_full())
+            .when(viewport - search_start - search_width >= 154., |bar| {
+                bar.child(div().id("settings-getting-started").flex_none().h(px(30.)).mr(px(10.))
+                    .px(px(9.)).flex().items_center().gap(px(6.)).rounded(px(6.))
+                    .text_color(color(&t.text_secondary)).text_size(px(12.)).cursor_pointer()
+                    .hover(|s| s.bg(palette.control))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.leave.is_none() {
+                            this.window_message = onboarding::open(this.host.clone(), false, cx).err();
+                            cx.notify();
+                        }
+                    }))
+                    .child(svg().path(tokens.icons["play"].clone()).size(px(14.)).text_color(color(&t.accent)))
+                    .child(tr("使用引导", "Get started")))
+            })
             .child(
                 rsx! {
-                    <div id={close_id.clone()} size={px(l.chrome_button_size)} mr={px(12.0)}
+                    <div id={close_id.clone()} size={px(30.)} mr={px(9.0)}
                         flex_none flex items_center justify_center rounded={px(4.0)}
                         cursor_pointer
                         bg={mix_hsla(
@@ -7651,7 +7733,7 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(1.0))
-            .bg(if self.background_snapshot.is_some() { palette.sidebar } else { palette.page })
+            .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.sidebar_border)
             .when(searching, |nav| {
@@ -7659,7 +7741,7 @@ impl Render for SettingsWindow {
                     widgets::navigation_row(s)
                         .id("settings-all-results")
                         .when(self.search_query.scope().is_none(), |item| {
-                            item.bg(palette.control_hover).child(widgets::navigation_marker(t))
+                            item.bg(palette.selected).child(widgets::navigation_marker(t))
                         })
                         .text_color(color(&t.text))
                         .child(
@@ -7697,14 +7779,11 @@ impl Render for SettingsWindow {
                         .or_else(|| settings_layout::page_label(id)).unwrap_or(label).to_string();
                     if !searching && previous_group != Some(group) {
                         if let Some(heading) = settings_nav_group_label(group) {
-                            rows.push(rsx! {
-                                <div flex_none px={px(10.0)} pb={px(2.0)} text_size={px(11.0)}
-                                    line_height={px(18.0)} text_color={color(&t.text_muted)}>
-                                    {heading}
-                                </div>
-                            }
-                                .when(previous_group.is_some(), |heading| heading.mt(px(3.0)).pt(px(3.0))
-                                    .border_t_1().border_color(palette.row_border))
+                            rows.push(div().flex_none().h(px(27.)).px(px(10.)).flex()
+                                .items_center().gap(px(9.)).text_size(px(12.))
+                                .text_color(palette.description)
+                                .child(heading)
+                                .child(div().flex_1().h(px(1.)).bg(palette.sidebar_border))
                                 .into_any_element());
                         }
                     }
@@ -7742,7 +7821,7 @@ impl Render for SettingsWindow {
                             .min_h(px(30.)).h(px(30.)).line_height(px(20.)).py(px(4.))
                             .id(nav_id.clone())
                             .when(active, |item| {
-                                item.bg(if cfg!(all(windows, feature = "fusion")) {palette.selected} else {palette.control_hover}).text_color(color(&t.text))
+                                item.bg(palette.selected).text_color(color(&t.text))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(widgets::navigation_marker(t))
                             })
@@ -7826,7 +7905,7 @@ impl Render for SettingsWindow {
                                     .ml(px(18.0)).min_h(px(30.0)).h(px(30.0))
                                     .text_size(px(s.description_font_size))
                                     .text_color(color(if active { &t.text } else { &t.text_secondary }))
-                                    .when(active, |row| row.bg(palette.control_hover)
+                                    .when(active, |row| row.bg(palette.selected)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(widgets::navigation_marker(t)))
                                     .when(!active, |row| row.hover(|style| style.bg(palette.control_hover)))
@@ -7868,7 +7947,7 @@ impl Render for SettingsWindow {
             // Intrinsic sizing can otherwise wrap labels at min-content width
             // and place the next card over the wrapped rows.
             .when(searching || matches!(self.active.as_str(), "clip" | "user" | "menu_global" | DEVICES_PAGE | DATA_PAGE), |flow| {
-                flow.w(px((geometry.content_width - 2.0 * (padding - geometry.content_padding)).max(0.0).min(760.0)))
+                flow.w(px((geometry.content_width - 2.0 * (padding - geometry.content_padding)).max(0.0).min(widgets::COLUMN_WIDTH)))
             });
         if !searching && self.active == "menu_global" {
             flow = flow.gap(px(28.0));
@@ -7927,11 +8006,31 @@ impl Render for SettingsWindow {
                     ),
             );
         }
+        if !searching {
+            let heading = match self.active.as_str() {
+                "clip" => Some(clip_page.label()),
+                "global" | "panel" => settings_layout::page_label(&self.active),
+                "quickPaste" => Some(tr("便捷粘贴", "Quick paste")),
+                _ => None,
+            };
+            if let Some(heading) = heading {
+                flow = flow.child(div().text_size(px(s.page_title_font_size))
+                    .font_weight(FontWeight::SEMIBOLD).child(heading));
+            }
+        }
         if searching {
             let visible = matches
                 .iter()
                 .filter(|item| settings_scope_includes(self.search_query.scope(), &item.config_id))
                 .collect::<Vec<_>>();
+            if !visible.is_empty() {
+                let count: usize = visible.iter().map(|item| item.count()).sum();
+                flow = flow.child(div().flex().items_center().gap(px(10.))
+                    .child(div().text_size(px(s.page_title_font_size)).font_weight(FontWeight::SEMIBOLD)
+                        .child(tr("搜索结果", "Search results")))
+                    .child(widgets::description(palette).rounded(px(5.)).bg(palette.selected)
+                        .px(px(7.)).text_color(color(&t.accent)).child(count.to_string())));
+            }
             if visible.is_empty() && !self.schema_loading {
                 flow = flow.child(
                     rsx! {
@@ -8269,7 +8368,7 @@ impl Render for SettingsWindow {
                 } else { tr("恢复为进入当前分类时的配置，包含已自动保存的修改；切换分类后更新基准。", "Restore settings from when this category was opened, including saved changes. Switching categories resets the baseline.") }.into(), t.clone()))))
             .children((!data_locked).then(|| rsx! {
                 <div id={"settings-save-help"} flex_none cursor_pointer>
-                    {"ⓘ"}
+                    {svg().path(tokens.icons["info"].clone()).size(px(15.)).text_color(palette.description)}
                 </div>
             }
                 .tooltip(settings_help(if action_list {
@@ -8367,6 +8466,7 @@ impl Render for SettingsWindow {
                 bg={color(&self.base_tokens.theme(self.dark).background)}
                 text_color={color(&t.text)} font_family={tokens.typography.font_family.clone()} />
         }
+            .track_focus(&self.window_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !(this.text_actions_manager && !this.search_query.is_active() && event.keystroke.key == "tab") {
                     this.key_down(event, window, cx);
@@ -8390,6 +8490,19 @@ impl Render for SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_shortcut_matches_only_the_advertised_chord() {
+        let event = |key: &str| KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+        };
+        let shortcut = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
+        assert!(settings_find_shortcut(&event(shortcut)));
+        for key in ["f", "alt-f", "ctrl-shift-f", "ctrl-a"] {
+            assert!(!settings_find_shortcut(&event(key)));
+        }
+    }
 
     #[test]
     fn main_window_pages_group_navigation_and_join_search() {

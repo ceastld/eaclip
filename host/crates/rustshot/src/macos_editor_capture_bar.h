@@ -547,7 +547,8 @@
             (!NSEqualRects(button.frame,box) || !button.enabled || [self stripOptions:button].count < 2))
             [bar dismiss];
         button.frame = box;
-        button.selectedTool = button.tag == self.tool || button.tag == RSEComplete;
+        button.selectedTool = button.tag == self.tool;
+        button.primaryAction = button.tag == RSEComplete;
         button.keyBadge = @{@(RSEEdit):@"0",@(RSEScroll):@"L",@(RSEMovie):@"G"}[@(button.tag)];
         if (item.kind == 3 && item.index < 9) button.keyBadge = @(item.index+1).stringValue;
         button.over = ^(NSButton *sender, BOOL entered) { [weak hoverTool:sender entered:entered]; };

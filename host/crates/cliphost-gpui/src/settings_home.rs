@@ -314,24 +314,6 @@ impl HomeSettingsPage {
             .tooltip(settings_help(detail.into(), t.clone()))
     }
 
-    fn switch(&self, on: bool, t: &ThemeTokens, palette: SettingsPalette) -> Div {
-        let s = &self.tokens.settings;
-        let knob = (s.switch_height - 6.0).max(1.0);
-        let travel = (s.switch_width - 6.0 - knob).max(0.0);
-        div()
-            .flex_none()
-            .w(px(s.switch_width))
-            .h(px(s.switch_height))
-            .rounded_full()
-            .border_1()
-            .border_color(if on { color(&t.accent) } else { palette.control_border })
-            .p(px(2.0))
-            .flex()
-            .bg(color(if on { &t.accent } else { &t.tertiary }))
-            .child(div().relative().left(px(if on { travel } else { 0.0 })).flex_none().size(px(knob))
-                .rounded_full().bg(if on { gpui::white() } else { color(&t.text_muted) }))
-    }
-
     fn window_behavior(&self, width: f32, t: &ThemeTokens, palette: SettingsPalette, cx: &Context<Self>) -> Div {
         let s = &self.tokens.settings;
         let show_tray = self.status["showTrayIcon"] != false;
@@ -344,7 +326,7 @@ impl HomeSettingsPage {
                 .when(side_by_side, |label| label.gap(px(10.))
                     .child(svg().path(self.icon("desktop")).size(px(20.)).flex_none().text_color(color(&t.accent))))
                 .child(tr("显示托盘图标", "Show tray icon"))))
-            .child(self.switch(show_tray, t, palette))
+            .child(widgets::switch(show_tray, s, t, palette))
             .when(enabled, |row| row.cursor_pointer().hover(|style| style.bg(palette.row_hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.command(
                     json!({"kind": "mainHostCommand", "command": "setShowTrayIcon", "show": !show_tray}), window, cx))));
@@ -361,11 +343,11 @@ impl HomeSettingsPage {
                 .py(px(3.0))
                 .flex()
                 .items_center()
-                .rounded(px(5.0))
+                .rounded(px(5.0)).border_1().border_color(gpui::transparent_black())
                 .text_size(px(13.0))
                 .text_color(color(if active { &t.text } else { &t.text_secondary }))
-                .when(active, |chip| chip.bg(palette.selected).font_weight(FontWeight::SEMIBOLD))
-                .when(!active && enabled, |chip| chip.cursor_pointer().hover(|style| style.bg(palette.control_hover))
+                .when(active, |chip| chip.bg(palette.control).border_color(palette.control_border).font_weight(FontWeight::SEMIBOLD))
+                .when(!active && enabled, |chip| chip.cursor_pointer().hover(|style| style.bg(palette.selected))
                     .on_click(cx.listener(move |this, _, window, cx| this.command(
                         json!({"kind": "mainHostCommand", "command": "setCloseBehavior", "behavior": behavior}), window, cx))))
                 .child(label)
@@ -436,7 +418,7 @@ impl HomeSettingsPage {
         match self.account_state {
             AccountState::SignedOut(_) => {
                 actions = actions.child(button("alinko-login", tr("登录", "Sign in"), Account::sign_in)
-                    .bg(accent).border_color(accent).text_color(gpui::white())
+                    .bg(accent).border_color(accent).text_color(color(&t.surface))
                     .tooltip(settings_help(tr(
                         "可在浏览器中登录或用邮箱注册。登录后自动查找同账号设备，云端收藏和剪贴板同步可分别开启。",
                         "Sign in or register by email in your browser to discover your devices. Favorites and clipboard sync are optional and independent."
@@ -484,7 +466,7 @@ impl HomeSettingsPage {
             tr("打开云端编辑器", "Open cloud editor"),
             t, controls).tooltip(settings_help(hint.into(), t.clone()));
         if available {
-            editor.when(!self.cloud_confirming, |button| button.bg(accent).border_color(accent).text_color(gpui::white()))
+            editor.when(!self.cloud_confirming, |button| button.bg(accent).border_color(accent).text_color(color(&t.surface)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     crate::favorites::open_cloud_editor(&this.host, cx)
                 }))
@@ -606,7 +588,7 @@ impl HomeSettingsPage {
             let buttons = div().flex().flex_wrap().justify_end().gap(px(6.))
                 .child(button("cancel", tr("取消", "Cancel")))
                 .child(button("enable", tr("确认合并并同步", "Merge and sync"))
-                    .bg(accent).border_color(accent).text_color(gpui::white()));
+                    .bg(accent).border_color(accent).text_color(color(&t.surface)));
             let review = widgets::row(true, false, &self.tokens.settings)
                 .child(widgets::description(palette).child(tr(
                     "首次合并保留两端独有的收藏。同一收藏夹沿用云端名称和归属，合并成员。不同正文保留副本。之后自动双向同步，云端由服务端加密保存。",
@@ -674,15 +656,19 @@ impl Render for HomeSettingsPage {
         if self.flows.open && self.host.capture_enabled() {
             return self.flow_page(&t, palette, cx);
         }
+        let geometry = SettingsGeometry::new(f32::from(window.viewport_size().width), &s);
         let version = self.version();
         let title = rsx! {
             <div flex items_center flex_wrap gap={px(10.0)}>
-                <div text_size={px(18.0)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) {home_page_label()}else{"EaClip"}}</div>
-                {widgets::description(palette).child(version)}
+                <div text_size={px(s.page_title_font_size)} font_weight={FontWeight::SEMIBOLD}>{if cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) {home_page_label()}else{"EaClip"}}</div>
+                {widgets::description(palette).px(px(7.)).rounded(px(5.)).border_1()
+                    .border_color(palette.card_border).child(version)}
             </div>
         };
         #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
-        let title = title.child(self.capture_switch(&t, palette, cx));
+        let title = title.when(geometry.content_width >= 460., |title| {
+            title.child(self.capture_switch(&t, palette, cx))
+        });
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let title = title.child(rsx! {
             <div h={px(20.0)} px={px(8.0)} flex items_center gap={px(5.0)} rounded_full
@@ -692,12 +678,13 @@ impl Render for HomeSettingsPage {
                 {tr("剪贴板监听中", "Capturing")}
             </div>
         });
-        let header = rsx! {
-            <div w_full flex_none flex flex_wrap items_center justify_between gap={px(8.0)}>
-                {title}
-                {self.home_actions(&t, palette, cx)}
-            </div>
-        };
+        let header = div().w_full().flex_none().flex().flex_wrap().items_center().justify_between()
+            .gap(px(8.)).child(title)
+            .child(self.home_actions(&t, palette, cx).ml_auto());
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+        let header = header.when(geometry.content_width < 460., |header| {
+            header.child(div().w_full().flex().child(self.capture_switch(&t, palette, cx)))
+        });
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]
         let tiles = rsx! { <div w_full flex flex_wrap gap={px(8.0)} /> }
             .child(self.tile("clipboard", "clipboard", tr("剪贴板设置", "Clipboard settings"),
@@ -743,7 +730,7 @@ impl Render for HomeSettingsPage {
                 widgets::note(message.clone(), palette).text_color(color(if *error { &t.error } else { &t.accent }))
             }));
         #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
-        let top = top.child(self.workspace(&t, palette, cx));
+        let top = top.child(self.workspace(geometry.content_width, &t, palette, cx));
         #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         let top = top.child(self.cloud_card(&t, palette, cx));
         let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
@@ -757,7 +744,7 @@ impl Render for HomeSettingsPage {
         let page = page.child(self.session_controls(&t, palette, cx));
         #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         let page = {
-            let width = SettingsGeometry::new(f32::from(window.viewport_size().width), &s).row_inner_width;
+            let width = geometry.row_inner_width;
             page.child(self.window_behavior(width, &t, palette, cx)
                 .child(self.app_actions(&t, palette, cx)))
         };

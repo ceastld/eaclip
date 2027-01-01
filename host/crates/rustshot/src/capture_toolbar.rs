@@ -302,97 +302,8 @@ pub(crate) fn tool_description(tool: Tool) -> (&'static str, &'static str) {
         .expect("全部工具都有显示描述")
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Palette {
-    pub background: u32,
-    pub foreground: u32,
-    pub muted: u32,
-    pub border: u32,
-    pub hover: u32,
-    pub selected: u32,
-    pub accent: u32,
-    pub on_accent: u32,
-    pub danger: u32,
-    /// 分段槽、数值框、下拉与输入框底；悬停与滑杆未填充段用 `track_hover`。
-    pub track: u32,
-    pub track_hover: u32,
-    /// 选中色块的外环；不用强调绿，免得和绿色色块混淆。
-    pub ring: u32,
-    /// 色点内描边，RGBA（`0xRRGGBBAA`），用 `rgba` 绘制。
-    pub swatch_edge: u32,
-    pub tip_bg: u32,
-    pub tip_fg: u32,
-    pub tip_muted: u32,
-    pub accent_hover: u32,
-    /// 删除悬停底，RGBA（`0xRRGGBBAA`）。
-    pub danger_bg: u32,
-    /// 截图左下提示卡（快捷键、状态）用中性石墨面，不随工具栏的蓝灰底；均为 RGBA。
-    pub hint_bg: u32,
-    pub hint_border: u32,
-    pub hint_fg: u32,
-    pub hint_muted: u32,
-    /// 按键芯片底；鼠标操作芯片不填底，用 `hint_muted` 虚线描边。
-    pub hint_chip: u32,
-}
-impl Palette {
-    pub fn new(light: bool) -> Self {
-        let [background, foreground, muted, border, hover, selected, accent] =
-            toolbar_primary::colors(light);
-        if light {
-            Self {
-                background,
-                foreground,
-                muted,
-                border,
-                hover,
-                selected,
-                accent,
-                on_accent: 0xffffff,
-                danger: 0xc62828,
-                track: 0xeef2f5,
-                track_hover: 0xe1e8ed,
-                ring: 0x374351,
-                swatch_edge: 0x0000_0029,
-                tip_bg: 0x2b333c,
-                tip_fg: 0xf4f7f9,
-                tip_muted: 0xb3bec9,
-                accent_hover: 0x0e5a40,
-                danger_bg: 0xc628_281a,
-                hint_bg: 0xfbfbfb_e6,
-                hint_border: 0x000000_14,
-                hint_fg: 0x1c1c1c_ff,
-                hint_muted: 0x1c1c1c_8f,
-                hint_chip: 0x000000_0f,
-            }
-        } else {
-            Self {
-                background,
-                foreground,
-                muted,
-                border,
-                hover,
-                selected,
-                accent,
-                on_accent: 0x10231c,
-                danger: 0xff737f,
-                track: 0x262c35,
-                track_hover: 0x323b47,
-                ring: 0xe6edf3,
-                swatch_edge: 0xffff_ff33,
-                tip_bg: 0x0b0e12,
-                tip_fg: 0xe6edf3,
-                tip_muted: 0x8f9cab,
-                accent_hover: 0x5bd8ac,
-                danger_bg: 0xff73_7f24,
-                hint_bg: 0x262628_dc,
-                hint_border: 0xffffff_12,
-                hint_fg: 0xf3f3f3_ff,
-                hint_muted: 0xf3f3f3_94,
-                hint_chip: 0xffffff_1a,
-            }
-        }
-    }
-}
+pub(crate) use crate::ui_palette::Palette;
+
 pub(crate) fn grip_icon(p: Palette) -> gpui::Svg {
     toolbar_icons::action(Icon::Grip, p.muted)
         .w(px(10.))
@@ -452,7 +363,8 @@ impl CaptureView {
             .text_color(rgb(if active { p.accent } else { p.foreground }))
             .bg(if active { rgb(p.selected) } else { rgba(0) })
             .when(enabled, |d| {
-                d.cursor_pointer().hover(move |s| s.bg(rgb(p.hover)))
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(rgb(if active { p.selected } else { p.hover })))
             })
             .when(!enabled, |d| d.opacity(0.4))
             .child(label.into())
@@ -468,7 +380,7 @@ impl CaptureView {
             .top(px(rect.y))
             .w(px(rect.width))
             .h(px(rect.height))
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .bg(rgb(p.background))
             .border_1()
             .border_color(rgb(p.border))
@@ -552,7 +464,7 @@ impl CaptureView {
             .rounded_md()
             .cursor_pointer()
             .bg(if active { rgb(p.selected) } else { rgba(0) })
-            .hover(move |s| s.bg(rgb(p.hover)))
+            .hover(move |s| s.bg(rgb(if active { p.selected } else { p.hover })))
             .text_color(rgb(color))
             .child(toolbar_icons::icon(tool, color))
             .when_some(shortcut, |d, key| d.child(self.shortcut_badge(key)))
@@ -579,15 +491,15 @@ impl CaptureView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::new(self.light_theme);
-        let active = id == "copy"
-            || (id == "more"
-                && (self.toolbar_panel.more()
-                    || !matches!(self.editor.tool, Tool::Crop | Tool::Edit)
-                        && !self
-                            .toolbar_config
-                            .slots()
-                            .iter()
-                            .any(|slot| slot.contains(self.editor.tool))));
+        let primary = id == "copy";
+        let active = id == "more"
+            && (self.toolbar_panel.more()
+                || !matches!(self.editor.tool, Tool::Crop | Tool::Edit)
+                    && !self
+                        .toolbar_config
+                        .slots()
+                        .iter()
+                        .any(|slot| slot.contains(self.editor.tool)));
         div()
             .relative()
             .id(id)
@@ -598,13 +510,28 @@ impl CaptureView {
             .justify_center()
             .rounded_md()
             .opacity(if enabled { 1. } else { 0.3 })
-            .bg(if active { rgb(p.selected) } else { rgba(0) })
+            .when(primary, |d| d.bg(rgb(p.accent)))
+            .when(active, |d| d.bg(rgb(p.selected)))
             .when(enabled, |d| {
-                d.cursor_pointer().hover(move |s| s.bg(rgb(p.hover)))
+                d.cursor_pointer().hover(move |s| {
+                    s.bg(rgb(if primary {
+                        p.accent_hover
+                    } else if active {
+                        p.selected
+                    } else {
+                        p.hover
+                    }))
+                })
             })
             .child(toolbar_icons::action(
                 icon,
-                if active { p.accent } else { p.foreground },
+                if primary {
+                    p.on_accent
+                } else if active {
+                    p.accent
+                } else {
+                    p.foreground
+                },
             ))
             .when_some(badge, |d, badge| d.child(self.shortcut_badge(badge.into())))
             .child(self.probe(id))
@@ -1612,8 +1539,13 @@ impl CaptureView {
                     .justify_center()
                     .rounded(px(6.))
                     .when(enabled, |d| {
-                        d.cursor_pointer()
-                            .hover(move |s| s.bg(rgb(if danger { p.danger_bg } else { p.hover })))
+                        d.cursor_pointer().hover(move |s| {
+                            s.bg(if danger {
+                                rgba(p.danger_bg)
+                            } else {
+                                rgb(p.hover).into()
+                            })
+                        })
                     })
                     .when(!enabled, |d| d.opacity(0.32))
                     .child(toolbar_icons::action(item.icon, p.foreground).size(px(16.)))
@@ -1794,7 +1726,7 @@ impl CaptureView {
                     .top(px(preview.y))
                     .w(px(preview.width))
                     .h(px(preview.height))
-                    .rounded_lg()
+                    .rounded(px(crate::ui_palette::metrics().card_radius))
                     .border_2()
                     .border_color(rgb(Palette::new(self.light_theme).accent)),
             );

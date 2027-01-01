@@ -1026,7 +1026,7 @@ fn strip(
                         0.,
                         breadth,
                     ))
-                    .bg(rgb(t.blue))
+                    .bg(rgb(t.accent))
                     .into_any_element(),
                 );
             }

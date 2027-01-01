@@ -20,12 +20,8 @@ impl Render for Tip {
         tip_body(crate::theme::palette(cx), &self.0)
     }
 }
-/// 各窗口自有的提示视图也用这份外观，保证截图、贴图、长截图与设置一致。
-pub(crate) fn tip_body(p: Palette, text: &str) -> gpui::Div {
-    let (head, rest) = match text.split_once(" · ") {
-        Some((head, rest)) => (head.to_owned(), Some(rest.to_owned())),
-        None => (text.to_owned(), None),
-    };
+/// 截图、贴图与设置页的普通说明和多行说明共享同一个外框。
+pub(crate) fn tip_panel(p: Palette) -> gpui::Div {
     div()
         .px(px(8.))
         .py(px(5.))
@@ -35,7 +31,17 @@ pub(crate) fn tip_body(p: Palette, text: &str) -> gpui::Div {
         .border_color(rgb(p.border))
         .shadow_md()
         .text_size(px(12.))
+        .line_height(px(16.))
         .text_color(rgb(p.foreground))
+}
+
+/// 各窗口自有的提示视图也用这份外观，保证截图、贴图、长截图与设置一致。
+pub(crate) fn tip_body(p: Palette, text: &str) -> gpui::Div {
+    let (head, rest) = match text.split_once(" · ") {
+        Some((head, rest)) => (head.to_owned(), Some(rest.to_owned())),
+        None => (text.to_owned(), None),
+    };
+    tip_panel(p)
         .flex()
         .items_center()
         .gap(px(6.))

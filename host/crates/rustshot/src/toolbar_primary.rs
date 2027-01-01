@@ -128,23 +128,23 @@ pub(crate) fn primary_rows(items: &[f32], width: f32) -> f32 {
     )
 }
 
-/// Background, foreground, muted text, border, hover, selection and accent.
-pub(crate) const fn colors(light: bool) -> [u32; 7] {
-    if light {
-        [
-            0xfafcfe, 0x374351, 0x667482, 0xdce3e9, 0xeaf0f3, 0xdcefe7, 0x126d4e,
-        ]
-    } else {
-        [
-            0x1d222a, 0xd9e2e9, 0x8997a6, 0x3d4651, 0x303a45, 0x28473d, 0x40ce9d,
-        ]
-    }
-}
-
+/// Native index order is shared with RSEBarButton in macos_editor_strip.h.
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(target_os = "macos", no_mangle)]
 extern "C" fn rustshot_toolbar_color(light: bool, index: usize) -> u32 {
-    colors(light).get(index).copied().unwrap_or_default()
+    let p = crate::ui_palette::Palette::new(light);
+    [
+        p.background,
+        p.foreground,
+        p.muted,
+        p.border,
+        p.hover,
+        p.selected,
+        p.accent,
+    ]
+    .get(index)
+    .copied()
+    .unwrap_or_default()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -425,8 +425,14 @@ mod tests {
             );
         }
         assert_eq!(sentinel.kind, 42);
-        assert_eq!(rustshot_toolbar_color(true, 0), 0xfafcfe);
-        assert_eq!(rustshot_toolbar_color(false, 6), 0x40ce9d);
+        assert_eq!(
+            rustshot_toolbar_color(true, 0),
+            crate::ui_palette::Palette::new(true).background
+        );
+        assert_eq!(
+            rustshot_toolbar_color(false, 6),
+            crate::ui_palette::Palette::new(false).accent
+        );
         assert_eq!(rustshot_toolbar_color(false, 7), 0);
     }
 

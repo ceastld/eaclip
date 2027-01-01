@@ -46,16 +46,8 @@ pub(crate) struct Tip {
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(cx);
-        div()
+        crate::capture_toolbar::ui_kit::tip_panel(p)
             .max_w(px(260.))
-            .px(px(8.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .bg(rgb(p.tip_bg))
-            .text_color(rgb(p.tip_fg))
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .shadow_md()
             .flex()
             .flex_col()
             .gap(px(3.))
@@ -67,19 +59,14 @@ impl Render for Tip {
                     .gap(px(10.))
                     .child(self.title.clone())
                     .when_some(self.key.clone(), |row, key| {
-                        row.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(p.tip_muted))
-                                .child(key),
-                        )
+                        row.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(key))
                     }),
             )
             .when_some(self.note.clone(), |tip, note| {
                 tip.child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(rgb(p.tip_muted))
+                        .text_color(rgb(p.muted))
                         .child(note),
                 )
             })
@@ -619,10 +606,13 @@ pub(crate) fn menu_row(
         .pr(px(8.))
         .rounded(px(6.))
         .text_color(rgb(color))
+        .when(state.on && !danger, |d| d.bg(rgb(p.selected)))
         .when(!state.disabled, |d| {
             d.cursor_pointer().hover(move |s| {
                 s.bg(if danger {
                     rgba(p.danger_bg)
+                } else if state.on {
+                    rgb(p.selected).into()
                 } else {
                     rgb(p.hover).into()
                 })
@@ -709,8 +699,7 @@ pub(crate) fn switch(on: bool, p: Palette) -> Div {
                 .left(px(if on { 14. } else { 2. }))
                 .size(px(12.))
                 .rounded_full()
-                .bg(rgb(0xffffff))
-                .shadow_sm(),
+                .bg(rgb(if on { p.on_accent } else { p.muted })),
         )
 }
 

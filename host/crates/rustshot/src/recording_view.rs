@@ -2935,13 +2935,14 @@ fn chip(
         .bg(if active { rgb(p.selected) } else { rgba(0) })
         .opacity(if enabled { 1. } else { 0.4 })
         .when(enabled, |d| {
-            d.cursor_pointer().hover(move |s| s.bg(rgb(p.hover)))
+            d.cursor_pointer()
+                .hover(move |s| s.bg(rgb(if active { p.selected } else { p.hover })))
         })
         .child(label);
     with_tip(element, id, hint.into(), enabled)
 }
 
-/// 下拉选项：选中项强调色加对勾，不铺底色。
+/// 下拉选项与截图菜单共享选中底色、强调色和对勾。
 fn option_row(
     id: SharedString,
     label: impl Into<SharedString>,
@@ -2961,7 +2962,8 @@ fn option_row(
         .text_size(px(12.))
         .whitespace_nowrap()
         .text_color(rgb(if selected { p.accent } else { p.foreground }))
-        .hover(move |s| s.bg(rgb(p.hover)))
+        .when(selected, |row| row.bg(rgb(p.selected)))
+        .hover(move |s| s.bg(rgb(if selected { p.selected } else { p.hover })))
         .child(
             div()
                 .size(px(14.))
@@ -3008,7 +3010,7 @@ fn check_row(
                 .border_color(rgb(if checked { p.accent } else { p.muted }))
                 .bg(if checked { rgb(p.accent) } else { rgba(0) })
                 .when(checked, |d| {
-                    d.child(toolbar_icons::action(Icon::Confirm, p.background).size(px(12.)))
+                    d.child(toolbar_icons::action(Icon::Confirm, p.on_accent).size(px(12.)))
                 }),
         )
         .child(label)
@@ -3330,7 +3332,7 @@ impl RecordingView {
             .flex_shrink_0()
             .items_center()
             .gap(px(2.))
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .bg(rgb(p.background))
             .border_1()
             .border_color(rgb(p.border))
@@ -4083,7 +4085,7 @@ impl RecordingView {
             .p(px(padding))
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .bg(rgb(p.background))
             .border_1()
             .border_color(rgb(p.border))
@@ -4669,7 +4671,7 @@ impl Render for RecordingView {
             .w_full()
             .h(px(self.bar_height()))
             .flex_shrink_0()
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .bg(rgb(p.background))
             .border_1()
             .border_color(rgb(p.border))
@@ -4744,7 +4746,8 @@ impl CountdownView {
     }
 }
 impl Render for CountdownView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::palette(cx);
         let left = self.until.saturating_duration_since(Instant::now());
         let seconds = left.as_secs() + u64::from(left.subsec_millis() > 0);
         div()
@@ -4753,9 +4756,11 @@ impl Render for CountdownView {
             .flex_col()
             .items_center()
             .justify_center()
-            .rounded_lg()
-            .bg(rgba(0x000000d9))
-            .text_color(rgb(0xffffff))
+            .rounded(px(crate::ui_palette::metrics().card_radius))
+            .bg(rgba(p.hint_bg))
+            .border_1()
+            .border_color(rgba(p.hint_border))
+            .text_color(rgb(p.accent))
             .child(
                 div()
                     .text_size(px(48.))
@@ -4765,7 +4770,7 @@ impl Render for CountdownView {
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(rgba(0xffffffe6))
+                    .text_color(rgb(p.foreground))
                     .child(tr!("即将开始录屏", "Recording starts soon")),
             )
     }

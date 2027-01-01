@@ -189,6 +189,8 @@ impl ClipboardPreview {
         #[cfg(target_os = "macos")]
         let panel = workspace.panel(self.clipboard_tokens(), self.dark, width, window, cx);
         #[cfg(windows)]
+        workspace.set_theme(self.tokens.theme(self.dark), cx);
+        #[cfg(windows)]
         let panel = workspace.panel(
             "gallery",
             self.dark,

@@ -1533,13 +1533,6 @@ impl LongEditor {
             .text_size(px(12.))
             .child(text)
     }
-    fn canvas_bg(light: bool) -> u32 {
-        if light {
-            0xdde2e7
-        } else {
-            0x14181d
-        }
-    }
     /// 图片阴影、边框、裁边拖柄、删段与裁边预览、删段浮条。
     fn overlays(&self, cx: &mut Context<Self>, out: &mut Vec<AnyElement>) {
         let p = crate::theme::palette(cx);
@@ -1566,7 +1559,7 @@ impl LongEditor {
                 Side::Bottom => (0., (rect.y + rect.height) as f32, w, h - rect.height as f32),
             };
             let at = Self::screen(self.viewport, removed, origin, dpi);
-            let shade = (Self::canvas_bg(light) << 8) | 0xd8;
+            let shade = (p.canvas << 8) | 0xd8;
             out.push(Self::block(at).bg(rgba(shade)).into_any_element());
             let kept = Self::screen(self.viewport, Self::rect_f(rect), origin, dpi);
             out.push(
@@ -2468,7 +2461,7 @@ impl Render for LongEditor {
             .w(px(m.width as f32 / dpi))
             .h(px(m.height as f32 / dpi))
             .overflow_hidden()
-            .bg(rgb(Self::canvas_bg(light)))
+            .bg(rgb(p.canvas))
             .cursor(self.cursor())
             .children(layers);
         let root = div()

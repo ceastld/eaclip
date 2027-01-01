@@ -91,11 +91,7 @@ impl SettingsView {
             trf!("更新至 {} 并重启", "Update to {} and restart", version)
         };
         let surface = widgets::surface(cx);
-        let color = if crate::theme::is_light(cx) {
-            0x1268c9
-        } else {
-            0x75bbff
-        };
+        let color = crate::theme::palette(cx).accent;
         Some(
             div()
                 .id("settings-update-title")

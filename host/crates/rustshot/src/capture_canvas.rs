@@ -747,11 +747,7 @@ impl Render for CaptureView {
                 outer.bg(rgb(if clipped {
                     crate::long_clip_chrome::ClipTheme::new(self.light_theme).canvas
                 } else if image_editor {
-                    if self.light_theme {
-                        0xe9edf2
-                    } else {
-                        0x15191f
-                    }
+                    palette.canvas
                 } else {
                     0x000000
                 }))
@@ -2213,7 +2209,7 @@ impl Render for CaptureView {
                     .flex_shrink_0()
                     .rounded_md()
                     .bg(rgb(palette.accent))
-                    .text_color(rgb(palette.background))
+                    .text_color(rgb(palette.on_accent))
                     .text_size(px(12.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .whitespace_nowrap()
@@ -2611,7 +2607,7 @@ impl Render for CaptureView {
                     })
                     .flex()
                     .flex_col()
-                    .rounded_lg()
+                    .rounded(px(crate::ui_palette::metrics().card_radius))
                     .bg(rgb(palette.background))
                     .border_1()
                     .border_color(rgb(palette.border))
@@ -3007,7 +3003,7 @@ impl Render for CaptureView {
                         .w(px(w))
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .rounded(px(crate::ui_palette::metrics().card_radius))
                         .border_1()
                         .border_color(rgba(palette.hint_border))
                         .bg(rgba(palette.hint_bg))
@@ -3078,7 +3074,7 @@ impl Render for CaptureView {
             let notice = div()
                 .px_4()
                     .py_3()
-                    .rounded_lg()
+                    .rounded(px(crate::ui_palette::metrics().card_radius))
                     .border_1()
                     .border_color(rgba(palette.hint_border))
                     .bg(rgba(palette.hint_bg))

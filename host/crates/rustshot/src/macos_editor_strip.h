@@ -263,7 +263,7 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
         body.size.height -= 8;
         if (!self.above) body.origin.y += 8;
     }
-    NSBezierPath *panel = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(body,.5,.5) xRadius:8 yRadius:8];
+    NSBezierPath *panel = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(body,.5,.5) xRadius:10 yRadius:10];
     [(self.legacy ? [NSColor colorWithWhite:.12 alpha:.97] : rseBarColour(self,RSEBackground)) setFill];
     [panel fill];
     [rseBarColour(self,RSEBorder) setStroke];

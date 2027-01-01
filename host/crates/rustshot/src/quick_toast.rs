@@ -364,19 +364,13 @@ fn palette(theme: ThemeMode) -> (COLORREF, COLORREF, COLORREF) {
         ThemeMode::Dark => false,
         ThemeMode::System => system_is_light(),
     };
-    if light {
-        (
-            COLORREF(0x00F4F4F4),
-            COLORREF(0x00222222),
-            COLORREF(0x00C0C0C0),
-        )
-    } else {
-        (
-            COLORREF(0x00282828),
-            COLORREF(0x00EEEEEE),
-            COLORREF(0x00555555),
-        )
-    }
+    use crate::gdi_surface::colorref;
+    let p = crate::ui_palette::Palette::new(light);
+    (
+        colorref(p.background),
+        colorref(p.foreground),
+        colorref(p.border),
+    )
 }
 fn paint(hwnd: HWND, theme: ThemeMode) -> Result<()> {
     let state = WINDOWS.with(|windows| {
@@ -451,6 +445,16 @@ fn close(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_toast_matches_toolbar_colors_in_gdi_byte_order() {
+        for (mode, light) in [(ThemeMode::Light, true), (ThemeMode::Dark, false)] {
+            let p = crate::ui_palette::Palette::new(light);
+            let (background, foreground, border) = palette(mode);
+            assert_eq!(background.0, p.background.swap_bytes() >> 8);
+            assert_eq!(foreground.0, p.foreground.swap_bytes() >> 8);
+            assert_eq!(border.0, p.border.swap_bytes() >> 8);
+        }
+    }
     fn screen() -> ScreenRect {
         ScreenRect {
             left: -1920,

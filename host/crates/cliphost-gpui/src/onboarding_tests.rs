@@ -161,6 +161,27 @@ fn practice_matches_the_history_list_for_each_click() {
     }
 }
 
+#[test]
+fn practice_uses_only_examples_available_with_the_current_capture_choice() {
+    assert_eq!(Sample::entries(false), [Sample::Meeting, Sample::Room]);
+    assert_eq!(Sample::entries(true), [Sample::Meeting, Sample::Screenshot]);
+    for entry in [Sample::Meeting, Sample::Room, Sample::Screenshot] {
+        let pasted = Some(Trial::Pasted(entry));
+        assert_eq!(Trial::click(entry, 1, 1), pasted);
+        assert_eq!(Trial::click(entry, 1, 2), None);
+        let copied = Trial::click(entry, 2, 1);
+        assert_eq!(copied, Some(Trial::Copied(entry)));
+        assert_eq!(copied.and_then(Trial::paste), pasted);
+        let selected = Trial::click(entry, 3, 1);
+        assert_eq!(selected, Some(Trial::Selected(entry)));
+        assert_eq!(selected.and_then(Trial::paste), None);
+        for mode in [2, 3] {
+            assert_eq!(Trial::click(entry, mode, 2), pasted);
+            assert_eq!(Trial::click(entry, mode, 3), None);
+        }
+    }
+}
+
 fn in_isolated_setup_process() -> bool {
     // Keep the headless flag and OS service guards out of the shared test process.
     const CHILD: &str = "EACLIP_SETUP_TEST_CHILD";

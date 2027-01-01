@@ -898,7 +898,7 @@ impl Render for PinToolbar {
             // 极矮工作区会缩小一级 viewport；保留完整按钮行并允许滚动。
             .overflow_y_scroll()
             .bg(rgb(palette.background))
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(palette.border))
             .text_color(rgb(palette.foreground))

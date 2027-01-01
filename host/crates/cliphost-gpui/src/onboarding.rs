@@ -125,6 +125,52 @@ enum Step {
     Paste,
 }
 
+// Practice has no access to the host clipboard. Keep the item as well as the
+// action so a copied example can be pasted later, including via Ctrl+V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sample {
+    Meeting,
+    Room,
+    Screenshot,
+}
+
+impl Sample {
+    fn entries(capture: bool) -> [Self; 2] {
+        [Self::Meeting, if capture { Self::Screenshot } else { Self::Room }]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trial {
+    Selected(Sample),
+    Copied(Sample),
+    Pasted(Sample),
+}
+
+impl Trial {
+    fn click(sample: Sample, mode: i64, clicks: usize) -> Option<Self> {
+        match history_click_action(mode, clicks) {
+            Some("paste") => Some(Self::Pasted(sample)),
+            Some("copy") => Some(Self::Copied(sample)),
+            None if clicks == 1 => Some(Self::Selected(sample)),
+            _ => None,
+        }
+    }
+
+    fn sample(self) -> Sample {
+        match self {
+            Self::Selected(s) | Self::Copied(s) | Self::Pasted(s) => s,
+        }
+    }
+
+    fn paste(self) -> Option<Self> {
+        match self {
+            Self::Copied(s) => Some(Self::Pasted(s)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Choices {
     theme: String,
@@ -264,7 +310,7 @@ struct Setup {
     original: Choices,
     draft: Choices,
     recording: bool,
-    trial: Option<&'static str>,
+    trial: Option<Trial>,
     saving: bool,
     error: Option<String>,
 }
@@ -284,7 +330,7 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
     let custom_theme = (original.theme == "custom")
         .then(|| crate::custom_theme::resolved_tokens(&tokens, &host.config_get()).themes.light);
     let options = crate::platform::tool_popup_options(
-        size(px(656.), px(496.)), size(px(520.), px(360.)), false, cx,
+        size(px(704.), px(524.)), size(px(520.), px(360.)), false, cx,
     );
     let handle = cx
         .open_window(
@@ -457,6 +503,14 @@ impl Setup {
             } else if !matches!(key, "shift" | "control" | "alt" | "platform" | "function" | "capslock") {
                 self.error =
                     Some(tr("暂不支持这个键，请换一个。", "This key is unsupported. Try another.").into());
+                cx.notify();
+            }
+        } else if self.step == Step::Paste && key == "v" && modifiers.control
+            && !(modifiers.shift || modifiers.alt || modifiers.platform || modifiers.function)
+        {
+            if let Some(result) = self.trial.and_then(Trial::paste) {
+                self.trial = Some(result);
+                cx.stop_propagation();
                 cx.notify();
             }
         } else if !modifiers.modified() {
