@@ -360,7 +360,22 @@ pub(super) struct LeaveDeadline {
     started: Option<Instant>,
 }
 impl LeaveDeadline {
-    pub fn observe(
+    /// A missing pointer means the panel is no longer valid. Only a live
+    /// panel can stay open while the pointer is outside its painted cards.
+    pub fn observe_pointer(
+        &mut self,
+        pointer: Option<bool>,
+        explicit: bool,
+        native_input: bool,
+        saving: bool,
+        now: Instant,
+        delay: Duration,
+    ) -> bool {
+        let Some(inside) = pointer else { return true };
+        self.observe(inside || explicit, native_input, saving, now, delay)
+    }
+
+    fn observe(
         &mut self,
         inside: bool,
         native_input: bool,
@@ -471,6 +486,22 @@ mod tests {
             let layout = Layout::place_for_trigger((-360, 650), work, scale, Some(trigger));
             let card_bottom = layout.rect.1 as f64 + (8.0 + layout.height as f64) * scale;
             assert!(card_bottom <= trigger.1 as f64 - 5.0 * scale);
+        }
+    }
+
+    #[test]
+    fn macos_tool_popup_favorite_click_survives_leave_but_invalid_panel_always_closes() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(360);
+        for explicit in [false, true] {
+            let mut leave = LeaveDeadline::default();
+            let mut dismiss = |inside, t| leave.observe_pointer(inside, explicit, false, false, t, delay);
+            assert!(!dismiss(Some(false), now));
+            assert!(!dismiss(Some(true), now + delay / 2));
+            assert!(!dismiss(Some(false), now + delay));
+            assert!(!dismiss(Some(false), now + delay + delay / 2));
+            assert_eq!(dismiss(Some(false), now + delay * 2), !explicit);
+            assert!(leave.observe_pointer(None, explicit, true, true, now, delay));
         }
     }
 

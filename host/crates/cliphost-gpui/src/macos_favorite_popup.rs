@@ -7,22 +7,16 @@ use super::super::{
 };
 use super::{unavailable, Destination, Picker};
 use crate::{
-    platform::{self, popup},
+    platform::popup,
     preview::DesignTokens,
 };
 use cliphost_core::HostState;
 use gpui::{prelude::*, App, AppContext, Context, DisplayId, Window, WindowHandle};
-use std::{ffi::c_void, rc::Rc};
+use std::rc::Rc;
 use tokio::sync::oneshot;
 
 unsafe extern "C" {
     fn eaclip_destination_anchor(lease: u64, out: *mut popup::Anchor) -> bool;
-    fn eaclip_destination_attach(
-        lease: u64,
-        view: *mut c_void,
-        display: u32,
-        frame: popup::Rect,
-    ) -> bool;
 }
 
 pub(crate) struct Placement {
@@ -118,15 +112,9 @@ impl Cascade {
         let ok = handle
             .update(cx, |view, window, cx| {
                 view.begin_pick(lease, ids, self.choices, tx, window, cx);
-                let (x, y, w, h) = layout.rect;
-                if !popup::with_view(window, |v| unsafe {
-                    eaclip_destination_attach(lease, v, u32::from(display), popup::Rect(x, y, w, h))
-                })
-                .unwrap_or(false)
+                if popup::Target::Destination(display, lease)
+                    .present(window, layout.rect, layout.initial_regions()).is_err()
                 {
-                    return false;
-                }
-                if platform::overlay_set_regions(window, layout.initial_regions()).is_err() {
                     return false;
                 }
                 view.watch(explicit, window, cx);
@@ -216,6 +204,7 @@ impl FavoriteSavePopup {
             point, px, AnyWindowHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
             PlatformInput,
         };
+        use std::time::Instant;
         assert!(cliphost_core::is_headless());
         assert_eq!(
             std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(),
@@ -240,7 +229,7 @@ impl FavoriteSavePopup {
             false,
             layout,
             Some(display),
-            Rc::new(|_, _, _| {}),
+            Rc::new(|_, _, _| panic!("the GPUI picker must reply through its own channel")),
             app,
         )
         .unwrap();
@@ -341,8 +330,18 @@ impl FavoriteSavePopup {
         else { panic!("click should use the shared cascade") };
         assert!(cascade.placement.explicit);
         let (tx, mut rx) = oneshot::channel();
+        let now = Instant::now();
+        let delay = crate::motion::FAVORITE_SAVE_DISMISS;
         handle.update(app, |view, window, cx| {
             view.begin_pick(explicit, &["entry".into()], cascade.choices, tx, window, cx);
+            for time in [now, now + delay * 2] {
+                assert!(view.keep_open_for_pointer(Some(false), cascade.placement.explicit, time, window, cx));
+            }
+        }).unwrap();
+        // A delayed close from the previous hover must not retire this picker.
+        Self::hide_matching(handle, Some(lease), app);
+        handle.update(app, |view, window, cx| {
+            assert!(view.current());
             assert!(view.navigate_key("down", false, window, cx));
             assert!(!view.navigate_key("enter", true, window, cx));
             assert!(rx.try_recv().is_err());
@@ -350,6 +349,51 @@ impl FavoriteSavePopup {
         }).unwrap();
         assert_eq!(rx.try_recv().unwrap().unwrap().folder.unwrap().path, ["b", "notes"]);
         assert!(host.release_native_context_menu(explicit));
+
+        // Drive the same pointer samples as the watcher without moving the
+        // user's mouse or waiting for a timer on the build machine.
+        for explicit in [false, true] {
+            let lease = crate::menu::next_lease();
+            if explicit {
+                assert!(host.acquire_native_context_menu(lease, "clipboard"));
+            } else {
+                assert!(host.try_acquire_history_star(lease));
+            }
+            let (tx, mut rx) = oneshot::channel();
+            handle.update(app, |view, window, cx| {
+                view.begin_pick(lease, &["entry".into()], Choices::parse(&data).unwrap(), tx, window, cx);
+                for (inside, time) in [
+                    (false, now),
+                    (true, now + delay / 2),
+                    (false, now + delay),
+                    (false, now + delay + delay / 2),
+                ] {
+                    assert!(view.keep_open_for_pointer(Some(inside), explicit, time, window, cx));
+                }
+                assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+                let pointer = if explicit { None } else { Some(false) };
+                assert!(!view.keep_open_for_pointer(pointer, explicit, now + delay * 2, window, cx));
+                assert!(view.finished && view.pick.is_none());
+                view.commit_pick(None, window, cx);
+                view.cancel(cx);
+            }).unwrap();
+            assert!(rx.try_recv().unwrap().is_none());
+            assert!(host.release_native_context_menu(lease));
+        }
+
+        // With no corresponding AppKit destination the real attach must
+        // fail, return a cancellation and leave lease release to the owner.
+        let missing = crate::menu::next_lease();
+        assert!(host.try_acquire_history_star(missing));
+        let cascade = Cascade {
+            placement: Placement { layout, display, explicit: false },
+            choices: Choices::parse(&data).unwrap(),
+        };
+        let (popup, pending) = cascade.show(host, missing, &["entry".into()], tokens, false, app).unwrap();
+        assert!(popup.is_none());
+        let Pending::Popup(mut reply) = pending else { panic!("expected a GPUI reply") };
+        assert!(reply.try_recv().unwrap().is_none());
+        assert!(host.release_native_context_menu(missing));
 
         let original = crate::menu::next_lease();
         assert!(host.try_acquire_history_star(original));
@@ -371,8 +415,9 @@ impl FavoriteSavePopup {
             })
             .unwrap();
         assert!(rx.try_recv().unwrap().is_none());
-        Self::hide(handle, app);
+        Self::hide_matching(handle, Some(original), app);
         println!("Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.");
+        println!("GPUI favorite popup kept explicit picks open, timed out hover and cancelled invalid panels on Metal.");
     }
 }
 

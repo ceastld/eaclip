@@ -82,8 +82,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
         NSUInteger scale = [key isEqual:@"widthE5"] ? 100000 : 1;
         if (t == RSESpotlight) return n <= 20*scale;
         if (t == RSEHighlight) return n >= 4*scale && n <= 70*scale;
-        return (t == RSEPen || rseArrowTool(t) || (rseFigure(t) && t != RSEHighlightBox)) &&
-            n >= scale && n <= 50*scale;
+        return rseDashTool(t) && n >= scale && n <= 50*scale;
     }
     if (!rsepInk(t)) return NO;
     if ([key isEqual:@"palette"]) return n < 8;
@@ -94,7 +93,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"filled"]) return rseFigure(t) && t != RSEHighlightBox && n <= 1;
     if ([key isEqual:@"smooth"]) return (t == RSEPen || t == RSEPolyline) && n <= 1;
     if ([key isEqual:@"arrow"]) return t == RSEArrow && n <= RSEADart && n != RSEALine;
-    if ([key isEqual:@"dashed"]) return rseArrowTool(t) && n <= 1;
+    if ([key isEqual:@"dashed"]) return rseDashTool(t) && n <= 1;
     if ([key isEqual:@"level"]) return t == RSELens ? (n == 2 || n == 3 || n == 4 || n == 6) :
         t == RSESpotlight && n <= 100;
     if ([key isEqual:@"font"]) return (t == RSEText || t == RSENumber) && n >= RSEFontMin && n <= RSEFontMax;

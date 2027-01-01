@@ -249,21 +249,17 @@ impl HistoryOwner {
         }
     }
 
-    fn present(&self, window: &mut Window, layout: Layout) -> Result<(), String> {
-        match self {
-            Self::Desktop(owner_hwnd) => {
-                platform::popup::present_desktop(
-                    window, *owner_hwnd, layout.window, vec![shadow(layout.root)],
-                )
-            }
+    fn present(self, window: &mut Window, layout: Layout) -> Result<(), String> {
+        use crate::platform::popup::Target;
+        let target = match self {
+            Self::Desktop(owner) => Target::Desktop(owner),
             #[cfg(all(target_os = "macos", feature = "fusion"))]
-            Self::Attached(display, anchor, _) => {
-                if !anchor.as_ref().is_some_and(|a| a.attach(window, *display, layout.window)) {
-                    return Err(tr("菜单已关闭。", "The menu has closed.").into());
-                }
-                platform::overlay_set_regions(window, vec![shadow(layout.root)])
-            }
-        }
+            Self::Attached(display, anchor, _) => Target::Context(
+                display,
+                anchor.ok_or_else(|| tr("菜单已关闭。", "The menu has closed.").to_owned())?,
+            ),
+        };
+        target.present(window, layout.window, vec![shadow(layout.root)])
     }
 }
 
@@ -1494,7 +1490,7 @@ impl ContextMenuPopup {
                             guard_scope.current(&guard_host, lease)
                         });
                         let _ = handle.update(cx, |_, window, _| {
-                            platform::overlay_set_regions(window, rectangles)
+                            platform::popup::refresh_regions(window, rectangles)
                         });
                     });
                 },

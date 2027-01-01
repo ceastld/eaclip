@@ -159,9 +159,8 @@ impl FavoriteSavePopup {
                 this.load(window, cx);
                 this.watch(false, window, cx);
                 cx.notify();
-                platform::set_geometry(window, Some((layout.rect.0, layout.rect.1)), None)?;
-                platform::overlay_set_regions(window, layout.initial_regions())?;
-                platform::overlay_show(window, owner_hwnd, layout.rect)
+                platform::popup::Target::Desktop(owner_hwnd)
+                    .present(window, layout.rect, layout.initial_regions())
             })
             .map_err(|error| error.to_string())?
     }
@@ -291,7 +290,14 @@ impl FavoriteSavePopup {
     }
 
     pub fn hide(handle: WindowHandle<Self>, cx: &mut App) {
+        Self::hide_matching(handle, None, cx);
+    }
+
+    pub(crate) fn hide_matching(handle: WindowHandle<Self>, expected: Option<u64>, cx: &mut App) {
         let _ = handle.update(cx, |this, window, cx| {
+            if expected.is_some_and(|lease| lease != this.lease) {
+                return;
+            }
             this.finished = true;
             this.branch_task = None;
             this.branch_from = None;
@@ -306,12 +312,8 @@ impl FavoriteSavePopup {
             window.blur();
             cx.notify();
             #[cfg(all(target_os = "macos", feature = "fusion"))]
-            {
-                this.cancel_pick();
-                window.remove_window();
-            }
-            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
-            let _ = platform::hide(window);
+            this.cancel_pick();
+            platform::popup::close_menu(window);
         });
     }
 
@@ -431,6 +433,31 @@ impl FavoriteSavePopup {
         .detach();
     }
 
+    fn keep_open_for_pointer(
+        &mut self,
+        pointer: Option<bool>,
+        explicit: bool,
+        now: Instant,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Native input permission survives keyboard navigation. Only
+        // the actual editor focus/IME protects a hover session.
+        let input = self.search.read(cx);
+        let editing = model::text_input_holds_open(
+            window.is_window_active(),
+            input.focus_handle().is_focused(window),
+            input.is_composing(),
+        );
+        if self.leave.observe_pointer(
+            pointer, explicit, editing, self.saving, now, motion::FAVORITE_SAVE_DISMISS,
+        ) {
+            self.cancel(cx);
+            return false;
+        }
+        true
+    }
+
     fn watch(&mut self, explicit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let lease = self.lease;
         cx.spawn_in(window, async move |this, cx| loop {
@@ -470,10 +497,10 @@ impl FavoriteSavePopup {
                             return false;
                         }
                     }
-                    let Some(inside) = platform::popup::pointer(window, &this.host, lease) else {
-                        this.cancel(cx);
+                    let pointer = platform::popup::pointer(window, &this.host, lease);
+                    if !this.keep_open_for_pointer(pointer, explicit, Instant::now(), window, cx) {
                         return false;
-                    };
+                    }
                     #[cfg(all(target_os = "macos", feature = "fusion"))]
                     if explicit {
                         // The list remains key until a deliberate search. Only
@@ -492,24 +519,6 @@ impl FavoriteSavePopup {
                                 return false;
                             }
                         }
-                    }
-                    // Native input permission survives keyboard navigation. Only
-                    // the actual editor focus/IME protects a hover session.
-                    let input = this.search.read(cx);
-                    let explicit_input = model::text_input_holds_open(
-                        window.is_window_active(),
-                        input.focus_handle().is_focused(window),
-                        input.is_composing(),
-                    );
-                    if this.leave.observe(
-                        inside || explicit,
-                        explicit_input,
-                        this.saving,
-                        Instant::now(),
-                        motion::FAVORITE_SAVE_DISMISS,
-                    ) {
-                        this.cancel(cx);
-                        return false;
                     }
                     true
                 })
@@ -1499,7 +1508,7 @@ impl Render for FavoriteSavePopup {
                             guarded_host.native_context_menu_is_current(lease)
                         });
                         let _ = handle.update(cx, |_, window, _| {
-                            platform::overlay_set_regions(window, rectangles)
+                            platform::popup::refresh_regions(window, rectangles)
                         });
                     });
                 },

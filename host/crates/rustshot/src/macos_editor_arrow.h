@@ -190,11 +190,19 @@ static BOOL rseaHit(RSEArrowPaths paths, CGPoint p, CGFloat width, CGFloat toler
     if (paths.filled && paths.heads && CGPathContainsPoint(paths.heads,NULL,p,false)) return YES;
     return rseaOnStroke(paths.heads,p,(paths.filled ? 0 : width)+2*tolerance);
 }
+typedef struct { float paint, period; } RSEStrokeDash;
+extern RSEStrokeDash rustshot_stroke_dash(float width);
+
+static void rseaDash(CGContextRef c, CGFloat width) {
+    RSEStrokeDash pattern = rustshot_stroke_dash(width);
+    if (pattern.period <= 0) return;
+    CGFloat lengths[] = {pattern.paint,pattern.period-pattern.paint};
+    CGContextSetLineDash(c,0,lengths,2);
+}
+
 static void rseaDraw(CGContextRef c, RSEArrowPaths paths, CGFloat width, BOOL dashed) {
     if (paths.shaft) {
-        // vector_mesh.rs::dash_runs, applied to the shaft alone.
-        CGFloat dash[] = {3*width+2,2*width+2};
-        if (dashed) CGContextSetLineDash(c,0,dash,2);
+        if (dashed) rseaDash(c,width);
         CGContextAddPath(c,paths.shaft);
         CGContextStrokePath(c);
         if (dashed) CGContextSetLineDash(c,0,NULL,0);

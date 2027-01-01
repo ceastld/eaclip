@@ -393,7 +393,11 @@ fn add_polyline(builder: &mut lyon_path::path::Builder, points: &[Point]) {
     builder.end(false);
 }
 fn dash_runs(segments: &[(Point, Point)], width: f32) -> Vec<Vec<Point>> {
-    let (on, period) = (width * 3. + 2., width * 5. + 4.);
+    let dash = crate::annotation_tool::rustshot_stroke_dash(width);
+    let (on, period) = (dash.paint, dash.period);
+    if period == 0. {
+        return Vec::new();
+    }
     let mut distance = 0.;
     let mut runs = Vec::new();
     let mut run = Vec::new();

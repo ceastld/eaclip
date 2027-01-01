@@ -678,6 +678,10 @@ static CGRect rseBadge(CGPoint center, NSSize size) {
 static BOOL rseArrowTool(RSETool tool) {
     return tool == RSEArrow || tool == RSELine;
 }
+// Match the Windows LineStyle property. Highlighters and masks stay continuous.
+static BOOL rseDashTool(RSETool t) {
+    return t == RSEPen || rseArrowTool(t) || (rseFigure(t) && t != RSEHighlightBox);
+}
 enum { RSEASolid = RSEADart+1, RSEADashed, RSEAStraighten };
 static RSEArrowKind rseKind(RSEMark *m) {
     return m.tool == RSELine ? RSEALine : m.arrowKind;
@@ -1151,6 +1155,10 @@ static void rsePaintMark(CGContextRef c, RSEMark *m, BOOL allowSample, CGImageRe
     CGContextSetLineCap(c, kCGLineCapRound);
     CGContextSetLineJoin(c, kCGLineJoinRound);
     CGContextSetLineWidth(c, rseInkWidth(m));
+    // Stroke the whole path once, including fitted pen curves and closed
+    // outlines. Arrowheads stay solid. The mark's saved state owns the dash.
+    if (m.dashed && rseDashTool(m.tool) && !rseArrowTool(m.tool)) rseaDash(c,m.weight);
+    else CGContextSetLineDash(c,0,NULL,0);
     CGPoint a = m.start, b = m.end;
     CGRect box = rseBounds(m);
     switch (m.tool) {
@@ -2269,6 +2277,7 @@ typedef struct {
 - (int)checkFill:(CGRect)target sample:(CGRect *)sample;
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
+- (BOOL)canStyleLines;
 - (void)editColour;
 - (RSEParameterForm *)parameterForm;
 - (BOOL (^)(RSEParameterForm *))parameterCommit;
@@ -2637,10 +2646,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         }
         else self.inkOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 100;
     }
-    if (rseArrowTool(tool)) {
-        self.arrowKind = [s[@"arrow"] integerValue];
-        self.dashed = [s[@"dashed"] boolValue];
-    }
+    if (rseArrowTool(tool)) self.arrowKind = [s[@"arrow"] integerValue];
+    self.dashed = rseDashTool(tool) && [s[@"dashed"] boolValue];
     if (rseFigure(tool)) self.figureFilled = [s[@"filled"] boolValue];
     if (tool == RSEBox) self.boxCorners = rsepCorners(s);
     if (tool == RSELens) self.lensFactor = [s[@"level"] unsignedIntegerValue];
@@ -3325,8 +3332,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         @[@"", rseBarText(@"拼接并编辑",@"Stitch & Edit"),
           rseBarText(@"在拼接后的画面上继续标注 ⌘J",@"Annotate the stitched image ⌘J")],
         @[rseBarText(@"",@"line.3.horizontal.decrease.circle"), rseBarText(@"线型",@"Line Style"),
-          rseBarText(@"设置直线和箭头样式、虚实或拉直曲线，可批量修改选中的线条",
-              @"Choose arrowheads and dashes or straighten curves. Applies to all selected lines.")],
+          rseBarText(@"切换画笔、图形和线条的虚实，设置箭头样式或拉直曲线",
+              @"Set solid or dashed strokes for pens, shapes and lines. Choose arrowheads or straighten curves.")],
         @[@"", rseBarText(@"打码笔",@"Mosaic brush"),
           rseBarText(@"打码笔 ⇧M · 拖动自由涂抹，按住 ⇧ 起笔画直线",@"Mosaic brush ⇧M · Hold ⇧ as you start to draw a straight line")],
         @[@"", rseBarText(@"模糊",@"Blur"),
@@ -3624,7 +3631,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         }
         if (rseFillTool(i)) button.enabled &= !self.shape;
         if (i == RSESmart) button.enabled &= !self.editingDrag && !self.draft && !self.selecting;
-        if (i == RSEArrowStyle) button.enabled &= self.canStyleArrows;
+        if (i == RSEArrowStyle) button.enabled &= self.canStyleLines;
         if (i == RSEFigures) button.enabled &= !self.editingDrag && !self.selecting && !self.draft;
         if (i == RSEEffect) {
             RSETool effect = self.effectTool;
@@ -3704,7 +3711,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             button.enabled = NO;
         if (self.draft.tool == RSEPolyline) {
             button.enabled = !self.working && (i == RSECancel || i == RSEUndo || i == RSEFigures ||
-                i == RSEColour || i == RSEWeight || (i == RSERedo && self.vertexRedo.count));
+                i == RSEColour || i == RSEWeight || (i == RSEArrowStyle && self.canStyleLines) ||
+                (i == RSERedo && self.vertexRedo.count));
             if (i == RSECancel) button.toolTip = rseBarText(@"取消当前折线 Esc",@"Cancel polyline Esc");
         }
         button.contentTintColor = i == RSEColour ? self.activeInk :
@@ -4613,40 +4621,62 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     else outline.state = NSControlStateValueOn;
     return menu;
 }
+- (BOOL)canStyleLines {
+    if (!self.canChooseFigure || self.pinAccess.revoked || self.smartPass || self.eraseJob ||
+        self.stitchJob || self.marquee || self.rendering) return NO;
+    if (self.draft) return self.tool == RSEPolyline && !self.picks.count;
+    if (!self.picks.count) return rseDashTool(self.tool);
+    if (self.tool != RSEEdit) return NO;
+    for (RSEMark *m in self.picks) if (rseDashTool(m.tool)) return YES;
+    return NO;
+}
 - (BOOL)canStyleArrows {
-    if (self.working || self.saving || self.scrolling || self.editingDrag || self.selecting ||
-        self.shapeDraft || self.draft || self.window.attachedSheet || NSIsEmptyRect(self.selection)) return NO;
-    if (self.tool == RSEEdit) {
-        for (RSEMark *m in self.picks) if (rseArrowTool(m.tool)) return YES;
-        return NO;
-    }
-    return rseArrowTool(self.tool);
+    if (!self.canStyleLines || self.draft) return NO;
+    if (!self.picks.count) return rseArrowTool(self.tool);
+    for (RSEMark *m in self.picks) if (rseArrowTool(m.tool)) return YES;
+    return NO;
 }
 - (void)chooseArrow:(NSMenuItem *)item {
-    if (!item.enabled || !self.canStyleArrows) return;
     NSInteger action = item.tag;
-    if (action < RSEAClassic || action > RSEAStraighten) return;
+    BOOL stroke = action == RSEASolid || action == RSEADashed;
+    if (!item.enabled || action < RSEAClassic || action > RSEAStraighten ||
+        !(stroke ? self.canStyleLines : self.canStyleArrows)) return;
+    // A popup belongs to its original draft, selection or tool defaults.
+    if (self.draft || self.picks.count) {
+        if (item.representedObject != (self.draft ?: (id)self.picks)) return;
+    } else if (![item.representedObject isEqual:@(self.tool)]) return;
     if (!self.picks.count) {
-        if (![item.representedObject isEqual:@(self.tool)] || action == RSEAStraighten) return;
+        if (action == RSEAStraighten) return;
         if (action <= RSEADart) {
             self.tool = action == RSEALine ? RSELine : RSEArrow;
             if (self.tool == RSEArrow) self.arrowKind = action;
             if (action == RSEADart) self.dashed = NO;
             [self.window invalidateCursorRectsForView:self];
-        } else if (self.tool == RSELine || self.arrowKind != RSEADart) self.dashed = action == RSEADashed;
+        } else {
+            if (self.tool == RSEArrow && self.arrowKind == RSEADart) return;
+            self.dashed = action == RSEADashed;
+            self.draft.dashed = self.dashed;
+        }
         if (self.tool == RSEArrow)
             [self rememberParameters:@{@"arrow":@(self.arrowKind),@"dashed":@((int)self.dashed)}];
-        else if (action == RSEASolid || action == RSEADashed)
+        else if (stroke)
             [self rememberParameters:@{@"dashed":@((int)self.dashed)}];
         [self refresh];
         return;
     }
-    // A stale menu cannot style a different selection. Non-line marks in a
-    // group retain their identity and layer position. One command undoes all.
-    if (item.representedObject != self.picks) return;
+    // Changing arrowheads must leave other strokes in a mixed selection
+    // alone. One command replaces only modified marks and undoes them together.
     NSMutableArray<RSEMark *> *next = [self.picks mutableCopy];
     for (NSUInteger i=0; i<next.count; ++i) {
         RSEMark *m = self.picks[i];
+        if (stroke) {
+            if (!rseDashTool(m.tool) || (m.tool == RSEArrow && m.arrowKind == RSEADart) ||
+                m.dashed == (action == RSEADashed)) continue;
+            RSEMark *copy = [m copy];
+            copy.dashed = action == RSEADashed;
+            next[i] = copy;
+            continue;
+        }
         if (!rseArrowTool(m.tool)) continue;
         RSEMark *copy = [m copy];
         if (action == RSEAStraighten) copy.bend = CGPointZero;
@@ -4654,7 +4684,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             copy.tool = action == RSEALine ? RSELine : RSEArrow;
             copy.arrowKind = action;
             if (action == RSEADart) copy.dashed = NO;
-        } else if (rseKind(m) != RSEADart) copy.dashed = action == RSEADashed;
+        }
         if (rseKind(copy) != rseKind(m) || copy.dashed != m.dashed || !CGPointEqualToPoint(copy.bend,m.bend))
             next[i] = copy;
     }
@@ -4664,19 +4694,24 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
     NSUInteger counts[RSEAStraighten+1] = {0};
-    NSUInteger total = 0;
+    NSUInteger total = 0, arrows = 0;
     for (RSEMark *m in self.picks) {
-        if (!rseArrowTool(m.tool)) continue;
+        if (!rseDashTool(m.tool)) continue;
         total++;
-        counts[rseKind(m)]++;
         counts[m.dashed ? RSEADashed : RSEASolid]++;
+        if (!rseArrowTool(m.tool)) continue;
+        arrows++;
+        counts[rseKind(m)]++;
         if (!CGPointEqualToPoint(m.bend,CGPointZero)) counts[RSEAStraighten]++;
     }
-    if (!total && rseArrowTool(self.tool)) {
-        RSEArrowKind kind = self.tool == RSELine ? RSEALine : self.arrowKind;
+    if (!self.picks.count && rseDashTool(self.tool)) {
         total = 1;
-        counts[kind]++;
-        counts[self.dashed && kind != RSEADart ? RSEADashed : RSEASolid]++;
+        BOOL dashed = self.draft ? self.draft.dashed : self.dashed;
+        counts[dashed ? RSEADashed : RSEASolid]++;
+        if (rseArrowTool(self.tool)) {
+            arrows = 1;
+            counts[self.tool == RSELine ? RSEALine : self.arrowKind]++;
+        }
     }
     NSArray *names = @[
         rseBarText(@"原版箭头（默认）",@"Original Arrow (Default)"),
@@ -4690,17 +4725,23 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         rseBarText(@"虚线",@"Dashed Line"),
         rseBarText(@"恢复直线",@"Straighten")
     ];
+    id owner = self.draft ?: (self.picks.count ? (id)self.picks : @(self.tool));
+    BOOL canStyle = self.canStyleLines, canSetEnds = self.canStyleArrows;
     for (NSInteger i=0; i<=RSEAStraighten; ++i) {
-        if (i == RSEASolid || i == RSEAStraighten) [menu addItem:NSMenuItem.separatorItem];
+        BOOL stroke = i == RSEASolid || i == RSEADashed;
+        if (!stroke && !arrows) continue;
+        if (arrows && (i == RSEASolid || i == RSEAStraighten)) [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(chooseArrow:) keyEquivalent:@""];
         item.target = self;
         item.tag = i;
-        item.representedObject = self.picks.count ? (id)self.picks : @(self.tool);
-        item.enabled = self.canStyleArrows;
+        item.representedObject = owner;
+        item.enabled = stroke ? canStyle : canSetEnds;
         if (i == RSEAStraighten) item.enabled &= counts[i] > 0;
-        else if (counts[i]) item.state = counts[i] == total ? NSControlStateValueOn : NSControlStateValueMixed;
+        else if (counts[i]) item.state = counts[i] == (stroke ? total : arrows) ?
+            NSControlStateValueOn : NSControlStateValueMixed;
         if (i == RSEADashed && counts[RSEADart]) {
-            item.enabled &= counts[RSEADart] < total;
+            // A tapered arrow is always solid. Only other solid strokes can change.
+            item.enabled &= counts[RSEASolid] > counts[RSEADart];
             item.title = rseBarText(@"虚线（尖尾除外）",@"Dashed Line (Except Tapered Arrows)");
         }
     }
@@ -6198,10 +6239,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             owner:self userInfo:nil];
         [self addTrackingArea:self.vertexTracking];
     }
-    if (rseArrowTool(mark.tool)) {
-        mark.arrowKind = mark.tool == RSELine ? RSEALine : self.arrowKind;
-        mark.dashed = self.dashed && mark.arrowKind != RSEADart;
-    }
+    if (rseArrowTool(mark.tool)) mark.arrowKind = mark.tool == RSELine ? RSEALine : self.arrowKind;
+    mark.dashed = rseDashTool(mark.tool) && self.dashed &&
+        (mark.tool != RSEArrow || mark.arrowKind != RSEADart);
     if (mark.tool == RSESpotlight) {
         RSEMark *layer = self.spotLayer;
         if (layer) rseCopySpotStyle(layer,mark);
@@ -10099,6 +10139,7 @@ static int rseSmokeMultiline(id source) {
 }
 
 #import "macos_editor_watermark_smoke.h"
+#import "macos_editor_dash_smoke.h"
 
 static int rseSmokeWatermark(id source) {
     if (rswMake(@"  \n",nil,0,32,30,0,0,RSWTile) || rswMake(@"A",nil,0,257,30,0,0,RSWTile) ||
@@ -13999,7 +14040,7 @@ static int rseSmokeGroups(id source) {
 // is ordered front, persisted to disk, or sent to a real pin or pasteboard.
 // Real pin attachment and editor history, but only an in-memory bitmap.
 // The crop, transformed raw samples and rotated vertices have distinct origins.
-static int rseSmokePinStrokes(id source) {
+static int rseSmokePinStrokes(id source, BOOL dashed) {
     CGImageRef original = (__bridge CGImageRef)source;
     CGRect crop = CGRectMake(64,48,512,360), local = (CGRect){CGPointZero,crop.size};
     RSFStyle plain = {0};
@@ -14032,6 +14073,7 @@ static int rseSmokePinStrokes(id source) {
                         [NSValue valueWithPoint:highlight.end]] mutableCopy];
     RSEMark *band = rseEffectFixture(RSEHighlightBox,NSMakePoint(230,275),NSMakePoint(304,298));
     RSEMark *box = rseEffectFixture(RSEBox,NSMakePoint(446,118),NSMakePoint(497,184));
+    pen.dashed = line.dashed = box.dashed = dashed;
     NSArray *marks = @[pen,line,number,highlight,band,box];
     if (!pen.penFit || rseSensitivePin(marks,nil,NO,NO,crop,crop)) return 2700;
     RSEPinDocument *doc = nil;
@@ -14070,7 +14112,9 @@ static int rseSmokePinStrokes(id source) {
         return nil;
     };
     [v configure];
-    if (!rseResumePin(v,doc) || v.history.count != marks.count || !CGRectEqualToRect(v.full,local)) return 2708;
+    if (!rseResumePin(v,doc) || v.history.count != marks.count || !CGRectEqualToRect(v.full,local) ||
+        v.marks.count != marks.count || v.marks[0].dashed != dashed || v.marks[1].dashed != dashed ||
+        v.marks[5].dashed != dashed || v.marks[3].dashed || v.marks[4].dashed) return 2708;
     [v layoutSubtreeIfNeeded];
     __attribute__((objc_precise_lifetime)) id retainedBase = v.source;
     CGImageRef base = (__bridge CGImageRef)retainedBase;
@@ -14098,6 +14142,8 @@ static int rseSmokePinStrokes(id source) {
     RSEPinDocument *updated = nil;
     id next = rsePinPixels(base,local,v.marks,nil,nil,plain,RSEApplyPin,NO,RSEPinDocumentLimit,&updated);
     if (updated.marks.count != marks.count || updated.marks[2].start.y != 222 ||
+        updated.marks[0].dashed != dashed || updated.marks[1].dashed != dashed ||
+        updated.marks[5].dashed != dashed || updated.marks[3].dashed || updated.marks[4].dashed ||
         rseaDist(moved,rseVertex(updated.marks[1],1)) > .001 ||
         ![rseFinishPixels(next) isEqual:rseFinishPixels(rseRender(base,local,v.marks))] ||
         [expected isEqual:rseFinishPixels(next)]) return 2716;
@@ -15210,7 +15256,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (strokeAndNumber) return strokeAndNumber;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
-            int pinStrokes = rseSmokePinStrokes(source);
+            int pinStrokes = rseSmokePinStrokes(source,NO);
+            if (!pinStrokes) pinStrokes = rseSmokePinStrokes(source,YES);
             if (pinStrokes) return pinStrokes;
             int groups = rseSmokeGroups(source);
             if (groups) return groups;
@@ -15256,6 +15303,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (formSmoke) return formSmoke;
             int watermarkRow = rseSmokeWatermarkRow(source);
             if (watermarkRow) return watermarkRow;
+            int dashSmoke = rseSmokeDashEditor(source);
+            if (dashSmoke) return dashSmoke;
             int finish = rseSmokeFinish(source);
             if (finish) return finish;
             int colour = rseSmokeColour(source);
