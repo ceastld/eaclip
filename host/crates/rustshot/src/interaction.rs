@@ -1,5 +1,7 @@
 //! 与 UI 无关的滚轮参数和光标语义；高分辨率滚轮按完整刻度累积。
-use crate::annotation::{Style, Tool};
+#[cfg(windows)]
+use crate::annotation::Style;
+use crate::annotation_tool::Tool;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,28 +96,35 @@ impl Parameter {
             _ => Self::Width,
         })
     }
+    // AppKit stores individual drawing values, GPUI stores a complete Style.
+    // A scaled mark outside the drawing range must approach it monotonically.
+    pub(crate) fn stepped(self, tool: Tool, value: f32, steps: i32) -> f32 {
+        let Some((min, max)) = self.limits(tool) else {
+            return value;
+        };
+        let delta = steps as f32;
+        match self {
+            Self::Width if matches!(tool, Tool::Eraser | Tool::LocalFill) => {
+                (value + delta).clamp(min, max)
+            }
+            Self::Opacity | Self::TextBackgroundAlpha => (value.round() + delta).clamp(min, max),
+            _ => bounded_step(value, delta, min, max),
+        }
+    }
+    #[cfg(windows)]
     pub fn adjusted(self, mut style: Style, tool: Tool, steps: i32) -> Style {
         let Some((min, max)) = self.limits(tool) else {
             return style;
         };
         let d = steps as f32;
         match self {
-            Self::Width => {
-                style.width = if matches!(tool, Tool::Eraser | Tool::LocalFill) {
-                    // 擦除/填充笔不通过对象缩放延伸绘制范围，保持自己的有效直径档位。
-                    (style.width + d).clamp(min, max)
-                } else {
-                    bounded_step(style.width, d, min, max)
-                };
-            }
-            Self::Font => style.font_size = bounded_step(style.font_size, d, min, max),
+            Self::Width => style.width = self.stepped(tool, style.width, steps),
+            Self::Font => style.font_size = self.stepped(tool, style.font_size, steps),
             Self::Radius => {
-                let radius = bounded_step(style.radius_for(tool), d, min, max);
+                let radius = self.stepped(tool, style.radius_for(tool), steps);
                 style.set_radius_for(tool, radius);
             }
-            Self::Opacity => {
-                style.opacity = ((style.opacity * 100.).round() + d).clamp(min, max) / 100.
-            }
+            Self::Opacity => style.opacity = self.stepped(tool, style.opacity * 100., steps) / 100.,
             Self::Block => {
                 style.block_size =
                     (style.block_size as i32 + steps).clamp(min as i32, max as i32) as u32
@@ -218,19 +227,27 @@ impl WheelAccumulator {
             self.group = self.group.wrapping_add(1);
             self.remainder = 0.;
         }
-        if self.remainder.signum() != notches.signum() {
-            self.remainder = 0.;
-        }
         self.target = Some(target);
         self.last = Some(now);
-        self.remainder += notches.clamp(-32., 32.);
-        let steps = (self.remainder.abs() + 0.0001).floor() as i32
-            * if self.remainder < 0. { -1 } else { 1 };
-        self.remainder -= steps as f32;
+        let steps = whole_steps(&mut self.remainder, notches);
         (steps, self.group)
     }
 }
-#[cfg(test)]
+
+pub(crate) fn whole_steps(remainder: &mut f32, notches: f32) -> i32 {
+    if !notches.is_finite() || notches == 0. {
+        return 0;
+    }
+    if remainder.signum() != notches.signum() {
+        *remainder = 0.;
+    }
+    *remainder += notches.clamp(-32., 32.);
+    let steps = (remainder.abs() + 0.0001).floor() as i32 * if *remainder < 0. { -1 } else { 1 };
+    *remainder -= steps as f32;
+    steps
+}
+
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
     #[test]

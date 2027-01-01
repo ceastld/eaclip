@@ -37,6 +37,30 @@ pub struct MacQuickRow {
     pub file_count: u8,
 }
 
+// Offer a capability only; no destination string or local path goes to
+// AppKit. A missing simulated-typing action still occupies the first slot.
+fn row_slots(row: &MacQuickRow, slots: [&str; 2], reveal: bool) -> [u8; 2] {
+    const PIN: u8 = 1;
+    const OPEN_LINK: u8 = 2;
+    const REVEAL: u8 = 3;
+    let (automatic, open) = match row.kind.as_str() {
+        "ImageClipItem" => ([Some(PIN), None], None),
+        "FileClipItem" if reveal => ([Some(REVEAL), None], Some(REVEAL)),
+        "TextClipItem" | "LinkClipItem" if !row.truncated && !row.preview_truncated
+            && crate::macos_link::validated_url(&row.preview).is_some() =>
+        {
+            ([None, Some(OPEN_LINK)], Some(OPEN_LINK))
+        }
+        _ => return [0, 0],
+    };
+    let slots = slots.map(|slot| match slot.trim().to_ascii_lowercase().as_str() {
+        "auto" | "open" | "simulate" => slot,
+        _ => "none",
+    });
+    crate::overlay_row_actions::configured_slots(slots, automatic, None, open)
+        .map(Option::unwrap_or_default)
+}
+
 fn display_char(ch: char, multiline: bool) -> char {
     match ch {
         '\n' | '\r' | '\t' if multiline => ch,
@@ -250,7 +274,7 @@ pub(super) use native::Ticket;
 mod native {
     use super::*;
     use crate::clipboard_payload::{pasteboard_version, PreparedClipboard};
-    use crate::macos_file_preview::{classify, decode, Kind};
+    use crate::macos_file_preview::{can_reveal_member, classify, decode, Kind};
     use crate::settings_form::macos_quick_keys::codes;
     use macos_fifo::visible;
 
@@ -258,6 +282,8 @@ mod native {
         pub(in crate::host) fn macos_quick_keys_changing(&mut self, next: &QuickPasteConfig) {
             if next.enable_delete_shortcut != self.qp_config.enable_delete_shortcut
                 || codes(next) != codes(&self.qp_config)
+                || next.shortcut1_action != self.qp_config.shortcut1_action
+                || next.shortcut2_action != self.qp_config.shortcut2_action
             {
                 // A change back to the previous keys cannot revive a pending delete.
                 self.qp.cancel_generation = self.qp.cancel_generation.wrapping_add(1);
@@ -266,7 +292,10 @@ mod native {
     }
 
     fn key_snapshot(config: &QuickPasteConfig, generation: u64) -> u64 {
-        (generation << 32) | u64::from(u32::from_le_bytes(codes(config)))
+        // The short generation is only a panel refresh hint. Ticket::live
+        // compares the full counter, including after a 16-bit rollover.
+        let [d, f, prev, next, primary, secondary] = codes(config);
+        (generation << 48) | u64::from_le_bytes([d, f, prev, next, primary, secondary, 0, 0])
     }
 
     fn bounded_html(kind: ClipKind, html: Option<String>) -> Option<String> {
@@ -315,6 +344,7 @@ mod native {
     struct Access {
         row_image: Option<macos_local_paths::Stamp>,
         file: Option<macos_local_paths::Stamp>,
+        reveal: Option<macos_local_paths::Stamp>,
         requested: AtomicBool,
     }
 
@@ -380,6 +410,9 @@ mod native {
                 // data or retain a file descriptor while populating the list.
                 let pins = macos_local_paths::pin_paths(&item.file_paths, None).ok()?;
                 if let ([path], [pin]) = (item.file_paths.as_slice(), pins.as_slice()) {
+                    if can_reveal_member(path) {
+                        access.reveal = macos_local_paths::Stamp::read(pin).ok();
+                    }
                     if classify(path) == Some(Kind::Image)
                         && pin.metadata().is_ok_and(|m| {
                             m.is_file()
@@ -518,6 +551,7 @@ mod native {
                     // Retain any file identity captured before arming. A
                     // queue preview must not acquire new Finder permissions.
                     access.file = None;
+                    access.reveal = None;
                     let mut row = summary(&item).ok_or(CHANGED.get())?;
                     row.number = rows.len() as i32 + 1;
                     rows.push(Candidate {
@@ -654,6 +688,21 @@ mod native {
         pub fn macos_quick_file_unchanged(&self, session: &MacQuickSession, index: usize) -> bool {
             self.allow_local_preview().is_ok()
                 && session.file_unchanged(self, index, pasteboard_version)
+        }
+
+        /// Worker only, for an explicit Reveal click or armed slot. Unlike
+        /// a history menu this gesture owns a quick ticket, not a list page.
+        pub fn macos_quick_reveal(
+            &self,
+            session: &MacQuickSession,
+            index: usize,
+            received: Instant,
+        ) -> Result<(), String> {
+            self.allow_finder()?;
+            if self.keyboard_input_qa || self.inner.lock().macos_isolated_core {
+                return Err(RETIRED.get().into());
+            }
+            session.reveal_with(self, index, received, pasteboard_version, || {}, Self::run_finder)
         }
 
         /// Fetch only the selected record on the preview worker. Keep markup
@@ -813,6 +862,80 @@ mod native {
     }
 
     impl MacQuickSession {
+        /// Display suggestions for the two configurable keyboard slots.
+        /// A physical key and a painted action are both required by the panel.
+        pub fn row_actions(&self, index: usize) -> [u8; 2] {
+            let Some(row) = self.rows.get(index) else { return [0, 0] };
+            if self.queue_token().is_some() || self.mask_sensitive || self.ticket.mask_sensitive {
+                return [0, 0];
+            }
+            let cfg = &self.ticket.config;
+            row_slots(row, [&cfg.shortcut1_action, &cfg.shortcut2_action], self.can_reveal_file(index))
+        }
+
+        pub fn can_reveal_file(&self, index: usize) -> bool {
+            self.queue_token().is_none() && !self.mask_sensitive && !self.ticket.mask_sensitive
+                && self.access.get(index).is_some_and(|a| a.reveal.is_some())
+                && self.rows.get(index).is_some_and(|row| {
+                    row.kind == "FileClipItem" && row.file_count == 1
+                        && !row.truncated && !row.preview_truncated
+                })
+        }
+
+        fn reveal_with(
+            &self,
+            host: &HostState,
+            index: usize,
+            received: Instant,
+            board: impl Fn() -> Option<i64>,
+            after_pin: impl FnOnce(),
+            run: impl FnOnce(std::process::Command) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let fresh = || received.elapsed() < Duration::from_secs(5)
+                && !self.ticket.claimed.load(Ordering::Acquire)
+                && board() == Some(self.ticket.version);
+            if !self.can_reveal_file(index) || !fresh() {
+                return Err(RETIRED.get().into());
+            }
+            let store = host.store();
+            let item = self.load_source(host, index)?;
+            crate::clipboard_payload::require_output_projection(&item)?;
+            let [path] = item.file_paths.as_slice() else {
+                return Err(CHANGED.get().into());
+            };
+            if item.kind != ClipKind::FileClipItem || !can_reveal_member(path)
+                || Path::new(path).file_name().and_then(|n| n.to_str()) != Some(self.rows[index].preview.as_str())
+            {
+                return Err(CHANGED.get().into());
+            }
+            // Stamp was taken from the metadata-only handle at menu load.
+            // Check the same file or directory, without reading its contents.
+            let stamp = self.access[index].reveal.as_ref().ok_or(CHANGED.get())?;
+            let pin = macos_local_paths::pin_paths(&item.file_paths, None)?
+                .pop().ok_or(CHANGED.get())?;
+            if &macos_local_paths::Stamp::read(&pin)? != stamp {
+                return Err(CHANGED.get().into());
+            }
+            let command = HostState::finder_selection(&item.file_paths);
+            after_pin();
+            self.load_source(host, index)?;
+            macos_local_paths::verify_pin(path, &pin).map_err(|_| CHANGED.get())?;
+            if &macos_local_paths::Stamp::read(&pin)? != stamp || !fresh() {
+                return Err(CHANGED.get().into());
+            }
+            {
+                let inner = host.inner.try_lock().ok_or(BUSY.get())?;
+                if !Arc::ptr_eq(&store, &inner.store) || !self.valid(&inner, index)
+                    || self.ticket.claimed.swap(true, Ordering::AcqRel)
+                {
+                    return Err(RETIRED.get().into());
+                }
+            }
+            // A failed launch still consumes this gesture: there is never a
+            // fallback to pasting, selecting a different row, or a second try.
+            run(command)
+        }
+
         pub(in crate::host) fn queue_token(&self) -> Option<u64> {
             self.ticket.queue_token
         }
@@ -1415,16 +1538,37 @@ mod native {
             let save = |values| host.settings_form_update(&serde_json::json!({
                 "configId":"quickPaste", "values":values,
             }));
-            save(serde_json::json!({"QuickPasteDeleteKey":"F12","QuickPasteNextKey":"Z"})).unwrap();
+            save(serde_json::json!({
+                "QuickPasteDeleteKey":"F12","QuickPasteNextKey":"Z",
+                "QuickPastePrimaryKey":"A","QuickPasteSecondaryKey":"F20"
+            })).unwrap();
             let snapshot = host.macos_quick_key_snapshot().unwrap();
-            assert_eq!((snapshot as u32).to_le_bytes(), [0x7b, b'F', b'Q', b'Z']);
+            assert_eq!(snapshot.to_le_bytes()[..6], [0x7b, b'F', b'Q', b'Z', b'A', 0x83]);
             assert!(save(serde_json::json!({"QuickPasteNextKey":"F12"})).is_err());
             assert!(save(serde_json::json!({"QuickPasteNextKey":"E"})).is_err());
+            assert!(save(serde_json::json!({"QuickPastePrimaryKey":"F20"})).is_err());
             assert_eq!(host.macos_quick_key_snapshot(), Some(snapshot));
             drop(host);
             let paths = AppPaths::from_data_root(root.path().to_owned());
             let reopened = HostState::open_isolated_visual(paths, 29065).unwrap();
-            assert_eq!(reopened.macos_quick_key_snapshot().unwrap() as u32, snapshot as u32);
+            let reloaded = reopened.macos_quick_key_snapshot().unwrap();
+            assert_eq!(reloaded.to_le_bytes()[..6], snapshot.to_le_bytes()[..6]);
+        }
+
+        #[test]
+        fn macos_quick_keys_full_generation_guards_actions_after_snapshot_wrap_and_policy_changes() {
+            let (_root, host) = fixture();
+            host.store().lock().insert_clips(&samples(1)).unwrap();
+            let session = open(&host, VERSION);
+            host.inner.lock().qp.cancel_generation += 1 << 16;
+            assert_eq!(host.macos_quick_key_snapshot(), Some(session.key_snapshot));
+            assert!(!session.valid(&host.inner.lock(), 0));
+            let fresh = open(&host, VERSION);
+            let mut inner = host.inner.lock();
+            let mut cfg = inner.qp_config.clone();
+            cfg.shortcut2_action = "None".into();
+            inner.macos_quick_keys_changing(&cfg);
+            assert!(!fresh.valid(&inner, 0));
         }
 
         #[test]
@@ -1578,6 +1722,84 @@ mod native {
         }
 
         #[test]
+        fn macos_quick_reveal_selects_only_the_original_single_file_or_folder_once() {
+            use std::ffi::OsStr;
+            let (root, _data, host, item) = file_fixture();
+            let folder = root.path().join("Folder #1");
+            std::fs::create_dir(&folder).unwrap();
+            let board = || Some(VERSION);
+            for path in [Path::new(&item.file_paths[0]), folder.as_path()] {
+                let mut row = host.store().lock().get_clip(&item.id).unwrap();
+                row.file_paths = vec![path.to_string_lossy().into_owned()];
+                host.store().lock().save_clip(&row).unwrap();
+                let session = open(&host, VERSION);
+                assert_eq!(session.row_actions(0), [3, 0]);
+                assert_eq!(session.row_actions(1), [0, 0]);
+                assert!(session.can_reveal_file(0));
+                assert!(!session.access[0].requested.load(Ordering::Acquire));
+                assert!(host.macos_quick_reveal(&session, 0, Instant::now()).is_err());
+                let mut calls = 0;
+                session.reveal_with(&host, 0, Instant::now(), board, || {}, |command| {
+                    calls += 1;
+                    assert_eq!(command.get_program(), OsStr::new("/usr/bin/open"));
+                    assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("-R"), path.as_os_str()]);
+                    Ok(())
+                }).unwrap();
+                assert_eq!(calls, 1);
+                assert!(session.reveal_with(&host, 0, Instant::now(), board, || {}, |_| panic!()).is_err());
+                assert!(session.claim(&host, 0, true).is_err());
+                assert!(host.inner.lock().qp.remembered.is_none());
+            }
+        }
+
+        #[test]
+        fn macos_quick_reveal_rejects_expiry_replacement_mask_and_selection_changes() {
+            let (root, _data, host, item) = file_fixture();
+            let path = Path::new(&item.file_paths[0]);
+            let now = Instant::now();
+            let board = || Some(VERSION);
+            let reject: fn(std::process::Command) -> Result<(), String> =
+                |_| panic!("stale target reached the Finder runner");
+            let mut s = open(&host, VERSION);
+            assert!(s.reveal_with(&host, 0, now, || Some(VERSION + 1), || {}, reject).is_err());
+            assert!(s.reveal_with(&host, 0, now - Duration::from_secs(6), board, || {}, reject).is_err());
+            s.rows[0].preview = "different.png".into();
+            assert!(s.reveal_with(&host, 0, now, board, || {}, reject).is_err());
+            let s = open(&host, VERSION);
+            let old = root.path().join("old.png");
+            std::fs::rename(path, &old).unwrap();
+            std::fs::copy(&old, path).unwrap();
+            assert!(s.reveal_with(&host, 0, now, board, || {}, reject).is_err());
+            let s = open(&host, VERSION);
+            assert!(s.reveal_with(&host, 0, now, board, || {
+                std::fs::write(path, "changed").unwrap();
+            }, reject).is_err());
+            let s = open(&host, VERSION);
+            assert!(s.reveal_with(&host, 0, now, board, || {
+                let mut changed = host.store().lock().get_clip(&item.id).unwrap();
+                changed.title = Some("renamed".into());
+                host.store().lock().save_clip(&changed).unwrap();
+            }, reject).is_err());
+            let s = open(&host, VERSION);
+            assert!(s.reveal_with(&host, 0, now, board, || {
+                host.inner.lock().macos_mask_epoch += 2;
+            }, reject).is_err());
+            host.inner.lock().config.mask_sensitive_text = true;
+            let s = open(&host, VERSION);
+            assert!(!s.can_reveal_file(0));
+            assert_eq!(s.row_actions(0), [0, 0]);
+            assert!(s.reveal_with(&host, 0, now, board, || {}, reject).is_err());
+            host.inner.lock().config.mask_sensitive_text = false;
+            let s = open(&host, VERSION);
+            assert!(s.reveal_with(&host, 0, now, board, || {
+                s.ticket.cancelled.store(true, Ordering::Release);
+            }, reject).is_err());
+            let s = open(&host, VERSION);
+            assert!(s.reveal_with(&host, 0, Instant::now(), board, || {}, |_| Err("failed".into())).is_err());
+            assert!(s.claim(&host, 0, true).is_err());
+        }
+
+        #[test]
         fn macos_quick_file_explicit_thumbnail_preserves_the_private_board_file_action() {
             let (_root, _data, host, item) = file_fixture();
             let (prepared, version) = private_search_record(&item).unwrap();
@@ -1651,6 +1873,9 @@ mod native {
             let queue = host.test_queue_load(token, VERSION, Arc::new(AtomicBool::new(false))).unwrap();
             assert_eq!(queue.queue_progress, Some((1, 1)));
             assert!(!queue.can_preview_file(0));
+            assert!(!queue.can_reveal_file(0));
+            assert_eq!(queue.row_actions(0), [0, 0]);
+            assert!(queue.reveal_with(&host, 0, Instant::now(), || Some(VERSION), || {}, |_| panic!()).is_err());
             assert!(!queue.request_file(&host, 0, || Some(VERSION)));
             assert!(queue.claim(&host, 0, true).is_err());
             let old = root.path().join("old.png");
@@ -1744,12 +1969,16 @@ mod native {
             let paths = host.inner.lock().paths.clone();
             item.file_paths.push(path.to_string_lossy().into_owned());
             assert!(eligible(&paths, &item).unwrap().file.is_none());
+            assert!(eligible(&paths, &item).unwrap().reveal.is_none());
             for name in [".hidden.png", "notes.txt", "credentials/key.png"] {
                 let file = root.path().join(name);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 fs::copy(&path, &file).unwrap();
                 item.file_paths = vec![file.to_string_lossy().into_owned()];
                 assert!(eligible(&paths, &item).is_none_or(|access| access.file.is_none()));
+                if name != "notes.txt" {
+                    assert!(eligible(&paths, &item).is_none_or(|access| access.reveal.is_none()));
+                }
             }
             let link = root.path().join("link.png");
             std::os::unix::fs::symlink(&path, &link).unwrap();
@@ -2086,6 +2315,35 @@ fn samples(n: usize) -> Vec<ClipRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_quick_rows_keep_slot_numbers_without_simulation_or_path_inference() {
+        let mut item = ClipRecord::new_text("https://example.org/checkout", "fixture");
+        let mut url = summary(&item).unwrap();
+        let auto = ["Auto", "Auto"];
+        assert_eq!(row_slots(&url, auto, false), [0, 2]);
+        assert_eq!(row_slots(&url, ["simulate", "open"], false), [0, 2]);
+        assert_eq!(row_slots(&url, ["Open", "None"], false), [2, 0]);
+        assert_eq!(row_slots(&url, ["None", "Simulate"], false), [0, 0]);
+        assert_eq!(row_slots(&url, ["Other", "Unknown"], false), [0, 0]);
+        url.truncated = true;
+        assert_eq!(row_slots(&url, auto, false), [0, 0]);
+        for text in ["/Users/test/report.pdf", "see https://example.org/", "file:///tmp/report",
+            "https://name@example.org/", "www.example.org", "ordinary text"] {
+            let row = summary(&ClipRecord::new_text(text, "fixture")).unwrap();
+            assert_eq!(row_slots(&row, ["Open", "Auto"], false), [0, 0]);
+        }
+        item.kind = ClipKind::ImageClipItem;
+        let image = summary(&item).unwrap();
+        assert_eq!(row_slots(&image, auto, false), [1, 0]);
+        assert_eq!(row_slots(&image, ["Open", "Auto"], false), [0, 0]);
+        item.kind = ClipKind::FileClipItem;
+        item.file_paths = vec!["/Users/test/file.pdf".into()];
+        let file = summary(&item).unwrap();
+        assert_eq!(row_slots(&file, auto, true), [3, 0]);
+        assert_eq!(row_slots(&file, ["None", "Open"], true), [0, 3]);
+        assert_eq!(row_slots(&file, ["Open", "Open"], false), [0, 0]);
+    }
 
     #[test]
     fn macos_quick_rows_keep_file_count_separate_from_lines_and_paths() {

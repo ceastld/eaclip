@@ -10,6 +10,8 @@ fn mask_change(config: &Value, current: bool) -> Option<bool> {
 }
 
 pub(crate) fn configure(config: &Value, cx: &mut App) {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    rustshot::macos_gallery::set_subtitle_masked(config["maskSensitiveText"].as_bool().unwrap_or(false));
     if let Some(enabled) = mask_change(config, cx.try_global::<TextPaintMask>().is_some()) {
         // The nonactivating AppKit panel owns a snapshot outside the GPUI
         // render tree. Retire it and any pending reads before repainting.

@@ -546,7 +546,7 @@ impl HostState {
         self.reveal_in_finder(Source::Favorite(id), request)
     }
 
-    fn allow_finder(&self) -> Result<(), String> {
+    pub(in crate::host) fn allow_finder(&self) -> Result<(), String> {
         self.require_external_effects("reveal files in Finder")?;
         if cfg!(test)
             || crate::clipboard::is_headless()
@@ -562,7 +562,18 @@ impl HostState {
         Ok(())
     }
 
-    fn run_finder(mut command: Command) -> Result<(), String> {
+    /// Selection only. Both callers keep a descriptor for each absolute
+    /// path and revalidate the owning session immediately before dispatch.
+    pub(in crate::host) fn finder_selection(files: &[String]) -> Command {
+        let mut command = Command::new("/usr/bin/open");
+        command.arg("-R").args(files)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    pub(in crate::host) fn run_finder(mut command: Command) -> Result<(), String> {
         if command.status().is_ok_and(|status| status.success()) {
             Ok(())
         } else {
@@ -723,17 +734,17 @@ impl HostState {
         }
         // Every argument is a validated absolute path, never a URL, option
         // or shell expression. -R asks Finder to select, even for .app files.
-        let mut command = Command::new("/usr/bin/open");
-        if let Some((folder, pin)) = &parent {
+        let command = if let Some((folder, pin)) = &parent {
             macos_local_paths::verify_pin(folder, pin).map_err(|_| unavailable())?;
-            command.args(["-b", "com.apple.finder", *folder]);
+            let mut command = Command::new("/usr/bin/open");
+            command.args(["-b", "com.apple.finder", *folder])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
         } else {
-            command.arg("-R").args(files);
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            Self::finder_selection(files)
+        };
         verify()?;
         run(command)?;
         Ok(json!({"ok":true}))

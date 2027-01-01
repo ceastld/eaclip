@@ -7,6 +7,15 @@ use std::{os::unix::ffi::OsStrExt, path::Path};
 #[path = "macos_gallery_embedded.rs"]
 pub mod embedded;
 
+/// Main thread. Mirror the clipboard's text mask before allowing local
+/// subtitle loading. Enabling it retires both parsed and pending tracks.
+pub fn set_subtitle_masked(masked: bool) {
+    unsafe extern "C" {
+        fn rustshot_movie_subtitle_mask(masked: bool);
+    }
+    unsafe { rustshot_movie_subtitle_mask(masked) };
+}
+
 #[path = "video_gif_options.rs"]
 mod gif_options;
 

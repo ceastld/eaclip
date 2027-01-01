@@ -144,6 +144,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 key,
                 "ListLimit"
                     | "EnableDeleteShortcut"
+                    | "QuickPastePrimaryKey"
+                    | "QuickPasteSecondaryKey"
                     | "QuickPasteDeleteKey"
                     | "QuickPasteFifoKey"
                     | "QuickPastePreviousKey"
@@ -878,6 +880,8 @@ mod tests {
             .map(|field| (field["key"].as_str().unwrap(), field["value"].as_str().unwrap()))
             .collect();
         assert_eq!(recorders, [
+            ("QuickPastePrimaryKey", if cfg!(target_os = "macos") { "" } else { "D1" }),
+            ("QuickPasteSecondaryKey", if cfg!(target_os = "macos") { "" } else { "D2" }),
             ("QuickPasteDeleteKey", "D"), ("QuickPasteFifoKey", "F"),
             ("QuickPastePreviousKey", "Q"), ("QuickPasteNextKey", "Down"),
         ]);

@@ -8,6 +8,14 @@ pub mod i18n;
 pub mod brand;
 
 mod geometry;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod annotation_tool;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // GPUI also uses effect selection, cursors and text panels.
+mod interaction;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_editor_wheel;
 #[cfg(target_os = "macos")]
 mod macos_corners;
 #[cfg(target_os = "macos")]
@@ -132,6 +140,9 @@ mod macos_multiscreen;
 
 #[cfg(target_os = "macos")]
 pub mod macos_gallery;
+
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_subtitles;
 
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_gif_codec;

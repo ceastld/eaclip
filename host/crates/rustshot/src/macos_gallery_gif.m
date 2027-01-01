@@ -1317,6 +1317,7 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @implementation RSGRecordingLease
 @end
 
+@class RSGMovieSubtitles;
 @interface RSGMovieSession : NSObject <NSWindowDelegate, NSOpenSavePanelDelegate> {
     struct stat _folder;
 }
@@ -1332,6 +1333,7 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic,strong) NSButton *againButton;
 @property(nonatomic,copy) RSGRecordAgain again;
 @property(nonatomic,strong) RSGRecordingLease *againLease;
+@property(nonatomic,strong) RSGMovieSubtitles *subtitles;
 @property(nonatomic,copy) NSString *playbackHint;
 @property(nonatomic,strong) NSTextField *timeLabel, *status;
 @property(nonatomic,strong) NSSlider *timeline;
@@ -1353,6 +1355,10 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 - (BOOL)canReuse:(NSDictionary *)candidate;
 - (void)openAsset:(AVURLAsset *)prepared lease:(id)source;
 - (void)offerRecordAgain:(RSGRecordAgain)again;
+- (BOOL)hasSubtitleFocus;
+- (BOOL)canPlay;
+- (BOOL)available;
+- (void)message:(NSString *)text;
 - (void)pausePlayback;
 - (void)playbackEnded;
 - (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping;
@@ -1361,6 +1367,7 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 - (void)dispose;
 @end
 static RSGMovieSession *movieSession;
+#import "macos_movie_subtitles.h"
 
 BOOL rsgMovieBusy(void) { return movieSession.panel != nil || movieSession.writing != nil; }
 
@@ -1370,6 +1377,7 @@ bool rustshot_gallery_media_idle(void) {
 }
 void rsgPauseMovie(void) {
     [movieSession pausePlayback];
+    [movieSession.subtitles suspend];
     [gifSession pause];
 }
 
@@ -1380,6 +1388,10 @@ void rsgRetireRecordAgain(void) {
 @implementation RSGMovieSession
 - (BOOL)hasPlaybackFocus {
     return _window.isKeyWindow && !_window.miniaturized;
+}
+- (BOOL)hasSubtitleFocus {
+    return self.hasPlaybackFocus && NSApp.active && _window.visible &&
+        (_window.occlusionState & NSWindowOcclusionStateVisible) && !_window.attachedSheet;
 }
 - (BOOL)canPlay {
     return self == movieSession && _ready && !_failed && !_stale && !_panel && !_writing && !rustshot_movie_busy();
@@ -1420,6 +1432,7 @@ void rsgRetireRecordAgain(void) {
     _finish.title = _writing ? gifText(@"取消另存",@"Cancel Copy") : gifText(@"关闭",@"Close");
     _finish.enabled = !_panel && !_writing.cancelled;
     _finish.keyEquivalent = _writing ? @"" : @"\r";
+    [_subtitles controls];
 }
 - (void)pausePlayback {
     // Revoke the intent first. An end notification or a completed rewind can
@@ -1434,6 +1447,7 @@ void rsgRetireRecordAgain(void) {
     _seeking = NO;
 }
 - (void)dispose {
+    [_subtitles retire];
     _againLease.expired = YES;
     _againLease = nil;
     _again = nil;
@@ -1499,6 +1513,7 @@ void rsgRetireRecordAgain(void) {
 - (void)playbackFailed {
     if (_failed || _stale) return;
     _failed = YES;
+    [_subtitles retire];
     if (_again) [self offerRecordAgain:nil];
     _ready = NO;
     [self pausePlayback];
@@ -1612,6 +1627,7 @@ void rsgRetireRecordAgain(void) {
 }
 - (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping {
     _seeking = YES;
+    [_subtitles suspend];
     _wantsPlay = resume;
     _loopSeeking = looping;
     NSUInteger revision = ++_transportRevision;
@@ -1765,8 +1781,21 @@ void rsgRetireRecordAgain(void) {
     [self finish:nil];
     return NO;
 }
-- (void)windowDidResignKey:(NSNotification *)note { [self pausePlayback]; [self controls]; }
-- (void)windowWillMiniaturize:(NSNotification *)note { [self pausePlayback]; [self controls]; }
+- (void)windowDidResignKey:(NSNotification *)note {
+    [_subtitles suspend];
+    [self pausePlayback];
+    [self controls];
+}
+- (void)windowWillMiniaturize:(NSNotification *)note {
+    [_subtitles suspend];
+    [self pausePlayback];
+    [self controls];
+}
+- (void)windowDidBecomeKey:(NSNotification *)note { [_subtitles resume]; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)note {
+    if (_window.occlusionState & NSWindowOcclusionStateVisible) [_subtitles resume];
+    else [_subtitles suspend];
+}
 - (void)windowWillClose:(NSNotification *)note {
     [self dispose];
     [_writing cancel];
@@ -1785,6 +1814,7 @@ void rsgRetireRecordAgain(void) {
     _againButton.toolTip = gifText(@"沿用本次显示器和录制范围，重新确认设置及新文件名。原视频保留。",
         @"Reuse this display and area. Review settings and choose a new filename. The original video is kept.");
     _speedLabel.stringValue = gifText(@"倍速",@"Speed");
+    [_subtitles languageChanged];
     _speed.accessibilityLabel = gifText(@"播放速度",@"Playback speed");
     _speed.toolTip = gifText(@"仅调整预览速度，不改变原视频和 GIF 时间轴。",
         @"Preview speed only. The original video and GIF timing stay unchanged.");
@@ -1808,13 +1838,13 @@ void rsgRetireRecordAgain(void) {
     [self openAsset:nil lease:nil];
 }
 - (void)openAsset:(AVURLAsset *)prepared lease:(id)source {
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,740,532)
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,740,570)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
     _window.delegate = self;
-    NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,192,708,324)];
+    NSView *canvas = [[NSView alloc] initWithFrame:NSMakeRect(16,230,708,324)];
     id lease = source;
     AVURLAsset *asset = prepared ?: rsgPlaybackAsset(_entry,_file,&lease);
     _lease = lease;
@@ -1838,6 +1868,7 @@ void rsgRetireRecordAgain(void) {
     canvas.layer = _layer;
     canvas.wantsLayer = YES;
     [_window.contentView addSubview:canvas];
+    _subtitles = [[RSGMovieSubtitles alloc] initWithOwner:self video:canvas.frame];
     _play = [self button:@"" x:10 y:118 width:86 action:@selector(togglePlay:)];
     _play.keyEquivalent = @" ";
     _play.keyEquivalentModifierMask = 0;
@@ -1869,11 +1900,11 @@ void rsgRetireRecordAgain(void) {
     [_window.contentView addSubview:_volumeValue];
     _mute = [self button:@"" x:638 y:118 width:94 action:@selector(toggleMute:)];
     _timeline = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(scrub:)];
-    _timeline.frame = NSMakeRect(16,157,463,23);
+    _timeline.frame = NSMakeRect(16,195,463,23);
     _timeline.continuous = NO;
     [_window.contentView addSubview:_timeline];
     _timeLabel = [NSTextField labelWithString:@""];
-    _timeLabel.frame = NSMakeRect(486,156,238,22);
+    _timeLabel.frame = NSMakeRect(486,194,238,22);
     _timeLabel.alignment = NSTextAlignmentRight;
     [_window.contentView addSubview:_timeLabel];
     _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18,96,704,11)];
@@ -2037,6 +2068,7 @@ static BOOL gifFixture(NSURL *url, BOOL portrait) {
 @end
 @implementation RSGMovieProbe
 - (BOOL)hasPlaybackFocus { return _focused; }
+- (BOOL)hasSubtitleFocus { return _focused; }
 - (void)playbackEnded { ++_completions; [super playbackEnded]; }
 @end
 
@@ -2102,6 +2134,98 @@ static int movieProbeSound(NSURL *url) {
     }
 }
 
+static BOOL movieProbeSubtitleFile(int dir, const char *name, NSString *text) {
+    int fd = openat(dir,name,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd < 0) return NO;
+    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL ok = bytes.length && write(fd,bytes.bytes,bytes.length) == (ssize_t)bytes.length;
+    close(fd);
+    return ok;
+}
+
+// Reuse the real, offscreen AVPlayer and the post-confirmation file path.
+// No NSOpenPanel is displayed and no other directory is enumerated.
+static int movieProbeSubtitles(RSGMovieProbe *s, NSURL *root, int dir) {
+    RSGMovieSubtitles *v = s.subtitles;
+    NSURL *srt = [root URLByAppendingPathComponent:@"local.srt"];
+    NSURL *vtt = [root URLByAppendingPathComponent:@"local.vtt"];
+    if (!movieProbeSubtitleFile(dir,"local.srt",
+            @"1\n00:00:00,000 --> 00:00:00,400\n青屿\n\n2\n00:00:00,500 --> 00:00:00,900\nLater\n") ||
+        !movieProbeSubtitleFile(dir,"local.vtt",
+            @"WEBVTT\n\n00:00.000 --> 00:03.000\n<i>First</i>\n\n00:00.000 --> 00:03.000\nA &amp; B\n") ||
+        symlinkat("local.srt",dir,"link.srt")) return 40;
+    int big = openat(dir,"large.srt",O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (big < 0) return 41;
+    BOOL tooBig = ftruncate(big,4*1024*1024+1) == 0;
+    close(big);
+    if (!tooBig || [RSGSubtitleFile hold:[root URLByAppendingPathComponent:@"large.srt"]] ||
+        [RSGSubtitleFile hold:[root URLByAppendingPathComponent:@"link.srt"]] ||
+        [RSGSubtitleFile hold:[root URLByAppendingPathComponent:@"silent.mp4"]]) return 42;
+    rustshot_movie_subtitle_mask(true);
+    if (v.load.enabled || v.active || v.pending || v.overlay.stringValue.length) return 43;
+    rustshot_movie_subtitle_mask(false);
+    if (!v.load.enabled || !v.overlay.hidden || v.overlay.superview != s.window.contentView ||
+        v.load.action != @selector(choose:) || ![v.load.keyEquivalent isEqual:@"l"] ||
+        ![v.earlier.keyEquivalent isEqual:@"g"] || ![v.later.keyEquivalent isEqual:@"h"] ||
+        NSIntersectsRect(v.load.frame,s.timeline.frame) || !v.clear.title.length || s.window.visible) return 44;
+    BOOL (^loaded)(void) = ^BOOL{ return !rsgSubtitleWorking; };
+    [s seekTick:0 resume:NO looping:NO];
+    if (!movieProbeWait(s,^BOOL{ return !s.seeking; })) return 61;
+    [v start:[RSGSubtitleFile hold:srt]];
+    if (!v.pending || !movieProbeWait(s,loaded) || !v.active || !v.observation ||
+        v.overlay.hidden || ![v.overlay.stringValue isEqual:@"青屿"] || s.player.rate) return 45;
+    [v adjust:v.earlier];
+    if (v.offset != -500 || ![v.overlay.stringValue isEqual:@"Later"]) return 46;
+    [v adjust:v.reset];
+    [v adjust:v.later];
+    if (v.offset != 500 || !v.overlay.hidden || v.overlay.stringValue.length) return 47;
+    [v adjust:v.reset];
+    [s seekTick:36000 resume:NO looping:NO];
+    if (!movieProbeWait(s,^BOOL{ return !s.seeking; }) ||
+        ![v.overlay.stringValue isEqual:@"Later"]) return 48;
+    [s seekTick:0 resume:NO looping:NO];
+    if (!movieProbeWait(s,^BOOL{ return !s.seeking; }) ||
+        ![v.overlay.stringValue isEqual:@"青屿"]) return 49;
+    s.focused = NO;
+    [s windowDidResignKey:nil];
+    if (!v.overlay.hidden || v.overlay.stringValue.length || v.load.enabled) return 50;
+    s.focused = YES;
+    [s windowDidBecomeKey:nil];
+    if (v.overlay.hidden || ![v.overlay.stringValue isEqual:@"青屿"]) return 51;
+    [v remove:v.clear];
+    if (v.active || v.observation || v.overlay.stringValue.length || v.clear.enabled) return 52;
+    [v start:[RSGSubtitleFile hold:srt]];
+    if (!v.pending) return 62;
+    [v choose:v.load];
+    if (!movieProbeWait(s,loaded) || v.pending || v.active || !v.overlay.hidden) return 63;
+    [v start:[RSGSubtitleFile hold:vtt]];
+    if (!v.pending) return 64;
+    s.focused = NO;
+    [s windowWillMiniaturize:nil];
+    s.focused = YES;
+    if (!movieProbeWait(s,loaded) || v.pending || v.active || !v.overlay.hidden) return 65;
+    // Even an already parsed result cannot survive a mask on/off cycle.
+    [v start:[RSGSubtitleFile hold:vtt]];
+    if (!v.pending) return 53;
+    rustshot_movie_subtitle_mask(true);
+    rustshot_movie_subtitle_mask(false);
+    if (!movieProbeWait(s,loaded) || v.pending || v.active || !v.overlay.hidden) return 54;
+    RSGSubtitleFile *old = [RSGSubtitleFile hold:srt];
+    if (!old || renameat(dir,"local.srt",dir,"previous.srt") ||
+        !movieProbeSubtitleFile(dir,"local.srt",@"1\n00:00:00,000 --> 00:00:05,000\nWrong file\n")) return 55;
+    [v start:old];
+    if (!v.pending || !movieProbeWait(s,loaded) || v.active || v.overlay.stringValue.length) return 56;
+    [v start:[RSGSubtitleFile hold:vtt]];
+    if (!movieProbeWait(s,loaded) || ![v.overlay.stringValue isEqual:@"First\nA & B"] ||
+        v.overlay.hidden || s.window.visible || s.layer.player != s.player) return 57;
+    rustshot_movie_subtitle_mask(true);
+    if (v.active || v.observation || !v.overlay.hidden || v.overlay.stringValue.length) return 58;
+    rustshot_movie_subtitle_mask(false);
+    [v start:[RSGSubtitleFile hold:vtt]];
+    if (!movieProbeWait(s,loaded) || !v.active || v.overlay.hidden) return 59;
+    return 0;
+}
+
 int rustshot_movie_playback_smoke(void) {
     if (!NSThread.isMainThread || movieSession || gifSession || rustshot_movie_busy()) return 1;
     @autoreleasepool {
@@ -2111,6 +2235,7 @@ int rustshot_movie_playback_smoke(void) {
         NSURL *input = [root URLByAppendingPathComponent:@"silent.mp4"];
         int dir = gLocal(root.path,YES);
         RSGMovieProbe *s = [RSGMovieProbe new];
+        BOOL wasMasked = rsgSubtitleMasked;
         @try {
             // Check both a silent AAC track and a video with no audio track.
             if (dir < 0 || !gifFixture(input,NO)) return 3;
@@ -2129,6 +2254,8 @@ int rustshot_movie_playback_smoke(void) {
                 s.selectedSpeed != 1 || s.wantsPlay || s.player.rate) return 6;
             for (NSView *v in s.window.contentView.subviews)
                 if (!NSContainsRect(s.window.contentView.bounds,v.frame)) return 7;
+            int subtitle = movieProbeSubtitles(s,root,dir);
+            if (subtitle) return subtitle;
             float initial = s.player.volume;
             s.volume.integerValue = 25;
             [s changeVolume:s.volume];
@@ -2211,9 +2338,12 @@ int rustshot_movie_playback_smoke(void) {
             [s togglePlay:s.play];
             if (!s.stale || s.player || s.play.enabled || s.loopButton.enabled || s.volume.enabled ||
                 s.speed.enabled || s.window.isVisible) return 22;
+            if (s.subtitles.active || s.subtitles.observation || s.subtitles.overlay.stringValue.length ||
+                !s.subtitles.overlay.hidden || s.subtitles.load.enabled) return 60;
             [s recordAgain:s.againButton];
             if (requests != 2 || check() || !s.againButton.hidden || s.againButton.enabled) return 35;
             puts("Record Again preview rejected busy, retired and replaced recordings");
+            puts("Movie subtitles checked local SRT and WebVTT, timing, seeking, masking and stale loads.");
             puts("Movie playback speed, volume, mute and loop checks passed.");
             return 0;
         } @catch (NSException *error) {
@@ -2223,7 +2353,13 @@ int rustshot_movie_playback_smoke(void) {
             [s dispose];
             [s.window close];
             if (movieSession == s) movieSession = nil;
+            rustshot_movie_subtitle_mask(wasMasked);
             if (dir >= 0) {
+                unlinkat(dir,"local.srt",0);
+                unlinkat(dir,"previous.srt",0);
+                unlinkat(dir,"local.vtt",0);
+                unlinkat(dir,"large.srt",0);
+                unlinkat(dir,"link.srt",0);
                 unlinkat(dir,"silent.mp4",0);
                 unlinkat(dir,"with-audio.mp4",0);
                 unlinkat(dir,"moved.mp4",0);
