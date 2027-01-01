@@ -51,13 +51,14 @@ fn options(inner: &HostInner, plain: bool) -> PasteOptions {
     opts
 }
 
+fn distinct_batch(ids: &[String]) -> bool {
+    (1..=50).contains(&ids.len())
+        && ids.iter().all(|id| !id.trim().is_empty())
+        && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+}
+
 fn validate_batch(ids: &[String], favorite: bool) -> Result<(), String> {
-    if ids.is_empty()
-        || ids.len() > 50
-        || (favorite && ids.len() != 1)
-        || ids.iter().any(|id| id.trim().is_empty())
-        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-    {
+    if !distinct_batch(ids) || (favorite && ids.len() != 1) {
         Err(tr(
             "请选择 1 到 50 条历史记录或一条收藏。",
             "Select 1–50 history entries or one favorite.",
@@ -157,7 +158,93 @@ impl HostState {
     }
 }
 
+// The panel has its own lifetime and adjacency. Never acquire a clipboard
+// window hold, a target or a replacement folder for a panel click.
+struct PanelSource {
+    request: NativePanelPasteRequest,
+    paths: AppPaths,
+    roots: Vec<String>,
+    changes: (u64, i64),
+}
+
+impl PanelSource {
+    fn root_order(paths: &AppPaths) -> Result<Vec<String>, String> {
+        if favorites_drag::has_pending_recovery(paths) {
+            return Err(retired());
+        }
+        let config: crate::extra_settings::FavorSettings =
+            crate::config_compat::load(&paths.configs.join("FavorConfig.json"))
+                .map_err(|_| retired())?;
+        Ok(config.root_children)
+    }
+
+    fn contains(rows: &[FavorRecord], folder: &str, ids: &[String]) -> bool {
+        let by_id: HashMap<_, _> = rows.iter().map(|f| (f.id.as_str(), f)).collect();
+        if by_id.len() != rows.len()
+            || ids.iter().any(|id| by_id.get(id.as_str()).is_none_or(|row| row.is_folder))
+        {
+            return false;
+        }
+        // panel::page deliberately uses ParentId == None for this virtual
+        // page. The favorites tree's root additionally excludes shared edges.
+        if crate::panel::is_orphans_folder_id(folder) {
+            return ids.iter().all(|id| by_id[id.as_str()].parent_id.is_none());
+        }
+        let edges = crate::panel::effective_children(rows);
+        if crate::panel::is_root_folder_id(folder) {
+            let referenced: HashSet<_> = edges.values().flatten().map(String::as_str).collect();
+            return ids.iter().all(|id| {
+                by_id[id.as_str()].parent_id.as_deref().is_none_or(str::is_empty)
+                    && !referenced.contains(id.as_str())
+            });
+        }
+        by_id.get(folder).is_some_and(|row| row.is_folder)
+            && edges.get(folder).is_some_and(|children| ids.iter().all(|id| children.contains(id)))
+    }
+
+    fn capture(
+        host: &HostState,
+        ids: &[String],
+        revision: &str,
+        request: &NativePanelPasteRequest,
+    ) -> Result<Self, String> {
+        if !distinct_batch(ids) || revision.is_empty() {
+            return Err(retired());
+        }
+        let _settings = host.settings_operation.try_lock().ok_or_else(retired)?;
+        let (folder, paths, store) = {
+            let inner = host.inner.lock();
+            let folder = host
+                .macos_panel_copy_folder_locked(&inner, request)
+                .ok_or_else(retired)?;
+            (folder, inner.paths.clone(), inner.store.clone())
+        };
+        let db = store.lock();
+        if db.is_core_store() {
+            return Err(retired());
+        }
+        let changes = db.change_stamp().map_err(|_| retired())?;
+        let roots = Self::root_order(&paths)?;
+        let rows = db.list_favors().map_err(|_| retired())?;
+        // Same token as favorite_drag_revision / favor_tree, without
+        // recovering or writing anything to the user's store on copy.
+        if favorites_drag::snapshot_revision(&rows, &roots).map_err(|_| retired())? != revision
+            || !Self::contains(&rows, folder, ids)
+            || db.change_stamp().map_err(|_| retired())? != changes
+        {
+            return Err(retired());
+        }
+        Ok(Self {
+            request: request.clone(),
+            paths,
+            roots,
+            changes,
+        })
+    }
+}
+
 enum Origin {
+    Panel(Box<PanelSource>),
     TextResult(Box<MacTextPreview>),
     Notice {
         card: Arc<MacCopyNotice>,
@@ -186,6 +273,15 @@ enum Origin {
 impl Origin {
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
         match self {
+            Self::Panel(panel) => {
+                !inner.ole_drag_active
+                    && inner.native_incoming_drag.is_none()
+                    && inner.native_reveal_in_flight == 0
+                    && inner.native_context_menu.is_none()
+                    && host
+                        .macos_panel_copy_folder_locked(inner, &panel.request)
+                        .is_some()
+            }
             Self::TextResult(preview) => preview.paste_current(host, inner),
             Self::Notice {
                 card,
@@ -313,6 +409,24 @@ struct Selection {
 }
 
 impl Selection {
+    fn panel(
+        host: &HostState,
+        ids: &[String],
+        revision: &str,
+        request: &NativePanelPasteRequest,
+    ) -> Result<(Self, Vec<ClipRecord>), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let source = PanelSource::capture(host, ids, revision, request)?;
+        Self::capture_origin(
+            host,
+            ids,
+            true,
+            false,
+            Origin::Panel(Box::new(source)),
+            deadline,
+        )
+    }
+
     // A non-activating notice has its own lifetime, independent of a visible
     // list or search window. Never acquire a new target on the worker.
     fn notice(
@@ -546,6 +660,17 @@ impl Selection {
         let mut bytes = 0usize;
         let db = self.store.lock();
         let before = db.change_stamp().map_err(|_| retired())?;
+        // Bind each re-read to the complete checked tree, including changes
+        // from another connection and root ordering outside SQLite. No need
+        // to serialize the entire favorites library on every write guard.
+        if let Origin::Panel(panel) = &self.origin {
+            if !self.favorite
+                || before != panel.changes
+                || PanelSource::root_order(&panel.paths)? != panel.roots
+            {
+                return Err(retired());
+            }
+        }
         if let Some(page) = self.mixed_page() {
             if !page.store.ptr_eq(&Arc::downgrade(&self.store)) || before != page.changes {
                 return Err(retired());
@@ -856,6 +981,22 @@ mod native {
             {
                 return Err(retired());
             }
+            self.copy_guarded(host)
+        }
+
+        pub(super) fn copy_panel(self, host: &HostState, version: i64) -> Result<(), String> {
+            if !matches!(self.selection.origin, Origin::Panel(_))
+                || !self.selection.favorite
+                || self.version != version
+                || version < 0
+            {
+                return Err(retired());
+            }
+            let _settings = host.settings_operation.try_lock().ok_or_else(retired)?;
+            self.copy_guarded(host)
+        }
+
+        fn copy_guarded(self, host: &HostState) -> Result<(), String> {
             let Self {
                 selection,
                 pins,
@@ -894,6 +1035,9 @@ mod native {
             begin: impl FnOnce() -> Result<(), String>,
             target: impl Fn(i64, bool, &dyn Fn() -> bool) -> Result<(), String>,
         ) -> Result<(), String> {
+            if matches!(self.selection.origin, Origin::Panel(_)) {
+                return Err(retired());
+            }
             let Self {
                 selection,
                 pins,
@@ -987,6 +1131,52 @@ mod native {
     include!("macos_drag_export.rs");
 
     impl HostState {
+        /// Worker only. Copy the complete selection in the panel's order.
+        /// No activation, folder navigation, usage update or action execution.
+        pub fn macos_copy_panel_favorites(
+            &self,
+            ids: &[String],
+            revision: &str,
+            version: i64,
+            request: &NativePanelPasteRequest,
+        ) -> Result<(), String> {
+            let changed = || {
+                tr(
+                    "面板、收藏或剪贴板已变化，请重新选择后复制。",
+                    "The panel, favorites or clipboard changed. Select the items again to copy.",
+                ).to_owned()
+            };
+            let preparation = |error: String| {
+                if error == retired() {
+                    changed()
+                } else {
+                    tr(
+                        "无法完整复制。请选择 1 至 50 条文字、图片或本机文件收藏，检查文件是否可用或减少选择。",
+                        "Could not copy every item. Select 1–50 text, image or local file favorites. Check the files or reduce the selection.",
+                    ).to_owned()
+                }
+            };
+            self.require_external_effects("copy favorites from panel").map_err(|_| {
+                tr("当前模式下无法复制收藏。", "Copying favorites is unavailable in this mode.").to_owned()
+            })?;
+            if !distinct_batch(ids) {
+                return Err(preparation(unsupported()));
+            }
+            if version < 0 || pasteboard_version() != Some(version) {
+                return Err(changed());
+            }
+            let (selection, rows) =
+                Selection::panel(self, ids, revision, request).map_err(preparation)?;
+            let prepared =
+                MacListPaste::prepare(self, selection, &rows).map_err(preparation)?;
+            if pasteboard_version() != Some(version) {
+                return Err(changed());
+            }
+            prepared
+                .copy_panel(self, version)
+                .map_err(|error| if error == retired() { changed() } else { error })
+        }
+
         /// Worker only. The callback must be a non-blocking atomic epoch
         /// check, including when invoked immediately before the AX press.
         pub fn macos_paste_notice(

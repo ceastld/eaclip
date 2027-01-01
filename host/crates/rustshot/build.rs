@@ -51,6 +51,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_document.h");
         println!("cargo:rerun-if-changed=src/macos_editor_groups.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_style.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_text_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
         println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");
@@ -97,6 +98,7 @@ fn main() {
             "Foundation",
             "CoreFoundation",
             "CoreGraphics",
+            "CoreText",
             "ImageIO",
             "ScreenCaptureKit",
             "Vision",

@@ -20,7 +20,6 @@ use gpui::{
     div, img, list, point, prelude::*, px, rgb, rgba, AnyElement, AnyWindowHandle, App,
     Context, Entity, FocusHandle, Hsla, Image, ImageFormat, KeyDownEvent, ListAlignment, ListState,
     MouseButton, ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
-    WindowOptions,
 };
 use crate::crisp_svg::svg;
 use crate::smooth_wheel::SmoothWheelExt;
@@ -46,12 +45,60 @@ use crate::favorites::open_pages;
 use crate::{service::NativeHost, view::next_native_session};
 #[path = "panel_surfaces.rs"]
 mod surfaces;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "fusion"))]
+#[path = "macos_panel_fixture.rs"]
+mod mac_fixture;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "fusion"))]
+pub use mac_fixture::exercise_mac_panel;
 #[path = "panel_drag.rs"]
 mod drag_support;
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_panel_menu.rs"]
+pub(crate) mod macos_menu;
+#[cfg(target_os = "macos")]
+#[path = "macos_panel_paths.rs"]
+pub(crate) mod macos_paths;
 pub(crate) use surfaces::css_mix;
 use surfaces::Style;
 const PANEL_SIZE: (f64, f64) = (420.0, 520.0);
 const ORPHANS: &str = "__cea:detached-orphans";
+
+fn panel_context_click(event: &gpui::MouseDownEvent) -> bool {
+    event.button == MouseButton::Right
+        || (cfg!(all(target_os = "macos", feature = "fusion"))
+            && event.button == MouseButton::Left && event.modifiers.control)
+}
+
+// Control can be released between mouse-down and mouse-up. The original
+// context click must never become a normal activation, navigation or drag.
+fn panel_context_release(event: &gpui::ClickEvent) -> bool {
+    cfg!(all(target_os = "macos", feature = "fusion"))
+        && matches!(event, gpui::ClickEvent::Mouse(e)
+            if e.down.button != MouseButton::Left || e.up.button != MouseButton::Left
+                || e.down.modifiers.control || e.up.modifiers.control)
+}
+
+fn panel_selection_release(event: &gpui::ClickEvent) -> bool {
+    panel_context_release(event)
+        || (cfg!(all(target_os = "macos", feature = "fusion"))
+            && matches!(event, gpui::ClickEvent::Mouse(e)
+                if e.down.modifiers.platform || e.down.modifiers.shift))
+}
+
+fn panel_folder_entries(sidebar: bool) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    if !sidebar {
+        entries.extend([MenuAction::row("rename", tr("编辑", "Edit")), MenuEntry::Separator]);
+    }
+    entries.extend([
+        MenuAction::tile("new-folder", tr("添加收藏夹", "Add folder")),
+        MenuAction::tile("new-root-folder", tr("在根节点添加收藏夹", "Add root folder")),
+    ]);
+    if !sidebar {
+        entries.extend([MenuEntry::Separator, MenuAction::danger_tile("delete", tr("移除", "Remove"))]);
+    }
+    entries
+}
 
 fn sidebar_width(viewport_width: f32) -> f32 {
     (viewport_width * 0.25).clamp(96.0, 120.0)
@@ -341,10 +388,10 @@ fn number(appearance: &Value, name: &str, default: f32) -> f32 {
 }
 
 fn panel_style(page: &Value) -> Style {
-    match page["appearance"]["panelStyle"].as_str().unwrap_or("") {
-        "PanelStyle1" | "1" => Style::Big,
-        "PanelStyle3" | "3" => Style::Chips,
-        "PanelStyle4" | "4" => Style::Icons,
+    match page["appearance"]["panelStyle"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+        "panelstyle1" | "1" => Style::Big,
+        "panelstyle3" | "3" => Style::Chips,
+        "panelstyle4" | "4" => Style::Icons,
         _ => Style::List,
     }
 }
@@ -587,10 +634,12 @@ pub struct PanelWindow {
     row_keys: Vec<PanelRowKey>,
     content_width: f32,
     geometry: Option<platform::Geometry>,
+    placement: platform::PanelPlacement,
     initialized: bool,
     no_activate: Option<bool>,
     loading: bool,
     busy: bool,
+    copied: bool,
     operation_generation: u64,
     error: Option<String>,
     load: Option<Task<()>>,
@@ -962,19 +1011,21 @@ impl PanelWindow {
         if !visible(&host.panel_native_snapshot()) {
             return Ok(());
         }
+        if existing.as_ref().is_some_and(|handle| handle.read(cx).is_err()) {
+            *existing = None;
+        }
         let incoming_tokens = tokens.clone();
         let handle = if let Some(handle) = existing {
             *handle
         } else {
             let build_host = host.clone();
+            let options = platform::tool_popup_options(
+                gpui::size(px(PANEL_SIZE.0 as f32), px(PANEL_SIZE.1 as f32)),
+                gpui::size(px(330.), px(300.)), false, cx,
+            );
             let handle = cx
                 .open_window(
-                    WindowOptions {
-                        titlebar: None,
-                        focus: false,
-                        show: false,
-                        ..Default::default()
-                    },
+                    options,
                     move |window, cx| {
                         window.set_window_title(tr("超级面板", "Panel"));
                         let view =
@@ -1002,11 +1053,9 @@ impl PanelWindow {
                     let snapshot = guard_host.panel_native_snapshot();
                     visible(&snapshot) && snapshot_presentation(&snapshot) == presentation
                 });
+                if !visible(&snapshot) { return Ok::<_, String>(()); }
                 platform::configure_host(window)?;
-                #[cfg(windows)]
-                {
-                    this.hwnd = platform::hwnd(window)?.0 as isize;
-                }
+                this.hwnd = platform::host_window_id(window)?;
                 host.set_panel_hwnd(this.hwnd);
                 cliphost_core::window_chrome::install_html_titlebar_passthrough(this.hwnd);
                 let drag_host = host.clone();
@@ -1024,6 +1073,8 @@ impl PanelWindow {
                 this.display_generation = this.display_generation.wrapping_add(1);
                 this.operation_generation = this.operation_generation.wrapping_add(1);
                 this.busy = false;
+                this.picker_guard = false;
+                this.copied = false;
                 this.name
                     .update(cx, |input, cx| input.set_read_only(false, cx));
                 this.body
@@ -1040,25 +1091,20 @@ impl PanelWindow {
                 }
                 platform::set_no_activate(window, true)?;
                 this.no_activate = Some(true);
-                let restored =
-                    host.restored_host_window_rect_with_client_size("panel", Some(PANEL_SIZE));
-                let saved_position =
-                    restored
-                        .and_then(|(position, _)| position)
-                        .map(|position| match position {
-                            cliphost_core::window_state::WindowPosition::Physical(x, y) => (x, y),
-                            cliphost_core::window_state::WindowPosition::Logical(x, y) => {
-                                let scale = f64::from(window.scale_factor());
-                                ((f64::from(x) * scale) as i32, (f64::from(y) * scale) as i32)
-                            }
-                        });
-                platform::set_geometry(
-                    window,
-                    host.place_panel_window_logical(PANEL_SIZE.0, PANEL_SIZE.1)
-                        .or(saved_position),
-                    Some(PANEL_SIZE),
-                )?;
-                platform::show(window, true, false)?;
+                // AppKit uses the regular GPUI key window for the panel. Its
+                // attached menus stay nonactivating, just like on Windows.
+                if let Err(error) = this.placement.place(window, &host, PANEL_SIZE, cx)
+                    .and_then(|_| platform::show(window, true, cfg!(target_os = "macos")))
+                {
+                    this.suspend(window, cx);
+                    host.dismiss_native_window("panel");
+                    let _ = platform::hide(window);
+                    return Err(error);
+                }
+                #[cfg(target_os = "macos")]
+                if this.settings_forms.is_none() {
+                    this.focus.focus(window);
+                }
                 let route = host.take_pending_nav("panel");
                 if let Some(route) = route {
                     let (root, folder) = route_selection(&route);
@@ -1118,17 +1164,9 @@ impl PanelWindow {
                     host.set_panel_web_view_ready(true);
                     this.commit_loaded(cx);
                 }
-                if let Ok(geometry) = platform::geometry(window) {
+                if let Some(geometry) = this.placement.observe(window, host) {
                     if this.geometry != Some(geometry) && geometry.width > 0 && geometry.height > 0
                     {
-                        host.remember_physical_host_window_rect(
-                            "panel",
-                            geometry.left,
-                            geometry.top,
-                            geometry.width,
-                            geometry.height,
-                            geometry.scale,
-                        );
                         this.geometry = Some(geometry);
                         this.rebuild_rows(cx);
                     }
@@ -1378,10 +1416,12 @@ impl PanelWindow {
             row_keys: Vec::new(),
             content_width: 400.0,
             geometry: None,
+            placement: Default::default(),
             initialized: false,
             no_activate: None,
             loading: false,
             busy: false,
+            copied: false,
             operation_generation: 0,
             error: None,
             load: None,
@@ -1580,6 +1620,7 @@ impl PanelWindow {
         let lifetime = self.lifetime();
         let (host, root, folder) = (self.host.clone(), self.root.clone(), self.folder.clone());
         self.loading = true;
+        self.copied = false;
         self.error = None;
         if retain_snapshot { self.icons.retain(|_, image| image.is_some()); }
         else { self.icons.clear(); }
@@ -1934,12 +1975,37 @@ impl PanelWindow {
     }
 
     fn execute_selected(&mut self, task: Option<ChromeTask>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.index.is_none() && !self.items.is_empty() && !self.query.trim().is_empty() {
+            self.select(0, false, false, cx);
+        }
         let Some(item) = self.index.and_then(|index| self.items.get(index)).cloned() else {
             return;
         };
         self.execute_item(item, task, cx);
     }
 
+    // A Mac panel is a separate key window. Only an explicit paste-back
+    // request with a verified receiver may deliver input to another app.
+    #[cfg(target_os = "macos")]
+    fn execute_item(&mut self, item: Value, task: Option<ChromeTask>, cx: &mut Context<Self>) {
+        if !self.action_available() || self.menu_lease.is_some() || self.dialog.is_some()
+            || self.settings_forms.is_some() || task.is_some_and(|t| !self.host.chrome_task_input_allowed(t))
+        {
+            return;
+        }
+        let id = text(&item, "id");
+        if id.is_empty() || !self.items.iter().any(|row| row == &item) {
+            return;
+        }
+        if item["isFolder"] == true {
+            self.navigate(self.root.clone(), Some(id), cx);
+        } else {
+            self.copy_selection(vec![id], cx);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn execute_item(&mut self, item: Value, task: Option<ChromeTask>, cx: &mut Context<Self>) {
         if self.busy || self.loading || !self.current() {
             return;
@@ -1968,6 +2034,7 @@ impl PanelWindow {
             return;
         }
         self.busy = true;
+        self.copied = false;
         self.error = None;
         self.operation_generation = self.operation_generation.wrapping_add(1);
         let reply = PanelActionReply {
@@ -2010,6 +2077,19 @@ impl PanelWindow {
                             this.navigate(this.root.clone(), Some(folder.into()), cx);
                         }
                     }
+                    Ok(reply) if reply["copied"] == true => {
+                        this.copied = true;
+                        let operation = this.operation_generation;
+                        cx.spawn(async move |this, cx| {
+                            gpui::Timer::after(Duration::from_millis(1600)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.copied && this.operation_generation == operation {
+                                    this.copied = false;
+                                    cx.notify();
+                                }
+                            });
+                        }).detach();
+                    }
                     Ok(_) if refresh => this.reload(cx),
                     Ok(_) => {}
                     Err(error) => this.error = Some(error),
@@ -2048,11 +2128,37 @@ impl PanelWindow {
         let request = match self.host.capture_native_panel_action(None) {
             Ok(request) => request,
             Err(error) => {
+                #[cfg(target_os = "macos")]
+                let error = {
+                    let _ = error;
+                    tr("面板已失效，请重新选择后复制。", "Panel expired. Select the items again to copy.").into()
+                };
                 self.error = Some(error);
                 cx.notify();
                 return;
             }
         };
+        #[cfg(target_os = "macos")]
+        {
+            if self.selected.len() != ids.len() || ids.iter().any(|id| !self.selected.contains(id))
+                || cx.try_global::<gpui::TextPaintMask>().is_some()
+            {
+                self.error = Some(tr("请选择未遮挡的收藏条目。", "Select unmasked favorite items.").into());
+                cx.notify();
+                return;
+            }
+            let Some(version) = HostState::macos_quick_version() else {
+                self.error = Some(tr("剪贴板暂不可用。", "Clipboard unavailable.").into());
+                cx.notify();
+                return;
+            };
+            let revision = text(&self.tree, "dragRevision");
+            self.run(false, cx, move |host| {
+                host.macos_copy_panel_favorites(&ids, &revision, version, &request)?;
+                Ok(json!({"ok": true, "copied": true}))
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
         self.run(false, cx, move |host| {
             for id in ids {
                 host.favor_copy_panel_native(&json!({"id":id}), &request)?;
@@ -2364,6 +2470,18 @@ impl PanelWindow {
         self.drag_scroll = Some(DragScroll { sidebar, velocity, last, bounds });
     }
 
+    fn hide_context_popup(&mut self, cx: &mut Context<Self>) {
+        // Attached GPUI panels are removed on dismissal. The desktop
+        // implementation keeps a reusable window for subsequent menus.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let menu = self.menu.take();
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let menu = self.menu;
+        if let Some(menu) = menu {
+            ContextMenuPopup::hide(menu, cx);
+        }
+    }
+
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
         if let Some(native) = &self.interactions {
@@ -2373,18 +2491,18 @@ impl PanelWindow {
         if let Some((lease, _)) = self.menu_lease.take() {
             self.host.release_native_context_menu(lease);
         }
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
+        self.hide_context_popup(cx);
     }
 
-    fn open_menu(&mut self, ids: Vec<String>, entries: Vec<MenuEntry>, cx: &mut Context<Self>) {
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    fn open_menu(&mut self, ids: Vec<String>, entries: Vec<MenuEntry>, _window: &Window, cx: &mut Context<Self>) {
         let Some(point) = platform::cursor_position() else {
             return;
         };
         self.open_menu_at(ids, entries, point, cx);
     }
 
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
     fn open_menu_at(
         &mut self,
         ids: Vec<String>,
@@ -2446,7 +2564,8 @@ impl PanelWindow {
         });
     }
 
-    fn item_menu(&mut self, id: String, cx: &mut Context<Self>) {
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    fn item_menu(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         if let Some(index) = self
             .items
             .iter()
@@ -2483,10 +2602,11 @@ impl PanelWindow {
             }
         }
         entries.push(MenuAction::row("move", tr("移动到…", "Move to…")));
-        self.open_menu(ids, entries, cx);
+        self.open_menu(ids, entries, window, cx);
     }
 
-    fn shell_menu(&mut self, cx: &mut Context<Self>) {
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    fn shell_menu(&mut self, _window: &Window, cx: &mut Context<Self>) {
         if self.root == ORPHANS
             || !self.current()
             || self.loading
@@ -2565,9 +2685,7 @@ impl PanelWindow {
         if let Some(native) = &self.interactions {
             let _ = native.set_menu_open(false);
         }
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
+        self.hide_context_popup(cx);
         if !self.host.release_native_context_menu(lease) || !self.current() {
             return;
         }
@@ -2604,6 +2722,9 @@ impl PanelWindow {
                     host.favor_from_clipboard(&json!({"parentId":parent}))
                 });
             }
+            #[cfg(target_os = "macos")]
+            "add-files" | "add-directories" => self.macos_pick_paths(key == "add-directories", cx),
+            #[cfg(not(target_os = "macos"))]
             "add-files" | "add-directories" => {
                 // Reserve the overlay only when run can accept the picker.
                 // A menu can outlive the load/action state it opened under.
@@ -2685,11 +2806,17 @@ impl PanelWindow {
             | "add-batch-text" | "add-link" => {
                 let view = cx.weak_entity();
                 let lifetime = self.lifetime();
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                let menu_generation = self.menu_request_generation;
                 let owner = self.window;
                 cx.defer(move |cx| {
                     let _ = owner.update(cx, |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if !this.accepts(&lifetime) {
+                                return;
+                            }
+                            #[cfg(all(target_os = "macos", feature = "fusion"))]
+                            if this.menu_request_generation != menu_generation || !window.is_window_active() {
                                 return;
                             }
                             match key {
@@ -2714,7 +2841,7 @@ impl PanelWindow {
                                 ),
                                 "new-folder" | "new-root-folder" => this.open_dialog(
                                     Dialog::AddFolder {
-                                        parent: (key == "new-folder").then(|| {
+                                        parent: (key == "new-folder" && this.root != ORPHANS).then(|| {
                                             ids.first().cloned().unwrap_or_else(|| {
                                                 text(&this.page, "currentFavorId")
                                             })
@@ -2726,7 +2853,7 @@ impl PanelWindow {
                                 ),
                                 _ => this.open_dialog(
                                     Dialog::AddText {
-                                        parent: text(&this.page, "currentFavorId"),
+                                        parent: if this.root == ORPHANS { String::new() } else { text(&this.page, "currentFavorId") },
                                         batch: key == "add-batch-text",
                                     },
                                     String::new(),
@@ -3213,7 +3340,17 @@ impl PanelWindow {
             return;
         }
         let key = event.keystroke.key.as_str();
-        if event.keystroke.modifiers.control {
+        let modifiers = event.keystroke.modifiers;
+        let shortcut = if cfg!(target_os = "macos") {
+            modifiers.platform && modifiers.number_of_modifiers() == 1
+        } else {
+            modifiers.control
+        };
+        if shortcut {
+            if event.is_held && matches!(key, "c" | "z") {
+                cx.stop_propagation();
+                return;
+            }
             match key {
                 "f" => {
                     if let Err(error) = self.request_focus(window) {
@@ -3331,7 +3468,10 @@ impl PanelWindow {
     }
 
     fn tile(&mut self, index: usize, item: Value, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.load_icon(&item, cx);
+        let masked = cfg!(target_os = "macos") && cx.try_global::<gpui::TextPaintMask>().is_some();
+        if !masked {
+            self.load_icon(&item, cx);
+        }
         let t = self.tokens.theme(self.dark).clone();
         let style = panel_style(&self.page);
         let appearance = &self.page["appearance"];
@@ -3382,7 +3522,7 @@ impl PanelWindow {
         } else {
             "text"
         };
-        let icon = if let Some(image) = self.icons.get(&id).and_then(Option::as_ref) {
+        let icon = if let Some(image) = self.icons.get(&id).and_then(Option::as_ref).filter(|_| !masked) {
             let element = img(image.clone())
                 .size(px(icon_size))
                 .object_fit(gpui::ObjectFit::Contain)
@@ -3552,9 +3692,16 @@ impl PanelWindow {
             }
         }
         let tile = tile
-            .on_mouse_down(
-                MouseButton::Left,
+            .on_any_mouse_down(
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if panel_context_click(event) {
+                        cx.stop_propagation();
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        window.prevent_default();
+                        this.item_menu(menu_id.clone(), window, cx);
+                        return;
+                    }
+                    if event.button != MouseButton::Left { return; }
                     cx.stop_propagation();
                     if this.busy || this.dialog.is_some() {
                         return;
@@ -3579,7 +3726,7 @@ impl PanelWindow {
             )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 cx.stop_propagation();
-                if this.native_dragging {
+                if this.native_dragging || panel_selection_release(event) {
                     return;
                 }
                 this.cancel_native_hover();
@@ -3599,6 +3746,7 @@ impl PanelWindow {
                 tile.on_drag(drag, move |drag: &ContentDrag, _, window, cx| {
                     let started = drag_view.update(cx, |this, cx| {
                         if this.current() && drag.generation == this.page_generation
+                            && (!cfg!(all(target_os = "macos", feature = "fusion")) || this.menu_lease.is_none())
                             && drag.session == this.native_session && !this.loading {
                             this.begin_content_drag(drag, cx);
                             this.source_drag_operation = Some(drag.operation_id.clone());
@@ -3642,13 +3790,6 @@ impl PanelWindow {
                         || (target.placement == Placement::Into && target.parent_id.as_deref() == Some(&drop_id)));
                 this.drop_content(drag, target, window.modifiers().control, cx);
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.item_menu(menu_id.clone(), cx);
-                }),
-            )
             .into_any_element();
         hover_binding::wrap_hover_row(
             tile,
@@ -3773,24 +3914,16 @@ impl PanelWindow {
                 let target = this.drop_candidate.clone().filter(|target| target.parent_id.is_none() && target.anchor_id.is_none());
                 this.drop_content(drag, target, window.modifiers().control, cx);
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+            .on_any_mouse_down(
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !panel_context_click(event) { return; }
                     cx.stop_propagation();
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    window.prevent_default();
                     if this.root == ORPHANS {
                         return;
                     }
-                    this.open_menu(
-                        vec![this.root.clone()],
-                        vec![
-                            MenuAction::tile("new-folder", tr("添加收藏夹", "Add folder")),
-                            MenuAction::tile(
-                                "new-root-folder",
-                                tr("在根节点添加收藏夹", "Add root folder"),
-                            ),
-                        ],
-                        cx,
-                    );
+                    this.open_menu(vec![this.root.clone()], panel_folder_entries(true), window, cx);
                 }),
             );
         let rows = self.nav_rows();
@@ -3846,8 +3979,9 @@ impl PanelWindow {
                                 "folder-open"
                             } else { "folder-closed" }).cloned().unwrap_or_default())
                                 .size(px(self.tokens.layout.icon_size)).text_color(color(&t.text_secondary)))
-                            .when(row.has_children, |e| e.on_click(cx.listener(move |this, _, _, cx| {
+                        .when(row.has_children, |e| e.on_click(cx.listener(move |this, event, _, cx| {
                                 cx.stop_propagation();
+                            if panel_context_release(event) { return; }
                                 if this.dragging || this.suppress_click_until.is_some_and(|until| Instant::now() < until) { return; }
                                 if !this.expanded.remove(&toggle) {
                                     this.expanded.insert(toggle.clone());
@@ -3860,43 +3994,30 @@ impl PanelWindow {
                             {row.title}
                         </div>
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        if panel_context_release(event) { return; }
                         if this.dragging || this.suppress_click_until.is_some_and(|until| Instant::now() < until) { return; }
                         this.path = row.path.clone();
                         this.search
                             .update(cx, |input, cx| input.set_text(String::new(), window, cx));
                         this.navigate(row.root.clone(), Some(row.id.clone()), cx);
                     }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
+                    .on_any_mouse_down(
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            if !panel_context_click(event) { return; }
                             cx.stop_propagation();
+                            #[cfg(all(target_os = "macos", feature = "fusion"))]
+                            window.prevent_default();
                             if menu_id == ORPHANS {
                                 return;
                             }
-                            this.open_menu(
-                                vec![menu_id.clone()],
-                                vec![
-                                    MenuAction::row("rename", tr("编辑", "Edit")),
-                                    MenuEntry::Separator,
-                                    MenuAction::tile(
-                                        "new-folder",
-                                        tr("添加收藏夹", "Add folder"),
-                                    ),
-                                    MenuAction::tile(
-                                        "new-root-folder",
-                                        tr("在根节点添加收藏夹", "Add root folder"),
-                                    ),
-                                    MenuEntry::Separator,
-                                    MenuAction::danger_tile("delete", tr("移除", "Remove")),
-                                ],
-                                cx,
-                            );
+                            this.open_menu(vec![menu_id.clone()], panel_folder_entries(false), window, cx);
                         }),
                     )
                     .when(source_id != ORPHANS, |e| e.on_drag(drag, move |drag: &ContentDrag, _, window, cx| {
                         let started = drag_view.update(cx, |this, cx| {
-                            if this.current() && drag.generation == this.page_generation && drag.session == this.native_session && !this.loading {
+                            if this.current() && drag.generation == this.page_generation && drag.session == this.native_session && !this.loading
+                                && (!cfg!(all(target_os = "macos", feature = "fusion")) || this.menu_lease.is_none()) {
                                 this.begin_content_drag(drag, cx);
                                 this.source_drag_operation = Some(drag.operation_id.clone());
                                 return true;
@@ -4268,13 +4389,14 @@ impl Render for PanelWindow {
             .child(div().pl(px(l.chip_gap)).child(cliphost_core::trf!("{} 项", "{} items", self.items.len())))
             .child(div().flex_1().min_w_0().truncate().child(if self.busy {
                 tr("正在执行…", "Working…")
-            } else if self.loading { tr("正在加载…", "Loading…") } else { "" }))
+            } else if self.loading { tr("正在加载…", "Loading…") }
+            else if self.copied { tr("已复制", "Copied") } else { "" }))
             .when(self.drag_undo.is_some(), |footer| footer.child(
                 self.chrome_button("panel-drag-undo", "refresh", false, tr("撤销上次整理", "Undo reorder"), window, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.undo_drag(cx))),
             ))
             .child(self.chrome_button("panel-add", "plus", false, tr("添加", "Add"), window, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.shell_menu(cx))))
+                .on_click(cx.listener(|this, _, window, cx| this.shell_menu(window, cx))))
             .child(self.chrome_button("panel-refresh", "refresh", false, tr("刷新", "Refresh"), window, cx)
                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx))));
         let view = cx.weak_entity();
@@ -4312,11 +4434,18 @@ impl Render for PanelWindow {
                 let target = this.drop_candidate.clone().filter(|target| target.placement == Placement::Into && target.parent_id.as_deref() == Some(&parent));
                 this.drop_content(drag, target, window.modifiers().control, cx);
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+            .on_any_mouse_down(
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if !panel_context_click(event) { return; }
                     cx.stop_propagation();
-                    this.shell_menu(cx);
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    {
+                        window.prevent_default();
+                        if !this.items.is_empty() && !this.list.viewport_bounds().contains(&event.position) {
+                            return;
+                        }
+                    }
+                    this.shell_menu(window, cx);
                 }),
             );
         if self.selected.len() > 1 {
@@ -4326,23 +4455,25 @@ impl Render for PanelWindow {
                 }
                     .child(
                         self.button("panel-copy-selected", tr("复制所选", "Copy selected"), &t)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, event, _, cx| {
+                                if panel_context_release(event) { return; }
                                 this.copy_selection(this.selected_ids(false), cx)
                             })),
                     )
-                    .child(
+                    .when(!cfg!(target_os = "macos"), |bar| bar.child(
                         self.button("panel-paste-selected", tr("粘贴所选", "Paste selected"), &t)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.paste_selection(this.selected_ids(false), cx)
                             })),
-                    )
+                    ))
                     .child(
                         self.button(
                             "panel-delete-selected",
                             tr("移除所选", "Remove selected"),
                             &t,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(|this, event, window, cx| {
+                            if panel_context_release(event) { return; }
                             this.delete(this.selected_ids(true), window, cx)
                         })),
                     ),
@@ -4560,6 +4691,16 @@ mod tests {
             assert!(!settled.release_picker_overlay, "{replaced}");
             assert!(!old_local_guard, "discard the completed operation's stale local ownership");
             assert!(settled.result.is_none());
+        }
+    }
+
+    #[test]
+    fn panel_style_reads_saved_setting_values_and_legacy_keys() {
+        for (key, style) in [
+            ("panelstyle1", Style::Big), ("PanelStyle1", Style::Big), ("2", Style::List),
+            ("panelstyle3", Style::Chips), ("panelstyle4", Style::Icons), ("unknown", Style::List),
+        ] {
+            assert!(panel_style(&json!({"appearance":{"panelStyle":key}})) == style);
         }
     }
 

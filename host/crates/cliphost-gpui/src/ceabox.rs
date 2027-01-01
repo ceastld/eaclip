@@ -532,14 +532,13 @@ impl CeaBoxWindow {
                         crate::macos_return::bind_search(&host, before, window, cx);
                     }
                     cx.activate(true);
-                    if let Err(error) = platform::show_ceabox(window) {
-                        this.suspend(window, cx);
-                        return Err(error);
-                    }
-                    this.had_activation = window.is_window_active();
                 }
-                #[cfg(not(target_os = "macos"))]
-                platform::show(window, true, true)?;
+                if let Err(error) = platform::show(window, true, true) {
+                    this.suspend(window, cx);
+                    return Err(error);
+                }
+                #[cfg(target_os = "macos")]
+                { this.had_activation = window.is_window_active(); }
                 this.search.read(cx).focus_handle().focus(window);
                 this.reload(cx);
                 Ok::<_, String>(())
@@ -865,12 +864,9 @@ impl CeaBoxWindow {
         self.scrollbar.cancel();
         self.hovered.clear();
         self.motion.borrow_mut().clear();
-        #[cfg(target_os = "macos")]
-        if let Err(error) = platform::hide_ceabox(window) {
+        if let Err(error) = platform::hide(window) {
             log::warn!("Could not hide CeaBox: {error}");
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = platform::hide(window);
         cx.notify();
     }
 

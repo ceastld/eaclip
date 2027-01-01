@@ -42,7 +42,7 @@ func meanBrightness(_ image: NSBitmapImageRep) throws -> Double {
 }
 
 enum ListFrame: String {
-    case source, gallery
+    case source, gallery, panel
 }
 
 func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
@@ -91,6 +91,14 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
                   info["pid"] as? Int32 == app.processIdentifier,
                   info["session"] as? String == session, info["isolated"] as? Bool == true else {
                 throw ProbeFailure("Unexpected list session for \(name).")
+            }
+            if frame == .panel {
+                guard let w = info["width"] as? Double, (330.0...600.0).contains(w),
+                      let h = info["height"] as? Double, (300.0...720.0).contains(h) else {
+                    throw ProbeFailure("Unexpected panel size.")
+                }
+                width = w
+                height = h
             }
         } else if workspace {
             guard let capture = info["capture"] as? Bool, capture != clipboardOnly else {
@@ -175,7 +183,7 @@ func checkGPUI(in root: URL) throws {
         let appearance = section == "shot-pins" || section == "shot-capture" ? "dark" : "light"
         _ = try captureFixture(root: root, host: host, workspace: true, theme: appearance, section: section)
     }
-    for frame in [ListFrame.source, .gallery] {
+    for frame in [ListFrame.source, .gallery, .panel] {
         _ = try captureFixture(root: root, host: host, workspace: false, theme: "light", list: frame)
     }
 }

@@ -2,7 +2,7 @@
 
 // Share both the fitter and the cubic ABI with the Rust drawing code. Control
 // points are in source pixels, independent of the display scale or zoom.
-extern size_t rustshot_editor_smooth(const float (*)[2], size_t, uint32_t, RSECornerSegment *, size_t);
+extern size_t rustshot_editor_smooth_relative(const double (*)[2], size_t, uint32_t, RSECornerSegment *, size_t);
 
 static BOOL rseSmoothTool(RSETool tool) {
     return tool == RSEPen || tool == RSEPolyline;
@@ -19,7 +19,7 @@ static CGPathRef rseCreateFittedPath(RSEMark *m) {
     // Editable polyline vertices instead interpolate in the new local frame.
     CGAffineTransform ends = pen ? CGAffineTransformInvert(trace) : CGAffineTransformIdentity;
     CGPoint first = CGPointApplyAffineTransform(m.start,ends);
-    float (*points)[2] = calloc(count,sizeof(*points));
+    double (*points)[2] = calloc(count,sizeof(*points));
     RSECornerSegment *spans = calloc(count,sizeof(*spans));
     if (!points || !spans) { free(points); free(spans); return NULL; }
     points[0][0] = first.x;
@@ -36,16 +36,17 @@ static CGPathRef rseCreateFittedPath(RSEMark *m) {
         points[i][1] = p.y;
     }
     BOOL closed = !pen && rseFigureFilled(m);
-    size_t n = rustshot_editor_smooth(points,count,pen ? 1 : closed ? 3 : 2,spans,count);
+    size_t n = rustshot_editor_smooth_relative(points,count,pen ? 1 : closed ? 3 : 2,spans,count);
     CGMutablePathRef path = NULL;
     if (n && n <= count) {
         path = CGPathCreateMutable();
-        CGPathMoveToPoint(path,NULL,points[0][0],points[0][1]);
+        CGAffineTransform origin = CGAffineTransformMakeTranslation(first.x,first.y);
+        CGPathMoveToPoint(path,&origin,0,0);
         for (size_t j=0;j<n;j++) {
             RSECornerSegment s = spans[j];
-            if (s.cubic) CGPathAddCurveToPoint(path,NULL,s.control[0],s.control[1],s.control[2],s.control[3],
+            if (s.cubic) CGPathAddCurveToPoint(path,&origin,s.control[0],s.control[1],s.control[2],s.control[3],
                                                 s.end[0],s.end[1]);
-            else CGPathAddLineToPoint(path,NULL,s.end[0],s.end[1]);
+            else CGPathAddLineToPoint(path,&origin,s.end[0],s.end[1]);
         }
         if (closed) CGPathCloseSubpath(path);
     }

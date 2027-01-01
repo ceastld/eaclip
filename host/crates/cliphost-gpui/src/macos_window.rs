@@ -101,6 +101,31 @@ fn restore(
     })
 }
 
+fn panel_frame(
+    screens: &[(u32, Area)],
+    primary: u32,
+    pointer: Option<(u32, (i32, i32))>,
+    saved: Option<Position>,
+    location: cliphost_core::window_place::ShowWindowLocation,
+    size: (f64, f64),
+) -> Option<Frame> {
+    use cliphost_core::window_place::{compute, ShowWindowLocation};
+    if matches!(location, ShowWindowLocation::Na | ShowWindowLocation::InScreen) && saved.is_some() {
+        return restore(screens, primary, saved, size.0, size.1);
+    }
+    let screen = pointer.map_or(primary, |(display, _)| display);
+    let mut frame = restore(screens, screen, None, size.0, size.1)?;
+    let work = tool_area(screens.iter().find(|s| s.0 == frame.screen)?.1)?.work;
+    let point = pointer.filter(|p| p.0 == frame.screen).map(|p| p.1).unwrap_or((
+        (work.left + work.width / 2.) as i32, (work.top + work.height / 2.) as i32,
+    ));
+    if let Some((x, y)) = compute(location, point, work, frame.width as i32, frame.height as i32) {
+        frame.x = x.into();
+        frame.y = y.into();
+    }
+    Some(frame)
+}
+
 // Opening the list by keyboard with the pointer parked in another app
 // must not start a leave gesture. Re-arm on every presentation, even if
 // the same native window is reused between ticks.
@@ -128,7 +153,7 @@ impl FoldTracker {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{dock_item_editor, prepare_tool_window, tool_work_area};
+pub(crate) use native::{dock_item_editor, prepare_tool_window, tool_work_area, PanelPlacement};
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use native::tool_window_resizable;
 #[cfg(target_os = "macos")]
@@ -143,6 +168,8 @@ mod native {
 
     unsafe extern "C" {
         fn eaclip_pointer_display() -> u32;
+        fn eaclip_tool_pointer(local: *mut f64) -> u32;
+        fn eaclip_place_tool_window(view: *mut std::ffi::c_void, requested: *const Frame) -> bool;
         fn eaclip_list_area(display: u32, area: *mut Area) -> bool;
         fn eaclip_list_pointer(view: *mut std::ffi::c_void, fold: bool, point: *const f64) -> u8;
         fn eaclip_prepare_tool_window(view: *mut std::ffi::c_void);
@@ -245,6 +272,63 @@ mod native {
             ),
             display,
         ))
+    }
+
+    #[derive(Default)]
+    pub(crate) struct PanelPlacement {
+        last: Option<Frame>,
+    }
+
+    impl PanelPlacement {
+        pub(crate) fn place(
+            &mut self,
+            window: &Window,
+            host: &HostState,
+            preferred: (f64, f64),
+            cx: &App,
+        ) -> Result<(), String> {
+            let unavailable = || cliphost_core::i18n::tr(
+                "无法定位收藏面板。", "Could not position the favorites panel.",
+            ).to_owned();
+            let primary = u32::from(cx.primary_display().ok_or_else(unavailable)?.id());
+            let screens: Vec<_> = cx.displays().into_iter().filter_map(|d| {
+                let id = u32::from(d.id());
+                Some((id, area(id)?))
+            }).collect();
+            // Headless fixtures must never sample a user's pointer.
+            let pointer = if cliphost_core::is_headless() { None } else {
+                let mut p = [0.; 2];
+                let screen = unsafe { eaclip_tool_pointer(p.as_mut_ptr()) };
+                (screen != 0).then_some((screen, (p[0].round() as i32, p[1].round() as i32)))
+            };
+            let _ = host.restored_host_window_rect("panel");
+            let frame = panel_frame(&screens, primary, pointer, host.macos_panel_position(),
+                host.take_panel_show_location(), preferred).ok_or_else(unavailable)?;
+            let applied = crate::platform::popup::with_view(window, |view| unsafe {
+                eaclip_place_tool_window(view, &frame)
+            });
+            if applied != Some(true) { return Err(unavailable()); }
+            self.last = None;
+            Ok(())
+        }
+
+        pub(crate) fn observe(&mut self, window: &Window, host: &HostState) -> Option<crate::platform::Geometry> {
+            let pinned = host.panel_window_state_dto()["isPinned"].as_bool().unwrap_or(false);
+            let mut frame = Frame::default();
+            let live = crate::platform::popup::with_view(window, |view| unsafe {
+                eaclip_list_frame(view, false, pinned, &mut frame)
+            })?;
+            if !live { return None; }
+            if self.last != Some(frame) {
+                host.remember_macos_panel_frame(Uuid::from_bytes(area(frame.screen)?.uuid),
+                    (frame.x, frame.y, frame.width, frame.height));
+                self.last = Some(frame);
+            }
+            Some(crate::platform::Geometry {
+                left: frame.x.round() as i32, top: frame.y.round() as i32,
+                width: frame.width.round() as u32, height: frame.height.round() as u32, scale: 1.,
+            })
+        }
     }
 
     #[derive(Default)]
@@ -381,6 +465,26 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_placement_panel_honors_pointer_insets_and_separate_saved_display() {
+        use cliphost_core::window_place::ShowWindowLocation as At;
+        let screen = Uuid::new_v4();
+        let screens = [
+            (1, Area { x: 0., y: 25., width: 900., height: 690., uuid: *screen.as_bytes() }),
+            (2, Area { x: 56., y: 32., width: 1050., height: 760., ..Area::default() }),
+        ];
+        let place = |screens: &[(u32, Area)], location| panel_frame(
+            screens, 1, Some((2, (1090, 785))), Some((Some(screen), 20.5, 42.75)),
+            location, (420., 520.),
+        ).unwrap();
+        let anchored = place(&screens, At::MouseRightBottom);
+        assert_eq!((anchored.screen, anchored.x, anchored.y), (2, 686., 272.));
+        let saved = place(&screens, At::Na);
+        assert_eq!((saved.screen, saved.x, saved.y), (1, 20.5, 42.75));
+        let fallback = place(&screens[..1], At::MouseAround);
+        assert_eq!((fallback.screen, fallback.x, fallback.y), (1, 240., 110.));
+    }
 
     #[test]
     fn macos_tool_area_uses_visible_points_without_retina_scaling() {

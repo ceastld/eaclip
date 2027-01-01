@@ -10,6 +10,8 @@ use tokio::sync::oneshot;
 mod favorites;
 #[path = "macos_gallery_popup.rs"]
 mod gallery;
+#[path = "macos_panel_popup.rs"]
+mod panel;
 
 pub(crate) fn image_menu_key(action: ItemAction) -> Option<&'static str> {
     use ItemAction::*;

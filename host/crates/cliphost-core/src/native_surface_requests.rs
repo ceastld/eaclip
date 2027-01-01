@@ -27,6 +27,19 @@ pub struct NativePanelPasteRequest {
     fake_focus: bool,
     keyboard_focus_host: Option<&'static str>,
     task: Option<ChromeTask>,
+    #[cfg(any(target_os = "macos", test))]
+    panel_copy: Option<PanelCopyStamp>,
+}
+
+// Only an explicit copy/navigation action (no keyboard queue or paste
+// target required) can supply the macOS panel's copy-only worker.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone)]
+struct PanelCopyStamp {
+    store: std::sync::Weak<Mutex<AppStore>>,
+    presentation: u64,
+    mask_epoch: u64,
+    clicked: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -660,6 +673,8 @@ impl HostState {
         }) {
             return Err(PANEL_INPUT_RETIRED.into());
         }
+        #[cfg(any(target_os = "macos", test))]
+        let panel_copy;
         let (
             source_hwnd,
             input_epoch,
@@ -670,6 +685,16 @@ impl HostState {
             remembered_target,
         ) = {
             let inner = self.inner.lock();
+            #[cfg(any(target_os = "macos", test))]
+            {
+                panel_copy = (!require_target && task.is_none() && !inner.config.mask_sensitive_text)
+                    .then(|| PanelCopyStamp {
+                        store: Arc::downgrade(&inner.store),
+                        presentation: inner.chrome_presentation_epochs[1],
+                        mask_epoch: inner.macos_mask_epoch,
+                        clicked: Instant::now(),
+                    });
+            }
             (
                 inner.panel_hwnd,
                 inner.chrome_input_epochs[1],
@@ -708,6 +733,8 @@ impl HostState {
             fake_focus,
             keyboard_focus_host,
             task,
+            #[cfg(any(target_os = "macos", test))]
+            panel_copy,
         };
         self.verify_native_panel_lifecycle(&request)?;
         if require_target {
@@ -736,9 +763,19 @@ impl HostState {
         {
             return Err(PANEL_INPUT_RETIRED.into());
         }
-        let inner = self.inner.lock();
+        self.verify_native_panel_lifecycle_locked(&self.inner.lock(), request)
+    }
+
+    // Callers must either verify ChromeTask outside the host lock (above)
+    // or explicitly reject such requests. Never re-enter the lock here.
+    fn verify_native_panel_lifecycle_locked(
+        &self,
+        inner: &HostInner,
+        request: &NativePanelPasteRequest,
+    ) -> Result<(), String> {
         let epoch = inner.chrome_input_epochs[1];
-        if request.source_hwnd == 0
+        if request.owner != Arc::as_ptr(&self.inner) as usize
+            || request.source_hwnd == 0
             || request.source_hwnd != inner.panel_hwnd
             || request.input_epoch.window != epoch.window
             || request.input_epoch.list != epoch.list
@@ -747,7 +784,7 @@ impl HostState {
             || !inner.panel_web_view_ready
             || !inner.ui.panel_visible
             || inner.ui.panel_spa_overlay_open
-            || native_context_menu_for(&inner, "panel")
+            || native_context_menu_for(inner, "panel")
             || request.no_focus != inner.ui.panel_no_focus_session
             || request.fake_focus != inner.ui.panel_fake_focus
             || request.keyboard_focus_host != inner.ui.keyboard_focus_host
@@ -758,6 +795,26 @@ impl HostState {
             return Err(PANEL_INPUT_RETIRED.into());
         }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn macos_panel_copy_folder_locked<'a>(
+        &self,
+        inner: &HostInner,
+        request: &'a NativePanelPasteRequest,
+    ) -> Option<&'a str> {
+        let stamp = request.panel_copy.as_ref()?;
+        if request.task.is_some()
+            || stamp.clicked.elapsed() >= Duration::from_secs(10)
+            || inner.config.mask_sensitive_text
+            || stamp.mask_epoch != inner.macos_mask_epoch
+            || stamp.presentation != inner.chrome_presentation_epochs[1]
+            || !stamp.store.ptr_eq(&Arc::downgrade(&inner.store))
+        {
+            return None;
+        }
+        self.verify_native_panel_lifecycle_locked(inner, request).ok()?;
+        request.folder_id.as_deref().filter(|id| !id.is_empty())
     }
 
     fn verify_native_panel_target(
@@ -992,7 +1049,9 @@ impl HostState {
             return false;
         }
         let folder = current_folder_id.trim();
-        if !folder.is_empty() && folder != crate::panel::DETACHED_ORPHANS_FOLDER_ID {
+        if !folder.is_empty()
+            && (cfg!(target_os = "macos") || folder != crate::panel::DETACHED_ORPHANS_FOLDER_ID)
+        {
             if inner.ui.panel_folder_id.as_deref() != Some(folder) {
                 drop_queued_panel_navigation(&mut inner);
             }

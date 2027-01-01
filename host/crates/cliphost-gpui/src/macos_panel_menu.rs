@@ -1,0 +1,245 @@
+//! The detached favorites panel owns the operation and its item IDs. Neither
+//! the GPUI card nor the accessibility fallback sees any favorite content.
+use super::*;
+use crate::favorites::macos_favorites::{interactive, popup};
+use crate::platform::popup::ContextAnchor;
+
+fn shell_entries(undo: bool) -> Vec<MenuEntry> {
+    // Unlike the Windows shell there is no implicit clipboard inspection.
+    let mut entries = vec![
+        MenuAction::row("add-text", tr("添加文本…", "Add Text…")),
+        MenuAction::row("new-folder", tr("添加收藏夹…", "Add Folder…")),
+        MenuAction::row("add-batch-text", tr("批量添加文本…", "Add Text Lines…")),
+        MenuAction::row("add-files", tr("添加文件引用…", "Add File References…")),
+        MenuAction::row("add-directories", tr("添加文件夹引用…", "Add Folder Reference…")),
+        MenuEntry::Separator,
+        MenuAction::row("refresh", tr("刷新", "Refresh")),
+    ];
+    if undo {
+        entries.push(MenuAction::row("undo-drag", tr("撤销上次整理", "Undo reorder")));
+    }
+    entries
+}
+
+pub(crate) fn item_entries(count: usize, has_folder: bool) -> Vec<MenuEntry> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    if !has_folder {
+        entries.push(MenuAction::tile("copy-only", tr("复制", "Copy")));
+    }
+    if count == 1 {
+        entries.push(MenuAction::row("rename", tr("编辑…", "Edit…")));
+    }
+    entries.push(MenuAction::row("move", tr("移动到…", "Move to…")));
+    entries.push(MenuAction::danger_tile("delete", tr("移除", "Remove")));
+    entries
+}
+
+fn selected_items(
+    items: &[Value],
+    selected: &HashSet<String>,
+    id: &str,
+) -> Option<(usize, Vec<String>, bool)> {
+    if id.is_empty() || id == ORPHANS {
+        return None;
+    }
+    let index = items.iter().position(|item| item["id"].as_str() == Some(id))?;
+    let multiple = selected.contains(id);
+    let mut ids = Vec::new();
+    let mut has_folder = false;
+    for row in items {
+        let Some(key) = row["id"].as_str() else { continue };
+        if key == id || (multiple && selected.contains(key)) {
+            has_folder |= row["isFolder"].as_bool() == Some(true);
+            ids.push(key.to_owned());
+        }
+    }
+    if ids.len() != (if multiple { selected.len() } else { 1 })
+        || ids.iter().any(|key| key.is_empty() || key == ORPHANS)
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return None;
+    }
+    Some((index, ids, has_folder))
+}
+
+impl PanelWindow {
+    fn menu_available(&self, window: &Window, cx: &App) -> bool {
+        window.is_window_active()
+            && self.action_available()
+            && !self.refresh_needed
+            && self.dialog.is_none()
+            && self.settings_forms.is_none()
+            && !self.search.read(cx).is_composing()
+            && !self.dragging
+            && !self.native_dragging
+            && !cx.has_active_drag()
+    }
+
+    pub(super) fn shell_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.open_menu(Vec::new(), shell_entries(self.drag_undo.is_some()), window, cx);
+    }
+
+    pub(super) fn item_menu(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+        if !self.menu_available(window, cx) {
+            return;
+        }
+        let Some((index, ids, has_folder)) = selected_items(&self.items, &self.selected, &id) else {
+            return;
+        };
+        if !self.selected.contains(&id) {
+            self.select(index, false, false, cx);
+        }
+        let entries = item_entries(ids.len(), has_folder);
+        self.open_menu(ids, entries, window, cx);
+    }
+
+    pub(super) fn open_menu(
+        &mut self,
+        ids: Vec<String>,
+        entries: Vec<MenuEntry>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !interactive() || !self.menu_available(window, cx) || entries.is_empty() {
+            return;
+        }
+        self.close_menu(cx);
+        let lease = crate::menu::next_lease();
+        if !self.host.acquire_native_context_menu(lease, "panel") {
+            return;
+        }
+        self.cancel_native_hover();
+        let count = ids.len();
+        self.menu_lease = Some((lease, ids));
+        let selected = self.selected.clone();
+        let generation = self.lifetime();
+        let query = self.filtered_query.clone();
+        let input = input_generation(&self.host.panel_native_snapshot());
+        let owner = self.window;
+        let view = cx.weak_entity();
+        let select: SelectHandler = Rc::new(move |active, key, cx| {
+            let _ = owner.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |panel, cx| {
+                    if active != lease || panel.menu_lease.as_ref().map(|v| v.0) != Some(lease) {
+                        return;
+                    }
+                    if key.is_empty()
+                        || !panel.menu_available(window, cx)
+                        || panel.lifetime() != generation
+                        || panel.selected != selected
+                        || panel.filtered_query != query
+                        || input_generation(&panel.host.panel_native_snapshot()) != input
+                        || !panel.host.native_context_menu_is_current(lease)
+                    {
+                        panel.close_menu(cx);
+                        return;
+                    }
+                    panel.menu_selected(lease, key, cx);
+                });
+            });
+        });
+        // A fallback must sample the pointer during this gesture. An attached
+        // popup that later loses its owner is a cancellation, not a retry.
+        let Some(anchor) = ContextAnchor::capture(window) else {
+            let (keys, labels): (Vec<_>, Vec<_>) = entries
+                .into_iter()
+                .map(|entry| match entry {
+                    MenuEntry::Action(action) => (action.key, action.label),
+                    _ => ("", String::new()),
+                })
+                .unzip();
+            let reply = popup(&labels);
+            cx.spawn(async move |_, cx| {
+                let key = reply.await.and_then(|i| keys.get(i).copied()).unwrap_or("");
+                let _ = cx.update(|app| select(lease, key, app));
+            })
+            .detach();
+            return;
+        };
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |panel, cx| {
+                if panel.menu_lease.as_ref().map(|v| v.0) != Some(lease) {
+                    return;
+                }
+                let snapshot = anchor.anchor();
+                panel.menu = ContextMenuPopup::show_mac_panel(
+                    &panel.host, lease, Some(anchor), snapshot, entries, count,
+                    panel.tokens.clone(), panel.dark, select, cx,
+                );
+                if panel.menu.is_none() {
+                    panel.close_menu(cx);
+                }
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_panel_menu_control_click_cannot_activate_on_modifier_release() {
+        let mut click = gpui::MouseClickEvent::default();
+        click.down.button = MouseButton::Left;
+        click.up.button = MouseButton::Left;
+        assert!(!panel_selection_release(&gpui::ClickEvent::Mouse(click.clone())));
+        click.down.modifiers.platform = true;
+        assert!(!panel_context_click(&click.down));
+        assert!(panel_selection_release(&gpui::ClickEvent::Mouse(click.clone())));
+        click.down.modifiers.platform = false;
+        click.down.modifiers.shift = true;
+        assert!(!panel_context_click(&click.down));
+        assert!(panel_selection_release(&gpui::ClickEvent::Mouse(click.clone())));
+        click.down.modifiers.shift = false;
+        click.down.modifiers.control = true;
+        assert!(panel_context_click(&click.down));
+        assert!(!click.up.modifiers.control);
+        assert!(panel_context_release(&gpui::ClickEvent::Mouse(click.clone())));
+        click.down.modifiers.control = false;
+        click.down.button = MouseButton::Right;
+        assert!(panel_context_click(&click.down));
+        click.down.button = MouseButton::Middle;
+        assert!(!panel_context_click(&click.down));
+    }
+
+    #[test]
+    fn macos_panel_menu_selection_keeps_visible_order_and_excludes_stale_rows() {
+        let rows = vec![
+            json!({"id":"b","isFolder":false}),
+            json!({"id":"a","isFolder":false}),
+            json!({"id":"folder","isFolder":true}),
+        ];
+        let mut selected = HashSet::from(["a".into(), "b".into()]);
+        assert_eq!(selected_items(&rows, &selected, "a"), Some((1, vec!["b".into(), "a".into()], false)));
+        assert_eq!(selected_items(&rows, &selected, "folder"), Some((2, vec!["folder".into()], true)));
+        assert_eq!(selected_items(&rows, &selected, "gone"), None);
+        selected.insert("gone".into());
+        assert_eq!(selected_items(&rows, &selected, "a"), None);
+        selected.remove("gone");
+        selected.insert("folder".into());
+        assert!(selected_items(&rows, &selected, "a").unwrap().2);
+        assert_eq!(selected_items(&[rows[0].clone(), rows[0].clone()], &HashSet::new(), "b"), None);
+    }
+
+    #[test]
+    fn macos_panel_menu_commands_are_scoped_to_rows_folders_and_empty_space() {
+        let keys = |entries: Vec<MenuEntry>| entries.into_iter().filter_map(|e| match e {
+            MenuEntry::Action(a) => Some(a.key),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(keys(item_entries(1, false)), ["copy-only", "rename", "move", "delete"]);
+        assert_eq!(keys(item_entries(2, false)), ["copy-only", "move", "delete"]);
+        assert_eq!(keys(item_entries(2, true)), ["move", "delete"]);
+        assert_eq!(keys(item_entries(1, true)), ["rename", "move", "delete"]);
+        assert!(keys(item_entries(0, false)).is_empty());
+        assert_eq!(keys(panel_folder_entries(true)), ["new-folder", "new-root-folder"]);
+        assert_eq!(keys(panel_folder_entries(false)), ["rename", "new-folder", "new-root-folder", "delete"]);
+        assert_eq!(keys(shell_entries(false)), ["add-text", "new-folder", "add-batch-text", "add-files", "add-directories", "refresh"]);
+        assert_eq!(keys(shell_entries(true)).last(), Some(&"undo-drag"));
+    }
+}

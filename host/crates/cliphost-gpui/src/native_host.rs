@@ -47,14 +47,7 @@ impl NativeWindow {
     /// Register before explicit Show; attachment never captures a paste target,
     /// starts another host, or raises/activates a window by itself.
     pub fn attach(window: &mut gpui::Window, host: &HostState) -> Result<Self, String> {
-        #[cfg(windows)]
-        let hwnd = platform::hwnd(window)?.0 as isize;
-        // A GPUI window ID includes its generation. Use it as an opaque list
-        // owner, never as an OS window address or an external paste target.
-        #[cfg(target_os = "macos")]
-        let hwnd = window.window_handle().window_id().as_u64() as isize;
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let hwnd = 0;
+        let hwnd = platform::host_window_id(window)?;
         cliphost_core::window_chrome::install_html_titlebar_passthrough(hwnd);
         let drag_host = host.clone();
         cliphost_core::window_chrome::set_caption_drag_observer(hwnd, move |moving| {
