@@ -12,12 +12,8 @@ use gpui::{
     div, prelude::*, px, rgb, Context, Entity, KeyDownEvent, Subscription, WeakEntity, Window,
 };
 
-pub(crate) const POPUP_WIDTH: f32 = 236.;
-pub(crate) const PADDING: f32 = 8.;
-const GAP: f32 = 6.;
-const FOOTER: f32 = 26.;
-// 外框与内边距、两行紧凑输入、两处行间距及操作行。
-pub(crate) const POPUP_HEIGHT: f32 = 2. * (1. + PADDING + 24. + GAP) + FOOTER;
+use crate::selection_size::popup::{COLUMN_GAP, FIELD_GAP, FOOTER, GAP, HINT, LABEL};
+pub(crate) use crate::selection_size::popup::{PADDING, POPUP_HEIGHT, POPUP_WIDTH};
 
 impl SizeInputError {
     fn message(self) -> String {
@@ -191,10 +187,10 @@ impl Render for SelectionSizeInput {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(FIELD_GAP))
                 .child(
                     div()
-                        .w(px(14.))
+                        .w(px(LABEL))
                         .flex_shrink_0()
                         .text_center()
                         .text_color(rgb(palette.muted))
@@ -216,14 +212,14 @@ impl Render for SelectionSizeInput {
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .gap(px(COLUMN_GAP))
                     .child(field("X", self.fields[0].clone()))
                     .child(field("Y", self.fields[1].clone())),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .gap(px(COLUMN_GAP))
                     .child(field(tr!("宽", "W"), self.fields[2].clone()))
                     .child(field(tr!("高", "H"), self.fields[3].clone())),
             )
@@ -237,7 +233,7 @@ impl Render for SelectionSizeInput {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_size(px(HINT))
                             .line_height(px(13.))
                             .text_color(rgb(if valid { palette.muted } else { palette.danger }))
                             .child(if valid {

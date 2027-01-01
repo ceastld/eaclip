@@ -279,6 +279,10 @@ jobs:
           grep -F 'shared_toolbar_popup_segments_match_arrow_and_stroke_groups ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_finish_looks_keep_separate_slots_and_plain_start ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_finish_picker_wheel_accumulates_reverses_and_stops_at_endpoints ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_size_input_anchors_on_capture_and_image_rows_and_rejects_stale_buttons ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_capture_bar_follows_edges_and_returns_from_manual_drag ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_capture_bar_preserves_the_monitor_and_measured_property_height ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_size_input_reports_each_field_without_overwriting_the_crop ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_finish_picker_thumbnails_reflect_each_saved_style ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_finish_picker_places_rows_and_previews_around_the_primary_bar ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_finish_edges_match_shared_layers_and_skip_the_center ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -496,6 +500,9 @@ jobs:
           grep -F 'Dashed shapes, pen and polylines kept continuous spacing, mixed edits, undo and layered pin styles.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Highlighter radius shared the numeric panel, corner handles, mixed edits, live wheel preview and undo.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Anchored property panels kept numeric drafts separate and handled cancellation, stale input and undo.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Selection size used the same pixel fields on capture, image and pin toolbars and rejected stale edits.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Capture toolbar resumed following the selection and image toolbar reset its position without changing edits.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Smart redaction kept solid defaults and verified click-only mosaic, blur and local fill previews.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Toolbar choices kept shared row geometry, mixed styles, keyboard actions and stale clicks on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Arrow presets used shared previews, segments, keyboard selection and undo on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'The five screenshot appearance presets kept their individual settings.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -617,7 +624,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 5), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2), ("radius", 2), ("palette", 1), ("choice", 6), ("property", 144)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 5), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 5), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2), ("radius", 2), ("palette", 1), ("choice", 6), ("property", 144)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -1024,6 +1031,12 @@ jobs:
           grep -F 'macos_clipboard_placement_scopes_verb_location_to_one_live_show ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_panel_picker_accepts_only_one_folder_and_stores_an_orphan_reference ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_panel_copy_binds_direct_members_shared_edges_and_selection_order ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_favorites_copy_checks_visible_paths_shared_edges_and_order ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_subset_copy_orders_text_and_rechecks_omitted_media ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_subset_copy_requires_explicit_unmasked_complete_selection ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_subset_copy_private_board_never_activates_or_pastes ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_favorites_copy_binds_tab_mask_and_complete_batch_limit ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_list_favorites_copy_private_board_rejects_paste_and_stale_writes ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_panel_launch_honors_the_default_and_never_substitutes_for_a_stale_folder ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_panel_copy_supports_unfiled_favorites_without_a_folder_and_rejects_overflow ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_panel_copy_retires_masked_queued_closed_and_navigated_sessions ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -1287,7 +1300,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
-            macos_input_ macos_history_editor_ macos_favorite_link_ macos_history_pin_ macos_super_menu_ macos_history_filter_ macos_text_action_pattern_whitespace_ macos_workspace_ macos_text_action_rtl_ macos_text_action_explicit_capture_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
+            macos_input_ macos_history_editor_ macos_favorite_link_ macos_history_pin_ macos_super_menu_ macos_history_filter_ macos_text_action_pattern_whitespace_ macos_workspace_ macos_text_action_rtl_ macos_text_action_explicit_capture_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_history_subset_copy_ favorites_selection_never_ favorites_batch_ macos_favorites_batch_ macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: macos_multi_select_ process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_has_five_continuous_sections_and_a_separate_image_menu clipboard_tabs_retain_their_own_selection_and_exclude_child_pages \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -1417,6 +1430,14 @@ jobs:
           grep -F 'macos_sidebar_image_commands_share_full_page_and_respect_capture_policy ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_limit_work_to_visible_unmasked_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_menu_preserves_authorized_actions_and_original_indices ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'favorites_selection_never_acts_on_a_deselected_focus ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_subset_copy_menu_requires_a_complete_unmasked_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_subset_copy_toolbar_counts_text_without_authorizing_a_return ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'favorites_batch_requires_complete_visible_siblings_in_display_order ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'favorites_batch_move_uses_one_revision_and_excludes_every_selected_subtree ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_batch_menu_only_offers_explicit_complete_operations ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_batch_clipboard_stamp_is_exclusive_to_the_main_copy_row ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_menu_batch_copy_requires_the_displayed_version_slot ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_menu_clipboard_version_requires_exact_add_slot ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_menu_return_destination_and_site_remain_visible ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_keys_actions_require_the_displayed_capability_and_preserve_slot_order ... ok' "$RUNNER_TEMP/mac-actions.txt"

@@ -16,7 +16,7 @@ static BOOL rseArrowButton(NSInteger tag) {
 }
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
-enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp };
+enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp, RSEViewResetToolbar };
 enum { RSEBarAngle = 48140, RSEBarAngleCaret, RSEBarAngleFirst = 48150 };
 static BOOL rseChoiceOwner(NSInteger tag) {
     return tag == RSEArrowStyle || tag == RSEBarArrowPreset ||

@@ -85,6 +85,7 @@
     RSEStrip *bar = self.captureBar;
     if (!self.imageControls || self.overlay || bar.hidden || !item.enabled || item.hidden ||
         self.window.attachedSheet || (item.superview != bar.selectionStrip && item.superview != bar.footer)) return;
+    if (bar.flyout.propertyContext && bar.flyoutOwner == item) { [bar dismiss]; return; }
     [bar dismiss];
     self.finishClick = (RSEFinishClick){0};
     switch (item.tag) {
@@ -188,8 +189,9 @@
     CGFloat h = self.shape ? self.shape.info.outputHeight : NSHeight(self.selection);
     NSString *dimensions = [NSString stringWithFormat:@"%.0f × %.0f",w,h];
     RSEBarButton *size = [self imageButton:RSEBarDimensions inRow:footer frame:NSMakeRect(8,3,112,26)
-        caption:dimensions hint:rseBarText(@"精确选区 ⌘K",@"Set selection size ⌘K")];
+        caption:dimensions hint:self.selectionSizeTip];
     size.enabled = self.allowsSelectionSize;
+    [size.cell setRepresentedObject:self.sizeInputContext];
     RSEBarButton *reset = [self imageButton:RSEBarReset inRow:footer frame:NSMakeRect(width-112,3,100,26)
         caption:rseBarText(@"重置裁剪",@"Reset crop") hint:rseBarText(@"恢复完整图片",@"Restore full image")];
     reset.hidden = !cropped;
@@ -224,8 +226,8 @@
     if (!NSEqualRects(bar.frame,next)) { [bar dismiss]; bar.frame = next; }
     [self placeStripButtons:items count:count slots:slots];
     bar.properties.frame = NSMakeRect(items[1].x,items[1].y,items[1].width,items[1].height);
+    [self imageCommandRows:commands];
     [self syncPropertyPopup];
     [bar syncPropertiesVisibility];
-    [self imageCommandRows:commands];
     return YES;
 }

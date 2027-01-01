@@ -1,7 +1,7 @@
 //! The shared menu and its AppKit fallback return the choice index and,
 //! only for explicit clipboard actions, the change counter at that click.
 //! The host keeps the original list ticket and the view checks the presentation.
-use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
+use super::{tr, Context, FavoriteBatch, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::{Candidate, Offer};
 use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
@@ -418,6 +418,11 @@ fn clipboard_text_requested(key: Option<&str>, id: &str, full_page: bool) -> boo
 }
 
 fn clipboard_indices(items: &[Choice], id: &str, full_page: bool) -> [i32; 2] {
+    // Both menu backends sample the pasteboard change count at the click.
+    // The batch menu contains no clipboard import commands.
+    if full_page && !id.is_empty() && items.first().is_some_and(|item| item.0 == "copy-selected") {
+        return [0, -1];
+    }
     if !full_page || !id.is_empty() {
         return [-1, -1];
     }
@@ -808,7 +813,7 @@ impl NativeFavoritesView {
     }
 
     pub(crate) fn macos_return_selected_id(&self) -> &str {
-        &self.selected
+        self.single_list_id().unwrap_or_default()
     }
 
     fn toolbar_favorite_row(&self, index: usize, cx: &gpui::App) -> Option<HoverRow> {
@@ -947,6 +952,7 @@ impl NativeFavoritesView {
         &mut self,
         id: String,
         sidebar: Option<SidebarImage>,
+        batch: Option<FavoriteBatch>,
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
@@ -956,7 +962,7 @@ impl NativeFavoritesView {
         let Some(scope) = self.macos_menu_scope(&id, cx) else {
             return;
         };
-        let check_link = self.action_tree().items.get(&id).is_some_and(|item| {
+        let check_link = batch.is_none() && self.action_tree().items.get(&id).is_some_and(|item| {
             macos_menu_url::eligible(&item.kind, item.is_folder, 1, item.text_length)
         });
         let masked = macos_menu_url::masked(cx);
@@ -965,14 +971,19 @@ impl NativeFavoritesView {
             .items
             .get(&id)
             .map(|item| (item.kind.as_str(), item.is_folder));
-        let mut items = choices(
-            row,
-            self.active,
-            self.has_drag_undo(),
-            scope.file_preview.as_ref().map(|source| source.offer),
-        );
+        let mut items = if let Some(batch) = &batch {
+            let commands = batch.choices(!masked, self.has_drag_undo());
+            if commands.is_empty() {
+                self.error = Some(tr("请在原收藏夹中选择要移动的项目。", "Select the items in their original folder to move them.").into());
+                cx.notify();
+                return;
+            }
+            commands
+        } else {
+            choices(row, self.active, self.has_drag_undo(), scope.file_preview.as_ref().map(|source| source.offer))
+        };
         let finder = self.action_tree().items.get(&id)
-            .filter(|_| !masked && !scope.revision.is_empty())
+            .filter(|_| batch.is_none() && !masked && !scope.revision.is_empty())
             .and_then(|item| {
                 FinderChoices::new(
                     &item.kind, item.is_folder, item.file_count, item.file_paths.len(),
@@ -1008,7 +1019,7 @@ impl NativeFavoritesView {
         cx.notify();
         // Capture the original owner and pointer before link validation can yield.
         let anchor = crate::platform::popup::ContextAnchor::capture(window);
-        let target = crate::macos_return::destination(&host);
+        let target = batch.is_none().then(|| crate::macos_return::destination(&host)).flatten();
         let selection = target
             .as_ref()
             .and_then(|_| self.macos_return_favorite(&id));
@@ -1028,6 +1039,7 @@ impl NativeFavoritesView {
                         .as_ref()
                         .is_some_and(|(current, item)| *current == lease && *item == id)
                         && macos_menu_url::masked(cx) == masked
+                        && batch.as_ref().is_none_or(|shown| view.selected_batch().as_ref() == Some(shown))
                         && view.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
                 })
                 .unwrap_or(false)
@@ -1070,7 +1082,7 @@ impl NativeFavoritesView {
                     let shown = this.update(cx, |view, cx| {
                         let handle = ContextMenuPopup::show_mac_favorites(
                             &host, lease, anchor, &items, &labels, clipboard,
-                            view.tokens.clone(), view.dark, tx, cx,
+                            batch.as_ref().map_or(1, |b| b.paths.len()), view.tokens.clone(), view.dark, tx, cx,
                         )?;
                         view.menu = Some(handle);
                         cx.notify();
@@ -1244,6 +1256,17 @@ impl NativeFavoritesView {
                     || !host.is_native_clipboard_action_current(&ticket)
                     || this.macos_menu_scope(&id, cx).as_ref() != Some(&scope)
                 {
+                    return;
+                }
+                if let Some(batch) = batch {
+                    if this.selected_batch().as_ref() != Some(&batch) || macos_menu_url::masked(cx) != masked {
+                        return;
+                    }
+                    if key == "copy-selected" && !masked {
+                        this.copy_macos_batch(batch, version, ticket, cx);
+                    } else {
+                        this.run_batch_command(&batch, key, cx);
+                    }
                     return;
                 }
                 if key == "open-panel" && (id.trim().is_empty()
@@ -1588,6 +1611,15 @@ mod tests {
             choices(None, true, true, None).last().unwrap().0,
             "undo-drag"
         );
+    }
+
+    #[test]
+    fn macos_favorites_batch_clipboard_stamp_is_exclusive_to_the_main_copy_row() {
+        let items = [("copy-selected", "Copy"), ("move-selected", "Move")];
+        assert_eq!(clipboard_indices(&items, "a", true), [0, -1]);
+        assert_eq!(clipboard_indices(&items, "a", false), [-1, -1]);
+        assert_eq!(clipboard_indices(&items, "", true), [-1, -1]);
+        assert_eq!(clipboard_indices(&items[1..], "a", true), [-1, -1]);
     }
 
     #[test]

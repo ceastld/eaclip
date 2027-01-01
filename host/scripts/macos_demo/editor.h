@@ -106,6 +106,40 @@ static id ecEditorPoster(void) {
 
 #import "rotation.h"
 
+// Exercise the live responder chain with an offscreen NSWindow. A detached
+// view can check validation but cannot test the shared field editor.
+static BOOL ecDemoSizePanel(RSECanvas *view, int index) {
+    NSWindow *window = view.window;
+    [view refresh];
+    [view layoutSubtreeIfNeeded];
+    NSRect crop = view.selection;
+    NSButton *size = [view visibleCommand:view.overlay ? RSEBarSize : RSEBarDimensions];
+    if (!size.enabled || ![size sendAction:size.action to:size.target]) return NO;
+    [view layoutSubtreeIfNeeded];
+    RSEStrip *popup = view.captureBar.flyout;
+    if (window.visible || window.attachedSheet || popup.propertyKind != RSEPopupSize ||
+        ![view currentPropertyPopup:popup]) return NO;
+    RSESizeFields *form = (RSESizeFields *)popup.subviews.firstObject;
+    if (![form isKindOfClass:RSESizeFields.class] || form.window != window ||
+        !NSEqualRects(form.validatedCrop,crop)) return NO;
+    BOOL first = YES;
+    for (NSNumber *n in @[@0,@3,@0,@1]) {
+        NSUInteger i = n.unsignedIntegerValue;
+        NSTextField *field = form.fields[i];
+        NSTextView *editor = (NSTextView *)field.currentEditor;
+        if (!editor || window.firstResponder != editor) return NO;
+        SEL key = first ? @selector(insertBacktab:) : @selector(insertTab:);
+        first = NO;
+        if (![form control:field textView:editor doCommandBySelector:key]) return NO;
+    }
+    NSTextField *width = form.fields[2];
+    if (!width.currentEditor) return NO;
+    ecDemoFrame(view,@"parameter",index,[width convertPoint:NSMakePoint(12,12) toView:view],NO);
+    [form cancelOperation:nil];
+    return !view.captureBar.flyout && NSEqualRects(view.selection,crop) &&
+        !window.visible && !window.attachedSheet && window.firstResponder == view;
+}
+
 int rustshot_editor_demo(void) {
     if (!NSThread.isMainThread || ![NSApplication sharedApplication]) return 1;
     NSDictionary *profile = rseTestToolbarSettings;
@@ -341,6 +375,7 @@ int rustshot_editor_demo(void) {
         ecDemoFrame(v,@"style",4,pointer,NO);
         [v invoke:RSEUndo];
         if (v.finishLook || rsfEnabled(v.finishStyle)) return 83;
+        if (!ecDemoSizePanel(v,2)) return 84;
         // Render the actual standalone and pin editors using the same
         // synthetic poster and ink. Never open a file or create a real pin.
         [window setContentSize:NSMakeSize(1120,800)];
@@ -357,6 +392,7 @@ int rustshot_editor_demo(void) {
             [image layoutSubtreeIfNeeded];
             if (!image.imageControls || window.visible || ![image visibleCommand:pin ? RSEApplyPin : RSEBarOpen])
                 return 27;
+            if (!ecDemoSizePanel(image,3+pin)) return 85+pin;
             if (!pin) {
                 ecDemoFrame(image,@"image",0,pointer,NO);
                 RSEBarButton *tool = (RSEBarButton *)[image visibleCommand:RSEBox];

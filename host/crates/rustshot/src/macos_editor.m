@@ -23,7 +23,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-extern void rustshot_edit_selection_size(NSWindow *, NSSize, NSRect, void (^)(NSRect));
+#import "macos_selection_size.h"
 extern void rustshot_start_selection(uint32_t, void (^)(id, NSString *));
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_publish_capture_png(NSPasteboard *, NSData *, NSInteger);
@@ -1492,8 +1492,6 @@ static id rseFinalPixels(CGImageRef source, CGRect crop, NSArray<RSEMark *> *mar
     }
 }
 
-#import "macos_editor_smart.h"
-
 static NSData *rseEncode(id image) {
     if (!image) return nil;
     NSMutableData *png = [NSMutableData data];
@@ -1755,6 +1753,8 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
         CGContextRelease(ctx);
     }
 }
+
+#import "macos_editor_smart.h"
 
 // The window owns exactly one active canvas and at most one parked canvas.
 // A result remembers only the identities of its immutable inputs. It cannot
@@ -2298,6 +2298,8 @@ typedef struct {
 - (BOOL (^)(RSEParameterForm *))parameterCommit;
 - (BOOL)presentParameter:(RSEParameterForm *)form kind:(uint32_t)kind;
 - (BOOL)currentPropertyPopup:(RSEStrip *)popup;
+- (BOOL)presentSizeInput:(RSEBarButton *)anchor trigger:(NSPoint)point;
+- (NSButton *)visibleCommand:(NSInteger)tag;
 - (BOOL)fillColourPopup:(RSEStrip *)popup;
 - (BOOL)configureInkOpacity:(RSEBarButton *)item;
 - (void)editParameter;
@@ -2316,6 +2318,7 @@ typedef struct {
 - (void)dragPickTo:(NSPoint)p shift:(BOOL)shift;
 - (void)finishDrag:(BOOL)commit;
 - (void)cancelSmart;
+- (BOOL)smartCurrent:(RSESmartPass *)pass;
 - (void)finishErase:(BOOL)commit;
 - (CGFloat)eraseSize;
 - (void)adjustEraser:(NSInteger)step;
@@ -2921,6 +2924,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.fillJob = nil;
     self.smartPass.cancelled = YES;
     [self.smartPass.request cancel];
+    self.smartPass.opacityCheck.cancelled = YES;
     [self.smartPass.reading endReview];
     self.smartPass = nil;
     if (note.object == rseWindow) rseWindow = nil;
@@ -4955,18 +4959,56 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.wheelCrop = self.selection;
     [self refresh];
 }
+- (NSArray *)sizeInputContext {
+    return @[self.annotationContext,
+             [NSValue valueWithPointer:(__bridge const void *)self.source],
+             [NSValue valueWithPointer:(__bridge const void *)self.marks],
+             @(self.overlay),@(self.imageControls)];
+}
+- (NSString *)selectionSizeTip {
+    NSRect s = NSIsEmptyRect(self.selection) ? self.full : self.selection;
+    return [NSString stringWithFormat:rseBarText(@"(%.0f, %.0f) · %.0f × %.0f · 精确选区 ⌘K",
+        @"(%.0f, %.0f) · %.0f × %.0f · Edit position and size ⌘K"),NSMinX(s),NSMinY(s),NSWidth(s),NSHeight(s)];
+}
+- (void)applySizeInput:(NSRect)crop context:(NSArray *)context {
+    if (!self.source || !self.allowsSelectionSize || !self.canUseViewCommands ||
+        ![context isEqual:self.sizeInputContext] || NSIsEmptyRect(crop) ||
+        !NSContainsRect(self.full,crop) || NSEqualRects(crop,self.selection)) return;
+    // Do not reset the drawing tool or turn a crop into an annotation edit.
+    // commitRectangle already retires stale group scopes and clipboard state.
+    [self commitRectangle:crop];
+    [self refresh];
+}
 - (void)editSelectionSize:(id)sender {
-    if (![self allowsSelectionSize] || !self.window || self.window.attachedSheet) return;
-    NSRect baseline = self.selection;
+    RSEStrip *bar = self.captureBar;
+    if (!self.allowsSelectionSize || !self.canUseViewCommands || self.shortcutHelp || bar.moving ||
+        self.window.attachedSheet || (self.window && self.window.contentView != self)) return;
+    NSInteger tag = self.overlay ? RSEBarSize : RSEBarDimensions;
+    RSEBarButton *anchor = (RSEBarButton *)[self visibleCommand:tag];
+    BOOL click = [sender isKindOfClass:NSButton.class];
+    if (click && (sender != anchor || !anchor.enabled || anchor.hidden ||
+        ![[anchor.cell representedObject] isEqual:self.sizeInputContext])) return;
+    if (bar.flyout.propertyKind == RSEPopupSize) { [bar dismiss]; return; }
+    [bar dismiss];
+    self.finishClick = (RSEFinishClick){0};
+    if (anchor && !bar.hidden && !bar.legacy && !NSIsEmptyRect(self.selection)) {
+        NSPoint point = NSMakePoint(-1,-1);
+        NSEvent *event = NSApp.currentEvent;
+        if (click && event.window == self.window &&
+            (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp))
+            point = [self convertPoint:event.locationInWindow fromView:nil];
+        if ([self presentSizeInput:anchor trigger:point]) return;
+    }
+    // There is no visible anchor before the first crop, or when the
+    // toolbar is hidden. Keep the same validated form in a sheet.
     NSWindow *owner = self.window;
+    if (!owner) return;
     id source = self.source;
-    rustshot_edit_selection_size(owner, self.full.size, NSIsEmptyRect(baseline) ? self.full : baseline,
+    NSArray *context = self.sizeInputContext;
+    rustshot_edit_selection_size(owner,self.full.size,NSIsEmptyRect(self.selection) ? self.full : self.selection,
         ^(NSRect rect) {
-            if (self.window != owner || self.source != source || ![self allowsSelectionSize] ||
-                !NSEqualRects(self.selection, baseline) || !NSContainsRect(self.full, rect)) return;
-            self.picks = nil;
-            [self commitRectangle:rect];
-            [self refresh];
+            if (self.window == owner && owner.contentView == self && self.source == source)
+                [self applySizeInput:rect context:context];
         });
 }
 - (void)endShapeDraft {
@@ -6834,6 +6876,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
     [self reselectCrop];
 }
+- (BOOL)plainSmartCapture {
+    // OCR sees the composite. A filter may sample the source only if the
+    // two are identical, on an ordinary screen capture with no private flow.
+    return self.ordinaryCrop && self.captureDocument && !self.automatic && !self.stitchJob &&
+        !self.applyToPin && !self.pinAccess && !self.watermark && !rsfEnabled(self.finishStyle) &&
+        !self.marks.count && !self.history.count && !self.undone.count &&
+        NSWidth(self.selection)*NSHeight(self.selection) <= 10000000;
+}
 - (RSESmartPass *)prepareSmart {
     if (self.working || self.smartPass || self.saving || self.scrolling || self.editingDrag ||
         self.selecting || self.regionDragging || self.shapeDraft || self.draft || self.window.attachedSheet ||
@@ -6858,6 +6908,21 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     pass.shape = self.shape;
     pass.marks = self.marks;
     pass.watermark = self.watermark;
+    pass.revision = self.editRevision;
+    if (self.plainSmartCapture) {
+        pass.opacityCheck = [RSEFillJob new];
+        pass.opacityCheck.source = self.source;
+        __weak RSECanvas *weak = self;
+        __weak RSESmartPass *ticket = pass;
+        pass.effectCurrent = ^BOOL {
+            RSECanvas *v = weak;
+            return [v smartCurrent:ticket] && v.plainSmartCapture;
+        };
+        pass.fillSample = ^BOOL(CGRect target, CGRect *sample) {
+            RSECanvas *v = weak;
+            return v && [v checkFill:target sample:sample] == RSEFillOK;
+        };
+    }
     self.smartPass = pass;
     self.working = YES;
     self.bar.hidden = self.hint.hidden = NO;
@@ -6868,6 +6933,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (BOOL)smartCurrent:(RSESmartPass *)pass {
     return pass && self.smartPass == pass && self.working && !pass.cancelled &&
+        self.editRevision == pass.revision && !self.pinAccess.revoked &&
         self.source == pass.source && self.marks == pass.marks && self.watermark == pass.watermark &&
         self.shape == pass.shape && NSEqualRects(self.selection,pass.crop) &&
         !self.draft && !self.shapeDraft && !self.editingDrag && !self.selecting;
@@ -6877,6 +6943,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (!pass || pass.cancelled) return;
     pass.cancelled = YES;
     [pass.request cancel];
+    pass.opacityCheck.cancelled = YES;
     [self refresh];
     self.hint.stringValue = rseBarText(@"正在取消智能打码…",@"Canceling smart redaction…");
 }
@@ -6885,7 +6952,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)finishSmart:(RSESmartPass *)pass apply:(BOOL)apply message:(NSString *)message {
     if (!pass || self.smartPass != pass) return;
     BOOL current = [self smartCurrent:pass];
-    NSArray *covers = current && apply ? pass.selection : nil;
+    BOOL filtered = pass.preview != nil;
+    if (filtered && apply && (!pass.preview.confirmed || !pass.previewCurrent)) current = NO;
+    NSArray *covers = current && apply ? (filtered ? pass.preview.marks : pass.selection) : nil;
     [pass.reading endReview];
     // A dismissing sheet may survive until the next run loop. Drop the
     // immutable image and cached effects as soon as the worker has retired.
@@ -6894,6 +6963,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     pass.watermark = nil;
     pass.reading = nil;
     pass.covers = nil;
+    pass.opacityCheck = nil;
+    pass.preview = nil;
+    pass.effectCurrent = nil;
+    pass.fillSample = nil;
     self.smartPass = nil;
     self.working = NO;
     if (!current && !pass.cancelled) message = rseBarText(@"画面已变化，智能打码结果已丢弃",
@@ -6904,7 +6977,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         NSArray *next = [self.marks arrayByAddingObjectsFromArray:covers];
         [self updateMarks:next picks:nil];
         if ([self.marks isEqualToArray:next])
-            self.hint.stringValue = rseBarText(@"已添加实心遮盖    请检查是否遗漏    ⌘Z 整批撤销",
+            self.hint.stringValue = filtered ? rseBarText(@"已应用预览效果，仍可能辨认文字。隐私内容请用实心遮盖。⌘Z 撤销",
+                @"Preview applied. Text may still be readable. Use solid covers for privacy. ⌘Z Undo") :
+                rseBarText(@"已添加实心遮盖    请检查是否遗漏    ⌘Z 整批撤销",
                 @"Solid covers added. Check for missed items.    ⌘Z Undo this batch");
         return;
     }
@@ -6942,6 +7017,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     sheet.restorable = NO;
     sheet.releasedWhenClosed = NO;
     sheet.hidesOnDeactivate = NO;
+    sheet.sharingType = NSWindowSharingNone;
     sheet.contentView = [[RSESmartSheet alloc] initWithFrame:frame pass:pass];
     __weak RSECanvas *weak = self;
     [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
@@ -6969,6 +7045,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             @try {
                 id pixels = pass.renderInput;
                 if (pixels && !pass.cancelled) reading = rsReadSensitive((__bridge CGImageRef)pixels,request);
+                if (reading.canReview && pass.opacityCheck && !pass.cancelled)
+                    pass.opacityCheck.knownOpaque = rseCheckOpaque(pass.opacityCheck) == RSEFillOK;
             } @catch (NSException *e) {}
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weak reviewSmart:pass result:reading];
@@ -8147,7 +8225,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if ([k isEqualToString:@"k"] && !(event.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagControl))) {
         if (event.modifierFlags & NSEventModifierFlagShift) {
             if (!event.isARepeat) [self editColour];
-        } else [self editSelectionSize:nil];
+        } else if (!event.isARepeat) [self editSelectionSize:nil];
     } else if ([k isEqualToString:@"a"]) {
         if (self.tool == RSEEdit && !NSIsEmptyRect(self.selection)) {
             if (!event.isARepeat && !(event.modifierFlags & (NSEventModifierFlagShift |
@@ -8432,11 +8510,15 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self addSubview:panel];
 }
 - (void)chooseViewCommand:(NSMenuItem *)item {
-    if (!item.enabled || item.representedObject != self.toolLayout || !self.canUseViewCommands ||
-        self.shortcutHelp || !self.helpFocused) return;
+    if (!item.enabled || !self.canUseViewCommands || self.shortcutHelp || !self.helpFocused) return;
+    if (item.tag == RSEViewResetToolbar) {
+        if (![item.representedObject isEqual:self.toolbarPositionContext]) return;
+    } else if (item.representedObject != self.toolLayout) return;
     [self cancelGuideGesture];
     [self.captureBar dismiss];
-    if (item.tag == RSEViewGuides) {
+    if (item.tag == RSEViewResetToolbar) {
+        [self positionToolbar:nil];
+    } else if (item.tag == RSEViewGuides) {
         self.guides = !self.guides;
         [self syncGuides];
     } else if (item.tag == RSEViewHints && self.overlay) {
@@ -8446,6 +8528,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)appendViewCommands:(NSMenu *)menu {
     [menu addItem:NSMenuItem.separatorItem];
+    NSString *position = self.overlay ? rseBarText(@"工具栏跟随选区",@"Follow selection") :
+        rseBarText(@"恢复工具栏默认位置",@"Reset toolbar position");
+    NSMenuItem *reset = [menu addItemWithTitle:position action:@selector(chooseViewCommand:) keyEquivalent:@""];
+    reset.tag = RSEViewResetToolbar;
+    reset.target = self;
+    reset.representedObject = self.toolbarPositionContext;
+    reset.enabled = reset.representedObject != nil;
+    reset.image = rseSharedIcon(@(RSEBarGrip));
     for (NSInteger tag=RSEViewGuides; tag<=RSEViewHelp; ++tag) {
         if (tag == RSEViewHints && !self.overlay) continue;
         NSString *title = tag == RSEViewHelp ? rseBarText(@"快捷键帮助    ⇧F1",@"Shortcut Help    ⇧F1") :
@@ -8541,6 +8631,18 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)keyDown:(NSEvent *)event {
     [self cancelGuideGesture];
+    if (self.captureBar.flyout.propertyKind == RSEPopupSize) {
+        // An unhandled field key must never reach the capture shortcuts.
+        // The form's field editor handles composition, Tab and Return.
+        BOOL plain = !(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|
+                                              NSEventModifierFlagOption|NSEventModifierFlagShift));
+        if (plain && !event.isARepeat && (!self.window || self.window.firstResponder == self)) {
+            RSESizeFields *form = (RSESizeFields *)self.captureBar.flyout.subviews.firstObject;
+            if (event.keyCode == 53) [form cancelOperation:nil];
+            else if (event.keyCode == 36 || event.keyCode == 76) [form confirm:nil];
+        }
+        return;
+    }
     if ([self routeHelp:event]) return;
     if ([self routeFinishKey:event]) return;
     if ([self routePropertyChoiceKey:event]) return;
@@ -12744,7 +12846,157 @@ static int rseSmokeFind(id source) {
     return rseSmokeOCRFilter();
 }
 
+// The CI sheet never opens a real window. Substitute only the two physical
+// button presses, keeping all validation, painting and submission paths live.
+@interface RSESmartSheetProbe : RSESmartSheet
+@property BOOL clicked;
+@end
+@implementation RSESmartSheetProbe
+- (BOOL)directClick:(RSESmartButton *)sender { return self.clicked || [super directClick:sender]; }
+@end
+
+static int rseSmokeSmartEffects(void) {
+    CGRect crop = CGRectMake(32,24,128,96);
+    CGContextRef bitmap = rseBitmap(192,144);
+    if (!bitmap) return 4760;
+    CGContextTranslateCTM(bitmap,0,144);
+    CGContextScaleCTM(bitmap,1,-1);
+    CGContextSetRGBFillColor(bitmap,1,1,1,1);
+    CGContextFillRect(bitmap,CGRectMake(0,0,192,144));
+    CGContextSetRGBFillColor(bitmap,0,0,0,1);
+    CGContextFillRect(bitmap,CGRectMake(60,38,8,8));
+    CGContextFillRect(bitmap,CGRectMake(108,98,8,8));
+    id source = CFBridgingRelease(CGBitmapContextCreateImage(bitmap));
+    CGContextClearRect(bitmap,CGRectMake(0,0,2,2)); // transparent even outside the crop
+    id translucent = CFBridgingRelease(CGBitmapContextCreateImage(bitmap));
+    CGContextRelease(bitmap);
+    if (!source || !translucent) return 4761;
+    NSData *before = rseCompositePixels(rseComposite((__bridge CGImageRef)source,crop,@[],nil),crop);
+    if (!rseEffectPixel(before,32,18,0,0,0) || !rseEffectPixel(before,80,78,0,0,0)) return 4787;
+    NSString *text = @"a@example.org，电话：138-0000-1234";
+    NSValue *email = [NSValue valueWithRange:[text rangeOfString:@"a@example.org"]];
+    NSValue *phone = [NSValue valueWithRange:[text rangeOfString:@"138-0000-1234"]];
+    NSValue *first = [NSValue valueWithRect:NSMakeRect(.125,.75,.25,.125)];
+    NSValue *last = [NSValue valueWithRect:NSMakeRect(.5,.125,.25,.125)];
+    RSETool tools[] = {RSEMosaic,RSEBlur,RSELocalFill};
+    for (int mode=0;mode<13;++mode) {
+        RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+        v.overlay = YES;
+        v.source = mode == 7 ? translucent : source;
+        v.privateFlow = mode == 6;
+        [v configure];
+        v.selection = crop;
+        if (mode == 8) v.marks = @[rseEffectFixture(RSECover,NSMakePoint(42,34),NSMakePoint(76,54))];
+        RSESmartPass *pass = [v prepareSmart];
+        if (!pass) return 4762;
+        NSValue *second = mode == 9 ? first : mode == 12 ?
+            [NSValue valueWithRect:NSMakeRect(.4140625,.75,.25,.125)] : mode == 10 ?
+            [NSValue valueWithRect:NSMakeRect(.8125,.9375,.1875,.0625)] : last;
+        RSPinReading *reading = rsSensitiveFixture(text,crop.size,@{email:first,phone:second});
+        if (mode == 11) {
+            NSString *sensitive = @"a@example.org，证件 11010519491231002X";
+            NSValue *card = [NSValue valueWithRange:[sensitive rangeOfString:@"11010519491231002X"]];
+            reading = rsSensitiveFixture(sensitive,crop.size,@{email:first,card:last});
+        }
+        if (pass.opacityCheck)
+            pass.opacityCheck.knownOpaque = rseCheckOpaque(pass.opacityCheck) == RSEFillOK;
+        if (![pass prepareReview:reading] || pass.covers.count != 2) return 4763;
+        RSESmartSheetProbe *sheet = [[RSESmartSheetProbe alloc] initWithFrame:NSMakeRect(0,0,560,300) pass:pass];
+        [sheet checkAll:nil];
+        if (!sheet.apply.enabled || ![sheet.apply.keyEquivalent isEqual:@"\r"] ||
+            sheet.apply.keyEquivalentModifierMask != NSEventModifierFlagCommand || pass.preview) return 4764;
+        if (mode == 11) [sheet toggle:sheet.checks[1]]; // even an unchecked ID locks the session
+        if ((mode >= 6 && mode <= 9) || mode == 11) {
+            if (pass.offersEffects || sheet.effects.count || [pass previewEffect:RSEBlur] ||
+                pass.selection.firstObject.tool != RSECover) return mode == 11 ? 4785 : 4765+mode-6;
+            [v finishSmart:pass apply:NO message:nil];
+            continue;
+        }
+        if (!pass.offersEffects || sheet.effects.count != 4 || [pass previewEffect:RSEBlurBrush]) return 4769;
+        if (mode == 12) [sheet toggle:sheet.checks[1]]; // unchecked match in the fill ring
+        NSUInteger index = mode >= 10 ? 2 : mode%3;
+        RSESmartButton *button = sheet.effects[index+1];
+        [sheet chooseEffect:button]; // A keyboard action cannot opt in.
+        if (pass.preview || !button.enabled) return 4770;
+        sheet.clicked = YES;
+        [sheet chooseEffect:button];
+        sheet.clicked = NO;
+        if (mode >= 10) {
+            if (pass.preview || ![sheet.apply.keyEquivalent isEqual:@"\r"] ||
+                pass.selection.lastObject.tool != RSECover) return mode == 12 ? 4786 : 4771;
+            [v finishSmart:pass apply:NO message:nil];
+            continue;
+        }
+        RSESmartPreview *preview = pass.preview;
+        if (!pass.previewCurrent || preview.marks.count != 2 || sheet.apply.keyEquivalent.length ||
+            v.marks.count || v.history.count || preview.tool != tools[index]) return 4772;
+        for (RSEMark *mark in preview.marks)
+            if (!rseProtected(mark) || mark.tool != tools[index] || rseMarkOpacity(mark) != 100 ||
+                (rseFilter(mark.tool) && !mark.mosaic)) return 4773;
+        sheet.apply.pressedPreview = preview;
+        sheet.clicked = YES;
+        [sheet finish:sheet.apply]; // No visible preview yet.
+        if (preview.confirmed || sheet.closing) return 4774;
+        sheet.clicked = NO;
+        sheet.image.frame = NSMakeRect(0,0,144,112);
+        NSData *pixels = rseCompositePixels(preview.pixels,crop);
+        if (pixels.length != before.length || [pixels isEqualToData:before]) return 4775;
+        if (preview.tool == RSELocalFill && (!rseEffectPixel(pixels,32,18,255,255,255) ||
+            !rseEffectPixel(pixels,80,78,255,255,255))) return 4788;
+        CGContextRef ctx = rseBitmap(144,112);
+        if (!ctx) return 4776;
+        BOOL equal = YES;
+        [NSGraphicsContext saveGraphicsState];
+        @try {
+            CGContextTranslateCTM(ctx,0,112);
+            CGContextScaleCTM(ctx,1,-1);
+            NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+            [sheet.image drawRect:sheet.image.bounds];
+            CGContextFlush(ctx);
+            const uint8_t *drawn = CGBitmapContextGetData(ctx), *expected = pixels.bytes;
+            for (int i=0;i<4;++i)
+                if (abs(drawn[(26*144+40)*4+i]-expected[(18*128+32)*4+i]) > 3) equal = NO;
+        } @finally { [NSGraphicsContext restoreGraphicsState]; CGContextRelease(ctx); }
+        if (!equal || sheet.image.shown != preview) return 4777;
+        [sheet finish:sheet.apply]; // A key equivalent cannot confirm it either.
+        if (preview.confirmed || sheet.closing) return 4778;
+        if (mode == 3) {
+            [sheet toggle:sheet.checks[1]];
+            if (pass.preview || ![sheet.apply.keyEquivalent isEqual:@"\r"]) return 4779;
+            sheet.apply.clicking = YES;
+            [sheet finish:sheet.apply]; // Release from the old preview after it was replaced.
+            sheet.apply.clicking = NO;
+            if (sheet.closing || preview.confirmed) return 4789;
+            [v finishSmart:pass apply:NO message:nil];
+            continue;
+        }
+        if (mode != 4) {
+            sheet.clicked = YES;
+            [sheet finish:sheet.apply];
+            if (!preview.confirmed || !sheet.closing) return 4780;
+        }
+        if (mode == 5) v.privateFlow = YES; // revoked after approval
+        [v finishSmart:pass apply:YES message:nil];
+        if (mode >= 4) {
+            if (v.history.count || v.marks.count || v.working) return 4781;
+            continue;
+        }
+        if (![v.marks isEqualToArray:preview.marks] || v.history.count != 1 ||
+            !rseSensitivePin(v.marks,nil,NO,NO,crop,v.full) ||
+            ![pixels isEqual:rseWatermarkPixels(source,crop,v.marks,nil)]) return 4782;
+        [v invoke:RSEUndo];
+        if (v.marks.count || v.history.count || ![before isEqualToData:rseCompositePixels(
+            rseComposite((__bridge CGImageRef)v.source,crop,v.marks,nil),crop)]) return 4783;
+        [v invoke:RSERedo];
+        if (![pixels isEqual:rseWatermarkPixels(source,crop,v.marks,nil)]) return 4784;
+    }
+    puts("Smart redaction kept solid defaults and verified click-only mosaic, blur and local fill previews.");
+    return 0;
+}
+
 static int rseSmokeSmart(id source) {
+    int effects = rseSmokeSmartEffects();
+    if (effects) return effects;
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     v.source = source;
     [v configure];
@@ -14634,6 +14886,7 @@ static BOOL rseSmokeApplyPin(id source) {
 #import "macos_editor_stroke_smoke.h"
 #import "macos_editor_colour_popup_smoke.h"
 #import "macos_editor_property_popup_smoke.h"
+#import "macos_editor_size_smoke.h"
 #import "macos_editor_choice_smoke.h"
 #import "macos_editor_finish_picker_smoke.h"
 
@@ -15207,6 +15460,64 @@ static int rseSmokeParameterWheel(id source) {
 - (NSPoint)loupePoint { return NSMakePoint(NSMidX(self.viewport),NSMidY(self.viewport)); }
 @end
 
+static int rseSmokeToolbarPosition(id source) {
+    for (int capture=0; capture<2; ++capture) {
+        RSEHelpFixture *v = [[RSEHelpFixture alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
+        v.overlay = capture != 0;
+        v.source = source;
+        [v configure];
+        NSRect crop = NSMakeRect(44,46,340,244);
+        v.selection = crop;
+        v.tool = RSEEdit;
+        RSEMark *box = rseEffectFixture(RSEBox,NSMakePoint(100,120),NSMakePoint(190,160));
+        v.marks = v.picks = @[box];
+        [v refresh];
+        [v layoutSubtreeIfNeeded];
+        RSEStrip *bar = v.captureBar;
+        NSRect initial = bar.frame, properties = bar.properties.frame;
+        if (!bar.moveBar || ![v visibleCommand:RSEToolbarMore] ||
+            [v.captureMoreMenu itemWithTag:RSEViewResetToolbar].enabled) return 4750;
+        bar.moveBar(NSMakePoint(36,110));
+        NSMenuItem *stale = [v.captureMoreMenu itemWithTag:RSEViewResetToolbar];
+        if (!stale.enabled || stale.target != v || stale.action != @selector(chooseViewCommand:) ||
+            NSEqualRects(bar.frame,initial)) return 4751;
+        bar.moveBar(NSMakePoint(64,160));
+        NSValue *manual = v.stripOrigin;
+        [v chooseViewCommand:stale];
+        if (!manual || v.stripOrigin != manual) return 4752;
+        NSMenuItem *reset = [v.captureMoreMenu itemWithTag:RSEViewResetToolbar];
+        bar.moving = YES;
+        [v chooseViewCommand:reset];
+        if (!bar.moving || v.stripOrigin != manual) return 4753;
+        bar.moving = NO;
+        v.unfocused = YES;
+        [v chooseViewCommand:reset];
+        v.unfocused = NO;
+        if (v.stripOrigin != manual) return 4754;
+        NSRect shifted = NSOffsetRect(crop,0,32);
+        [v commitRectangle:shifted];
+        [v refresh];
+        [v layoutSubtreeIfNeeded];
+        [v chooseViewCommand:reset];
+        if (v.stripOrigin != manual || !NSEqualRects(v.selection,shifted)) return 4755;
+        reset = [v.captureMoreMenu itemWithTag:RSEViewResetToolbar];
+        NSArray *context = v.annotationContext;
+        if (!reset.enabled || ![NSApp sendAction:reset.action to:reset.target from:reset] ||
+            v.stripOrigin || [v.captureMoreMenu itemWithTag:RSEViewResetToolbar].enabled) return 4756;
+        if (![v.annotationContext isEqual:context] || v.picked != box || v.marks.count != 1 ||
+            v.history.count || v.undone.count || bar.moving) return 4757;
+        // Only the capture toolbar should follow the shifted rectangle.
+        BOOL followed = !NSEqualRects(initial,bar.frame);
+        if (followed != v.overlay) return 4758;
+        [v commitRectangle:crop];
+        [v refresh];
+        [v layoutSubtreeIfNeeded];
+        if (!NSEqualRects(initial,bar.frame) || !NSEqualRects(properties,bar.properties.frame)) return 4759;
+    }
+    puts("Capture toolbar resumed following the selection and image toolbar reset its position without changing edits.");
+    return 0;
+}
+
 static NSEvent *rseHelpEvent(unsigned short key, NSEventModifierFlags flags, BOOL repeat) {
     NSString *s = key == 122 ? @"\uf704" : key == 53 ? @"\033" : @"";
     return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
@@ -15513,6 +15824,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (spots) return spots;
             int numeric = rseSmokeNumericPanel(source);
             if (numeric) return numeric;
+            int sizes = rseSmokeSizePopup(source);
+            if (sizes) return sizes;
             int propertyPanel = rseSmokePropertyPopup(source);
             if (propertyPanel) return propertyPanel;
             int choicePanels = rseSmokeChoicePanels(source);
@@ -15620,6 +15933,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (polyline) return polyline;
             int toolbar = rseSmokeToolbar(source);
             if (toolbar) return toolbar;
+            int toolbarPosition = rseSmokeToolbarPosition(source);
+            if (toolbarPosition) return toolbarPosition;
             int objects = rseSmokeObjects(source);
             if (objects) return objects;
             RSECanvas *canvas = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];

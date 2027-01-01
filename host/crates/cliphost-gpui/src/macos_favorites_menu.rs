@@ -75,7 +75,7 @@ fn choose(
     let index = *indices.get(key)?;
     let clicked = Instant::now();
     let slot = match key {
-        "add-clipboard-text" => Some(0),
+        "add-clipboard-text" | "copy-selected" => Some(0),
         "add-clipboard-media" => Some(1),
         _ => None,
     };
@@ -99,6 +99,7 @@ impl ContextMenuPopup {
         items: &[Choice],
         labels: &[String],
         clipboard: [i32; 2],
+        count: usize,
         tokens: DesignTokens,
         dark: bool,
         reply: FavoriteReply,
@@ -118,6 +119,7 @@ impl ContextMenuPopup {
             snapshot,
             FavoriteOffer::new(items, labels)?,
             clipboard,
+            count,
             tokens,
             dark,
             reply,
@@ -134,6 +136,7 @@ impl ContextMenuPopup {
         snapshot: popup::Anchor,
         offer: FavoriteOffer,
         clipboard: [i32; 2],
+        count: usize,
         tokens: DesignTokens,
         dark: bool,
         reply: FavoriteReply,
@@ -159,7 +162,7 @@ impl ContextMenuPopup {
             title: tr("收藏", "Favorites").to_owned(),
             kind_label: String::new(),
             icon: "star".to_owned(),
-            count: 1,
+            count,
         };
         Self::present_mac_cards(
             host, lease, None, display, anchor, snapshot, groups, context, Vec::new(), tokens, dark, selected, cx,
@@ -207,6 +210,7 @@ impl ContextMenuPopup {
                     snapshot,
                     FavoriteOffer::new(&items, &labels).unwrap(),
                     [-1, -1],
+                    1,
                     tokens.clone(),
                     false,
                     tx,
@@ -413,6 +417,19 @@ mod tests {
         assert!(offer.groups.submenus.is_empty());
         assert!(!offer.indices.contains_key("raishot-pin"));
         assert!(!offer.indices.contains_key("image-view"));
+    }
+
+    #[test]
+    fn macos_favorites_menu_batch_copy_requires_the_displayed_version_slot() {
+        let offer = project(&[("copy-selected", "Copy"), ("move-selected", "Move")]);
+        let copy = || MenuSelection::Action("copy-selected");
+        let never_read = || -> Option<i64> { panic!("Unexpected pasteboard access") };
+        assert!(choose(&offer.indices, [-1, -1], copy(), never_read).is_none());
+        assert_eq!(choose(&offer.indices, [0, -1], copy(), || Some(28))
+            .map(|(i, v, _)| (i, v)), Some((0, 28)));
+        assert_eq!(choose(&offer.indices, [0, -1], MenuSelection::Action("move-selected"), never_read)
+            .map(|(i, v, _)| (i, v)), Some((1, -1)));
+        assert!(choose(&offer.indices, [0, -1], MenuSelection::Action("delete"), never_read).is_none());
     }
 
     #[test]

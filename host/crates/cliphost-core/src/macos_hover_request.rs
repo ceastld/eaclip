@@ -130,7 +130,7 @@ impl MacHoverRequest {
         ) else {
             return false;
         };
-        *panel.checked.get_or_init(|| source.changes) == source.changes && self.current(host)
+        *panel.checked.get_or_init(|| source.changes()) == source.changes() && self.current(host)
     }
 
     pub(super) fn matches_store(&self, db: &AppStore) -> bool {

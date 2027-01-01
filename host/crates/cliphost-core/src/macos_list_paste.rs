@@ -12,9 +12,9 @@ pub enum MacHistoryOrder {
 }
 
 impl MacHistoryOrder {
-    /// Above the 50-item return limit, only complete plain-text copies are
-    /// offered. Loaded rows may span several pages. Keep the same byte and
-    /// time budgets for reading and verifying the full selection.
+    /// Above the 50-item return limit, only explicit text copies can use
+    /// this route. Keep the byte and time budgets and verify every selected
+    /// record, including media omitted by a text-only command.
     pub fn text_copy_count(count: usize) -> bool {
         count > 50
     }
@@ -41,6 +41,10 @@ impl MacHistoryOrder {
 enum HistoryText {
     Mixed,
     TimeCopy(MacHistoryOrder),
+    SubsetCopy {
+        texts: usize,
+        order: Option<MacHistoryOrder>,
+    },
 }
 
 fn retired() -> String {
@@ -191,12 +195,18 @@ impl HostState {
 // window hold, a target or a replacement folder for a panel click.
 pub(in crate::host) struct PanelSource {
     request: NativePanelPasteRequest,
-    paths: AppPaths,
-    roots: Vec<String>,
-    pub(in crate::host) changes: (u64, i64),
+    snapshot: FavoriteSnapshot,
 }
 
-impl PanelSource {
+// Both favorites surfaces display a revision of the complete graph. Check it
+// once, then bind every re-read to SQLite and the separate root order.
+struct FavoriteSnapshot {
+    paths: AppPaths,
+    roots: Vec<String>,
+    changes: (u64, i64),
+}
+
+impl FavoriteSnapshot {
     fn root_order(paths: &AppPaths) -> Result<Vec<String>, String> {
         if favorites_drag::has_pending_recovery(paths) {
             return Err(retired());
@@ -205,6 +215,59 @@ impl PanelSource {
             crate::config_compat::load(&paths.configs.join("FavorConfig.json"))
                 .map_err(|_| retired())?;
         Ok(config.root_children)
+    }
+
+    fn capture(
+        paths: AppPaths,
+        store: &Mutex<AppStore>,
+        revision: &str,
+        contains: impl FnOnce(&[FavorRecord]) -> bool,
+    ) -> Result<Self, String> {
+        let db = store.lock();
+        if db.is_core_store() || revision.is_empty() {
+            return Err(retired());
+        }
+        let changes = db.change_stamp().map_err(|_| retired())?;
+        let roots = Self::root_order(&paths)?;
+        let rows = db.list_favors().map_err(|_| retired())?;
+        // Same token as favorite_drag_revision / favor_tree, without
+        // recovering or writing anything to the user's store on copy.
+        if favorites_drag::snapshot_revision(&rows, &roots).map_err(|_| retired())? != revision
+            || !contains(&rows)
+            || db.change_stamp().map_err(|_| retired())? != changes
+        {
+            return Err(retired());
+        }
+        Ok(Self { paths, roots, changes })
+    }
+
+    // A shared child can have several occurrences. Walk the exact displayed
+    // folder chain, including older ParentId-only edges, without following a
+    // cycle or substituting the first occurrence of the same leaf.
+    fn contains_list(rows: &[FavorRecord], parent: &[String], ids: &[String]) -> bool {
+        let by_id: HashMap<_, _> = rows.iter().map(|f| (f.id.as_str(), f)).collect();
+        if by_id.len() != rows.len()
+            || !distinct_ids(parent)
+            || parent.iter().any(|id| !by_id.get(id.as_str()).is_some_and(|row| row.is_folder))
+            || ids.iter().any(|id| by_id.get(id.as_str()).is_none_or(|row| row.is_folder))
+        {
+            return false;
+        }
+        let edges = crate::panel::effective_children(rows);
+        let referenced: HashSet<_> = edges.values().flatten().collect();
+        let root = |id: &String| !referenced.contains(id);
+        let Some(folder) = parent.last() else {
+            return ids.iter().all(root);
+        };
+        root(&parent[0])
+            && parent.windows(2).all(|pair| edges[&pair[0]].contains(&pair[1]))
+            && ids.iter().all(|id| edges[folder].contains(id))
+    }
+}
+
+impl PanelSource {
+    pub(in crate::host) fn changes(&self) -> (u64, i64) {
+        self.snapshot.changes
     }
 
     pub(in crate::host) fn contains(rows: &[FavorRecord], folder: &str, ids: &[String]) -> bool {
@@ -251,26 +314,12 @@ impl PanelSource {
             }.ok_or_else(retired)?;
             (folder, inner.paths.clone(), inner.store.clone())
         };
-        let db = store.lock();
-        if db.is_core_store() {
-            return Err(retired());
-        }
-        let changes = db.change_stamp().map_err(|_| retired())?;
-        let roots = Self::root_order(&paths)?;
-        let rows = db.list_favors().map_err(|_| retired())?;
-        // Same token as favorite_drag_revision / favor_tree, without
-        // recovering or writing anything to the user's store on copy.
-        if favorites_drag::snapshot_revision(&rows, &roots).map_err(|_| retired())? != revision
-            || !Self::contains(&rows, folder, ids)
-            || db.change_stamp().map_err(|_| retired())? != changes
-        {
-            return Err(retired());
-        }
+        let snapshot = FavoriteSnapshot::capture(paths, &store, revision, |rows| {
+            Self::contains(rows, folder, ids)
+        })?;
         Ok(Self {
             request: request.clone(),
-            paths,
-            roots,
-            changes,
+            snapshot,
         })
     }
 }
@@ -282,6 +331,11 @@ enum Origin {
         page: MacHistoryShortcut,
     },
     Panel(Box<PanelSource>),
+    ListFavorites {
+        _presentation: NativeRevealRequest,
+        ticket: NativeClipboardActionRequest,
+        snapshot: Box<FavoriteSnapshot>,
+    },
     #[cfg(target_os = "macos")]
     PanelDrag {
         panel: Box<PanelSource>,
@@ -297,7 +351,7 @@ enum Origin {
     List {
         _presentation: NativeRevealRequest,
         ticket: NativeClipboardActionRequest,
-        // Both plain-text projections are bound to the exact displayed page.
+        // All plain-text projections are bound to the exact displayed page.
         text_page: Option<(MacHistoryShortcut, HistoryText)>,
     },
     #[cfg(target_os = "macos")]
@@ -314,6 +368,13 @@ enum Origin {
 }
 
 impl Origin {
+    fn favorite_snapshot(&self) -> Option<&FavoriteSnapshot> {
+        match self {
+            Self::ListFavorites { snapshot, .. } => Some(snapshot),
+            _ => self.panel_source().map(|panel| &panel.snapshot),
+        }
+    }
+
     fn panel_source(&self) -> Option<&PanelSource> {
         match self {
             Self::Panel(panel) => Some(panel),
@@ -340,6 +401,10 @@ impl Origin {
                         .macos_panel_copy_folder_locked(inner, &panel.request)
                         .is_some()
             }
+            Self::ListFavorites { ticket, .. } => {
+                inner.native_reveal_in_flight == 1
+                    && host.macos_list_favorites_current_locked(inner, ticket)
+            }
             Self::TextResult(preview) => preview.paste_current(host, inner),
             Self::Notice {
                 card,
@@ -356,6 +421,11 @@ impl Origin {
                     && !inner.ole_drag_active
                     && output_idle(inner)
                     && card.paste_current(host, inner)
+            }
+            Self::List { ticket, text_page: Some((_, HistoryText::SubsetCopy { .. })), .. } => {
+                inner.native_reveal_in_flight == 1
+                    && is_clipboard_chrome_route(&inner.ui.clipboard_route)
+                    && host.macos_unmasked_list_copy_current_locked(inner, ticket)
             }
             Self::List { ticket, .. } => host
                 .verify_native_clipboard_action_locked(inner, ticket)
@@ -490,6 +560,53 @@ struct Selection {
 }
 
 impl Selection {
+    fn list_favorites(
+        host: &HostState,
+        paths: &[Vec<String>],
+        revision: &str,
+        ticket: &NativeClipboardActionRequest,
+    ) -> Result<(Self, Vec<ClipRecord>), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if !(1..=50).contains(&paths.len()) {
+            return Err(unsupported());
+        }
+        let (_, parent) = paths[0].split_last().ok_or_else(retired)?;
+        let mut ids = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (id, folder) = path.split_last().ok_or_else(retired)?;
+            if folder != parent {
+                return Err(retired());
+            }
+            ids.push(id.clone());
+        }
+        if !distinct_batch(&ids) {
+            return Err(retired());
+        }
+        let presentation = host.hold_native_reveal(ticket.clone(), None)?;
+        let snapshot = {
+            let _settings = host.settings_operation.try_lock().ok_or_else(retired)?;
+            let (paths, store) = {
+                let inner = host.inner.lock();
+                if inner.native_reveal_in_flight != 1
+                    || !output_idle(&inner)
+                    || !host.macos_list_favorites_current_locked(&inner, ticket)
+                {
+                    return Err(retired());
+                }
+                (inner.paths.clone(), inner.store.clone())
+            };
+            FavoriteSnapshot::capture(paths, &store, revision, |rows| {
+                FavoriteSnapshot::contains_list(rows, parent, &ids)
+            })?
+        };
+        let origin = Origin::ListFavorites {
+            _presentation: presentation,
+            ticket: ticket.clone(),
+            snapshot: Box::new(snapshot),
+        };
+        Self::capture_origin(host, &ids, true, false, origin, deadline)
+    }
+
     fn panel(
         host: &HostState,
         ids: &[String],
@@ -592,9 +709,14 @@ impl Selection {
     ) -> Result<(Self, String), String> {
         match projection {
             HistoryText::Mixed => validate_batch(ids, false)?,
-            HistoryText::TimeCopy(_) => {
+            HistoryText::TimeCopy(_) | HistoryText::SubsetCopy { .. } => {
                 if !MacHistoryOrder::text_copy_count(ids.len()) || !distinct_ids(ids) {
                     return Err(retired());
+                }
+                if let HistoryText::SubsetCopy { texts, .. } = projection {
+                    if !(1..ids.len()).contains(&texts) {
+                        return Err(retired());
+                    }
                 }
             }
         }
@@ -607,6 +729,13 @@ impl Selection {
         let text = match projection {
             HistoryText::Mixed => join_history_text(&rows, true)?,
             HistoryText::TimeCopy(order) => join_history_text(&order.sorted(rows), false)?,
+            HistoryText::SubsetCopy { texts, order } => {
+                if rows.iter().filter(|row| row.kind.is_text_like()).count() != texts {
+                    return Err(retired());
+                }
+                let rows = if let Some(order) = order { order.sorted(rows) } else { rows };
+                join_history_text(&rows, true)?
+            }
         };
         Ok((selection, text))
     }
@@ -618,8 +747,8 @@ impl Selection {
         }
     }
 
-    fn time_copy(&self) -> bool {
-        matches!(self.text_page(), Some((_, HistoryText::TimeCopy(_))))
+    fn copy_only_text(&self) -> bool {
+        matches!(self.text_page(), Some((_, HistoryText::TimeCopy(_) | HistoryText::SubsetCopy { .. })))
     }
 
     #[cfg(target_os = "macos")]
@@ -760,10 +889,10 @@ impl Selection {
         // Bind each re-read to the complete checked tree, including changes
         // from another connection and root ordering outside SQLite. No need
         // to serialize the entire favorites library on every write guard.
-        if let Some(panel) = self.origin.panel_source() {
+        if let Some(snapshot) = self.origin.favorite_snapshot() {
             if !self.favorite
-                || before != panel.changes
-                || PanelSource::root_order(&panel.paths)? != panel.roots
+                || before != snapshot.changes
+                || FavoriteSnapshot::root_order(&snapshot.paths)? != snapshot.roots
             {
                 return Err(retired());
             }
@@ -814,9 +943,9 @@ impl Selection {
             if item.id != *id {
                 return Err(retired());
             }
-            // Hash even skipped media without resolving paths. Chronological
-            // text copies require every row to be text, including on re-read.
-            let mixed = matches!(self.text_page(), Some((_, HistoryText::Mixed)));
+            // Hash skipped media without resolving paths. A full text copy
+            // still requires every row to be text, including on re-read.
+            let mixed = matches!(self.text_page(), Some((_, HistoryText::Mixed | HistoryText::SubsetCopy { .. })));
             validate_item(&item, self.plain && !mixed)?;
             bytes += [
                 &item.title,
@@ -1089,15 +1218,15 @@ mod native {
         pub(super) fn copy_history(self, host: &HostState) -> Result<(), String> {
             if !self.matches_history(&self.selection.ids, self.version)
                 && !self.matches_history_text(&self.selection.ids, self.version)
-                && !self.selection.time_copy()
+                && !self.selection.copy_only_text()
             {
                 return Err(retired());
             }
             self.copy_guarded(host)
         }
 
-        pub(super) fn copy_panel(self, host: &HostState, version: i64) -> Result<(), String> {
-            if !matches!(self.selection.origin, Origin::Panel(_))
+        pub(super) fn copy_favorites(self, host: &HostState, version: i64) -> Result<(), String> {
+            if !matches!(self.selection.origin, Origin::Panel(_) | Origin::ListFavorites { .. })
                 || !self.selection.favorite
                 || self.version != version
                 || version < 0
@@ -1151,7 +1280,7 @@ mod native {
             if matches!(self.selection.origin, Origin::SuperMenu { .. }) {
                 return Err(retired());
             }
-            if self.selection.origin.panel_source().is_some() || self.selection.time_copy() {
+            if self.selection.origin.favorite_snapshot().is_some() || self.selection.copy_only_text() {
                 return Err(retired());
             }
             let Self {
@@ -1324,12 +1453,47 @@ mod native {
             version: i64,
             request: &NativePanelPasteRequest,
         ) -> Result<(), String> {
-            let changed = || {
+            self.copy_favorites_checked(
+                version,
                 tr(
                     "面板、收藏或剪贴板已变化，请重新选择后复制。",
                     "The panel, favorites or clipboard changed. Select the items again to copy.",
-                ).to_owned()
-            };
+                ),
+                || {
+                    if !distinct_batch(ids) {
+                        return Err(unsupported());
+                    }
+                    Selection::panel(self, ids, revision, request)
+                },
+            )
+        }
+
+        /// Explicit copy from the main favorites tab. Occurrence paths are
+        /// supplied in visible order. This never borrows a panel or a target.
+        pub fn macos_copy_list_favorites(
+            &self,
+            paths: &[Vec<String>],
+            revision: &str,
+            version: i64,
+            request: &NativeClipboardActionRequest,
+        ) -> Result<(), String> {
+            self.copy_favorites_checked(
+                version,
+                tr(
+                    "列表、收藏或剪贴板已变化，请重新选择后复制。",
+                    "The list, favorites or clipboard changed. Select the items again to copy.",
+                ),
+                || Selection::list_favorites(self, paths, revision, request),
+            )
+        }
+
+        fn copy_favorites_checked(
+            &self,
+            version: i64,
+            stale: &str,
+            capture: impl FnOnce() -> Result<(Selection, Vec<ClipRecord>), String>,
+        ) -> Result<(), String> {
+            let changed = || stale.to_owned();
             let preparation = |error: String| {
                 if error == retired() {
                     changed()
@@ -1340,24 +1504,20 @@ mod native {
                     ).to_owned()
                 }
             };
-            self.require_external_effects("copy favorites from panel").map_err(|_| {
+            self.require_external_effects("copy selected favorites").map_err(|_| {
                 tr("当前模式下无法复制收藏。", "Copying favorites is unavailable in this mode.").to_owned()
             })?;
-            if !distinct_batch(ids) {
-                return Err(preparation(unsupported()));
-            }
             if version < 0 || pasteboard_version() != Some(version) {
                 return Err(changed());
             }
-            let (selection, rows) =
-                Selection::panel(self, ids, revision, request).map_err(preparation)?;
+            let (selection, rows) = capture().map_err(preparation)?;
             let prepared =
                 MacListPaste::prepare(self, selection, &rows).map_err(preparation)?;
             if pasteboard_version() != Some(version) {
                 return Err(changed());
             }
             prepared
-                .copy_panel(self, version)
+                .copy_favorites(self, version)
                 .map_err(|error| if error == retired() { changed() } else { error })
         }
 
@@ -1487,6 +1647,20 @@ mod native {
             ticket: &NativeClipboardActionRequest,
         ) -> Result<MacListPaste, String> {
             self.prepare_history_text_output(ids, shown, HistoryText::TimeCopy(order), version, ticket)
+        }
+
+        pub fn macos_prepare_history_subset_copy(
+            &self,
+            ids: &[String],
+            shown: MacHistoryShortcut,
+            texts: usize,
+            order: Option<MacHistoryOrder>,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            self.prepare_history_text_output(
+                ids, shown, HistoryText::SubsetCopy { texts, order }, version, ticket,
+            )
         }
 
         fn prepare_history_text_output(

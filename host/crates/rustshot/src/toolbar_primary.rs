@@ -2,6 +2,8 @@
 //! GPUI wraps the children using these metrics. AppKit takes the same rows
 //! as explicit top-left rectangles, independently of the display scale.
 
+#[path = "toolbar_capture.rs"]
+pub(crate) mod capture;
 #[path = "toolbar_image.rs"]
 pub(crate) mod image;
 

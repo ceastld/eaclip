@@ -277,14 +277,13 @@ impl SelectionBarLayout {
 
     /// 尺寸按钮在选区条最左边。让第一列输入靠近落点，避开工具条和识别面板；
     /// 选区外侧放不下时宁可短暂覆盖选区，也不绕到很远的另一端。
-    #[cfg(windows)]
     pub(crate) fn size_popup(
         self,
         button: PanelRect,
         trigger: Option<(f32, f32)>,
         avoid: &[PanelRect],
     ) -> PanelRect {
-        use crate::capture_size_input::{POPUP_HEIGHT, POPUP_WIDTH};
+        use crate::selection_size::popup::{POPUP_HEIGHT, POPUP_WIDTH};
 
         let (x, y) = trigger
             .filter(|&(x, y)| {
@@ -409,6 +408,93 @@ impl SelectionBarLayout {
             rect(anchor, clamp_y(above))
         }
     }
+}
+
+/// The editor and capture host have different visible rows. Both pass the
+/// actual button, click and view-space crop into the GPUI placement policy.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_selection_size_popup(
+    monitor: PanelRect,
+    selection: PanelRect,
+    row: PanelRect,
+    button: PanelRect,
+    primary: PanelRect,
+    properties: PanelRect,
+    click_x: f32,
+    click_y: f32,
+) -> PanelRect {
+    use crate::selection_size::popup::{POPUP_HEIGHT, POPUP_WIDTH};
+    let empty = PanelRect {
+        x: 0.,
+        y: 0.,
+        width: 0.,
+        height: 0.,
+    };
+    if !valid(monitor)
+        || !valid(selection)
+        || !valid(row)
+        || !valid(button)
+        || !contains(monitor, row)
+        || !contains(row, button)
+        || monitor.width < POPUP_WIDTH
+        || monitor.height < POPUP_HEIGHT
+    {
+        return empty;
+    }
+    let layout = SelectionBarLayout {
+        panel: row,
+        display: SelectionBarDisplay::Details,
+        monitor,
+        selection,
+    };
+    let popup = layout.size_popup(button, Some((click_x, click_y)), &[primary, properties]);
+    if !contains(monitor, popup) || intersects(popup, row) {
+        return empty;
+    }
+    popup
+}
+
+#[cfg(test)]
+#[test]
+fn shared_size_input_anchors_on_capture_and_image_rows_and_rejects_stale_buttons() {
+    let rect = |x, y, width, height| PanelRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let view = rect(0., 0., 840., 720.);
+    let selection = rect(52.5, 160.25, 610., 384.);
+    let row = rect(52.5, 116., 366., 34.);
+    let button = rect(57.5, 119., 110., 28.);
+    let primary = rect(120., 560., 620., 48.);
+    let properties = rect(240., 616., 500., 42.);
+    let place = |area, bar, control, x, y| {
+        rustshot_selection_size_popup(area, selection, bar, control, primary, properties, x, y)
+    };
+    let top = place(view, row, button, 160., 131.);
+    assert_eq!(top, rect(101., 8., 236., 104.));
+    let keyboard = place(view, row, button, -1., -1.);
+    assert_eq!(keyboard.x, 53.5);
+    assert_eq!(place(view, row, button, f32::NAN, 110.), keyboard);
+    let image = rect(0., 52., 480., 308.);
+    let footer = rect(0., 328., 480., 32.);
+    let size = rect(8., 331., 112., 26.);
+    assert_eq!(
+        place(image, footer, size, -1., -1.),
+        rect(5., 220., 236., 104.)
+    );
+    assert_eq!(place(view, row, size, 12., 338.).width, 0.);
+    assert_eq!(place(image, footer, button, -1., -1.).width, 0.);
+    assert_eq!(
+        place(rect(0., 0., 200., 80.), row, button, 80., 20.).width,
+        0.
+    );
+    assert_eq!(
+        place(rect(f32::NAN, 0., 840., 720.), row, button, 12., 12.).width,
+        0.
+    );
 }
 
 #[cfg(any(target_os = "macos", test))]

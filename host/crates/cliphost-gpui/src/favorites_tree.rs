@@ -177,9 +177,15 @@ pub(crate) fn direct_members(graph: TreeGraph<'_>, parent: Option<&str>) -> Vec<
 /// Cycle checks must use Children edges, including shared references whose
 /// compatibility ParentId points to a different occurrence.
 pub(crate) fn descendant_ids(graph: TreeGraph<'_>, id: &str) -> HashSet<String> {
+    descendant_ids_for(graph, [id.to_owned()])
+}
+
+pub(crate) fn descendant_ids_for(
+    graph: TreeGraph<'_>, ids: impl IntoIterator<Item = String>,
+) -> HashSet<String> {
     let children = adjacency(graph);
     let mut visited = HashSet::new();
-    let mut pending = vec![id.to_owned()];
+    let mut pending: Vec<_> = ids.into_iter().collect();
     while let Some(id) = pending.pop() {
         if visited.insert(id.clone()) {
             pending.extend(children.get(&id).into_iter().flatten().cloned());

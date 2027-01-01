@@ -4,7 +4,7 @@ typedef struct { uint32_t kind, index; float x, y, width, height; } RSEBarItem;
 extern size_t rustshot_toolbar_layout(size_t,float,RSEBarItem *,size_t);
 extern uint32_t rustshot_toolbar_color(bool,size_t);
 extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float,float,size_t,float *);
-enum { RSEPopupAngle, RSEPopupNumber, RSEPopupColour, RSEPopupChoice, RSEPopupColourOpacity, RSEPopupArrow };
+enum { RSEPopupAngle, RSEPopupNumber, RSEPopupColour, RSEPopupChoice, RSEPopupColourOpacity, RSEPopupArrow, RSEPopupSize };
 extern bool rustshot_property_choice_row(uint32_t,uint32_t,float *);
 extern int32_t rustshot_arrow_segment(uint32_t,uint32_t);
 typedef struct { float width,height,padding,gap,outer,pair,triple; } RSESegmentMetrics;
@@ -270,6 +270,7 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @property(weak) NSButton *flyoutOwner;
 @property(copy) NSArray *propertyContext;
 @property uint32_t propertyKind;
+@property NSPoint sizeTrigger;
 @property CGFloat tipX;
 @property BOOL above;
 - (void)syncPropertiesVisibility;

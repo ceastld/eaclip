@@ -47,7 +47,8 @@ fn drag_external_folder(folder: &Path, root: &Path) -> Result<Arc<File>, String>
 impl MacDragExport {
     fn roots_current(&self) -> bool {
         self.selection.origin.panel_source().is_none_or(|panel| {
-            PanelSource::root_order(&panel.paths).is_ok_and(|roots| roots == panel.roots)
+            FavoriteSnapshot::root_order(&panel.snapshot.paths)
+                .is_ok_and(|roots| roots == panel.snapshot.roots)
         })
     }
 
@@ -234,7 +235,7 @@ impl HostState {
             inner.store.clone()
         };
         let panel = PanelSource::capture(self, &ids, &revision, &source, true)?;
-        let changes = panel.changes;
+        let changes = panel.changes();
         let origin = Origin::PanelDrag { panel: Box::new(panel), lease, mask_epoch };
         self.prepare_drag_payload(&ids, true, origin, deadline, store, changes)
     }

@@ -449,9 +449,10 @@
         item.image = nil;
     } else if (tag == RSEBarSize) {
         item.enabled = self.allowsSelectionSize;
+        [item.cell setRepresentedObject:self.sizeInputContext];
         item.title = [NSString stringWithFormat:@"%.0f × %.0f  ⌄",NSWidth(self.selection),NSHeight(self.selection)];
         item.accessibilityLabel = item.title;
-        item.toolTip = rseBarText(@"精确选区 ⌘K",@"Set selection size ⌘K");
+        item.toolTip = self.selectionSizeTip;
     } else if (tag == RSEFinish) {
         item.image = nil;
         [self configureFinishTrigger:(RSFLookButton *)item];
@@ -768,15 +769,26 @@
         default: return button.accessibilityLabel ?: button.title;
     }
 }
+- (NSArray *)toolbarPositionContext {
+    RSEStrip *bar = self.captureBar;
+    if (!self.stripOrigin || !bar || bar.hidden || bar.legacy || bar.flyout || !self.canUseViewCommands ||
+        self.regionAction || self.shortcutHelp || (self.overlay ? NSIsEmptyRect(self.selection) : !self.imageControls))
+        return nil;
+    // A second drag can invalidate a menu even when the document has not changed.
+    return @[self.sizeInputContext,self.toolLayout,self.stripOrigin,[NSValue valueWithRect:self.bounds],
+             [NSValue valueWithRect:self.screenSelection]];
+}
+- (void)positionToolbar:(NSValue *)origin {
+    self.stripOrigin = origin;
+    self.needsLayout = YES;
+    [self layoutSubtreeIfNeeded];
+}
 - (void)placeStripButtons:(RSEBarItem *)items count:(size_t)count slots:(NSArray<NSButton *> *)tools {
     RSEStrip *bar = self.captureBar;
     bar.legacy = NO;
     __weak RSECanvas *weak = self;
     bar.moveBar = ^(NSPoint point) {
-        RSECanvas *canvas = weak;
-        canvas.stripOrigin = [NSValue valueWithPoint:point];
-        canvas.needsLayout = YES;
-        [canvas layoutSubtreeIfNeeded];
+        [weak positionToolbar:[NSValue valueWithPoint:point]];
     };
     NSMutableArray *lines = [NSMutableArray array];
     NSMutableSet *shown = [NSMutableSet set];
@@ -834,7 +846,8 @@
 - (void)updateStripProperties:(BOOL)valid {
     RSEStrip *bar = self.captureBar;
     CGFloat width = NSWidth(self.bounds);
-    if (bar.flyout.propertyContext && (!valid || ![bar.flyout.propertyContext isEqual:self.annotationContext] ||
+    if (bar.flyout.propertyContext && (!valid ||
+        ![bar.flyout.propertyContext isEqual:[self contextForPopup:bar.flyout.propertyKind]] ||
         (bar.flyoutOwner.tag == RSEBarAngle && !self.canOpenAngle))) [bar dismiss];
     BOOL inlineText = valid && self.tool == RSEWatermark && !self.watermark.logo;
     if (!inlineText || !self.watermarkRow.bound) [self.watermarkRow detach];
@@ -989,22 +1002,22 @@
     size_t count = rustshot_toolbar_layout(tools.count,MAX(64,width-24),items,80);
     if (count < 2 || count > 80) return;
     NSSize main = NSMakeSize(items[0].width,items[0].height);
-    BOOL below = NSMaxY(crop)+10+main.height+8+42 <= height-12;
-    NSPoint pos = NSMakePoint(NSMaxX(crop)-main.width,
-        below ? NSMaxY(crop)+10 : NSMinY(crop)-main.height-10);
-    if (self.stripOrigin && valid) {
-        pos = self.stripOrigin.pointValue;
-        below = pos.y + main.height/2 >= NSMidY(crop);
-    }
-    if (!valid) {
+    [self updateStripProperties:valid];
+    RSEStrip *props = bar.properties;
+    NSRect next;
+    if (valid) {
+        NSRect requested = (NSRect){self.stripOrigin.pointValue,main};
+        RSFCaptureBars layout = rustshot_capture_bars(rsfRect(self.bounds),rsfRect(crop),
+            rsfRect(requested),self.stripOrigin != nil,rsfRect(props.frame),42);
+        if (layout.primary.width <= 0) { [bar dismiss]; return; }
+        next = NSMakeRect(layout.primary.x,layout.primary.y,main.width,main.height);
+        if (!NSIsEmptyRect(props.frame))
+            [props setFrameOrigin:NSMakePoint(layout.properties.x,layout.properties.y)];
+    } else {
         self.stripOrigin = nil;
-        pos = NSMakePoint((width-main.width)/2,height-main.height-12);
-        below = NO;
+        next = NSMakeRect(round(MAX(12,(width-main.width)/2)),round(MAX(12,height-main.height-12)),
+                          main.width,main.height);
     }
-    CGFloat reserve = valid && height >= main.height+74 ? 50 : 0;
-    pos.x = round(MAX(12,MIN(pos.x,width-main.width-12)));
-    pos.y = round(MAX(12+(below ? 0 : reserve),MIN(pos.y,height-main.height-12-(below ? reserve : 0))));
-    NSRect next = (NSRect){pos,main};
     if (!NSEqualRects(bar.frame,next)) { [bar dismiss]; bar.frame = next; }
     [self placeStripButtons:items count:count slots:tools];
     RSEStrip *selection = bar.selectionStrip;
@@ -1016,13 +1029,7 @@
     if (valid) [controls addObjectsFromArray:@[@(RSEBarSize),@(RSEBarSeparator),@(RSEFinish),
         @(RSEBarStyle),@(RSEBarSeparator)]];
     [controls addObjectsFromArray:@[@(RSEPolygon),@(RSERegions),@(RSEToolbarMore)]];
-    [self updateStripProperties:valid];
-    RSEStrip *props = bar.properties;
-    if (!NSIsEmptyRect(props.frame)) {
-        NSPoint origin = NSMakePoint(MAX(12,NSMaxX(bar.frame)-NSWidth(props.frame)),
-                                     below ? NSMaxY(bar.frame)+8 : NSMinY(bar.frame)-50);
-        [props setFrameOrigin:origin];
-    }
+
     if (valid) {
         // The shared layout receives window points exactly once. Measure
         // the fixed native controls instead of assuming the style width.
