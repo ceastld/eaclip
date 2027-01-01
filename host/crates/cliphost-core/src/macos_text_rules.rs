@@ -57,6 +57,7 @@ fn label(id: &str) -> &'static str {
         "Multiline" => tr("多行模式", "Multiline"),
         "Singleline" => tr("单行模式", "Singleline"),
         "RightToLeft" => tr("从右向左", "Right to left"),
+        "ExplicitCapture" => tr("只捕获命名组", "Capture named groups only"),
         _ => tr("不支持", "Unsupported"),
     }
 }
@@ -251,7 +252,7 @@ impl<'a> Operation<'a> {
                     Some(v) => v.as_i64().ok_or_else(regex_error)?,
                     None => 0,
                 };
-                if options & !(1 | 2 | 16 | 0x40) != 0
+                if options & !(1 | 2 | 4 | 16 | 0x40) != 0
                     || pattern.len() > 512
                     || replacement.matches('$').count() > 128
                 {

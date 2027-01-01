@@ -224,7 +224,7 @@
     if (!NSEqualRects(bar.frame,next)) { [bar dismiss]; bar.frame = next; }
     [self placeStripButtons:items count:count slots:slots];
     bar.properties.frame = NSMakeRect(items[1].x,items[1].y,items[1].width,items[1].height);
-    [self syncAnglePopup];
+    [self syncPropertyPopup];
     [bar syncPropertiesVisibility];
     [self imageCommandRows:commands];
     return YES;

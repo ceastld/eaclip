@@ -2280,6 +2280,9 @@ typedef struct {
 - (void)editColour;
 - (RSEParameterForm *)parameterForm;
 - (BOOL (^)(RSEParameterForm *))parameterCommit;
+- (BOOL)presentParameter:(RSEParameterForm *)form kind:(uint32_t)kind;
+- (BOOL)currentPropertyPopup:(RSEStrip *)popup;
+- (BOOL)fillColourPopup:(RSEStrip *)popup;
 - (void)editParameter;
 - (void)editParameterFor:(uint32_t)kind;
 - (void)editCorners;
@@ -5296,8 +5299,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSRect crop = self.selection;
     NSUInteger revision = self.editRevision;
     RSETool tool = self.tool;
+    __weak RSECanvas *weakCanvas = self;
     NSDictionary *style = [self.toolPresets style:tool];
     return ^BOOL(RSEParameterForm *form) {
+        RSECanvas *self = weakCanvas;
+        if (!self) return NO;
         RSEParameterSpec spec = {0};
         float current = 0;
         BOOL mixed = NO;
@@ -5363,13 +5369,16 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)editParameterFor:(uint32_t)kind {
     NSWindow *owner = self.window;
-    if (!owner || owner.contentView != self || owner.attachedSheet) return;
+    if (owner && (owner.contentView != self || owner.attachedSheet)) return;
     RSEParameterForm *form = [self parameterFormFor:kind];
     if (!form) {
         self.hint.stringValue = rseBarText(@"请选择同一参数类型、位于选区内且未被遮盖的标注。",
             @"Choose marks with a common property, inside the selection and clear of protected areas.");
         return;
     }
+    // Prefer the same anchored popup as the other property controls.
+    // A small or legacy canvas can still present the full, uncut form.
+    if ([self presentParameter:form kind:kind] || !owner) return;
     NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
         backing:NSBackingStoreBuffered defer:NO];
     sheet.releasedWhenClosed = NO;
@@ -5596,7 +5605,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSRect crop = self.selection;
     RSShape *shape = self.shape;
     RSETool tool = self.tool;
+    __weak RSECanvas *weakCanvas = self;
     return ^BOOL(RSEColourForm *form) {
+        RSECanvas *self = weakCanvas;
+        if (!self) return NO;
         if (!self.allowsCustomColour || self.source != source || self.marks != marks || self.picks != picks ||
             self.tool != tool || self.editRevision != revision || self.draft != draft || draft.path.count != vertices ||
             self.colourIndex != index || self.sample != sample || self.currentOpacity != opacity ||
@@ -5607,6 +5619,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)editColour {
     NSWindow *owner = self.window;
     if (!owner || owner.contentView != self || owner.attachedSheet || !self.allowsCustomColour) return;
+    [self.captureBar dismiss];
     NSColor *colour = self.activeInk;
     RSEColourForm *form = [[RSEColourForm alloc] initWithColour:colour opacity:self.currentOpacity
         cover:self.tool == RSECover];
@@ -6383,7 +6396,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.parameterWheel = nil;
     self.wheelRemainder = 0;
     [self hideLoupe];
+    BOOL cancelled = self.captureBar.flyout.propertyContext && self.captureBar.flyout.propertyKind != RSEPopupAngle;
     [self.captureBar dismiss];
+    if (cancelled) { self.finishClick = (RSEFinishClick){0}; return; }
     RSEFinishClick previous = self.finishClick;
     self.finishClick = (RSEFinishClick){0};
     if (self.draft.tool == RSEPolyline) {
@@ -7932,6 +7947,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (sender.tag != RSEObjects) { [self invoke:sender.tag]; return; }
     if ([self canEditObjects]) [self.objectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
 }
+#import "macos_editor_colour_popup.h"
 #import "macos_editor_capture_bar.h"
 #import "macos_editor_image_bar.h"
 
@@ -14432,6 +14448,8 @@ static BOOL rseSmokeApplyPin(id source) {
 // Exercise the installed-family picker and both property-bar paths with
 // synthetic labels. No font file, clipboard or persistent profile is opened.
 #import "macos_editor_stroke_smoke.h"
+#import "macos_editor_colour_popup_smoke.h"
+#import "macos_editor_property_popup_smoke.h"
 
 static int rseSmokeBlend(id white) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
@@ -15309,6 +15327,10 @@ int rustshot_macos_canvas_smoke(void) {
             if (spots) return spots;
             int numeric = rseSmokeNumericPanel(source);
             if (numeric) return numeric;
+            int propertyPanel = rseSmokePropertyPopup(source);
+            if (propertyPanel) return propertyPanel;
+            int colourPanel = rseSmokeColourPopup(source);
+            if (colourPanel) return colourPanel;
             int typography = rseSmokeTypography(source);
             if (typography) return typography;
             int smoothing = rseSmokeSmoothing(source);

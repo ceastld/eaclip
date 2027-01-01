@@ -4,7 +4,10 @@ typedef struct { uint32_t kind, index; float x, y, width, height; } RSEBarItem;
 extern size_t rustshot_toolbar_layout(size_t,float,RSEBarItem *,size_t);
 extern uint32_t rustshot_toolbar_color(bool,size_t);
 extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float,float,size_t,float *);
-extern bool rustshot_angle_popup(float,float,bool,const float *,const float *,float,float,float *);
+enum { RSEPopupAngle, RSEPopupNumber, RSEPopupColour };
+extern bool rustshot_property_popup(uint32_t,float,float,bool,const float *,const float *,float,float,float *);
+extern uint32_t rustshot_property_colour(uint32_t);
+extern uint32_t rustshot_property_swatch(uint32_t);
 // FlyoutHover<NonZeroU32> in toolbar_popup.rs. Zero means no button. The
 // entire state travels by value; only AppKit knows about the views.
 typedef struct {
@@ -226,6 +229,8 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @property BOOL band, legacy;
 @property RSEHoverState hover;
 @property(weak) NSButton *flyoutOwner;
+@property(copy) NSArray *propertyContext;
+@property uint32_t propertyKind;
 @property CGFloat tipX;
 @property BOOL above;
 - (void)syncPropertiesVisibility;
@@ -255,7 +260,12 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
     [self detachFlyout];
 }
 - (void)detachFlyout {
-    if (self.flyoutOwner.tag == RSEBarAngle) {
+    if (self.flyout.propertyContext) {
+        // The window's field editor is shared. Only restore the canvas if
+        // the focus is still in this popup, never steal it from a new view.
+        NSResponder *focus = self.window.firstResponder;
+        if ([focus isKindOfClass:NSView.class] && [(NSView *)focus isDescendantOf:self.flyout])
+            [self.window makeFirstResponder:self.superview];
         ((RSEBarButton *)self.flyoutOwner).selectedTool = NO;
         self.flyoutOwner.needsDisplay = YES;
     }

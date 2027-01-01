@@ -179,6 +179,44 @@ impl PanelRect {
 
 pub(crate) const ANGLE_SIZE: (f32, f32) = (236., 170.);
 
+pub(crate) fn color_size(with_opacity: bool) -> (f32, f32) {
+    (236., if with_opacity { 198. } else { 160. })
+}
+
+// Shared sRGB palette in popup order, followed by the inline subset.
+// Native saved palette indices have a separate legacy order.
+pub(crate) const COLOR_PRESETS: [u32; 10] = [
+    0xff4b5c, 0xff934f, 0xffd34d, 0x39c996, 0x2bb8c8, 0x5796ff, 0xbc8bff, 0xffffff, 0x8a94a0,
+    0x161b22,
+];
+pub(crate) const SWATCHES: [(&str, u32); 8] = [
+    ("red", COLOR_PRESETS[0]),
+    ("orange", COLOR_PRESETS[1]),
+    ("yellow", COLOR_PRESETS[2]),
+    ("green", COLOR_PRESETS[3]),
+    ("blue", COLOR_PRESETS[5]),
+    ("purple", COLOR_PRESETS[6]),
+    ("white", COLOR_PRESETS[7]),
+    ("black", COLOR_PRESETS[9]),
+];
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_property_colour(index: u32) -> u32 {
+    COLOR_PRESETS
+        .get(index as usize)
+        .copied()
+        .unwrap_or(u32::MAX)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_property_swatch(index: u32) -> u32 {
+    SWATCHES
+        .get(index as usize)
+        .map_or(u32::MAX, |&(_, color)| color)
+}
+
 /// Main and property strips in the same coordinate system as the canvas.
 pub(crate) struct Placement {
     pub monitor: PanelRect,
@@ -297,6 +335,13 @@ impl PanelRect {
         .then_some(r)
     }
 
+    fn intersects(self, other: Self) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
     fn contains(self, x: f32, y: f32) -> bool {
         (self.x..=self.right()).contains(&x) && (self.y..=self.bottom()).contains(&y)
     }
@@ -307,7 +352,8 @@ impl PanelRect {
 /// output must hold four floats. A rejected frame leaves the output intact.
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(target_os = "macos", no_mangle)]
-unsafe extern "C" fn rustshot_angle_popup(
+unsafe extern "C" fn rustshot_property_popup(
+    kind: u32,
     width: f32,
     height: f32,
     overlay: bool,
@@ -317,7 +363,14 @@ unsafe extern "C" fn rustshot_angle_popup(
     anchor_y: f32,
     result: *mut f32,
 ) -> bool {
-    const COMPACT: f32 = 118.;
+    // Only the angle popup can hide its hint and shrink. Other panels
+    // need room for every control or the native host must use a fallback.
+    let ((panel_width, panel_height), compact) = match kind {
+        0 => (ANGLE_SIZE, Some(118.)),
+        1 => (crate::parameter_values::POPUP_SIZE, None),
+        2 => (color_size(false), None),
+        _ => return false,
+    };
     if result.is_null()
         || primary.is_null()
         || properties.is_null()
@@ -336,7 +389,7 @@ unsafe extern "C" fn rustshot_angle_popup(
     } else {
         crate::toolbar_primary::image::work_area(width, height)
     };
-    if monitor.width < ANGLE_SIZE.0 + 24. || monitor.height < COMPACT + 24. {
+    if monitor.width < panel_width + 24. || monitor.height < compact.unwrap_or(panel_height) + 24. {
         return false;
     }
     let Some(primary) =
@@ -359,12 +412,15 @@ unsafe extern "C" fn rustshot_angle_popup(
         properties_above: properties.y < primary.y,
     };
     let panel = layout.popup(
-        ANGLE_SIZE.0,
-        ANGLE_SIZE.1,
+        panel_width,
+        panel_height,
         Some((anchor_x.round(), anchor_y)),
         true,
-        Some(COMPACT),
+        compact,
     );
+    if compact.is_none() && (panel.intersects(primary) || panel.intersects(properties)) {
+        return false;
+    }
     let values = [panel.x, panel.y, panel.width, panel.height];
     unsafe { result.cast::<[f32; 4]>().write_unaligned(values) };
     true
@@ -531,7 +587,8 @@ mod tests {
     use super::*;
     use std::ptr;
 
-    fn angle(
+    fn property(
+        kind: u32,
         size: (f32, f32),
         overlay: bool,
         bar: [f32; 4],
@@ -540,7 +597,8 @@ mod tests {
     ) -> Option<[f32; 4]> {
         let mut out = [-1.; 4];
         let ok = unsafe {
-            rustshot_angle_popup(
+            rustshot_property_popup(
+                kind,
                 size.0,
                 size.1,
                 overlay,
@@ -555,6 +613,90 @@ mod tests {
             assert_eq!(out, [-1.; 4]);
         }
         ok.then_some(out)
+    }
+
+    fn angle(
+        size: (f32, f32),
+        overlay: bool,
+        bar: [f32; 4],
+        properties: [f32; 4],
+        anchor: (f32, f32),
+    ) -> Option<[f32; 4]> {
+        property(0, size, overlay, bar, properties, anchor)
+    }
+
+    #[test]
+    fn shared_toolbar_popup_colors_match_the_grid_and_inline_swatches() {
+        let colors = [
+            0xff4b5c, 0xff934f, 0xffd34d, 0x39c996, 0x2bb8c8, 0x5796ff, 0xbc8bff, 0xffffff,
+            0x8a94a0, 0x161b22,
+        ];
+        for (i, color) in colors.into_iter().enumerate() {
+            assert_eq!(rustshot_property_colour(i as u32), color);
+        }
+        for (i, index) in [0, 1, 2, 3, 5, 6, 7, 9].into_iter().enumerate() {
+            assert_eq!(rustshot_property_swatch(i as u32), colors[index]);
+        }
+        assert_eq!(rustshot_property_colour(10), u32::MAX);
+        assert_eq!(rustshot_property_swatch(8), u32::MAX);
+        assert_eq!(rustshot_property_colour(u32::MAX), u32::MAX);
+        assert_eq!(rustshot_property_swatch(u32::MAX), u32::MAX);
+        assert_eq!(color_size(true), (236., 198.));
+    }
+
+    #[test]
+    fn shared_toolbar_popup_parameters_and_colors_use_full_size_on_either_canvas() {
+        for (kind, w, h) in [(1, 300., 232.), (2, 236., 160.)] {
+            let size = (800., 720.);
+            let bar = [120., 270., 550., 48.];
+            let props = [80., 220., 590., 42.];
+            let anchor = (620., 244.);
+            // The image header forces a flip. On a capture the color grid fits above.
+            assert_eq!(
+                property(kind, size, false, bar, props, anchor),
+                Some([788. - w, 326., w, h])
+            );
+            let y = if kind == 2 { 52. } else { 326. };
+            assert_eq!(
+                property(kind, size, true, bar, props, anchor),
+                Some([788. - w, y, w, h])
+            );
+            // The top and bottom are both occupied. The left side has room.
+            assert_eq!(
+                property(
+                    kind,
+                    (980., 310.),
+                    true,
+                    [360., 170., 320., 48.],
+                    [360., 120., 320., 42.],
+                    (380., 134.),
+                ),
+                Some([352. - w, 120_f32.min(298. - h), w, h])
+            );
+        }
+    }
+
+    #[test]
+    fn shared_toolbar_popup_properties_refuse_overlap_or_invalid_input_without_writes() {
+        let bar = [28., 124., 420., 48.];
+        let props = [20., 74., 440., 42.];
+        let anchor = (80., 92.);
+        // A compact angle panel still works here, but neither full form fits.
+        assert!(property(0, (480., 260.), true, bar, props, anchor).is_some());
+        for (kind, w, h) in [(1, 300., 232.), (2, 236., 160.)] {
+            assert_eq!(property(kind, (480., 260.), true, bar, props, anchor), None);
+            assert_eq!(
+                property(kind, (800., 720.), true, bar, props, (80., 120.)),
+                None
+            );
+            // A clipped popup could avoid both strips, but its controls would overflow.
+            let narrow = [20., 124., 200., 48.];
+            let row = [20., 74., 200., 42.];
+            for size in [(w + 23., 720.), (900., h + 23.)] {
+                assert_eq!(property(kind, size, true, narrow, row, anchor), None);
+            }
+        }
+        assert_eq!(property(3, (800., 720.), true, bar, props, anchor), None);
     }
 
     #[test]
@@ -657,7 +799,8 @@ mod tests {
         assert_eq!(angle((800., 600.), true, bar, bad, (100., 72.)), None);
         let mut out = [-1.; 4];
         unsafe {
-            assert!(!rustshot_angle_popup(
+            assert!(!rustshot_property_popup(
+                0,
                 800.,
                 600.,
                 true,
@@ -667,7 +810,8 @@ mod tests {
                 72.,
                 out.as_mut_ptr()
             ));
-            assert!(!rustshot_angle_popup(
+            assert!(!rustshot_property_popup(
+                0,
                 800.,
                 600.,
                 true,
@@ -677,7 +821,8 @@ mod tests {
                 72.,
                 out.as_mut_ptr()
             ));
-            assert!(!rustshot_angle_popup(
+            assert!(!rustshot_property_popup(
+                0,
                 800.,
                 600.,
                 true,

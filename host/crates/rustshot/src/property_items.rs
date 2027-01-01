@@ -23,16 +23,7 @@ const FIELD_BORDER: f32 = 2.;
 pub(crate) const MAX_LEVEL: u8 = 3;
 
 /// 常用 8 色；自定义色块接在后面。
-pub(crate) const SWATCHES: [(&str, u32); 8] = [
-    ("red", 0xff4b5c),
-    ("orange", 0xff934f),
-    ("yellow", 0xffd34d),
-    ("green", 0x39c996),
-    ("blue", 0x5796ff),
-    ("purple", 0xbc8bff),
-    ("white", 0xffffff),
-    ("black", 0x161b22),
-];
+pub(crate) use crate::toolbar_popup::SWATCHES;
 
 pub(crate) fn segmented_width(segments: usize) -> f32 {
     SEGMENT * segments as f32 + 2. * segments.saturating_sub(1) as f32 + 4.

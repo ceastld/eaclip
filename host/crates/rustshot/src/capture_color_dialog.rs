@@ -22,10 +22,7 @@ use std::{cell::Cell, rc::Rc};
 pub(crate) const PICKER_WIDTH: f32 = 228.;
 pub(crate) const PICKER_HEIGHT: f32 = 332.;
 const SV_HEIGHT: f32 = 132.;
-pub(crate) const PRESETS: [u32; 10] = [
-    0xff4b5c, 0xff934f, 0xffd34d, 0x39c996, 0x2bb8c8, 0x5796ff, 0xbc8bff, 0xffffff, 0x8a94a0,
-    0x161b22,
-];
+pub(crate) use crate::toolbar_popup::COLOR_PRESETS as PRESETS;
 
 #[derive(PartialEq)]
 struct EditorContext {

@@ -4,7 +4,9 @@
 use super::*;
 
 pub(super) const KINDS: [&str; 5] = ["Internal", "SingleReplace", "Pair", "Send", "ZExpression"];
-const REGEX_OPTIONS: [&str; 4] = ["IgnoreCase", "Multiline", "Singleline", "RightToLeft"];
+const REGEX_OPTIONS: [&str; 5] = [
+    "IgnoreCase", "Multiline", "Singleline", "RightToLeft", "ExplicitCapture",
+];
 const INTERNAL: [&str; 5] = [
     "RemoveEmptyLine",
     "RemoveWhiteSpaceLine",
@@ -150,7 +152,7 @@ mod tests {
         let catalog = project(json!({"actions":[rule],
             "regexOptions":cliphost_core::text_actions::regex_options()}));
         let options = catalog["regexOptions"].as_array().unwrap();
-        assert_eq!(options.len(), 4);
+        assert_eq!(options.len(), 5);
         let rtl = options.iter().find(|option| option["id"] == "RightToLeft").unwrap();
         let bit = regex_bit(rtl["id"].as_str().unwrap());
         assert_eq!(bit, 64);
@@ -164,6 +166,31 @@ mod tests {
         }
         draft["data"]["Options"] = json!(bit | 256);
         assert!(sample(&draft, "123").is_err());
+    }
+
+    #[test]
+    fn macos_text_action_explicit_capture_editor_keeps_other_flags_and_rule_token() {
+        let rule = json!({"id":"8","ruleToken":"current","type":"SingleReplace",
+            "builtin":false,"supported":true,"data":{"ObjType":2,"Options":69,
+                "UseRegex":true,"Pattern":"(abc)-(?<id>[0-9]+)","ReplaceMent":"${id}"}});
+        let catalog = project(json!({"actions":[rule],
+            "regexOptions":cliphost_core::text_actions::regex_options()}));
+        let option = catalog["regexOptions"].as_array().unwrap().iter()
+            .find(|option| option["id"] == "ExplicitCapture").unwrap();
+        let bit = regex_bit(option["id"].as_str().unwrap());
+        assert_eq!(bit, 4);
+        let mut draft = editor_draft(catalog["actions"].as_array().unwrap().first(), "");
+        let saved = draft["data"]["Options"].as_u64().unwrap();
+        assert_eq!(saved, 64 | 4 | 1);
+        for flags in [saved & !bit, saved] {
+            draft["data"]["Options"] = json!(flags);
+            let preview = sample(&draft, "ABC-123").unwrap();
+            assert_eq!(preview["action"]["data"]["Options"], flags);
+            assert_eq!(preview["action"]["data"]["ReplaceMent"], "${id}");
+            assert_eq!(draft["expectedRuleToken"], "current");
+        }
+        draft["data"]["Options"] = json!(saved | 256);
+        assert!(sample(&draft, "ABC-123").is_err());
     }
 
     #[test]

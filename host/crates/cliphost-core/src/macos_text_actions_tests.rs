@@ -41,7 +41,9 @@ fn macos_text_action_builtin_catalog_is_local_and_read_only() {
         .iter()
         .any(|t| t["id"] == "ZExpression"));
     let options = list["regexOptions"].as_array().unwrap();
-    assert_eq!(options.len(), 4);
+    assert_eq!(options.len(), 5);
+    assert!(options.iter().any(|option| option["id"] == "ExplicitCapture"
+        && option["label"] == tr("只捕获命名组", "Capture named groups only")));
     assert!(options.iter().any(|option| option["id"] == "RightToLeft"
         && option["label"] == tr("从右向左", "Right to left")));
     for (idx, (input, expected)) in [
@@ -139,6 +141,69 @@ fn regex_rule(pattern: &str, replacement: &str, options: i64) -> Value {
 }
 
 #[test]
+fn macos_text_action_explicit_capture_matches_windows_with_and_without_rtl() {
+    for (pattern, replacement, flags, input, expected) in [
+        ("([A-Z]+)-(?<id>[0-9]+)", "$1:${id}:$2", 0, "ABC-123", "ABC:123:123"),
+        ("([A-Z]+)-(?<id>[0-9]+)", "$1:${id}:$2", 4, "ABC-123", "123:123:$2"),
+        ("(甲|乙)", "[$1:$&]", 4, "甲乙", "[$1:甲][$1:乙]"),
+        ("((?<id>[0-9])([0-9]))", "[$1:${id}:$2]", 4 | 64, "🧭123终", "🧭1[2:2:$2]终"),
+        ("^(abc)-(?<id>[0-9]+)$", "<${id}>", 1 | 2 | 4 | 16 | 64,
+            "ABC-12\nAbc-7\nX", "<12>\n<7>\nX"),
+    ] {
+        let rule = regex_rule(pattern, replacement, flags);
+        assert_eq!(run(&rule, input).unwrap(), expected, "{pattern}");
+        assert_eq!(actions::apply(&rule, input).unwrap(), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn macos_text_action_explicit_capture_keeps_bounded_engine_limits() {
+    let named = (0..33).map(|n| format!("(?<g{n}>x)")).collect::<String>();
+    for pattern in [named.as_str(), r"(?=x)", r"(?<g>x)\1", "(x{200}){200}"] {
+        assert!(run(&regex_rule(pattern, "$1", 4), "x").is_err());
+    }
+    let unnamed = "(x)".repeat(33);
+    assert_eq!(run(&regex_rule(&unnamed, "ok", 4), &"x".repeat(33)).unwrap(), "ok");
+    assert!(run(&regex_rule("x", "$_", 4), &"x".repeat(600)).is_err());
+    assert!(run(&regex_rule("x", "y", 4 | 256), "x").is_err());
+}
+
+#[test]
+fn macos_text_action_explicit_capture_import_edit_rechecks_history_preview() {
+    let (_dir, host) = fixture();
+    let path = host.inner.lock().paths.configs.join("TextActionData.json");
+    let legacy = regex_rule("(abc)-(?<id>[0-9]+)", "$1/${id}", 1 | 4);
+    actions::save(&path, &[legacy]).unwrap();
+    host.inner.lock().text_actions = crate::config_compat::load_actions(&path).unwrap();
+    let list = host.macos_text_action_list();
+    let row = &list["actions"][0];
+    assert_eq!(row["supported"], true);
+    let sample = host.macos_text_action_sample(&json!({"action":row,"input":"ABC-123"})).unwrap();
+    assert_eq!(sample["output"], "123/123");
+    let record = ClipRecord::new_text("ABC-123", "fixture");
+    host.store().lock().insert_clip(&record, true).unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let preview = host.prepare_macos_text_action(
+        &[record.id], false, "0", row["ruleToken"].as_str().unwrap(), 42, &ticket,
+    ).unwrap();
+    assert_eq!(preview.output(), "123/123");
+    let mut token = row["ruleToken"].clone();
+    for (flags, expected) in [(1, "ABC/123"), (1 | 4 | 64, "123/123")] {
+        let mut data = row["data"].clone();
+        data["Options"] = json!(flags);
+        let edited = host.macos_text_action_upsert(&json!({
+            "id":row["id"], "expectedRuleToken":token, "type":"SingleReplace", "data":data,
+        })).unwrap();
+        token = edited["ruleToken"].clone();
+        let saved = crate::config_compat::load_actions(&path).unwrap();
+        assert_eq!(saved[0]["Data"]["Options"], flags);
+        assert_eq!(actions::apply(&saved[0], "ABC-123").unwrap(), expected);
+        assert_eq!(run(&saved[0], "ABC-123").unwrap(), expected);
+        assert!(preview.verify(&host).is_err());
+    }
+}
+
+#[test]
 fn macos_text_action_rtl_matches_windows_captures_anchors_and_unicode() {
     assert_eq!(run(&regex_rule("[0-9]{2}", "X", 0), "123").unwrap(), "X3");
     for (pattern, replacement, flags, input, expected) in [
@@ -158,7 +223,7 @@ fn macos_text_action_rtl_matches_windows_captures_anchors_and_unicode() {
 
 #[test]
 fn macos_text_action_rtl_rejects_unsupported_options_and_retains_work_limits() {
-    for options in [-1, 64 | 4, 64 | 256, 64 | 1024, 64 | (1i64 << 40)] {
+    for options in [-1, 64 | 8, 64 | 256, 64 | 1024, 64 | (1i64 << 40)] {
         assert!(run(&regex_rule("a", "b", options), "a").is_err());
     }
     for pattern in [r"(?=private)", r"(private)\1", "(x{200}){200}"] {

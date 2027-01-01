@@ -186,6 +186,7 @@
     return menu;
 }
 
+#import "macos_editor_property_popup.h"
 #import "macos_editor_angle.h"
 
 - (void)pressStripButton:(RSEBarButton *)item {
@@ -195,7 +196,12 @@
         return;
     self.finishClick = (RSEFinishClick){0};
     if (item.tag == RSEBarAngle) { [self toggleAnglePopup:item]; return; }
+    if (bar.flyout.propertyContext && bar.flyoutOwner == item) { [bar dismiss]; return; }
     [bar dismiss];
+    if (item.tag == RSEColour && item.superview == bar.properties) {
+        if ([[item.cell representedObject] isEqual:self.annotationContext]) [self showColourPopup:item];
+        return;
+    }
     if (item.tag >= RSEBarFamily && item.tag <= RSEBarTypography) {
         if (item.superview != bar.properties || !self.canStyleText) return;
         if (item.tag == RSEBarFamily || item.tag == RSEBarTypography)
@@ -393,6 +399,7 @@
         item.accessibilityLabel = item.toolTip = rseBarText(@"矩形圆角 · 四角联动或分离",
                                                            @"Rectangle corners · Link or separate");
     } else if (tag == RSEWeight) {
+        [item.cell setRepresentedObject:self.annotationContext];
         item.image = nil;
         __weak RSECanvas *weak = self;
         item.secondaryClick = ^{
@@ -403,10 +410,14 @@
             [v invoke:RSEWeight];
         };
     } else if (tag == RSEColour) {
+        [item.cell setRepresentedObject:self.annotationContext];
+        item.toolTip = [NSString stringWithFormat:@"%@   %@",source.accessibilityHelp ?: @"",
+            rseBarText(@"点按选色，右键或 ⇧⌘K 自定义颜色与不透明度。",
+                       @"Click for colors. Right-click or press ⇧⌘K for custom color and opacity.")];
         item.swatch = source.contentTintColor;
         item.image = nil;
         __weak RSECanvas *weak = self;
-        item.secondaryClick = ^{ [weak editColour]; };
+        item.secondaryClick = ^{ [weak.captureBar dismiss]; [weak editColour]; };
     }
     return item;
 }
@@ -439,7 +450,7 @@
         CGFloat width = [self stripItemWidth:tag height:height];
         if (tag == RSEBarSwatch) {
             NSUInteger i = index-1;
-            item.swatch = self.palette[i];
+            item.swatch = rseRGBColour(rustshot_property_swatch((uint32_t)i));
             item.enabled = self.allowsCustomColour;
             item.selectedTool = rseColourRGB(item.swatch) == rseColourRGB([self commandForTag:RSEColour].contentTintColor);
             item.toolTip = [NSString stringWithFormat:@"#%06X",rseColourRGB(item.swatch)];
@@ -448,7 +459,8 @@
         }
         item.frame = tag == RSEBarAngle ? NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle && tag != RSEUniformRadius && tag != RSEEffect) ||
+        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle && tag != RSEUniformRadius && tag != RSEEffect &&
+            tag != RSEColour && tag != RSEWeight) ||
             [[old.cell representedObject] isEqual:[item.cell representedObject]]) && (tag != RSEBarDeleteVertex ||
             ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
@@ -458,7 +470,7 @@
             old.image = item.image;
             old.swatch = item.swatch;
             old.accessibilityLabel = item.accessibilityLabel;
-            old.selectedTool = item.selectedTool || (tag == RSEBarAngle && self.captureBar.flyoutOwner == old);
+            old.selectedTool = item.selectedTool || (self.captureBar.flyout.propertyContext && self.captureBar.flyoutOwner == old);
             old.needsDisplay = YES;
         } else if (old) [panel replaceSubview:old with:item];
         else [panel addSubview:item];
@@ -484,7 +496,7 @@
 - (void)stripHover:(uint32_t)event key:(uint32_t)key timer:(uint64_t)token {
     RSEStrip *bar = self.captureBar;
     if (!bar || self.shortcutHelp) return;
-    if (bar.flyoutOwner.tag == RSEBarAngle) {
+    if (bar.flyout.propertyContext) {
         if (event != RSEHoverShow) return;
         [bar dismiss];
     }
@@ -664,9 +676,8 @@
 - (void)updateStripProperties:(BOOL)valid {
     RSEStrip *bar = self.captureBar;
     CGFloat width = NSWidth(self.bounds);
-    if (bar.flyoutOwner.tag == RSEBarAngle &&
-        (!valid || !self.canOpenAngle || ![[bar.flyoutOwner.cell representedObject] isEqual:self.annotationContext]))
-        [bar dismiss];
+    if (bar.flyout.propertyContext && (!valid || ![bar.flyout.propertyContext isEqual:self.annotationContext] ||
+        (bar.flyoutOwner.tag == RSEBarAngle && !self.canOpenAngle))) [bar dismiss];
     BOOL inlineText = valid && self.tool == RSEWatermark && !self.watermark.logo;
     if (!inlineText || !self.watermarkRow.bound) [self.watermarkRow detach];
     if (inlineText) {
@@ -792,7 +803,7 @@
             [selection setFrameOrigin:NSMakePoint(sx,y)];
         }
     }
-    [self syncAnglePopup];
+    [self syncPropertyPopup];
     [bar syncPropertiesVisibility];
     // Keep dynamic error and operation hints live. The selection controls
     // already display size, so suppress the normal duplicate status line.
