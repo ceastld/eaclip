@@ -40,7 +40,10 @@ fn macos_text_action_builtin_catalog_is_local_and_read_only() {
         .unwrap()
         .iter()
         .any(|t| t["id"] == "ZExpression"));
-    assert_eq!(list["regexOptions"].as_array().unwrap().len(), 3);
+    let options = list["regexOptions"].as_array().unwrap();
+    assert_eq!(options.len(), 4);
+    assert!(options.iter().any(|option| option["id"] == "RightToLeft"
+        && option["label"] == tr("从右向左", "Right to left")));
     for (idx, (input, expected)) in [
         ("a\n\n \nb", "a\n \nb"),
         ("a\n\n \nb", "a\nb"),
@@ -128,6 +131,111 @@ fn macos_text_action_bounded_replacements_preserve_legacy_syntax() {
     assert_eq!(run(&pair, " a\r\n\nb ").unwrap(), "[a]\r\n[b]");
     let fixed = json!({"Type":7,"Data":{"Text":"$={text}"}});
     assert_eq!(run(&fixed, "sensitive").unwrap(), "$={text}");
+}
+
+fn regex_rule(pattern: &str, replacement: &str, options: i64) -> Value {
+    json!({"Type":2, "Data":{"ObjType":2,"UseRegex":true,"Options":options,
+        "Pattern":pattern, "ReplaceMent":replacement}})
+}
+
+#[test]
+fn macos_text_action_rtl_matches_windows_captures_anchors_and_unicode() {
+    assert_eq!(run(&regex_rule("[0-9]{2}", "X", 0), "123").unwrap(), "X3");
+    for (pattern, replacement, flags, input, expected) in [
+        ("[0-9]{2}", "X", 64, "123", "1X"),
+        ("aa|a", "<$&>", 64, "aaa", "<a><aa>"),
+        ("(?<lead>[0-9])([0-9])", "[$1:${lead}:$&]", 64, "🧭123终", "🧭1[3:2:23]终"),
+        ("[0-9]{2}", "<$`|$&|$'|$_>", 64, "A123Z", "A1<A1|23|Z|A123Z>Z"),
+        ("^|$", "!", 64, "甲🧭乙", "!甲🧭乙!"),
+        ("^abc$", "<$&>", 64 | 1 | 2, "ABC\nAbc\nX", "<ABC>\n<Abc>\nX"),
+        (".{2}", "[$&]", 64 | 16, "a\n🧭", "a[\n🧭]"),
+    ] {
+        let rule = regex_rule(pattern, replacement, flags);
+        assert_eq!(run(&rule, input).unwrap(), expected, "{pattern}");
+        assert_eq!(actions::apply(&rule, input).unwrap(), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn macos_text_action_rtl_rejects_unsupported_options_and_retains_work_limits() {
+    for options in [-1, 64 | 4, 64 | 256, 64 | 1024, 64 | (1i64 << 40)] {
+        assert!(run(&regex_rule("a", "b", options), "a").is_err());
+    }
+    for pattern in [r"(?=private)", r"(private)\1", "(x{200}){200}"] {
+        let error = run(&regex_rule(pattern, "x", 64), "private").unwrap_err();
+        assert!(!error.contains("private"));
+    }
+    assert!(run(&regex_rule(&"a".repeat(513), "x", 64), "a").is_err());
+    assert!(run(&regex_rule("a", &"$".repeat(129), 64), "a").is_err());
+    assert!(run(&regex_rule("a", "$_", 64), &"a".repeat(600)).is_err());
+    let rule = regex_rule("a", "x", 64);
+    let edge = "b".repeat(32 * 1024);
+    assert_eq!(run(&rule, &edge).unwrap(), edge);
+    assert!(run(&rule, &(edge + "b")).is_err());
+    // The output would fit, but searching every suffix exceeds the scan budget.
+    assert!(run(&rule, &"a".repeat(32 * 1024)).is_err());
+}
+
+#[test]
+fn macos_text_action_rtl_legacy_rules_round_trip_and_recheck_preview() {
+    let (_dir, host) = fixture();
+    let path = host.inner.lock().paths.configs.join("TextActionData.json");
+    let legacy = regex_rule("[0-9]{2}", "X", 64);
+    let hidden = regex_rule("secret", "x", 64 | 256);
+    actions::save(&path, &[hidden.clone(), legacy]).unwrap();
+    host.inner.lock().text_actions = crate::config_compat::load_actions(&path).unwrap();
+    let list = host.macos_text_action_list();
+    let rows = list["actions"].as_array().unwrap();
+    assert_eq!(rows[0]["supported"], false);
+    let row = &rows[1];
+    assert_eq!(row["supported"], true);
+    assert_eq!(row["data"]["Options"], 64);
+    let sample = host.macos_text_action_sample(&json!({"action":row,"input":"123"})).unwrap();
+    assert_eq!(sample["output"], "1X");
+    let save = |token: &Value, options| {
+        host.macos_text_action_upsert(&json!({
+            "id":row["id"],"expectedRuleToken":token,"type":"SingleReplace",
+            "data":{"UseRegex":true,"Pattern":"[0-9]{2}","ReplaceMent":"[$&]","Options":options}
+        }))
+    };
+    let saved = save(&row["ruleToken"], 65).unwrap();
+    let reloaded = crate::config_compat::load_actions(&path).unwrap();
+    assert_eq!(reloaded[0]["Data"], hidden["Data"]);
+    assert_eq!(reloaded[1]["Data"]["Options"], 65);
+    assert_eq!(actions::apply(&reloaded[1], "123").unwrap(), "1[23]");
+
+    let clips = [ClipRecord::new_text("123", "test"), ClipRecord::new_text("456", "test")];
+    host.store().lock().insert_clips(&clips).unwrap();
+    let ids = [clips[1].id.clone(), clips[0].id.clone()];
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let preview = host.prepare_macos_text_action(
+        &ids, false, "1", saved["ruleToken"].as_str().unwrap(), 42, &ticket,
+    ).unwrap();
+    assert_eq!(preview.output(), "4[56]\n1[23]");
+    assert_eq!(preview.paste_source(&host).unwrap().3, 42);
+    save(&saved["ruleToken"], 1).unwrap();
+    assert!(preview.verify(&host).is_err());
+    assert!(preview.paste_source(&host).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_text_action_rtl_favorite_uses_only_the_accepted_private_board_version() {
+    let (_dir, host) = fixture();
+    let rule = regex_rule("[0-9]{2}", "X", 64);
+    let token = ui::rule_token(&rule);
+    host.inner.lock().text_actions.push(rule);
+    let favorite = host.favor_add_text_items(&json!({"text":"甲123乙"})).unwrap();
+    let ids = [favorite["createdIds"][0].as_str().unwrap().to_owned()];
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    for stale in [true, false] {
+        let expected = ClipRecord::new_text("甲1X乙", "fixture");
+        let (payload, version) = crate::clipboard_payload::private_search_record(&expected).unwrap();
+        let accepted = if stale { version + (1_i64 << 32) } else { version };
+        let preview = host.prepare_macos_text_action(&ids, true, "0", &token, accepted, &ticket).unwrap();
+        assert_eq!(preview.output(), "甲1X乙");
+        assert_eq!(preview.publish(&host, payload).is_ok(), !stale);
+    }
 }
 
 fn expression(source: &str) -> Value {

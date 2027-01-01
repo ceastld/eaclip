@@ -200,9 +200,14 @@ pub async fn exercise_mac_panel(
         .update(cx, |view, _, cx| {
             assert_eq!(view.hwnd, id);
             assert!(!view.accepts(&stamp));
+            let original = input_generation(&host.panel_native_snapshot());
             view.query = "现场导览".into();
             view.filter_items(cx);
             assert_eq!(view.items.len(), 1);
+            let filtered = input_generation(&host.panel_native_snapshot());
+            assert_ne!(original.1, filtered.1, "filter must retire old panel clicks");
+            view.filter_items(cx);
+            assert_eq!(input_generation(&host.panel_native_snapshot()), filtered);
             view.lifetime()
         })
         .unwrap();
@@ -229,7 +234,10 @@ pub async fn exercise_mac_panel(
         .update(cx, |view, _, cx| {
             assert!(view.accepts(&searched));
             assert_eq!(view.query, "现场导览");
+            let before = input_generation(&host.panel_native_snapshot());
             view.navigate_key("enter", None, cx);
+            assert_ne!(input_generation(&host.panel_native_snapshot()).1, before.1,
+                "directory change must retire input before the worker returns");
         })
         .unwrap();
     println!(

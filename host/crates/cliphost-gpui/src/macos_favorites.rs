@@ -92,6 +92,7 @@ pub(crate) struct FinderChoices {
     pub(crate) epoch: u64,
     kind: &'static str,
     allow_folder: bool,
+    open: Option<Choice>,
 }
 
 impl FinderChoices {
@@ -111,11 +112,34 @@ impl FinderChoices {
             ("Directory", 1..=128) => "Directory",
             _ => return None,
         };
-        Some(Self { epoch: epoch?, kind, allow_folder: paths <= 1 })
+        Some(Self { epoch: epoch?, kind, allow_folder: paths <= 1, open: None })
     }
 
     pub(crate) fn local_reference(path: &str) -> bool {
         cliphost_core::macos_file_preview::can_reveal_member(path.trim_end_matches('/'))
+    }
+
+    /// Both menu renderers get labels only. Never forward a path supplied by
+    /// the view to a document application or probe the filesystem on hover.
+    pub(crate) fn with_paths<'a>(mut self, mut paths: impl Iterator<Item = &'a str>) -> Self {
+        let Some(first) = paths.next() else { return self };
+        self.allow_folder &= Self::local_reference(first);
+        let document = self.kind == "File" && cliphost_core::macos_file_preview::can_open_document(first);
+        // A single directory already gets the dedicated Open Folder action.
+        let directory = self.opens_directory() && !self.allow_folder && Self::local_reference(first);
+        if (document || directory) && !paths.any(|other| other == first) {
+            let label = if self.allow_folder {
+                tr("打开文件", "Open File")
+            } else {
+                tr("打开第一项", "Open First Item")
+            };
+            self.open = Some(("open-file", label));
+        }
+        self
+    }
+
+    pub(crate) fn opens_directory(self) -> bool {
+        self.kind == "Directory"
     }
 
     pub(crate) fn actions(self) -> impl Iterator<Item = Choice> {
@@ -124,7 +148,8 @@ impl FinderChoices {
         } else {
             tr("打开所在文件夹", "Open Containing Folder")
         };
-        std::iter::once(("reveal-file", tr("在 Finder 中显示", "Show in Finder")))
+        self.open.into_iter()
+            .chain(std::iter::once(("reveal-file", tr("在 Finder 中显示", "Show in Finder"))))
             .chain(self.allow_folder.then_some(("reveal-folder", label)))
     }
 
@@ -948,13 +973,10 @@ impl NativeFavoritesView {
         let finder = self.action_tree().items.get(&id)
             .filter(|_| !masked && !scope.revision.is_empty())
             .and_then(|item| {
-                let mut offer = FinderChoices::new(
+                FinderChoices::new(
                     &item.kind, item.is_folder, item.file_count, item.file_paths.len(),
                     self.host.macos_finder_epoch(),
-                )?;
-                // Preserve the existing select-only action for bundles.
-                offer.allow_folder &= item.file_paths.first().is_none_or(|s| FinderChoices::local_reference(s));
-                Some(offer)
+                ).map(|offer| offer.with_paths(item.file_paths.iter().map(String::as_str)))
             });
         FinderChoices::project(&mut items, finder);
         if !scope.full_page && !sidebar.as_ref().is_some_and(|source| {
@@ -1314,10 +1336,18 @@ impl NativeFavoritesView {
                     "copy-as-gif" => this.run(false, cx, move |host| {
                         host.copy_macos_gif_native(&id, true, &ticket)
                     }),
-                    "reveal-file" | "reveal-folder" => {
+                    "open-file" | "reveal-file" | "reveal-folder" => {
                         let Some(choice) = finder.filter(|f| f.accepts(key, &host, cx)) else {
                             return;
                         };
+                        if key == "open-file" {
+                            this.run(false, cx, move |host| {
+                                host.macos_open_favorite_file(
+                                    &id, &scope.revision, choice.epoch, choice.opens_directory(), &ticket, clicked,
+                                )
+                            });
+                            return;
+                        }
                         match host.capture_macos_favorite_reveal(ticket) {
                             Ok(request) => this.run(false, cx, move |host| {
                                 host.macos_reveal_favorite(

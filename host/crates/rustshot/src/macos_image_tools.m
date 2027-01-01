@@ -393,6 +393,8 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 - (void)choose:(Planner)planner limits:(ToolLimits)limits;
 - (void)chooseHistory:(NSMutableArray<RSHistoryImage *> *)items planner:(Planner)planner limits:(ToolLimits)limits;
 - (void)chooseOutput;
+- (void)adjustedPDF:(NSData *)encoded thumbnail:(id)thumbnail size:(ToolSize)size
+             limits:(ToolLimits)limits owner:(NSWindow *)owner done:(RSAdjustmentDone)done;
 - (void)refreshPreview:(id)sender;
 - (ToolOptions)options;
 @end
@@ -412,6 +414,9 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     NSTextField *_gapTitle;
     NSStatusItem *_progress;
     atomic_bool _cancel;
+    __weak NSWindow *_adjustOwner;
+    RSAdjustmentDone _adjustDone;
+    BOOL _adjustment;
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return _sources.count; }
@@ -608,15 +613,18 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     for (NSInteger i = 0; i < 3; ++i) {
         NSButton *button = [NSButton buttonWithTitle:labels[i] target:self action:@selector(order:)];
         button.tag = i - 1;
+        button.enabled = _sources.count > 1;
         button.frame = NSMakeRect(i*(width+4)/3,_pdf ? 76 : 101,(width+4)/3-4,28);
         [box addSubview:button];
     }
     if (_pdf) {
-        _columns = [self picker:@[@"适合原图", @"A4", @"Letter"] title:@"纸张"
+        _columns = [self picker:@[zh ? @"适合原图" : @"Fit image", @"A4", @"Letter"] title:zh ? @"纸张" : @"Paper"
             frame:NSMakeRect(52,39,162,28) view:box];
-        _gap = [self picker:@[@"0 pt", @"12 pt", @"24 pt", @"36 pt"] title:@"页边距"
+        _gap = [self picker:@[@"0 pt", @"12 pt", @"24 pt", @"36 pt"] title:zh ? @"页边距" : @"Margin"
             frame:NSMakeRect(281,39,156,28) view:box];
-        NSTextField *tip = [NSTextField labelWithString:@"每张图片一页，按上方顺序导出。纸张随图片方向自动旋转。"];
+        NSTextField *tip = [NSTextField labelWithString:zh ?
+            @"每张图片一页，按上方顺序导出。纸张随图片方向自动旋转。" :
+            @"One page per image, in the order above. Pages rotate to fit."];
         tip.frame = NSMakeRect(0,6,440,22);
         [box addSubview:tip];
         return box;
@@ -670,6 +678,15 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     [self retirePreview];
     if (_progress) [NSStatusBar.systemStatusBar removeStatusItem:_progress];
     _progress = nil;
+    if (_adjustment) {
+        // The adjustment window owns toolsBusy until its own queue drains.
+        RSAdjustmentDone done = _adjustDone;
+        if (!done) return;
+        _adjustDone = nil;
+        done(status);
+        if (!status && target) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
+        return;
+    }
     if (status == ToolOK) {
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
     } else if (status != ToolCancel) {
@@ -741,7 +758,7 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 
 - (void)chooseOutput {
     _save = [NSSavePanel savePanel];
-    _save.title = _pdf ? @"将图片转为 PDF" :
+    _save.title = _pdf ? (rsUIIsChinese() ? @"将图片转为 PDF" : @"Convert Images to PDF") :
         (rsUIIsChinese() ? @"拼接图片与制作 GIF" : @"Combine Images or Make GIF");
     _save.prompt = rsUIIsChinese() ? @"导出" : @"Export";
     _save.delegate = self;
@@ -749,15 +766,35 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
     _save.nameFieldStringValue = @"EaClip";
     _save.accessoryView = [self controls];
     [self modeChanged:nil];
-    [_save beginWithCompletionHandler:^(NSModalResponse response) {
+    void (^answered)(NSModalResponse) = ^(NSModalResponse response) {
         NSURL *target = self->_save.URL;
+        self->_save.delegate = nil;
         self->_save = nil;
         if (response != NSModalResponseOK || !target) {
             [self complete:ToolCancel target:nil];
         } else {
             [self exportTo:target];
         }
-    }];
+    };
+    if (_adjustDone) [_save beginSheetModalForWindow:_adjustOwner completionHandler:answered];
+    else [_save beginWithCompletionHandler:answered];
+}
+
+- (void)adjustedPDF:(NSData *)encoded thumbnail:(id)thumbnail size:(ToolSize)size
+             limits:(ToolLimits)limits owner:(NSWindow *)owner done:(RSAdjustmentDone)done {
+    _pdf = YES;
+    _history = YES;
+    _limits = limits;
+    _adjustOwner = owner;
+    _adjustment = YES;
+    _adjustDone = [done copy];
+    atomic_init(&_cancel,false);
+    RSHistoryImage *source = [RSHistoryImage new];
+    source.data = encoded; // PDF rendering decodes this stream, never the thumbnail.
+    source.preview = thumbnail;
+    source.title = [NSString stringWithFormat:rsUIIsChinese() ? @"成品   %u × %u px" : @"Output   %u × %u px",
+                    size.width,size.height];
+    _sources = [NSMutableArray arrayWithObject:source];
 }
 
 - (void)chooseHistory:(NSMutableArray<RSHistoryImage *> *)items planner:(Planner)planner limits:(ToolLimits)limits {
@@ -813,6 +850,16 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 }
 
 #ifdef RUSTSHOT_SMOKE
+- (BOOL)checkAdjustedPDF:(NSData *)encoded preview:(id)thumbnail {
+    NSView *box = [self controls];
+    RSHistoryImage *source = _sources.firstObject;
+    if (!box || !_pdf || _sources.count != 1 || source.data != encoded || source.preview != thumbnail ||
+        self.options.mode != RSPdf || _table.numberOfRows != 1) return NO;
+    [_columns selectItemAtIndex:1];
+    [_gap selectItemAtIndex:2];
+    return self.options.columns == 1 && self.options.gap == 24;
+}
+
 // Exercise the real accessory view without a save panel, path read or export.
 - (BOOL)checkGalleryMode {
     _sources = [@[[NSURL fileURLWithPath:@"/synthetic/one.png" isDirectory:NO],
@@ -873,7 +920,31 @@ static int prepareHistory(NSArray<RSHistoryImage *> *items, ToolLimits limits, a
 #endif
 @end
 
+BOOL rsAdjustmentPDF(NSWindow *owner, NSData *encoded, id thumbnail, ToolSize size,
+                     ToolLimits limits, RSAdjustmentDone done) {
+    if (!NSThread.isMainThread || !owner || owner.attachedSheet || !encoded.length ||
+        !thumbnail || !done || !atomic_load(&toolsBusy)) return NO;
+    @try {
+        EaClipImageTools *tools = [EaClipImageTools new];
+        if (!tools) return NO;
+        [tools adjustedPDF:encoded thumbnail:thumbnail size:size limits:limits owner:owner done:done];
+        [tools chooseOutput];
+        return YES;
+    } @catch (NSException *error) { return NO; }
+}
+
 #ifdef RUSTSHOT_SMOKE
+BOOL rsCheckAdjustmentPDF(NSData *encoded, id thumbnail, ToolSize size, ToolLimits limits) {
+    EaClipImageTools *tools = [EaClipImageTools new];
+    __block int result = -1;
+    [tools adjustedPDF:encoded thumbnail:thumbnail size:size limits:limits owner:nil
+                done:^(int status) { result = status; }];
+    BOOL valid = [tools checkAdjustedPDF:encoded preview:thumbnail];
+    bool busy = atomic_load(&toolsBusy);
+    [tools complete:ToolCancel target:nil];
+    return valid && result == ToolCancel && busy == atomic_load(&toolsBusy);
+}
+
 BOOL rustshot_gallery_mode_controls(void) {
     EaClipImageTools *combine = [EaClipImageTools new], *gif = [EaClipImageTools new];
     gif.startWithGIF = YES;

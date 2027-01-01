@@ -1071,6 +1071,21 @@ impl HostState {
         })
     }
 
+    /// The displayed list can change without a route change, or before the
+    /// next directory finishes loading. Retire its inputs without publishing
+    /// a new folder or invalidating the window that will receive the page.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn retire_macos_panel_list_input(&self, presentation_generation: u64, source_hwnd: isize) {
+        let mut inner = self.inner.lock();
+        if inner.ui.panel_visible
+            && source_hwnd != 0
+            && inner.panel_hwnd == source_hwnd
+            && inner.chrome_presentation_epochs[1] == presentation_generation
+        {
+            drop_queued_panel_navigation(&mut inner);
+        }
+    }
+
     pub fn apply_native_panel_page(
         &self,
         presentation_generation: u64,
@@ -2425,7 +2440,11 @@ mod tests {
 
     fn fixture() -> Fixture {
         crate::clipboard::force_headless(true);
-        let temp_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        let temp_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
         std::fs::create_dir_all(&temp_root).unwrap();
         let root = tempfile::Builder::new()
             .prefix("native-surfaces-")
@@ -4165,6 +4184,35 @@ mod tests {
             .is_err());
         assert_eq!(f.writes.load(Ordering::SeqCst), 0);
         assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn macos_panel_list_retirement_rejects_old_clicks_and_preserves_the_display() {
+        let f = fixture();
+        let host = &f.host;
+        host.inner.lock().config.mask_sensitive_text = false;
+        let before = host.panel_native_snapshot();
+        let generation = before["presentationGeneration"].as_u64().unwrap();
+        let old = host.capture_native_panel_action(None).unwrap();
+        let current = |request| {
+            host.macos_panel_copy_folder_locked(&host.inner.lock(), request) == Some(f.folder.as_str())
+        };
+        host.retire_macos_panel_list_input(generation.wrapping_add(1), 100);
+        host.retire_macos_panel_list_input(generation, 101);
+        assert!(current(&old));
+        host.retire_macos_panel_list_input(generation, 100);
+        assert!(!current(&old));
+        let after = host.panel_native_snapshot();
+        for key in ["folderId", "visible", "presentationGeneration", "windowInputGeneration"] {
+            assert_eq!(before[key], after[key]);
+        }
+        // An A -> B -> A navigation may finish without ever publishing B.
+        let fresh = host.capture_native_panel_action(None).unwrap();
+        assert!(host.apply_native_panel_page(generation, 100, false, &f.folder));
+        assert!(!current(&old));
+        assert!(current(&fresh));
+        assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -24,9 +24,9 @@ static void ecDemoFrame(NSView *view, NSString *prefix, int index, NSPoint mouse
         if (!frame) abort();
         [light performAsCurrentDrawingAppearance:^{
             [view cacheDisplayInRect:bounds toBitmapImageRep:frame];
-            // The comparison controls normally draw over the window's own
+            // These controls normally draw over the window's own
             // background, which is outside the cached content view.
-            if ([prefix isEqualToString:@"compare"]) {
+            if ([prefix isEqualToString:@"compare"] || [prefix isEqualToString:@"adjust"]) {
                 [NSGraphicsContext saveGraphicsState];
                 NSGraphicsContext.currentContext =
                     [NSGraphicsContext graphicsContextWithBitmapImageRep:frame];

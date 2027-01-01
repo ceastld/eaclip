@@ -1917,9 +1917,13 @@ impl PanelWindow {
     }
 
     fn filter_items(&mut self, cx: &mut Context<Self>) {
-        if !self.dragging && !self.native_dragging { self.retire_native_interactions(); }
         let query = self.query.trim().to_lowercase();
         let query_changed = self.filtered_query != query;
+        #[cfg(target_os = "macos")]
+        if query_changed && self.active {
+            self.host.retire_macos_panel_list_input(self.presentation, self.hwnd);
+        }
+        if !self.dragging && !self.native_dragging { self.retire_native_interactions(); }
         let previous = std::mem::take(&mut self.items);
         self.items = self.page["items"]
             .as_array()
@@ -1989,6 +1993,14 @@ impl PanelWindow {
             return;
         }
         let target = folder.as_deref().unwrap_or(&root);
+        #[cfg(target_os = "macos")]
+        if self.root != root || self.folder.as_deref().unwrap_or(&self.root) != target
+            || !self.filtered_query.is_empty()
+        {
+            // The old directory remains in core until commit_loaded, even if
+            // a new page is slow, fails, or is replaced by a second navigation.
+            self.host.retire_macos_panel_list_input(self.presentation, self.hwnd);
+        }
         if self.path.first() == Some(&root) {
             if let Some(index) = self.path.iter().rposition(|id| id == target) {
                 self.path.truncate(index + 1);

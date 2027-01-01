@@ -20,6 +20,8 @@ enum { BatchFixed1024 = 5, BatchFixed1920, BatchCustom };
 extern ToolSize rustshot_batch_exact_size(const char *,const char *,size_t);
 typedef struct { uint32_t x, y, width, height, row, column; } RSCell;
 typedef size_t (*RSPlanner)(uint32_t, uint32_t, uint32_t, const char *, const char *, RSCell *, size_t);
+extern size_t rustshot_adjust_split_plan(uint32_t,uint32_t,uint32_t,const char *,const char *,
+                                         RSCell *,size_t);
 typedef struct { const uint8_t *bytes; size_t len; } RSBatchPart;
 typedef struct {
     RSStillFormat format;
@@ -545,6 +547,7 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 
 @interface RSBatchPanel : NSObject <NSTextFieldDelegate,NSOpenSavePanelDelegate>
 - (void)start:(NSArray<NSData *> *)sources planner:(RSPlanner)planner leaves:(NSArray<NSString *> *)leaves;
+- (void)splitAdjustment:(id)pixels owner:(NSWindow *)owner done:(RSAdjustmentDone)done;
 - (void)clearSample;
 - (void)updateSample;
 - (RSBatchOptions)options;
@@ -585,6 +588,8 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     NSStatusItem *_progress;
     atomic_int _cancel;
     NSURL *_recovery;
+    __weak NSWindow *_adjustOwner;
+    RSAdjustmentDone _adjustDone;
 }
 
 - (void)cancel:(id)sender {
@@ -612,7 +617,12 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     _panel = nil;
     // A dismissed picker may have a decoding preview in flight. Hold the
     // busy flag until all worker-owned full-size pixels have been released.
-    dispatch_async(_queue, ^{ atomic_store(&batchBusy,false); });
+    RSAdjustmentDone done = _adjustDone;
+    _adjustDone = nil;
+    dispatch_async(_queue, ^{
+        atomic_store(&batchBusy,false);
+        if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(result); });
+    });
     if (!result && folder) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[folder]];
     else if (result != ToolCancel || _recovery) {
         NSAlert *alert = [NSAlert new];
@@ -1023,7 +1033,7 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     _panel.accessoryView = [self accessory:raster];
     [_panel setAccessoryViewDisclosed:YES];
     if (_sample) [self updateSample];
-    [_panel beginWithCompletionHandler:^(NSModalResponse response) {
+    void (^answered)(NSModalResponse) = ^(NSModalResponse response) {
         NSURL *parent = self->_panel.URL;
         if (response == NSModalResponseOK && self->_sample) [self refreshNames];
         self->_submitted = self.options;
@@ -1035,7 +1045,20 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         else if (!self->_preview && !self->_naming) [self finish:ToolInput at:nil];
         else if (self->_includeMark.state == NSControlStateValueOn) [self prepareWatermark:parent];
         else [self export:parent watermark:nil];
-    }];
+    };
+    if (_adjustDone) [_panel beginSheetModalForWindow:_adjustOwner completionHandler:answered];
+    else [_panel beginWithCompletionHandler:answered];
+}
+
+// The caller decoded the exact encoded result on its serial worker. Use that
+// raster directly, without another full-size decode or a second picker.
+- (void)splitAdjustment:(id)pixels owner:(NSWindow *)owner done:(RSAdjustmentDone)done {
+    atomic_init(&_cancel,BatchWorking);
+    _queue = dispatch_queue_create("cc.alinko.rustshot.adjust-split",DISPATCH_QUEUE_SERIAL);
+    _planner = rustshot_adjust_split_plan;
+    _adjustOwner = owner;
+    _adjustDone = [done copy];
+    [self choose:pixels];
 }
 
 - (void)addSizeControls:(NSView *)view {
@@ -1154,6 +1177,17 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 }
 
 #ifdef RUSTSHOT_SMOKE
+- (BOOL)checkAdjustedSplit:(id)pixels expected:(ToolSize)expected {
+    _planner = rustshot_adjust_split_plan;
+    NSView *view = [self accessory:pixels];
+    if (!view || _preview.raster != pixels || _preview.cells.length != 2*sizeof(RSCell)) return NO;
+    const RSCell *cells = _preview.cells.bytes;
+    return cells[0].x == 0 && cells[0].y == 0 &&
+        cells[1].x+cells[1].width == expected.width && cells[1].y+cells[1].height == expected.height &&
+        (uint64_t)cells[0].width*cells[0].height+(uint64_t)cells[1].width*cells[1].height ==
+            (uint64_t)expected.width*expected.height;
+}
+
 // Exercise the real accessory without creating a save panel, decoding any
 // user images, or submitting a write. The renderer runs in separate fixtures.
 - (int)checkNaming:(BOOL)gallery {
@@ -1289,6 +1323,10 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 @end
 
 #ifdef RUSTSHOT_SMOKE
+BOOL rsCheckAdjustmentSplit(id pixels, ToolSize expected) {
+    return [[RSBatchPanel new] checkAdjustedSplit:pixels expected:expected];
+}
+
 int rustshot_batch_naming_controls_smoke(void) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !NSApp) return 20;
@@ -1305,6 +1343,20 @@ int rustshot_batch_naming_controls_smoke(void) {
     }
 }
 #endif
+
+BOOL rsAdjustmentSplit(NSWindow *owner, id pixels, RSAdjustmentDone done) {
+    if (!NSThread.isMainThread || !owner || owner.attachedSheet || !pixels || !done ||
+        atomic_exchange(&batchBusy,true)) return NO;
+    @try {
+        RSBatchPanel *panel = [RSBatchPanel new];
+        if (panel) {
+            [panel splitAdjustment:pixels owner:owner done:done];
+            return YES;
+        }
+    } @catch (NSException *error) {}
+    atomic_store(&batchBusy,false);
+    return NO;
+}
 
 int rustshot_batch_open(const RSBatchPart *parts, size_t count, RSPlanner planner, const void *names) {
     if (!NSThread.isMainThread) return 1;

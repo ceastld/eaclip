@@ -152,11 +152,15 @@ static void ecCompareMouse(RSInspectView *view, int frame, NSPoint p, int start,
     else [view mouseDragged:e];
 }
 
+extern int rsAdjustmentDemo(id source);
+
 int rustshot_compare_demo(void) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !NSApp) return 1;
         id day = ecIslandPoster(NO), night = ecIslandPoster(YES);
         if (!day || !night) return 2;
+        int status = rsAdjustmentDemo(day);
+        if (status) return status;
         NSRect frame = NSMakeRect(0,0,1200,750);
         NSWindow *window = [[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
             backing:NSBackingStoreBuffered defer:NO];

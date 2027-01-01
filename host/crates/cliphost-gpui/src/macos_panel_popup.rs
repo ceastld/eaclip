@@ -135,9 +135,9 @@ impl ContextMenuPopup {
             assert!(host.release_native_context_menu(next));
         }).unwrap();
         println!("Shared GPUI panel menu routed a multi-selection, dismissed safely and rejected retired commands on Metal.");
-        for expected in ["add-clipboard-text", "add-clipboard-media", "reveal-file", "reveal-folder"] {
+        for expected in ["add-clipboard-text", "add-clipboard-media", "open-file", "reveal-file", "reveal-folder"] {
             use crate::panel::macos_menu::{shell_entries, versioned_select, PanelFinder};
-            let finder = expected.starts_with("reveal-");
+            let finder = expected == "open-file" || expected.starts_with("reveal-");
             let (handle, lease, mut rx) = cx.update(|app| {
                 let lease = crate::menu::next_lease();
                 assert!(host.acquire_native_context_menu(lease, "panel"));
@@ -159,7 +159,7 @@ impl ContextMenuPopup {
                 );
                 let entries = if finder {
                     let tree = serde_json::json!({"dragRevision":"fixture","items":{
-                        "a":{"id":"a","kind":"File","fileCount":1,"filePaths":["/synthetic/one"],"isFolder":false}
+                        "a":{"id":"a","kind":"File","fileCount":1,"filePaths":["/synthetic/one.pdf"],"isFolder":false}
                     }});
                     let mut entries = item_entries(1, false);
                     PanelFinder::from_tree(&tree, "p", &["a".into()], Some(1)).unwrap().offer(&mut entries);
@@ -196,6 +196,7 @@ impl ContextMenuPopup {
         }
         println!("Shared GPUI panel menu routed both clipboard import commands without reading the system clipboard.");
         println!("Shared GPUI panel menu routed Finder selection and folder commands without launching Finder.");
+        println!("Shared GPUI panel opened the first document command without reading or replacing the clipboard.");
     }
 }
 

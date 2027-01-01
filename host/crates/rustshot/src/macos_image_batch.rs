@@ -89,6 +89,7 @@ fn layout(width: u32, height: u32, mode: u32, columns: &str, rows: &str) -> Opti
 }
 
 // The caller keeps both UTF-8 strings and the output array alive until return.
+#[cfg_attr(target_os = "macos", export_name = "rustshot_adjust_split_plan")]
 extern "C" fn plan(
     width: u32,
     height: u32,
@@ -145,6 +146,28 @@ fn valid_inputs(images: impl ExactSizeIterator<Item = usize>) -> bool {
         remaining -= len;
     }
     true
+}
+
+// The adjustment window owns the encoded result. Preserve the input limits
+// of the destination even when passing a decoded CGImage directly to it.
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_adjust_handoff_allowed(
+    tool: u32,
+    width: u32,
+    height: u32,
+    bytes: usize,
+) -> bool {
+    let limits = ToolLimits::default();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > limits.max_input_pixels || width.max(height) > limits.max_side {
+        return false;
+    }
+    match tool {
+        1 => pixels > 1 && valid_inputs([bytes].into_iter()), // split
+        2 | 4 => (1..=64 * MIB).contains(&bytes),            // measure or PDF
+        3 => (1..=32 * MIB).contains(&bytes),                // barcodes
+        _ => false,
+    }
 }
 
 // This follows BatchPlan::output_path, including the unconditional sequence
@@ -355,6 +378,31 @@ pub(crate) unsafe fn open_with_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_adjust_handoff_enforces_tool_budgets_and_oriented_split_axes() {
+        let allowed = rustshot_adjust_handoff_allowed;
+        for tool in 1..=4 {
+            let cap = if tool == 1 || tool == 3 { 32 * MIB } else { 64 * MIB };
+            assert!(allowed(tool, 8_000, 4_000, cap));
+            assert!(!allowed(tool, 8_000, 4_000, cap + 1));
+            assert!(!allowed(tool, 8_000, 4_001, cap));
+            assert!(!allowed(tool, 65_536, 1, 1));
+            assert!(!allowed(tool, 1, 0, 1));
+            assert!(!allowed(tool, 1, 2, 0));
+        }
+        assert!(!allowed(1, 1, 1, 1));
+        assert!(allowed(2, 1, 1, 1));
+        assert!(!allowed(0, 1, 2, 1));
+        assert!(!allowed(5, 1, 2, 1));
+        let mut output = [Piece::default(); 2];
+        assert_eq!(
+            plan(1, 40, 0, c"1".as_ptr(), c"2".as_ptr(), output.as_mut_ptr(), 2),
+            2
+        );
+        let part = output[1];
+        assert_eq!((part.x, part.y, part.width, part.height), (0, 20, 1, 20));
+    }
 
     #[test]
     fn macos_batch_exact_dimensions_share_limits_and_check_total_pixels() {

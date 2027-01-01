@@ -1,6 +1,7 @@
 //! Opening one document from a list chip is distinct from selecting it in
 //! Finder. Never interpret a label, display summary, or URL as a file name.
 use super::*;
+use crate::macos_file_preview::{document_kind, Document};
 use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -21,14 +22,22 @@ impl Drop for Reference {
 }
 
 #[derive(Clone, Copy)]
+enum Click<'a> {
+    // The chip may show an exact member of a filtered history result.
+    Chip(&'a NativeClipboardActionRequest, &'a str, DateTime<Utc>),
+    // Menus never supply a path. Resolve the first member of the original,
+    // revision-bound favorite. The panel owns its own window and directory.
+    Favorite(&'a NativeClipboardActionRequest, bool),
+    Panel(&'a NativePanelPasteRequest, &'a str, bool),
+}
+
+#[derive(Clone, Copy)]
 struct InlineFile<'a> {
     id: &'a str,
     favorite: bool,
-    raw: &'a str,
-    displayed: DateTime<Utc>,
     revision: Option<&'a str>,
     mask_epoch: u64,
-    request: &'a NativeClipboardActionRequest,
+    owner: Click<'a>,
     clicked: Instant,
 }
 
@@ -60,44 +69,96 @@ impl HostState {
         request: &NativeClipboardActionRequest,
         clicked: Instant,
     ) -> Result<Value, String> {
-        self.allow_finder()?;
-        InlineFile { id, favorite, raw, displayed, revision, mask_epoch, request, clicked }
-            .dispatch(self, || {}, |target| match target {
-                Target::Folder(command) => Self::run_finder(command),
-                Target::Document(reference, pin, path) => {
-                    // The only handoff. No generic Shell, URL or Finder fallback.
-                    if unsafe {
-                        eaclip_inline_file_open(reference.0.as_ptr(), pin.as_raw_fd(), path.as_ptr())
-                    } {
-                        Ok(())
-                    } else {
-                        Err(tr("无法打开该本地文件。", "Could not open this local file.").into())
-                    }
-                }
-            })
+        InlineFile {
+            id, favorite, revision, mask_epoch, owner: Click::Chip(request, raw, displayed), clicked,
+        }.open(self)
+    }
+
+    pub fn macos_open_favorite_file(
+        &self,
+        id: &str,
+        revision: &str,
+        mask_epoch: u64,
+        directory: bool,
+        request: &NativeClipboardActionRequest,
+        clicked: Instant,
+    ) -> Result<Value, String> {
+        InlineFile {
+            id, favorite: true, revision: Some(revision), mask_epoch, owner: Click::Favorite(request, directory), clicked,
+        }.open(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn macos_open_panel_file(
+        &self,
+        id: &str,
+        folder: &str,
+        revision: &str,
+        mask_epoch: u64,
+        directory: bool,
+        request: &NativePanelPasteRequest,
+        clicked: Instant,
+    ) -> Result<Value, String> {
+        InlineFile {
+            id, favorite: true, revision: Some(revision), mask_epoch, owner: Click::Panel(request, folder, directory), clicked,
+        }.open(self)
     }
 }
 
 impl InlineFile<'_> {
+    fn open(&self, host: &HostState) -> Result<Value, String> {
+        host.allow_finder()?;
+        self.dispatch(host, || {}, |target| match target {
+            Target::Folder(command) => HostState::run_finder(command),
+            Target::Document(reference, pin, path) => {
+                // The only handoff. No generic Shell, URL or Finder fallback.
+                if unsafe {
+                    eaclip_inline_file_open(reference.0.as_ptr(), pin.as_raw_fd(), path.as_ptr())
+                } {
+                    Ok(())
+                } else {
+                    Err(tr("无法打开该本地文件。", "Could not open this local file.").into())
+                }
+            }
+        })
+    }
+
     fn dispatch(
         &self,
         host: &HostState,
         after_pin: impl FnOnce(),
         send: impl FnOnce(Target<'_>) -> Result<(), String>,
     ) -> Result<Value, String> {
-        if self.id.trim().is_empty()
-            || self.favorite != self.revision.is_some()
-            || !can_reveal_member(self.raw.strip_suffix('/').unwrap_or(self.raw))
-        {
+        if self.id.trim().is_empty() || self.favorite != self.revision.is_some() {
             return Err(unavailable());
         }
-        let _hold = host.hold_native_reveal(self.request.clone(), None)?;
+        let (request, panel) = match self.owner {
+            Click::Chip(request, _, _) => (Some(request), None),
+            Click::Favorite(request, _) if self.favorite => (Some(request), None),
+            Click::Panel(_, folder, _) if self.favorite => (None, Some(folder)),
+            _ => return Err(unavailable()),
+        };
+        let _hold = request.map(|r| host.hold_native_reveal(r.clone(), None)).transpose()?;
         let (store, paths) = {
             let inner = host.inner.lock();
             (inner.store.clone(), inner.paths.clone())
         };
         let verify = || {
             let inner = host.inner.lock();
+            if !Arc::ptr_eq(&store, &inner.store)
+                || inner.macos_isolated_core || inner.config.mask_sensitive_text
+                || self.mask_epoch != inner.macos_mask_epoch || inner.native_context_menu.is_some()
+                || inner.ole_drag_active || inner.native_incoming_drag.is_some()
+                || !Instant::now().checked_duration_since(self.clicked)
+                    .is_some_and(|age| age < Duration::from_secs(5))
+            {
+                return Err(unavailable());
+            }
+            if let Click::Panel(ticket, folder, _) = self.owner {
+                return (inner.native_reveal_in_flight == 0
+                    && host.macos_panel_copy_folder_locked(&inner, ticket) == Some(folder))
+                    .then_some(()).ok_or_else(unavailable);
+            }
             let route = &inner.ui.clipboard_route;
             let list = is_clipboard_chrome_route(route);
             let valid_route = if self.favorite {
@@ -107,23 +168,17 @@ impl InlineFile<'_> {
             } else {
                 list && macos_fifo::visible(&inner, self.id)
             };
-            if !valid_route || !Arc::ptr_eq(&store, &inner.store)
-                || inner.macos_isolated_core || inner.config.mask_sensitive_text
-                || self.mask_epoch != inner.macos_mask_epoch || inner.native_context_menu.is_some()
-                || inner.ole_drag_active || inner.native_incoming_drag.is_some()
-                || inner.native_reveal_in_flight != 1
-                || !Instant::now().checked_duration_since(self.clicked)
-                    .is_some_and(|age| age < Duration::from_secs(5))
-            {
+            if !valid_route || inner.native_reveal_in_flight != 1 {
                 return Err(unavailable());
             }
-            host.verify_native_clipboard_action_locked(&inner, self.request).map_err(|_| unavailable())
+            host.verify_native_clipboard_action_locked(&inner, request.ok_or_else(unavailable)?)
+                .map_err(|_| unavailable())
         };
         verify()?;
         let (source, changes, roots) = if let Some(revision) = self.revision {
             let menu = FavoriteMenu { revision, mask: self.mask_epoch, folder_for: None };
             let _settings = host.settings_operation.try_lock().ok_or_else(unavailable)?;
-            let (changes, roots) = menu.snapshot(&store.lock(), &paths, self.id, None)?;
+            let (changes, roots) = menu.snapshot(&store.lock(), &paths, self.id, panel)?;
             (Source::Favorite(self.id), changes, Some(roots))
         } else {
             let db = store.lock();
@@ -144,15 +199,32 @@ impl InlineFile<'_> {
             Ok(row)
         };
         let row = read()?;
-        let displayed = if self.favorite { row.updated } else { row.created };
-        if row.kind != ClipKind::FileClipItem || displayed != self.displayed {
+        if row.kind != ClipKind::FileClipItem {
             return Err(unavailable());
         }
-        // A filtered history chip may refer to the Nth original member. Compare
-        // exact bytes, including case and whitespace. Never probe the siblings.
-        let mut matches = row.files.iter().filter(|path| path.as_str() == self.raw);
+        let path = match self.owner {
+            Click::Chip(_, path, displayed) => {
+                if displayed != (if self.favorite { row.updated } else { row.created }) {
+                    return Err(unavailable());
+                }
+                path
+            }
+            Click::Favorite(_, directory) | Click::Panel(_, _, directory) => {
+                if row.files.len() > MAX_FILES {
+                    return Err(unavailable());
+                }
+                let first = row.files.first().ok_or_else(unavailable)?;
+                if !directory && !crate::macos_file_preview::can_open_document(first) {
+                    return Err(unsupported());
+                }
+                first.as_str()
+            }
+        };
+        // Compare exact bytes, including case and whitespace. Never probe
+        // siblings or fall back to another member when the first is missing.
+        let mut matches = row.files.iter().filter(|raw| raw.as_str() == path);
         let raw = matches.next().ok_or_else(unavailable)?;
-        if matches.next().is_some() {
+        if matches.next().is_some() || !can_reveal_member(raw.strip_suffix('/').unwrap_or(raw)) {
             return Err(unavailable());
         }
         verify()?;
@@ -161,6 +233,11 @@ impl InlineFile<'_> {
         let stamp = macos_local_paths::Stamp::read(&pin)?;
         let meta = pin.metadata().map_err(|_| unavailable())?;
         let folder = meta.is_dir();
+        if let Click::Favorite(_, expected) | Click::Panel(_, _, expected) = self.owner {
+            if folder != expected {
+                return Err(unavailable());
+            }
+        }
         if !folder && (!meta.is_file() || meta.mode() & 0o111 != 0) {
             return Err(unsupported());
         }
@@ -222,28 +299,6 @@ fn check_document(path: &Path, stamp: &macos_local_paths::Stamp) -> Result<(), S
     }
 }
 
-enum Document<'a> {
-    Text,
-    Pdf,
-    Rtf,
-    Office,
-    Image(&'a str),
-    Heif,
-    Video(&'a str),
-}
-
-fn document_kind(suffix: &str) -> Option<Document<'_>> {
-    Some(match suffix {
-        "txt" | "text" | "log" | "csv" | "tsv" | "md" | "markdown" | "srt" | "json" => Document::Text,
-        "pdf" => Document::Pdf,
-        "rtf" => Document::Rtf,
-        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" => Document::Office,
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "tif" | "tiff" => Document::Image(suffix),
-        "heic" | "heif" | "avif" => Document::Heif,
-        "mp4" | "m4v" | "mov" => Document::Video(suffix),
-        _ => return None,
-    })
-}
 
 fn header_matches(kind: Document<'_>, bytes: &[u8]) -> bool {
     let atom = bytes.get(4..8).unwrap_or_default();
@@ -305,11 +360,9 @@ mod tests {
         InlineFile {
             id,
             favorite: revision.is_some(),
-            displayed,
-            raw: path,
             revision,
             mask_epoch: host.macos_finder_epoch().unwrap(),
-            request,
+            owner: Click::Chip(request, path, displayed),
             clicked: Instant::now(),
         }
     }
@@ -346,7 +399,7 @@ mod tests {
                 Ok(())
             }).unwrap();
             assert_eq!(calls, 1);
-            let open_folder = InlineFile { raw: &folder, ..click };
+            let open_folder = entry(&host, id, &folder, &request, rev);
             open_folder.dispatch(&host, || {}, |target| {
                 calls += 1;
                 let Target::Folder(cmd) = target else { panic!("launched a folder") };
@@ -365,7 +418,8 @@ mod tests {
             assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
             // The real entry is forbidden in all isolated tests.
             assert!(host.macos_open_inline_file(
-                id, rev.is_some(), &raw, click.displayed, rev, click.mask_epoch, &request, click.clicked,
+                id, rev.is_some(), &raw, match click.owner { Click::Chip(_, _, time) => time, _ => unreachable!() },
+                rev, click.mask_epoch, &request, click.clicked,
             ).is_err());
         }
     }
@@ -409,7 +463,7 @@ mod tests {
         let click = entry(&host, &row.id, &raw, &request, None);
         blocked.extend([raw.to_uppercase(), path_str(&root.path().join("not-in-row.txt"))]);
         for path in &blocked {
-            let invalid = InlineFile { raw: path, ..click };
+            let invalid = entry(&host, &row.id, path, &request, None);
             assert!(invalid.dispatch(&host, || {}, reject).is_err(), "{path}");
         }
         assert!(click.dispatch(&host, || {
@@ -434,8 +488,9 @@ mod tests {
         let request = host.capture_native_clipboard_action(None).unwrap();
         let click = entry(&host, &row.id, &raw, &request, None);
         let fav = entry(&host, &favorite, &raw, &request, Some(&revision));
+        let Click::Chip(_, _, displayed) = click.owner else { unreachable!() };
         for invalid in [
-            InlineFile { displayed: click.displayed + chrono::Duration::seconds(1), ..click },
+            InlineFile { owner: Click::Chip(&request, &raw, displayed + chrono::Duration::seconds(1)), ..click },
             InlineFile { clicked: click.clicked - Duration::from_secs(6), ..click },
             InlineFile { clicked: click.clicked + Duration::from_secs(30), ..click },
             InlineFile { revision: Some(&revision), ..click },
@@ -466,6 +521,126 @@ mod tests {
             host.request_show();
         }, reject).is_err());
         assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    }
+
+    #[test]
+    fn macos_inline_file_menus_open_first_stored_member_without_fallback() {
+        let (root, host) = fixture();
+        host.inner.lock().config.mask_sensitive_text = false;
+        let first = path_str(&root.path().join("第一项, A.txt"));
+        let second = path_str(&root.path().join("second.txt"));
+        fs::write(&first, "First").unwrap();
+        let id = favorite_ref(&host, vec![first.clone(), second.clone()], None);
+        let revision = host.favorite_drag_revision().unwrap();
+        let request = host.capture_native_clipboard_action(None).unwrap();
+        let click = InlineFile {
+            id: &id, favorite: true, revision: Some(&revision),
+            mask_epoch: host.macos_finder_epoch().unwrap(),
+            owner: Click::Favorite(&request, false), clicked: Instant::now(),
+        };
+        let mut sent = false;
+        click.dispatch(&host, || {}, |target| {
+            let Target::Document(_, _, name) = target else { panic!("opened Finder") };
+            assert_eq!(name.to_bytes(), first.as_bytes());
+            sent = true;
+            Ok(())
+        }).unwrap();
+        assert!(sent);
+        assert!(host.macos_open_favorite_file(
+            &id, &revision, click.mask_epoch, false, &request, click.clicked,
+        ).is_err());
+        // Do not treat a renamed directory as the file shown in a menu.
+        fs::rename(&first, &second).unwrap();
+        assert!(click.dispatch(&host, || {}, reject).is_err());
+        fs::create_dir(&first).unwrap();
+        assert!(click.dispatch(&host, || {}, reject).is_err());
+        let directory = InlineFile { owner: Click::Favorite(&request, true), ..click };
+        let mut opened = false;
+        directory.dispatch(&host, || {}, |target| {
+            let Target::Folder(command) = target else { panic!("launched a directory") };
+            assert_eq!(command.get_args().last(), Some(OsStr::new(&first)));
+            opened = true;
+            Ok(())
+        }).unwrap();
+        assert!(opened);
+        host.favor_folder_create(&json!({"title":"modified"})).unwrap();
+        assert!(directory.dispatch(&host, || panic!("stale tree"), reject).is_err());
+    }
+
+    #[test]
+    fn macos_inline_file_panel_checks_its_own_folder_session_and_document() {
+        let (root, host) = fixture();
+        let panel = host.favor_folder_create(&json!({"title":"menu"})).unwrap();
+        let folder = panel["id"].as_str().unwrap();
+        let path = root.path().join("测试.txt");
+        fs::write(&path, "panel").unwrap();
+        let raw = path_str(&path);
+        let id = favorite_ref(&host, vec![raw.clone()], Some(folder));
+        let outside = favorite_ref(&host, vec![raw.clone()], None);
+        {
+            let mut inner = host.inner.lock();
+            inner.panel_hwnd = 202;
+            inner.panel_web_view_ready = true;
+            inner.ui.panel_visible = true;
+            inner.ui.panel_folder_id = Some(folder.into());
+            inner.ui.panel_spa_overlay_open = false;
+            inner.window_visible = false;
+            inner.clipboard_web_view_ready = false;
+            inner.config.mask_sensitive_text = false;
+            inner.last_non_host_fg = 0;
+        }
+        assert!(host.capture_native_clipboard_action(None).is_err());
+        let revision = host.favorite_drag_revision().unwrap();
+        let request = host.capture_native_panel_action(None).unwrap();
+        let click = InlineFile {
+            id: &id, favorite: true, revision: Some(&revision),
+            mask_epoch: host.macos_finder_epoch().unwrap(),
+            owner: Click::Panel(&request, folder, false), clicked: Instant::now(),
+        };
+        let mut sent = false;
+        click.dispatch(&host, || {}, |target| {
+            let Target::Document(_, _, name) = target else { panic!("opened Finder") };
+            assert_eq!(name.to_bytes(), raw.as_bytes());
+            sent = true;
+            Ok(())
+        }).unwrap();
+        assert!(sent);
+        assert!(host.macos_open_panel_file(
+            &id, folder, &revision, click.mask_epoch, false, &request, click.clicked,
+        ).is_err());
+        for invalid in [
+            InlineFile { id: &outside, ..click },
+            InlineFile { owner: Click::Panel(&request, "elsewhere", false), ..click },
+            InlineFile { mask_epoch: click.mask_epoch + 1, ..click },
+            InlineFile { clicked: click.clicked - Duration::from_secs(6), ..click },
+        ] {
+            assert!(invalid.dispatch(&host, || panic!("invalid panel read the file"), reject).is_err());
+        }
+        for change in ["replace", "display", "input", "mask", "folder", "hide"] {
+            let request = host.capture_native_panel_action(None).unwrap();
+            let click = InlineFile {
+                owner: Click::Panel(&request, folder, false), clicked: Instant::now(),
+                mask_epoch: host.macos_finder_epoch().unwrap(), ..click
+            };
+            let mut checked = false;
+            assert!(click.dispatch(&host, || {
+                checked = true;
+                let mut inner = host.inner.lock();
+                match change {
+                    "replace" => {
+                        fs::rename(&path, root.path().join("previous.txt")).unwrap();
+                        fs::write(&path, "new").unwrap();
+                    }
+                    "display" => inner.chrome_presentation_epochs[1] += 1,
+                    "input" => inner.chrome_input_epochs[1].list += 1,
+                    "mask" => inner.macos_mask_epoch += 2,
+                    "folder" => inner.ui.panel_folder_id = Some("different".into()),
+                    _ => inner.ui.panel_visible = false,
+                }
+            }, reject).is_err());
+            assert!(checked, "{change}");
+            host.inner.lock().ui.panel_folder_id = Some(folder.into());
+        }
     }
 
     #[test]

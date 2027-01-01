@@ -83,10 +83,22 @@ void rsOpenAdjustment(id input, ToolLimits limits, dispatch_block_t finished);
 // A comparison is owned by its adjustment window. Both oriented CGImages
 // are already decoded; no file URL or global inspector ownership is involved.
 NSWindow *rsAdjustmentComparison(id original, id encoded, RSStillFormat format, NSRect visible);
+NSWindow *rsAdjustmentMeasure(id encoded, RSStillFormat format, NSRect visible);
 void rsRetireAdjustmentComparison(NSWindow *window);
+// A live adjustment retains the global image-tools lock. Neither its nested
+// PDF sheet nor the independently reserved split panel may release that lock.
+typedef void (^RSAdjustmentDone)(int status);
+BOOL rsAdjustmentSplit(NSWindow *owner, id pixels, RSAdjustmentDone done);
+BOOL rsAdjustmentPDF(NSWindow *owner, NSData *encoded, id thumbnail, ToolSize size,
+                     ToolLimits limits, RSAdjustmentDone done);
+int rsAdjustmentReadCodes(id pixels, NSString *__autoreleasing *text);
+BOOL rsAdjustmentCopyCodes(NSPasteboard *board, NSString *text);
 #ifdef RUSTSHOT_SMOKE
 int rsAdjustmentComparisonSmoke(void);
 int rsCheckAdjustmentComparison(NSWindow *window, id source, RSStillFormat format, ToolSize expected);
+BOOL rsCheckAdjustmentMeasure(NSWindow *window, ToolSize expected);
+BOOL rsCheckAdjustmentSplit(id pixels, ToolSize expected);
+BOOL rsCheckAdjustmentPDF(NSData *encoded, id thumbnail, ToolSize size, ToolLimits limits);
 #endif
 NSString *rsImageToolError(int status);
 typedef bool (*RSImageCancelled)(void *);

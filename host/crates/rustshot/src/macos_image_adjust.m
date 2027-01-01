@@ -5,6 +5,9 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "macos_image_adjust.h"
+#ifdef RUSTSHOT_SMOKE
+#import "../../../scripts/macos_demo/frames.h"
+#endif
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -15,6 +18,11 @@ extern void rustshot_gallery_saved_if_current(NSURL *, uint64_t, uint64_t);
 extern int rustshot_sharpen_rgba(uint8_t *,size_t,uint32_t,uint32_t,uint16_t,void *,RSImageCancelled);
 
 enum { AdjustMaxBytes = 64*1024*1024 };
+// Keep in sync with rustshot_adjust_handoff_allowed in macos_image_batch.rs.
+typedef NS_ENUM(uint32_t, RSOutputTool) {
+    RSOutputCompare, RSOutputSplit, RSOutputMeasure, RSOutputCodes, RSOutputPDF
+};
+extern bool rustshot_adjust_handoff_allowed(uint32_t,uint32_t,uint32_t,size_t);
 typedef struct {
     ToolSize size;
     RSImageEdits edits;
@@ -36,6 +44,7 @@ static uint32_t adjustLinked(uint32_t value, uint32_t from, uint32_t to) {
 
 @interface RSAdjustJob : NSObject
 @property(atomic) BOOL cancelled;
+@property(nonatomic) RSOutputTool tool;
 @property(nonatomic) BOOL committing, overflow;
 @property(nonatomic,strong) NSMutableData *buffer;
 - (void)cancel;
@@ -57,6 +66,7 @@ static uint32_t adjustLinked(uint32_t value, uint32_t from, uint32_t to) {
 @interface RSAdjustResult : NSObject
 @property(nonatomic,strong) NSData *data;
 @property(nonatomic,strong) id preview;
+@property(nonatomic,strong) NSObject *menuToken;
 @property(nonatomic) RSAdjustment options;
 @end
 @implementation RSAdjustResult
@@ -418,14 +428,66 @@ static uint32_t adjustDimension(NSTextField *field) {
     return value.intValue;
 }
 
+static NSAlert *adjustCodeReview(NSString *text) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = adjustText(@"二维码和条形码",@"QR Codes and Barcodes");
+    alert.informativeText = adjustText(@"请核对文字。不会自动打开链接或复制。",
+        @"Review the text. Nothing is opened or copied automatically.");
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,420,180)];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    NSTextView *view = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
+    view.richText = view.importsGraphics = view.editable = view.selectable = NO;
+    view.automaticLinkDetectionEnabled = view.automaticDataDetectionEnabled = NO;
+    view.continuousSpellCheckingEnabled = view.grammarCheckingEnabled = NO;
+    view.verticallyResizable = YES;
+    view.horizontallyResizable = NO;
+    view.maxSize = NSMakeSize(CGFLOAT_MAX,CGFLOAT_MAX);
+    view.textContainer.containerSize = NSMakeSize(NSWidth(view.bounds),CGFLOAT_MAX);
+    view.textContainer.widthTracksTextView = YES;
+    view.autoresizingMask = NSViewWidthSizable;
+    view.font = [NSFont systemFontOfSize:13];
+    view.string = text;
+    scroll.documentView = view;
+    alert.accessoryView = scroll;
+    [alert addButtonWithTitle:adjustText(@"取消",@"Cancel")].keyEquivalent = @"\e";
+    [alert addButtonWithTitle:adjustText(@"复制文字",@"Copy Text")].keyEquivalent = @"";
+    return alert;
+}
+
 @interface RSAdjustmentWindow : NSObject <NSWindowDelegate,NSTextFieldDelegate,NSOpenSavePanelDelegate>
 - (void)open:(id)input limits:(ToolLimits)limits completion:(dispatch_block_t)completion;
+- (void)finish;
+- (void)startOutput:(RSOutputTool)tool;
 @end
 static RSAdjustmentWindow *adjustSession;
 
 #ifdef RUSTSHOT_SMOKE
 static CGImageRef adjustFixtureImage(void);
 static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int green, int blue, int alpha);
+
+// Code 128-B "AB12", matching the Rust Vision fixture. The adjustment
+// source used by the window below has no barcode, so only the output works.
+static BOOL adjustCodeOutput(RSAdjustResult *output, ToolLimits limits) {
+    const char *modules = "211214" "111323" "131123" "123221" "223211" "221132" "2331112";
+    uint32_t width = 192;
+    for (size_t i=0; modules[i]; ++i) width += (modules[i]-'0')*6;
+    RSAdjustment options = {.size={width,288},.quality=90};
+    CGContextRef surface = newBitmap(options.size);
+    if (!surface) return NO;
+    CGContextSetRGBFillColor(surface,1,1,1,1);
+    CGContextFillRect(surface,CGRectMake(0,0,width,288));
+    CGContextSetRGBFillColor(surface,0,0,0,1);
+    uint32_t x = 96;
+    for (size_t i=0; modules[i]; ++i) {
+        uint32_t step = (modules[i]-'0')*6;
+        if (!(i%2)) CGContextFillRect(surface,CGRectMake(x,48,step,192));
+        x += step;
+    }
+    id picture = CFBridgingRelease(CGBitmapContextCreateImage(surface));
+    CGContextRelease(surface);
+    return picture && !adjustRender((__bridge CGImageRef)picture,options,limits,[RSAdjustJob new],output);
+}
 #endif
 
 @implementation RSAdjustmentWindow {
@@ -436,6 +498,8 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     dispatch_block_t _finished;
     RSAdjustJob *_job;
     RSAdjustJob *_comparisonJob;
+    RSAdjustJob *_sheetJob;
+    RSOutputTool _childTool;
     RSAdjustResult *_ready;
     NSTimer *_delay;
     NSWindow *_window;
@@ -443,16 +507,19 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     NSSavePanel *_panel;
     RSAdjustPreview *_image;
     NSTextField *_sourceLabel, *_status, *_width, *_height, *_angle, *_note;
-    NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel, *_compare;
+    NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel, *_compare, *_next;
     NSPopUpButton *_format, *_sharpen;
     RSQualityMemory _qualityMemory;
     NSMutableArray<NSSlider *> *_sliders;
     NSMutableArray<NSTextField *> *_values;
     int _turns;
-    BOOL _heightEdited, _saving, _closeAfterSave;
+    BOOL _heightEdited, _saving, _closeAfterSave, _deferredFinish;
 #ifdef RUSTSHOT_SMOKE
     BOOL _offscreen;
     void (^_handoff)(dispatch_block_t);
+    RSAdjustmentDone _sheetReply;
+    NSAlert *_testReview;
+    NSPasteboard *_testBoard;
 #endif
 }
 
@@ -512,6 +579,9 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     _window.delegate = self;
     _sourceLabel = [self label:adjustText(@"输出预览",@"Output preview") rect:NSMakeRect(18,512,486,22)];
     _image = [[RSAdjustPreview alloc] initWithFrame:NSMakeRect(18,96,486,406)];
+    // A dirty rect can extend past an AppKit view, including the size
+    // label above it. Keep the preview background and partial tiles inside.
+    _image.clipsToBounds = YES;
     _image.imageScaling = NSImageScaleProportionallyUpOrDown;
     [_window.contentView addSubview:_image];
     [self label:adjustText(@"输出尺寸（像素）",@"Output size (pixels)") rect:NSMakeRect(526,512,295,22)];
@@ -553,6 +623,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     _status = [self label:adjustText(@"正在读取图片…",@"Opening image…") rect:NSMakeRect(18,55,805,23)];
     [self button:adjustText(@"重置",@"Reset") rect:NSMakeRect(13,10,96,32) action:@selector(reset:)];
     _compare = [self button:@"" rect:NSMakeRect(114,10,150,32) action:@selector(compareOutput:)];
+    _next = [self button:@"" rect:NSMakeRect(270,10,240,32) action:@selector(chooseOutputTool:)];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(compareLanguage:)
         name:RSUILanguageDidChange object:nil];
     _cancel = [self button:@"" rect:NSMakeRect(541,10,126,32) action:@selector(cancel:)];
@@ -568,14 +639,17 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 }
 
 - (void)compareLanguage:(NSNotification *)notification {
-    _compare.title = _comparisonJob ? adjustText(@"正在解码…",@"Decoding…") :
+    _compare.title = _comparisonJob && _comparisonJob.tool == RSOutputCompare ? adjustText(@"正在解码…",@"Decoding…") :
         adjustText(@"前后对比",@"Compare");
     _compare.toolTip = adjustText(@"对比原图与实际编码后的副本，可拖动分界线或并排缩放。",
         @"Compare the original with the encoded copy. Drag the divider or zoom side by side.");
+    _next.title = adjustText(@"用结果继续 ▾",@"Continue with Result ▾");
+    _next.toolTip = adjustText(@"对当前成品分割、取色与测量、识别条码或转 PDF。",
+        @"Split, sample colors, measure, scan codes or export the encoded output to PDF.");
 }
 
 - (void)controls {
-    BOOL enabled = _source && !_panel && !_saving;
+    BOOL enabled = _source && !_panel && !_saving && !_sheetJob;
     for (NSView *item in _window.contentView.subviews) {
         if ([item isKindOfClass:NSButton.class] || [item isKindOfClass:NSSlider.class] ||
             item == _width || item == _height) ((NSControl *)item).enabled = enabled;
@@ -584,9 +658,9 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     _sliders[3].enabled = enabled && rsHasQuality(format);
     _values[3].hidden = !rsHasQuality(format);
     _save.enabled = enabled && _ready != nil;
-    _compare.enabled = _save.enabled && !_comparisonJob;
+    _next.enabled = _compare.enabled = _save.enabled && !_comparisonJob && !_job && !_delay;
     [self compareLanguage:nil];
-    _cancel.enabled = !_panel && !(_saving && _job.cancelled);
+    _cancel.enabled = !_sheetJob && !_panel && !(_saving && _job.cancelled);
     _cancel.title = _saving ? adjustText(@"取消保存",@"Cancel Save") : adjustText(@"关闭",@"Close");
     _note.stringValue = format == RSStillJPEG
         ? adjustText(@"有损压缩，透明区域填充为白色。",@"Lossy compression. Transparent areas become white.")
@@ -613,34 +687,174 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     [window close];
 }
 
-- (RSAdjustJob *)beginComparison {
-    if (!_finished || !_source || !_ready.data.length || _panel || _saving || _job ||
-        _delay || _comparisonJob || _comparison) return nil;
-    _comparisonJob = [RSAdjustJob new];
-    [self controls];
-    return _comparisonJob;
+- (BOOL)canContinue {
+    return _finished && _source && _ready.data.length && _ready.preview && !_panel &&
+        !_saving && !_job && !_delay && !_comparisonJob && !_sheetJob && !_window.attachedSheet;
 }
 
-- (void)acceptComparison:(RSAdjustJob *)job source:(id)source result:(RSAdjustResult *)result pixels:(id)pixels {
+- (void)continueItem:(NSMenuItem *)item {
+    if (item.tag < RSOutputSplit || item.tag > RSOutputPDF || !_ready.menuToken ||
+        item.representedObject != _ready.menuToken) return;
+    _ready.menuToken = nil;
+    [self startOutput:(RSOutputTool)item.tag];
+}
+
+- (NSMenu *)outputMenu {
+    if (![self canContinue]) return nil;
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    // Keep only a revision token in AppKit's menu, never the encoded data.
+    _ready.menuToken = [NSObject new];
+    NSArray *names = @[adjustText(@"分割图片…",@"Split Image…"),
+                       adjustText(@"取色与测量…",@"Color & Measure…"),
+                       adjustText(@"识别二维码和条形码…",@"Scan QR Codes and Barcodes…"),
+                       adjustText(@"转 PDF…",@"Convert to PDF…")];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        NSMenuItem *item = [menu addItemWithTitle:names[i] action:@selector(continueItem:) keyEquivalent:@""];
+        item.tag = RSOutputSplit+i;
+        item.target = self;
+        item.representedObject = _ready.menuToken;
+    }
+    return menu;
+}
+
+- (void)chooseOutputTool:(id)sender {
+    NSMenu *menu = [self outputMenu];
+    if (menu) [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSMinY(_next.bounds)) inView:_next];
+}
+
+- (void)endSheetJob:(RSAdjustJob *)job status:(int)status {
+    if (!job || _sheetJob != job) return;
+    _sheetJob = nil;
+    if (_deferredFinish) { [self finish]; return; }
+    [self controls];
+    if (!status && job.tool == RSOutputCodes)
+        _status.stringValue = adjustText(@"已复制条码文字。",@"Code text copied.");
+    else if (!status || status == ToolCancel) [self showOutputStatus];
+    else if (job.tool == RSOutputCodes)
+        _status.stringValue = adjustText(@"无法复制条码文字，请重试。",@"Could not copy the code text. Try again.");
+    else _status.stringValue = adjustError(status);
+}
+
+- (void)reviewCodes:(NSString *)codes job:(RSAdjustJob *)job result:(RSAdjustResult *)result {
+    NSAlert *alert = adjustCodeReview(codes);
+    __weak RSAdjustmentWindow *owner = self;
+    void (^answer)(NSModalResponse) = ^(NSModalResponse response) {
+        RSAdjustmentWindow *window = owner;
+        if (!window || window->_sheetJob != job) return;
+        int status = ToolCancel;
+        @try {
+            if (response == NSAlertSecondButtonReturn && window->_finished && !window->_deferredFinish &&
+                !job.cancelled && window->_ready == result) {
+#ifdef RUSTSHOT_SMOKE
+                NSPasteboard *board = window->_offscreen ? window->_testBoard : NSPasteboard.generalPasteboard;
+#else
+                NSPasteboard *board = NSPasteboard.generalPasteboard;
+#endif
+                status = rsAdjustmentCopyCodes(board,codes) ? ToolOK : ToolSave;
+            }
+        } @catch (NSException *error) { status = ToolSave; }
+        [window endSheetJob:job status:status];
+    };
+#ifdef RUSTSHOT_SMOKE
+    if (_offscreen) {
+        _testReview = alert;
+        _sheetReply = ^(int status) { answer(status == ToolOK ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn); };
+        return;
+    }
+#endif
+    [alert beginSheetModalForWindow:_window completionHandler:answer];
+}
+
+- (void)continueExport:(RSAdjustJob *)job result:(RSAdjustResult *)result pixels:(id)pixels {
+    __weak RSAdjustmentWindow *owner = self;
+    RSAdjustmentDone done = ^(int status) { [owner endSheetJob:job status:status]; };
+    BOOL split = job.tool == RSOutputSplit;
+    BOOL accepted;
+#ifdef RUSTSHOT_SMOKE
+    if (_offscreen) {
+        accepted = split ? rsCheckAdjustmentSplit(pixels,result.options.size) :
+            rsCheckAdjustmentPDF(result.data,result.preview,result.options.size,_limits);
+        if (accepted) _sheetReply = [done copy];
+    } else
+#endif
+    {
+        accepted = split ? rsAdjustmentSplit(_window,pixels,done) :
+            rsAdjustmentPDF(_window,result.data,result.preview,result.options.size,_limits,done);
+    }
+    if (!accepted) {
+        [self endSheetJob:job status:ToolCancel];
+        _status.stringValue = adjustText(@"无法打开导出面板，请先完成其他导出后重试。",
+            @"Cannot start this export. Finish any other export and try again.");
+    } else if (_sheetJob == job) {
+        _status.stringValue = adjustText(@"导出期间可在菜单栏的进度菜单中取消，调整内容会保留。",
+            @"Once export starts, cancel from the progress menu in the menu bar. Your edits will be kept.");
+    }
+}
+
+- (void)acceptOutput:(RSAdjustJob *)job source:(id)source result:(RSAdjustResult *)result
+              pixels:(id)pixels codes:(NSString *)codes scanStatus:(int)scanStatus {
     if (!job || _comparisonJob != job) return;
     _comparisonJob = nil;
     [self controls];
     if (job.cancelled || !_finished || _source != source || _ready != result ||
-        _saving || _panel || _comparison) return;
+        _saving || _panel || _comparison || _sheetJob || _window.attachedSheet) return;
+#ifdef RUSTSHOT_SMOKE
+    if (!_offscreen)
+#endif
+    {
+        if (!_window.isVisible || _window.isMiniaturized || NSApp.isHidden) {
+            [self showOutputStatus];
+            return;
+        }
+    }
+    if (!pixels && job.tool != RSOutputCompare) {
+        _status.stringValue = adjustText(@"无法读取当前成品。请重新调整图片后重试。",
+            @"Cannot decode this output. Adjust the image and try again.");
+        return;
+    }
+    if (job.tool == RSOutputCodes && (scanStatus || !codes.length)) {
+        _status.stringValue = scanStatus == 6 ? adjustText(@"未找到含文字的二维码或条形码。",
+                @"No QR codes or barcodes with text found.") :
+            scanStatus == 5 ? adjustText(@"条码文字过长或含不安全字符。",
+                @"Code text is too long or contains unsafe characters.") :
+            scanStatus == 2 ? adjustText(@"正在识别其他条码，请稍后重试。",
+                @"Another scan is in progress. Try again shortly.") :
+            adjustText(@"无法识别条码，请重试。",@"Cannot scan codes. Try again.");
+        return;
+    }
+    if (job.tool == RSOutputSplit || job.tool == RSOutputPDF || job.tool == RSOutputCodes) {
+        _sheetJob = job;
+        [self controls];
+        [self showOutputStatus];
+        @try {
+            if (job.tool == RSOutputCodes) [self reviewCodes:codes job:job result:result];
+            else [self continueExport:job result:result pixels:pixels];
+        } @catch (NSException *exception) {
+            [self endSheetJob:job status:ToolCancel];
+            _status.stringValue = adjustText(@"无法打开工具，请重试。",@"Cannot open this tool. Try again.");
+        }
+        return;
+    }
 #ifdef RUSTSHOT_SMOKE
     NSRect visible = _offscreen ? NSMakeRect(-960,-600,960,600) :
         (_window.screen ?: NSScreen.mainScreen).visibleFrame;
 #else
     NSRect visible = (_window.screen ?: NSScreen.mainScreen).visibleFrame;
 #endif
-    NSWindow *window = rsAdjustmentComparison(source,pixels,result.options.format,visible);
+    NSWindow *window = job.tool == RSOutputMeasure ?
+        rsAdjustmentMeasure(pixels,result.options.format,visible) :
+        rsAdjustmentComparison(source,pixels,result.options.format,visible);
     if (!window) {
-        _status.stringValue = adjustText(@"无法对比当前成品。仍可另存副本或重试。",
+        _status.stringValue = job.tool == RSOutputMeasure ?
+            adjustText(@"无法打开取色与测量，请重试。",@"Cannot open Color & Measure. Try again.") :
+            adjustText(@"无法对比当前成品。仍可另存副本或重试。",
             @"Cannot compare the current output. Save a copy or try again.");
         return;
     }
     [self showOutputStatus];
     _comparison = window;
+    _childTool = job.tool;
     window.delegate = self;
 #ifdef RUSTSHOT_SMOKE
     if (_offscreen) return;
@@ -650,12 +864,34 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 }
 
 - (void)compareOutput:(id)sender {
-    if (_comparison) {
+    [self startOutput:RSOutputCompare];
+}
+
+- (void)startOutput:(RSOutputTool)tool {
+    if (![self canContinue]) return;
+    ToolSize size = _ready.options.size;
+    if (tool != RSOutputCompare && !rustshot_adjust_handoff_allowed(tool,size.width,size.height,_ready.data.length)) {
+        _status.stringValue = tool == RSOutputSplit && size.width == 1 && size.height == 1 ?
+            adjustText(@"分割至少需要两个像素。",@"Splitting requires at least two pixels.") :
+            adjustText(@"此工具最多接受 32 MiB 的成品，请减小尺寸或调整质量。",
+                @"This tool accepts up to 32 MiB. Reduce the size or adjust the quality.");
+        return;
+    }
+    if (_comparison && _childTool == tool) {
+#ifdef RUSTSHOT_SMOKE
+        if (_offscreen) return;
+#endif
         [_comparison makeKeyAndOrderFront:nil];
         return;
     }
-    RSAdjustJob *job = [self beginComparison];
-    if (!job) return;
+    [self retireComparison];
+    RSAdjustJob *job = [RSAdjustJob new];
+    job.tool = tool;
+    _comparisonJob = job;
+    [self controls];
+    _status.stringValue = tool == RSOutputCodes ?
+        adjustText(@"正在本机识别条码…",@"Scanning codes on this Mac…") :
+        adjustText(@"正在读取成品…",@"Reading output…");
     // Retain the exact oriented source and encoded revision. A stale
     // completion must never borrow a newer result or reopen a closed window.
     id source = _source;
@@ -670,10 +906,15 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     dispatch_async(_queue, ^{
         @autoreleasepool {
             id pixels = nil;
-            @try { pixels = adjustComparedPixels(data,options,limits,job); }
-            @catch (NSException *exception) {}
+            NSString *codes = nil;
+            int scanStatus = 0;
+            @try {
+                pixels = adjustComparedPixels(data,options,limits,job);
+                if (pixels && tool == RSOutputCodes && !job.cancelled)
+                    scanStatus = rsAdjustmentReadCodes(pixels,&codes);
+            } @catch (NSException *exception) { pixels = nil; }
             dispatch_block_t present = ^{
-                [owner acceptComparison:job source:source result:result pixels:pixels];
+                [owner acceptOutput:job source:source result:result pixels:pixels codes:codes scanStatus:scanStatus];
             };
 #ifdef RUSTSHOT_SMOKE
             if (handoff) { handoff(present); return; }
@@ -735,7 +976,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 }
 
 - (void)changed:(id)sender {
-    if (!_source || _panel || _saving) return;
+    if (!_source || _panel || _saving || _sheetJob) return;
     [self retireComparison];
     if (sender == _lock) [self linked];
     rsSelectQuality(&_qualityMemory,(RSStillFormat)_format.indexOfSelectedItem,_sliders[3]);
@@ -846,8 +1087,9 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 }
 
 - (void)save:(id)sender {
-    if (!_ready || _saving || _panel) return;
+    if (!_ready || _saving || _panel || _sheetJob) return;
     [self retireComparison];
+    [self showOutputStatus];
     RSStillFormat format = _ready.options.format;
     UTType *type = rsWebP(format) ? [UTType typeWithFilenameExtension:@"webp"] :
         format == RSStillJPEG ? UTTypeJPEG : UTTypePNG;
@@ -876,7 +1118,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     if (sender == _comparison) return YES;
-    if (_panel) return NO;
+    if (_panel || _sheetJob) return NO;
     if (!_saving) return YES;
     _closeAfterSave = YES;
     [self cancel:nil];
@@ -885,6 +1127,12 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 
 - (void)finish {
     if (!_finished) return;
+    if (_sheetJob) {
+        // A forcibly closed owner must not release the tools lock under a
+        // running export. The normal close button is disabled during a sheet.
+        _deferredFinish = YES;
+        return;
+    }
     [NSNotificationCenter.defaultCenter removeObserver:self name:RSUILanguageDidChange object:nil];
     [self retireComparison];
     [_delay invalidate];
@@ -962,9 +1210,11 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 }
 
 #ifdef RUSTSHOT_SMOKE
+#import "../../../scripts/macos_demo/adjust.h"
+
 + (int)checkComparison {
     // Hold the worker's reply until the simulated click is complete. The
-    // fixture needs no running event loop, picker, file or pasteboard.
+    // fixture uses a private pasteboard and no visible picker or user file.
     RSAdjustmentWindow *owner = [self new];
     owner->_offscreen = YES;
     owner->_queue = dispatch_queue_create("cc.alinko.eaclip.adjust-fixture",DISPATCH_QUEUE_SERIAL);
@@ -974,6 +1224,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     if (!original) return 30;
     RSAdjustResult *png = [RSAdjustResult new], *jpeg = [RSAdjustResult new];
     RSAdjustResult *webp = [RSAdjustResult new];
+    RSAdjustResult *barcode = [RSAdjustResult new];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block dispatch_block_t reply = nil;
     __block BOOL worker = NO;
@@ -993,7 +1244,8 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
                     CGImageRef input = (__bridge CGImageRef)original;
                     RSAdjustment a = {.size={24,40},.edits={.turns=1},.quality=90};
                     RSAdjustment b = {.size={1200,720},.format=RSStillJPEG,.quality=25};
-                    if (adjustRender(input,a,limits,[RSAdjustJob new],png) ||
+                    if (!adjustCodeOutput(barcode,limits) ||
+                        adjustRender(input,a,limits,[RSAdjustJob new],png) ||
                         adjustRender(input,b,limits,[RSAdjustJob new],jpeg)) return;
                     RSAdjustment c = a;
                     c.format = RSStillWebPLossy;
@@ -1023,6 +1275,12 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
         });
         if (!wait() || !valid) return 31;
         [owner buildWindow];
+        if (!owner->_image.clipsToBounds ||
+            NSIntersectsRect(owner->_image.frame,owner->_sourceLabel.frame)) return 96;
+        if (owner->_next.enabled || [owner outputMenu] ||
+            NSIntersectsRect(owner->_next.frame,owner->_compare.frame) ||
+            NSIntersectsRect(owner->_next.frame,owner->_cancel.frame) ||
+            NSWidth(owner->_next.frame) < owner->_next.intrinsicContentSize.width) return 70;
         if (owner->_window.visible || owner->_compare.enabled || owner->_save.enabled ||
             ![owner->_compare.title isEqual:adjustText(@"前后对比",@"Compare")] ||
             NSIntersectsRect(owner->_compare.frame,owner->_save.frame) ||
@@ -1048,6 +1306,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
         };
         RSAdjustResult *bad = [RSAdjustResult new];
         bad.options = png.options;
+        bad.preview = png.preview;
         bad.data = jpeg.data;
         if (!request(bad)) return 43;
         reply();
@@ -1074,6 +1333,76 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
             }
             if (owner->_comparison || rsCheckAdjustmentComparison(child,nil,RSStillPNG,(ToolSize){0})) return 37;
         }
+        // Drive the actual menu commands, but replace sheet presentation
+        // with hidden controls and hold the asynchronous completion.
+        BOOL (^invoke)(RSAdjustResult *,RSOutputTool) = ^BOOL(RSAdjustResult *output, RSOutputTool tool) {
+            owner->_ready = output;
+            owner->_sheetReply = nil;
+            [owner controls];
+            worker = NO;
+            reply = nil;
+            NSMenu *menu = [owner outputMenu];
+            NSMenuItem *item = [menu itemWithTag:tool];
+            if (!owner->_next.enabled || menu.numberOfItems != 4 || !item || item.target != owner ||
+                !output.menuToken || item.representedObject != output.menuToken ||
+                ![NSApp sendAction:item.action to:item.target from:item] ||
+                owner->_next.enabled || !owner->_comparisonJob || owner->_comparisonJob.tool != tool ||
+                [owner outputMenu] || !wait()) return NO;
+            return worker && reply != nil;
+        };
+        owner->_ready = png;
+        [owner controls];
+        NSMenu *oldMenu = [owner outputMenu];
+        owner->_ready = jpeg;
+        [owner continueItem:[oldMenu itemWithTag:RSOutputPDF]];
+        if (owner->_comparisonJob || owner->_sheetJob) return 71;
+        if (!invoke(bad,RSOutputSplit)) return 72;
+        reply();
+        if (owner->_sheetJob || owner->_ready != bad || !owner->_save.enabled || !owner->_next.enabled) return 73;
+        if (!invoke(png,RSOutputPDF)) return 74;
+        dispatch_block_t retired = reply;
+        [owner changed:nil];
+        if (!invoke(png,RSOutputMeasure)) return 75;
+        retired();
+        if (!owner->_comparisonJob || owner->_sheetJob) return 76;
+        reply();
+        NSWindow *measurement = owner->_comparison;
+        if (!rsCheckAdjustmentMeasure(measurement,png.options.size)) return 77;
+        if (!invoke(jpeg,RSOutputSplit) || owner->_comparison ||
+            rsCheckAdjustmentComparison(measurement,nil,RSStillPNG,(ToolSize){0})) return 78;
+        reply();
+        if (!owner->_sheetReply || !owner->_sheetJob || owner->_save.enabled || owner->_next.enabled ||
+            [owner windowShouldClose:owner->_window]) return 79;
+        RSAdjustmentDone cancelled = owner->_sheetReply;
+        [owner changed:nil];
+        cancelled(ToolCancel);
+        if (owner->_ready != jpeg || !owner->_save.enabled || !owner->_next.enabled) return 80;
+        if (!invoke(webp,RSOutputPDF)) return 81;
+        reply();
+        cancelled(ToolOK);
+        if (!owner->_sheetReply || !owner->_sheetJob || owner->_next.enabled) return 82;
+        owner->_sheetReply(ToolSave);
+        if (owner->_sheetJob || owner->_ready != webp || !owner->_save.enabled || !owner->_next.enabled) return 83;
+        owner->_testBoard = [NSPasteboard pasteboardWithUniqueName];
+        if (!owner->_testBoard) return 84;
+        NSInteger version = owner->_testBoard.changeCount;
+        if (!invoke(barcode,RSOutputCodes)) return 85;
+        reply();
+        NSScrollView *scroll = (NSScrollView *)owner->_testReview.accessoryView;
+        NSTextView *codes = (NSTextView *)scroll.documentView;
+        if (!owner->_sheetReply || ![codes isKindOfClass:NSTextView.class] ||
+            ![codes.string isEqual:@"AB12"] || codes.editable || codes.automaticLinkDetectionEnabled ||
+            owner->_testBoard.changeCount != version) return 86;
+        RSAdjustmentDone dismiss = owner->_sheetReply;
+        dismiss(ToolCancel);
+        dismiss(ToolOK);
+        if (owner->_testBoard.changeCount != version || owner->_ready != barcode || !owner->_save.enabled) return 87;
+        if (!invoke(barcode,RSOutputCodes)) return 88;
+        reply();
+        if (!owner->_sheetReply) return 89;
+        owner->_sheetReply(ToolOK);
+        if (![[owner->_testBoard stringForType:NSPasteboardTypeString] isEqual:@"AB12"] ||
+            owner->_ready != barcode || !owner->_next.enabled) return 90;
         // The exact same ready object can be selected again. The old job
         // cannot claim the new action even if its inputs compare equal.
         if (!request(png)) return 38;
@@ -1087,6 +1416,8 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
         if (owner->_source || owner->_ready || owner->_comparison || owner->_comparisonJob) return 41;
         return 0;
     } @finally {
+        [owner->_testBoard releaseGlobally];
+        owner->_sheetJob = nil;
         [owner finish];
         owner->_window.delegate = nil;
         [owner->_window close];
@@ -1096,11 +1427,16 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 @end
 
 #ifdef RUSTSHOT_SMOKE
+int rsAdjustmentDemo(id source) {
+    return [RSAdjustmentWindow recordAdjustment:source];
+}
+
 int rsAdjustmentComparisonSmoke(void) {
     if (!NSThread.isMainThread || !NSApp) return 42;
     int status = [RSAdjustmentWindow checkComparison];
     if (!status) puts("Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.");
     if (!status) puts("WebP adjustment previews and comparisons used the encoded bytes.");
+    if (!status) puts("Adjusted outputs continued to split, color and measure, barcode review and PDF without losing the draft.");
     return status;
 }
 #endif

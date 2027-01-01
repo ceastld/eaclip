@@ -91,6 +91,21 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
     return field;
 }
 
+// Match filter_actions' all-terms rule using the native label-only projection.
+static NSArray<NSString *> *queryWords(NSString *query) {
+    if (!query.length) return @[];
+    // Very long pasted strings keep the original single-query search cost.
+    if (query.length > 4096) return @[query];
+    NSArray<NSString *> *parts = [query componentsSeparatedByCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableOrderedSet<NSString *> *terms = [NSMutableOrderedSet orderedSet];
+    for (NSString *word in parts) {
+        if (word.length) [terms addObject:word];
+        if (terms.count > 64) return @[query];
+    }
+    return terms.array;
+}
+
 @implementation ECTextTools
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return self.rows.count; }
 - (NSInteger)selected {
@@ -135,6 +150,7 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
     if (self.finished || self.committing) return;
     NSString *query = [self.search.stringValue stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSArray<NSString *> *words = queryWords(query);
     NSMenuItem *option = self.filter.selectedItem;
     NSMutableArray<NSNumber *> *matches = [NSMutableArray array];
     NSInteger old = [self selected];
@@ -143,10 +159,16 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
         if ((option.tag == 1 && ![item[@"common"] boolValue]) ||
             (option.tag == 2 && ![item[@"builtin"] boolValue]) ||
             (option.representedObject && ![item[@"group"] isEqual:option.representedObject])) continue;
-        if (query.length && ![item[@"title"] localizedStandardContainsString:query] &&
-            ![item[@"group"] localizedStandardContainsString:query] &&
-            ![item[@"kind"] localizedStandardContainsString:query]) continue;
-        [matches addObject:@(i)];
+        BOOL found = YES;
+        for (NSString *word in words) {
+            if (![item[@"title"] localizedStandardContainsString:word] &&
+                ![item[@"group"] localizedStandardContainsString:word] &&
+                ![item[@"kind"] localizedStandardContainsString:word]) {
+                found = NO;
+                break;
+            }
+        }
+        if (found) [matches addObject:@(i)];
     }
     self.refreshing = YES;
     self.rows = matches;
@@ -248,7 +270,7 @@ static NSTextField *label(NSView *container, NSString *title, NSRect frame, BOOL
         (en ? @"Preview changes without editing the original" : @"查看处理前后的文字，保留原记录");
     label(view,note,NSMakeRect(276,426,442,22),NO);
     self.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(16,390,246,27)];
-    self.search.placeholderString = en ? @"Find an action or group" : @"搜索规则或分组";
+    self.search.placeholderString = en ? @"Find by name, group or type" : @"搜索名称、分组或类型，空格分词";
     self.search.maximumRecents = 0;
     self.search.delegate = self;
     [view addSubview:self.search];
@@ -538,23 +560,23 @@ int main(void) {
         REQUIRE(!copies);
         NSData *text = [@"中文🧭\n<em>plain</em>" dataUsingEncoding:NSUTF8StringEncoding];
         uint64_t first = sentSerial;
-        panel.search.stringValue = @"本地表达式";
+        panel.search.stringValue = @"  本地表达式　work  摘要 ";
         [panel filterChanged:nil];
         REQUIRE(panel.rows.count == 1 && sentRow == 3 && sentSerial != first);
         NSData *result = [@"摘要 中文🧭" dataUsingEncoding:NSUTF8StringEncoding];
         REQUIRE(ec_rules_result(77,3,sentSerial,text.bytes,text.length,result.bytes,result.length,true));
         REQUIRE(panel.applyButton.enabled && [panel.output.string isEqual:@"摘要 中文🧭"]);
         uint64_t reviewed = sentSerial;
-        panel.search.stringValue = @"编辑";
+        panel.search.stringValue = @"后缀  WRAP 编辑";
         [panel filterChanged:nil];
         REQUIRE(panel.rows.count == 1 && sentRow == 1 && sentSerial != first);
         REQUIRE(!panel.applyButton.enabled && !panel.output.string.length);
         REQUIRE(!ec_rules_result(77,3,reviewed,text.bytes,text.length,result.bytes,result.length,true));
         REQUIRE(!ec_rules_result(77,0,first,text.bytes,text.length,text.bytes,text.length,true));
-        panel.search.stringValue = @"missing";
+        panel.search.stringValue = @"Work 编辑";
         [panel filterChanged:nil];
         REQUIRE(!panel.rows.count && sentRow == -1 && !panel.empty.hidden);
-        panel.search.stringValue = @"";
+        panel.search.stringValue = @" \t　";
         [panel.filter selectItemAtIndex:2];
         [panel filterChanged:nil];
         REQUIRE(panel.rows.count == 1 && sentRow == 2);
@@ -581,6 +603,13 @@ int main(void) {
         ec_rules_close(77);
         REQUIRE(!active && !panel.output.string.length && !panel.input.string.length);
         panel = fixture(78,YES);
+        panel.search.stringValue = @"wrap  Work Prefix";
+        [panel filterChanged:nil];
+        REQUIRE(panel.rows.count == 1 && sentRow == 0);
+        [panel.filter selectItemAtIndex:2];
+        [panel filterChanged:nil];
+        REQUIRE(!panel.rows.count && sentRow == -1 && !panel.applyButton.enabled);
+        printf("Text action search matched all terms across visible labels and retired stale previews.\n");
         [panel manage:nil];
         REQUIRE(sent == ECManage && sentLease == 78);
         ec_rules_close(78);

@@ -338,7 +338,8 @@ typedef NS_ENUM(NSInteger, RSPinOperation) {
     RSNone, RSCrop, RSPick, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSUndo, RSReadText, RSRedact, RSRedo,
     RSGray, RSInvert, RSLighter, RSDarker, RSMarkHits,
     RSMarkHighlight, RSMarkUnderline = RSMarkHighlight+RSFindUnderline,
-    RSMarkWave = RSMarkHighlight+RSFindWave, RSMarkStrike = RSMarkHighlight+RSFindStrike
+    RSMarkWave = RSMarkHighlight+RSFindWave, RSMarkStrike = RSMarkHighlight+RSFindStrike,
+    RSResetImage
 };
 enum { RSPinFindYellow = 0xffd100 };
 
@@ -351,22 +352,44 @@ static uint32_t pinMarkColor(RSPinOperation op, uint32_t selected) {
     return rsMarkRGB((RSFindInk){op-RSMarkHighlight,selected},0xffd54f);
 }
 
-static BOOL pinColorOperation(RSPinOperation op) {
-    return op == RSGray || op == RSInvert || op == RSLighter || op == RSDarker;
-}
-
 // The separate annotation editor owns its own tool numbers. These are
 // unmodified digits on the idle image panel only.
 static const RSPinOperation pinImageKeys[] = {
-    RSRight, RSLeft, RSMirrorX, RSMirrorY, RSGray, RSInvert, RSLighter, RSDarker
+    RSResetImage, RSRight, RSLeft, RSMirrorX, RSMirrorY, RSGray, RSInvert, RSLighter, RSDarker
 };
 static RSPinOperation pinImageKey(NSString *key) {
     if (key.length != 1) return RSNone;
     unichar c = [key characterAtIndex:0];
-    return c >= '1' && c <= '8' ? pinImageKeys[c-'1'] : RSNone;
+    return c >= '0' && c <= '8' ? pinImageKeys[c-'0'] : RSNone;
 }
 static BOOL pinImageOperation(RSPinOperation op) {
-    return (op >= RSRight && op <= RSMirrorY) || pinColorOperation(op);
+    return (op >= RSRight && op <= RSMirrorY) || (op >= RSGray && op <= RSDarker) || op == RSResetImage;
+}
+
+// Keep the ABI in sync with pin_adjustments.rs. Geometry is applied before
+// tinting, using the same quarter-turn and flip composition as Windows.
+typedef struct {
+    uint8_t turns, flipX, flipY, gray, invert;
+    int8_t brightness;
+} RSPinTuning;
+extern RSPinTuning rustshot_pin_tune(RSPinTuning previous, uint8_t digit);
+extern bool rustshot_pin_tint(RSPinTuning tuning, uint8_t *rgba, size_t width, size_t height);
+
+static BOOL pinHasTuning(RSPinTuning t) {
+    return t.turns || t.flipX || t.flipY || t.gray || t.invert || t.brightness;
+}
+
+static RSPinTuning pinTune(RSPinTuning previous, RSPinOperation op) {
+    for (uint8_t digit=0;digit<sizeof(pinImageKeys)/sizeof(*pinImageKeys);++digit)
+        if (pinImageKeys[digit] == op) return rustshot_pin_tune(previous,digit);
+    return previous;
+}
+
+static BOOL pinTuneEnabled(RSPinTuning t, RSPinOperation op) {
+    if (op == RSResetImage) return pinHasTuning(t);
+    if (op == RSLighter) return t.brightness < 100;
+    if (op == RSDarker) return t.brightness > -100;
+    return YES;
 }
 
 typedef NS_ENUM(NSInteger, RSTextOutput) { RSTextCopyImage, RSTextSaveImage, RSTextQuickImage };
@@ -386,24 +409,6 @@ static CGContextRef pinBitmap(size_t w, size_t h, void *pixels) {
         kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(space);
     return ctx;
-}
-
-// Same RGB weights and 25/255 brightness step as pin_model.rs. Work in
-// premultiplied RGBA so completely transparent pixels stay zero.
-static void pinAdjustColors(uint8_t *rgba, size_t count, RSPinOperation op) {
-    for (size_t i=0; i<count; ++i, rgba+=4) {
-        int a = rgba[3];
-        if (op == RSGray) {
-            int gray = (rgba[0]*77 + rgba[1]*150 + rgba[2]*29 + 128) >> 8;
-            rgba[0] = rgba[1] = rgba[2] = MIN(a,gray);
-        } else {
-            int delta = ((a * 25 + 127) / 255) * (op == RSLighter ? 1 : -1);
-            for (int c=0; c<3; ++c) {
-                int n = op == RSInvert ? a-rgba[c] : rgba[c]+delta;
-                rgba[c] = MAX(0,MIN(a,n));
-            }
-        }
-    }
 }
 
 // Vision and Core Graphics both use bottom-left coordinates. Work at original
@@ -467,26 +472,26 @@ static CGImageRef pinTextMark(CGImageRef image, NSArray<NSValue *> *boxes,
 
 // Always create independent pixels. A sub-image retaining the source bitmap
 // would keep cropped material resident even after its history entry expires.
-static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) CF_RETURNS_RETAINED;
-static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) {
+static CGImageRef renderPin(CGImageRef image, RSPinTuning t, CGRect crop) CF_RETURNS_RETAINED;
+static CGImageRef renderPin(CGImageRef image, RSPinTuning t, CGRect crop) {
     if (!image) return NULL;
     CGFloat w = CGImageGetWidth(image), h = CGImageGetHeight(image);
     CGSize size = CGSizeMake(w, h);
     CGAffineTransform matrix;
-    switch (op) {
-        case RSGray: case RSInvert: case RSLighter: case RSDarker:
-            matrix = CGAffineTransformIdentity;
-            break;
-        case RSRight: size = CGSizeMake(h, w); matrix = CGAffineTransformMake(0,-1,1,0,0,w); break;
-        case RSLeft: size = CGSizeMake(h, w); matrix = CGAffineTransformMake(0,1,-1,0,h,0); break;
-        case RSMirrorX: matrix = CGAffineTransformMake(-1,0,0,1,w,0); break;
-        case RSMirrorY: matrix = CGAffineTransformMake(1,0,0,-1,0,h); break;
-        case RSCrop:
-            if (CGRectIsEmpty(crop) || !CGRectContainsRect(CGRectMake(0,0,w,h), crop)) return NULL;
-            size = crop.size;
-            matrix = CGAffineTransformMakeTranslation(-crop.origin.x, CGRectGetMaxY(crop) - h);
-            break;
-        default: return NULL;
+    if (!CGRectIsEmpty(crop)) {
+        if (!CGRectContainsRect(CGRectMake(0,0,w,h),crop) || pinHasTuning(t)) return NULL;
+        size = crop.size;
+        matrix = CGAffineTransformMakeTranslation(-crop.origin.x,CGRectGetMaxY(crop)-h);
+    } else {
+        switch (t.turns) {
+            case 0: matrix = CGAffineTransformIdentity; break;
+            case 1: size = CGSizeMake(h,w); matrix = CGAffineTransformMake(0,-1,1,0,0,w); break;
+            case 2: matrix = CGAffineTransformMake(-1,0,0,-1,w,h); break;
+            case 3: size = CGSizeMake(h,w); matrix = CGAffineTransformMake(0,1,-1,0,h,0); break;
+            default: return NULL;
+        }
+        if (t.flipX) matrix = CGAffineTransformConcat(matrix,CGAffineTransformMake(-1,0,0,1,size.width,0));
+        if (t.flipY) matrix = CGAffineTransformConcat(matrix,CGAffineTransformMake(1,0,0,-1,0,size.height));
     }
     if (!size.width || !size.height || size.width * size.height > MaxPixels) return NULL;
     CGContextRef ctx = pinBitmap(size.width, size.height, NULL);
@@ -494,13 +499,22 @@ static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop)
     CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
     CGContextConcatCTM(ctx, matrix);
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
-    if (pinColorOperation(op)) {
+    if (t.gray || t.invert || t.brightness) {
         CGContextFlush(ctx);
-        pinAdjustColors(CGBitmapContextGetData(ctx),(size_t)w*(size_t)h,op);
+        if (!rustshot_pin_tint(t,CGBitmapContextGetData(ctx),size.width,size.height)) {
+            CGContextRelease(ctx);
+            return NULL;
+        }
     }
     CGImageRef result = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return result;
+}
+
+static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) CF_RETURNS_RETAINED;
+static CGImageRef transformPin(CGImageRef image, RSPinOperation op, CGRect crop) {
+    if (op == RSCrop) return CGRectIsEmpty(crop) ? NULL : renderPin(image,(RSPinTuning){0},crop);
+    return pinImageOperation(op) ? renderPin(image,pinTune((RSPinTuning){0},op),CGRectZero) : NULL;
 }
 
 static NSString *pinHex(CGImageRef image, size_t x, size_t y) {
@@ -614,6 +628,8 @@ static BOOL pinDocumentFits(RSEPinDocument *document, NSUInteger room) {
 @property(nonatomic,copy) NSData *png;
 @property(nonatomic,copy) NSString *text;
 @property(nonatomic,strong) RSEPinDocument *document;
+@property(nonatomic,copy) NSData *tuningBase;
+@property(nonatomic) RSPinTuning tuning;
 @property(nonatomic) BOOL privatePixels;
 @property(nonatomic,readonly) NSUInteger bytes;
 @end
@@ -628,6 +644,11 @@ static BOOL pinDocumentFits(RSEPinDocument *document, NSUInteger room) {
 @property(nonatomic,copy) NSArray<RSPinStep *> *past, *future;
 @property(nonatomic,strong) RSEPinDocument *document;
 @property(nonatomic) NSUInteger documentBytes;
+// The last committed, flattened PNG before a run of image adjustments.
+// Never exported to the clipboard, closed-pin queue or session snapshots.
+@property(nonatomic,copy) NSData *tuningBase;
+@property(nonatomic) RSPinTuning tuning;
+@property(nonatomic) NSUInteger extraBaseBytes;
 @property(nonatomic) RSPinPrivacy privacy;
 @property(nonatomic) NSUInteger cost;
 @end
@@ -641,13 +662,22 @@ static RSPinStep *pinHistoryTarget(RSPinHistory *history, RSPinOperation op) {
 static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
     if (!history) history = [RSPinHistory new];
     history.privacy = (RSPinPrivacy){YES,YES};
-    history.cost -= history.documentBytes;
+    history.cost -= history.documentBytes + history.extraBaseBytes;
     history.documentBytes = 0;
     history.document = nil;
+    history.extraBaseBytes = 0;
+    history.tuningBase = nil;
+    history.tuning = (RSPinTuning){0};
     // A previously safe crop, or an old redo branch, can contain the same
     // text the user just marked private. Cancelling review cannot clear it.
-    for (RSPinStep *step in history.past) { step.privatePixels = YES; step.document = nil; }
-    for (RSPinStep *step in history.future) { step.privatePixels = YES; step.document = nil; }
+    for (NSArray *stack in @[history.past ?: @[],history.future ?: @[]]) {
+        for (RSPinStep *step in stack) {
+            step.privatePixels = YES;
+            step.document = nil;
+            step.tuningBase = nil;
+            step.tuning = (RSPinTuning){0};
+        }
+    }
     return history;
 }
 
@@ -659,6 +689,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic, copy) NSString *preview;
 @property(nonatomic, weak) NSImageView *managerImage;
 @property(nonatomic, weak) NSTextField *managerTitle;
+@property(nonatomic, weak) NSButton *managerCopy;
 @property(nonatomic) NSUInteger cost;
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
@@ -1139,7 +1170,7 @@ static NSDictionary *textStyle(CGFloat size) {
         RSPinPanel *pin = (RSPinPanel *)self.window;
         ++pin.contentEpoch;
         pin.editingAccess.revoked = YES;
-        pin.cost -= pin.history.documentBytes;
+        pin.cost -= pin.history.documentBytes + pin.history.extraBaseBytes;
         pin.history = pinProtectHistory(pin.history);
         [pin concealManagerPreview];
         [shelf() refresh];
@@ -1430,7 +1461,8 @@ static NSDictionary *textStyle(CGFloat size) {
         }
         RSPinOperation imageKey = pinImageKey(event.charactersIgnoringModifiers);
         if (imageKey && pin.picture) {
-            if (!event.isARepeat && !pin.comparison && pin.png && !self.tool && !self.find && !self.readingRequest &&
+            if ((!event.isARepeat || imageKey == RSLighter || imageKey == RSDarker) &&
+                !pin.comparison && !pin.privacy.current && pin.png && !self.tool && !self.find && !self.readingRequest &&
                 !pin.locked && !pin.working && !pin.redacting && !pin.scan && !pin.attachedSheet &&
                 pin.visible && !pin.ignoresMouseEvents && !shelf().confirming &&
                 !shelf().recent.terminating && !shelf().recent.restoring &&
@@ -2066,15 +2098,62 @@ static void pinFitStep(NSMutableArray<RSPinStep *> *steps, NSUInteger distance, 
     RSPinStep *flat = [RSPinStep new];
     flat.png = step.png;
     flat.privatePixels = protect || step.privatePixels;
+    if (!flat.privatePixels) {
+        flat.tuningBase = step.tuningBase;
+        flat.tuning = step.tuning;
+    }
     steps[index] = flat;
+}
+
+// A base normally shares a history PNG. When that step ages out, retain and
+// charge the base exactly once across both stacks. Use identity, never hash
+// or compare the bytes of a potentially large PNG on the main thread.
+static NSUInteger pinExtraBases(NSArray<RSPinStep *> *past, NSArray<RSPinStep *> *future,
+                                NSData *output, NSData *base) {
+    NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    [seen addObject:output];
+    for (RSPinStep *step in past) [seen addObject:step.png];
+    for (RSPinStep *step in future) [seen addObject:step.png];
+    NSUInteger bytes = 0;
+    if (base && ![seen containsObject:base]) { bytes = base.length; [seen addObject:base]; }
+    for (NSArray *stack in @[past,future]) for (RSPinStep *step in stack) {
+        NSData *original = step.tuningBase;
+        if (original && ![seen containsObject:original]) {
+            bytes += original.length;
+            [seen addObject:original];
+        }
+    }
+    return bytes;
+}
+
+static BOOL pinFitBases(RSPinHistory *next, NSData *output, NSUInteger live, NSUInteger budget,
+                         BOOL undo) {
+    NSMutableArray<RSPinStep *> *past = [next.past mutableCopy], *future = [next.future mutableCopy];
+    NSUInteger limit = MIN(budget-live,(NSUInteger)MaxPinHistoryBytes);
+    NSUInteger extra = pinExtraBases(past,future,output,next.tuningBase);
+    while (next.cost-live+extra > limit) {
+        // Preserve the immediate inverse. If even it and the bases cannot fit,
+        // fail the operation before changing the current pin or either stack.
+        NSMutableArray<RSPinStep *> *inverse = undo ? future : past, *other = undo ? past : future;
+        NSMutableArray<RSPinStep *> *trim = inverse.count > 1 && inverse.count >= other.count ? inverse : other;
+        if (!trim.count) return NO;
+        next.cost -= trim.firstObject.bytes;
+        [trim removeObjectAtIndex:0];
+        extra = pinExtraBases(past,future,output,next.tuningBase);
+    }
+    next.past = past;
+    next.future = future;
+    next.extraBaseBytes = extra;
+    next.cost += extra;
+    return YES;
 }
 
 static RSPinHistory *pinRasterPlan(RSPinHistory *history, RSPinOperation op, CGImageRef image,
                                    NSData *current, NSData *png, NSUInteger budget,
                                    RSEPinDocument *document, BOOL sensitive) {
     if (!current.length || current.length > MaxEncoded) return nil;
+    RSPinStep *target = pinHistoryTarget(history,op);
     if (op == RSUndo || op == RSRedo) {
-        RSPinStep *target = pinHistoryTarget(history,op);
         if (!target || target.png != png) return nil;
         document = target.document;
     }
@@ -2088,6 +2167,31 @@ static RSPinHistory *pinRasterPlan(RSPinHistory *history, RSPinOperation op, CGI
     // every prior background. Undo may show those PNGs only within this pin.
     BOOL protect = sensitive || op == RSRedact || op == RSCrop;
     if (protect) next.privacy = (RSPinPrivacy){next.privacy.current,YES};
+    else {
+        if (!prior.privatePixels) {
+            prior.tuningBase = history.tuningBase;
+            if (prior.tuningBase) prior.tuning = history.tuning;
+        }
+        if (!next.privacy.current && target) {
+            next.tuningBase = target.tuningBase;
+            next.tuning = target.tuning;
+        } else if (!next.privacy.current && pinImageOperation(op)) {
+            RSPinTuning previous = history.tuningBase ? history.tuning : (RSPinTuning){0};
+            next.tuning = pinTune(previous,op);
+            if (pinHasTuning(next.tuning)) next.tuningBase = history.tuningBase ?: current;
+            else {
+                if (history.tuningBase != png) return nil;
+                // Only an exact return to the safe, unadjusted PNG can revive
+                // its still-resident layer attachment. Never search by content.
+                for (RSPinStep *step in history.past.reverseObjectEnumerator) {
+                    if (step.png != png || step.tuningBase) continue;
+                    if (!step.privatePixels) document = step.document;
+                    break;
+                }
+            }
+        }
+        if (!pinFitBases(next,png,live,budget,op == RSUndo)) return nil;
+    }
     NSUInteger extra = budget-next.cost;
     if (!protect && !next.privacy.current && pinDocumentFits(document,extra)) {
         next.document = document;
@@ -2328,6 +2432,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     // on the main queue and may run after a snapshot dialog opens.
     self.managerImage.image = nil;
     self.managerTitle.stringValue = @"•••";
+    self.managerCopy.enabled = NO;
 }
 - (void)orderOut:(id)sender {
     self.titleUI.suspended = YES;
@@ -2539,15 +2644,23 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (NSString *)replaceRaster:(CGImageRef)image png:(NSData *)png operation:(RSPinOperation)op
                   document:(RSEPinDocument *)document sensitive:(BOOL)sensitive {
-    if (op != RSUndo && op != RSRedo && op != RSRedact && !sensitive && !document &&
+    // A symmetric flip or gray-on-gray can change the checked command state
+    // even if the raster is identical. Reset must still restore the source PNG.
+    if (!pinImageOperation(op) && op != RSUndo && op != RSRedo && op != RSRedact && !sensitive && !document &&
         (op != RSNone || !self.history.document) && [png isEqualToData:self.png]) return nil;
     RSPinShelf *owner = shelf();
     NSUInteger budget = pinAvailable(owner,self);
     RSPinHistory *change = pinRasterPlan(self.history,op,image,self.png,png,budget,document,sensitive);
     if (!change) {
         NSUInteger minimum = pinReplacementCost(image,png.length) + self.png.length;
-        if (minimum > budget && minimum <= pinSpaceAfterTrim(owner,self))
-            change = pinRasterPlan(self.history,op,image,self.png,png,minimum,document,sensitive);
+        NSUInteger available = pinSpaceAfterTrim(owner,self);
+        if (available > budget && minimum <= available) {
+            // If the base aged out, the immediate inverse may require more
+            // than its PNG alone. Never reclaim another pin's live document.
+            NSUInteger need = self.history.tuningBase || pinHistoryTarget(self.history,op).tuningBase ?
+                              available : minimum;
+            if (need > budget) change = pinRasterPlan(self.history,op,image,self.png,png,need,document,sensitive);
+        }
     }
     NSString *tooLarge = label(@"图片太大，请缩小选区或关闭其他贴图。",@"Reduce the selection or close other pins.");
     if (!change) return tooLarge;
@@ -2993,9 +3106,13 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (self.comparison || self.working || shelf().confirming || !self.picture) return;
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     BOOL marking = pinMarkOperation(op);
-    BOOL adjustment = pinImageOperation(op) || op == RSMarkHits || marking;
-    if (pinImageOperation(op) && (self.scan || canvas.find || canvas.readingRequest ||
-                                  shelf().recent.restoring)) return;
+    BOOL tune = pinImageOperation(op);
+    BOOL adjustment = tune || op == RSMarkHits || marking;
+    NSData *base = tune ? self.history.tuningBase : nil;
+    RSPinTuning previous = base ? self.history.tuning : (RSPinTuning){0};
+    if (tune && (!self.png || self.privacy.current || self.scan || canvas.find || canvas.readingRequest ||
+                 shelf().recent.restoring || !pinTuneEnabled(previous,op))) return;
+    RSPinTuning settings = tune ? pinTune(previous,op) : (RSPinTuning){0};
     if (adjustment && (self.locked || self.finishingPin || self.redacting || self.input ||
         self.ignoresMouseEvents || !self.visible || self.attachedSheet || shelf().recent.terminating ||
         ![shelf().pins containsObject:self] || canvas.reading.reviewing ||
@@ -3025,13 +3142,24 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     // A worker gets one immutable input. Leave both history stacks intact
     // until the complete replacement is decoded and still fits this shelf.
     BOOL moving = op == RSUndo || op == RSRedo;
-    NSData *restore = pinHistoryTarget(self.history,op).png;
+    NSData *restore = moving ? pinHistoryTarget(self.history,op).png : (pinHasTuning(settings) ? nil : base);
     NSUInteger epoch = self.contentEpoch, generation = shelf().generation;
     NSUInteger allowance = pinSpaceAfterTrim(shelf(),self);
     id pixels = nil;
-    if (moving) {
+    if (moving || restore) {
         if (!restore || self.locked) return;
         allowance -= MIN(allowance,self.png.length);
+    } else if (base) {
+        // The retained PNG is already charged. While regenerating the new
+        // raster we also need room for one temporary decoded base.
+        NSUInteger room = pinAvailable(shelf(),nil);
+        size_t bytes = (size_t)self.picture.size.width*(size_t)self.picture.size.height*4;
+        if (bytes > room/2) {
+            [shelf() report:label(@"调整图片需要更多内存，请关闭其他贴图。",
+                                  @"Close other pins to make room for this adjustment.")];
+            return;
+        }
+        allowance = room-bytes+base.length;
     } else {
         CGImageRef source = [self.picture CGImageForProposedRect:NULL context:nil hints:nil];
         if (!source) return;
@@ -3052,12 +3180,19 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
             NSData *png = nil;
             id result = nil;
             @try {
-                if (moving) result = CFBridgingRelease(decodeBounded(restore, NO, &png, allowance));
+                if (restore) result = CFBridgingRelease(decodeBounded(restore, NO, &png, allowance));
                 else {
-                    CGImageRef processed = op == RSRedact
-                        ? rsPinRedact((__bridge CGImageRef)pixels,boxes)
-                        : markSource ? pinTextMark((__bridge CGImageRef)pixels,boxes,mark,markColor)
-                        : transformPin((__bridge CGImageRef)pixels, op, crop);
+                    NSData *decoded = nil;
+                    CGImageRef input = base ? decodeBounded(base,NO,&decoded,allowance) : (__bridge CGImageRef)pixels;
+                    CGImageRef processed = NULL;
+                    @try {
+                        processed = tune ? renderPin(input,settings,CGRectZero)
+                            : op == RSRedact ? rsPinRedact(input,boxes)
+                            : markSource ? pinTextMark(input,boxes,mark,markColor)
+                            : transformPin(input,op,crop);
+                    } @finally {
+                        if (base && input) CGImageRelease(input);
+                    }
                     result = CFBridgingRelease(processed);
                     if (result) png = pngData((__bridge CGImageRef)result);
                 }
@@ -3074,6 +3209,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
                 if ((moving || adjustment) && (pin.contentEpoch != epoch || shelf().generation != generation ||
                     pin.locked || pin.finishingPin || !pin.visible || pin.ignoresMouseEvents ||
                     shelf().confirming || shelf().recent.terminating ||
+                    (tune && (pin.privacy.current || pin.history.tuningBase != base)) ||
                     (markSource && ![markSource matchesPin:pin]) ||
                     (moving && pinHistoryTarget(pin.history,op).png != restore))) return;
                 CGImageRef image = (__bridge CGImageRef)result;
@@ -3091,7 +3227,8 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (self.comparison || self.working || item.tag == RSMarkHits || pinMarkOperation(item.tag)) return;
     if (item.tag == RSPick && (![item.representedObject isEqual:@[@(shelf().generation),@(self.contentEpoch)]] ||
         item.target != self || !item.enabled || ((RSPinCanvas *)self.contentView).tool || !pinCanPick(self))) return;
-    if (pinImageOperation(item.tag) && ![item.representedObject isEqual:@(self.contentEpoch)]) return;
+    if (pinImageOperation(item.tag) && (!item.enabled || item.target != self ||
+        ![item.representedObject isEqual:@(self.contentEpoch)])) return;
     if (item.tag == RSPick || item.tag == RSCrop)
         [(RSPinCanvas *)self.contentView selectTool:item.tag];
     else if (item.tag == RSUndo || item.tag == RSRedo) {
@@ -3202,6 +3339,9 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         tools.autoenablesItems = NO;
         transform.submenu = tools;
         NSMenuItem *adjust = menuAction(menu,label(@"图像调整",@"Image Adjustments"),nil,NULL);
+        RSPinTuning tuning = self.history.tuningBase ? self.history.tuning : (RSPinTuning){0};
+        if (tuning.brightness) adjust.title = [NSString stringWithFormat:
+            label(@"图像调整 · 亮度 %+d%%",@"Image Adjustments · Brightness %+d%%"),(int)tuning.brightness];
         NSMenu *colors = [[NSMenu alloc] initWithTitle:adjust.title];
         colors.autoenablesItems = NO;
         NSArray *names = @[label(@"向右旋转 90°", @"Rotate Right 90°"), label(@"向左旋转 90°", @"Rotate Left 90°"),
@@ -3211,12 +3351,24 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
         for (NSUInteger i=0; i<names.count; ++i) {
             NSString *title = [NSString stringWithFormat:@"%@    %lu", names[i], (unsigned long)i+1];
             NSMenuItem *action = menuAction(i < 4 ? tools : colors,title,self,@selector(operate:));
-            action.tag = pinImageKeys[i];
+            action.tag = pinImageKeys[i+1];
             action.representedObject = @(self.contentEpoch);
+            action.enabled = pinTuneEnabled(tuning,action.tag);
+            BOOL on = (action.tag == RSMirrorX && tuning.flipX) || (action.tag == RSMirrorY && tuning.flipY) ||
+                (action.tag == RSGray && tuning.gray) || (action.tag == RSInvert && tuning.invert);
+            action.state = on ? NSControlStateValueOn : NSControlStateValueOff;
         }
+        [colors addItem:NSMenuItem.separatorItem];
+        NSMenuItem *reset = menuAction(colors,label(@"重置全部图像处理    0",@"Reset All Adjustments    0"),
+                                       self,@selector(operate:));
+        reset.tag = RSResetImage;
+        reset.representedObject = @(self.contentEpoch);
+        reset.enabled = pinTuneEnabled(tuning,RSResetImage);
+        reset.toolTip = label(@"重置当前图片的旋转、翻转、灰度、反色和亮度。保留裁剪、打码及已应用的标注。",
+                              @"Reset rotation, flips, grayscale, inversion and brightness. Keep crops, redactions and applied marks.");
         adjust.submenu = colors;
-        transform.enabled = adjust.enabled = !self.working && !self.locked && !self.redacting &&
-            !self.scan && !canvas.find && canvas.tool == RSNone;
+        transform.enabled = adjust.enabled = !self.working && !self.locked && !self.redacting && !self.privacy.current &&
+            !self.scan && !canvas.find && !canvas.readingRequest && canvas.tool == RSNone;
     } else if (!self.png) {
         menuAction(menu, label(@"编辑文字…  空格", @"Edit Text…  Space"), self, @selector(editText:)).enabled = !self.working && !self.locked;
     }
@@ -3317,6 +3469,35 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 }
 
 #import "macos_pin_manager.h"
+
+// A manager command belongs to the displayed row, not to whatever the pin
+// contains when AppKit eventually delivers the click. Do not retain a raster
+// or text through a button whose row has already been removed.
+@interface RSPinManagerCopyButton : NSButton
+@property(nonatomic,weak) RSPinRowButton *row;
+@property(nonatomic,weak) id source;
+@property(nonatomic) NSUInteger generation;
+- (void)copyDisplayedPin:(id)sender;
+@end
+@implementation RSPinManagerCopyButton
+- (void)copyDisplayedPin:(id)sender {
+    RSPinRowButton *row = self.row;
+    RSPinShelf *owner = row.owner;
+    RSPinPanel *pin = row.pin;
+    if (sender != self || !self.enabled || self.hidden || !owner || owner != pinShelf ||
+        owner.generation != self.generation || !pin || pin.managerCopy != self ||
+        self.superview != owner.list.documentView || self.window != owner.manager ||
+        ![row canChange] || !pinCanLocate(pin)) return;
+#ifdef RUSTSHOT_SMOKE
+    if (!pinDirectFixture && !owner.manager.visible) return;
+#else
+    if (!owner.manager.visible) return;
+#endif
+    id content = (id)pin.picture ?: pin.text;
+    if (!content || content != self.source || (pin.picture && !pin.managerImage.image)) return;
+    [pin copyContent:self];
+}
+@end
 
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
@@ -3557,10 +3738,23 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         button(doc, NSMakeRect(228, y + 16, 62, 30), pin.visible ? label(@"隐藏", @"Hide") : label(@"显示", @"Show"),
                pin, @selector(toggleVisible:));
         button(doc, NSMakeRect(290, y + 16, 76, 30), label(@"恢复", @"Restore"), pin, @selector(recover:));
-        button(doc, NSMakeRect(366, y + 16, 64, 30), label(@"复制", @"Copy"), pin, @selector(copyContent:));
         RSPinRowButton *more = [[RSPinRowButton alloc] initWithFrame:NSMakeRect(430, y + 16, 52, 30)];
         more.owner = self;
         more.pin = pin;
+        RSPinManagerCopyButton *copyButton = [[RSPinManagerCopyButton alloc]
+            initWithFrame:NSMakeRect(366, y + 16, 64, 30)];
+        copyButton.row = more;
+        copyButton.generation = self.generation;
+        copyButton.bezelStyle = NSBezelStyleRounded;
+        copyButton.title = label(@"复制", @"Copy");
+        copyButton.target = copyButton;
+        copyButton.action = @selector(copyDisplayedPin:);
+        copyButton.enabled = pinCanLocate(pin);
+        if (copyButton.enabled) copyButton.source = (id)pin.picture ?: pin.text;
+        else copyButton.toolTip = label(@"请先显示贴图并完成隐私打码。",
+                                         @"Show the pin and finish privacy redaction before copying.");
+        pin.managerCopy = copyButton;
+        [doc addSubview:copyButton];
         more.bezelStyle = NSBezelStyleRounded;
         more.title = @"⋯";
         more.toolTip = more.accessibilityLabel = label(@"定位、锁定、穿透与分组", @"Locate, lock, click through and group");
@@ -4615,6 +4809,48 @@ int rustshot_macos_pin_test_adjustments(void) {
         if (edited) CGImageRelease(edited);
         if (redacted) CGImageRelease(redacted);
         return safe && [pinHex(source,0,0) isEqual:@"#FF0000"] ? 0 : 15;
+    }
+}
+
+int rustshot_macos_pin_test_color_history(void) {
+    @autoreleasepool {
+        NSData *original = pinBatchFixture(1,0);
+        NSData *png = nil;
+        CGImageRef source = decodeImage(original,NO,&png);
+        if (!source || png != original) { if (source) CGImageRelease(source); return 1; }
+        RSPinTuning gray = pinTune((RSPinTuning){0},RSGray);
+        CGImageRef a = renderPin(source,gray,CGRectZero);
+        CGImageRef b = renderPin(source,pinTune(gray,RSInvert),CGRectZero);
+        CGImageRelease(source);
+        if (!a || !b) { if (a) CGImageRelease(a); if (b) CGImageRelease(b); return 2; }
+        @try {
+            NSData *normal = pngData(a), *inverse = pngData(b);
+            if (!normal || !inverse) return 3;
+            RSPinHistory *state = pinRasterChange(nil,RSGray,a,original,normal,MaxResident);
+            if (!state || state.tuningBase != original || state.extraBaseBytes) return 4;
+            // No valid plan can evict the base to squeeze in the immediate inverse.
+            NSUInteger minimum = pinReplacementCost(b,inverse.length)+normal.length+original.length;
+            if (pinRasterChange(state,RSInvert,b,normal,inverse,minimum-1) ||
+                state.past.firstObject.png != original || state.tuning.invert) return 5;
+            for (NSUInteger i=0; i<MaxPinSteps; ++i) {
+                state = (i%2) ? pinRasterChange(state,RSInvert,a,inverse,normal,MaxResident)
+                              : pinRasterChange(state,RSInvert,b,normal,inverse,MaxResident);
+                if (!state || state.tuningBase != original || !state.tuning.gray) return 6;
+            }
+            if (state.past.count != MaxPinSteps || state.extraBaseBytes != original.length ||
+                state.cost != pinReplacementCost(a,normal.length)+original.length+
+                    MaxPinSteps/2*(normal.length+inverse.length)) return 7;
+            state = pinRasterChange(state,RSUndo,b,normal,state.past.lastObject.png,MaxResident);
+            if (!state || !state.tuning.invert || state.future.lastObject.tuningBase != original ||
+                state.extraBaseBytes != original.length) return 8;
+            NSUInteger cost = state.cost;
+            pinProtectHistory(state);
+            if (state.tuningBase || pinHasTuning(state.tuning) || state.extraBaseBytes ||
+                state.cost != cost-original.length || !state.privacy.current) return 9;
+            for (NSArray *stack in @[state.past,state.future]) for (RSPinStep *step in stack)
+                if (step.tuningBase || pinHasTuning(step.tuning) || !step.privatePixels) return 10;
+            return 0;
+        } @finally { CGImageRelease(a); CGImageRelease(b); }
     }
 }
 
@@ -5822,6 +6058,112 @@ static int pinEmbeddedSmoke(void) {
     }
 }
 
+static int pinColorSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinShelf *owner = [RSPinShelf new];
+    pinShelf = owner;
+    RSPinKeyFixture *pin = nil;
+    NSUInteger pending = pendingPinEdits;
+    @try {
+        NSData *red = nil;
+        __attribute__((objc_precise_lifetime)) id pixels = CFBridgingRelease(decodeImage(pinBatchFixture(1,0),NO,&red));
+        if (!red || !pixels) return 960;
+        pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(20,20,300,160)
+            styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        pin.releasedWhenClosed = NO;
+        RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+        pin.contentView = view;
+        pin.simulatedVisible = YES;
+        pin.zoom = 1.5;
+        pin.natural = NSMakeSize(4,3);
+        pin.picture = [[NSImage alloc] initWithCGImage:(__bridge CGImageRef)pixels size:pin.natural];
+        pin.png = red;
+        pin.cost = pinReplacementCost((__bridge CGImageRef)pixels,red.length);
+        RSEPinDocument *layers = pinDocumentProbe(4096);
+        pinAttachDocument(pin,layers,MaxResident);
+        [owner.pins addObject:pin];
+        NSMenuItem *(^item)(RSPinOperation) = ^NSMenuItem *(RSPinOperation op) {
+            for (NSMenuItem *entry in pin.pinMenu.itemArray) {
+                NSMenuItem *action = [entry.submenu itemWithTag:op];
+                if (action.action == @selector(operate:) && action.target == pin) return action;
+            }
+            return nil;
+        };
+        void (^digit)(NSUInteger,BOOL) = ^(NSUInteger n,BOOL repeated) {
+            NSString *key = @(n).stringValue;
+            [view keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:key
+                charactersIgnoringModifiers:key isARepeat:repeated keyCode:18]];
+        };
+        NSString *(^hex)(void) = ^NSString *{
+            return pinHex([pin.picture CGImageForProposedRect:NULL context:nil hints:nil],0,0);
+        };
+        if (!item(RSResetImage) || item(RSResetImage).enabled || ![hex() isEqual:@"#FF0000"]) return 961;
+        digit(7,NO);
+        if (pin.history.tuning.brightness != 10 || ![hex() isEqual:@"#FF1919"] || pin.history.document ||
+            pin.history.tuningBase != red || !item(RSResetImage).enabled) return 962;
+        digit(8,NO);
+        if (pin.png != red || pin.history.tuningBase || ![hex() isEqual:@"#FF0000"] ||
+            pin.history.document != layers || pin.history.past.count != 2) return 963;
+        digit(5,NO);
+        digit(5,YES);
+        NSMenuItem *stale = item(RSGray);
+        if (stale.state != NSControlStateValueOn || ![hex() isEqual:@"#4D4D4D"]) return 964;
+        [pin operate:item(RSInvert)];
+        [pin operate:stale];
+        if (item(RSGray).state != NSControlStateValueOn || item(RSInvert).state != NSControlStateValueOn ||
+            ![hex() isEqual:@"#B2B2B2"]) return 965;
+        digit(5,NO);
+        if (item(RSGray).state != NSControlStateValueOff || ![hex() isEqual:@"#00FFFF"]) return 966;
+        digit(3,NO);
+        digit(1,NO);
+        if (item(RSMirrorY).state != NSControlStateValueOn || item(RSMirrorX).state != NSControlStateValueOff ||
+            pin.picture.size.width != 3 || pin.zoom != 1.5) return 967;
+        NSData *turned = pin.png;
+        RSSessionPin *snapshot = sessionCaptureOne(pin);
+        if (!snapshot || ![pinHex((__bridge CGImageRef)snapshot.pixels,0,0) isEqual:@"#00FFFF"]) return 968;
+        digit(0,NO);
+        if (pin.png != red || pin.picture.size.width != 4 || pin.zoom != 1.5 ||
+            pin.history.document != layers || pin.history.tuningBase) return 969;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (pin.png != turned || !pin.history.tuning.invert || pin.history.tuning.turns != 1 ||
+            pin.history.tuningBase != red || pin.history.document) return 970;
+        [pin transform:RSRedo crop:CGRectZero];
+        if (pin.png != red || pin.history.document != layers || pin.history.tuningBase) return 971;
+        for (NSInteger i=0;i<11;++i) digit(7,NO);
+        if (pin.history.tuning.brightness != 100 || item(RSLighter).enabled || ![hex() isEqual:@"#FFFFFF"]) return 972;
+        [pin operate:item(RSResetImage)];
+        if (pin.png != red || pin.working) return 973;
+        digit(6,NO);
+        [pin transform:RSCrop crop:CGRectMake(1,1,2,2)];
+        NSData *cropped = pin.png;
+        if (pin.picture.size.width != 2 || pin.history.tuningBase || pin.history.documentBytes ||
+            item(RSResetImage).enabled || ![hex() isEqual:@"#00FFFF"]) return 974;
+        for (RSPinStep *step in pin.history.past)
+            if (!step.privatePixels || step.tuningBase || step.document) return 975;
+        [pin transform:RSUndo crop:CGRectZero];
+        if (!pin.privacy.current || sessionCaptureOne(pin) || pin.history.tuningBase) return 976;
+        NSData *privateImage = pin.png;
+        digit(0,NO);
+        digit(7,NO);
+        if (pin.png != privateImage || !pin.privacy.current) return 977;
+        [pin transform:RSRedo crop:CGRectZero];
+        digit(5,NO);
+        if (pin.history.tuningBase != cropped || pin.privacy.current) return 978;
+        digit(0,NO);
+        if (pin.png != cropped || pin.picture.size.width != 2 || ![hex() isEqual:@"#00FFFF"] ||
+            pin.history.document || owner.pending || pendingPinEdits != pending) return 979;
+        puts("Pin color adjustments toggled independently, restored clipped highlights and respected privacy boundaries.");
+        return 0;
+    } @finally {
+        [owner.pins removeAllObjects];
+        pin.simulatedVisible = NO;
+        [pin close];
+        pinShelf = previous;
+    }
+}
+
 static int pinLayerSmoke(void) {
     RSPinShelf *previous = pinShelf;
     RSPinDeliveryProbe *owner = [RSPinDeliveryProbe new];
@@ -6096,6 +6438,11 @@ static int pinManagerSmoke(void) {
         if (!row || row.pin != pin || owner.openGroup.hidden || !owner.closedGroup.hidden ||
             owner.manager.visible || !NSContainsRect(owner.manager.contentView.bounds,owner.openGroup.frame) ||
             NSIntersectsRect(owner.openGroup.frame,owner.message.frame)) return 501;
+        // RSPinKeyFixture records delivery instead of writing to a pasteboard.
+        RSPinManagerCopyButton *textCopy = (RSPinManagerCopyButton *)pin.managerCopy;
+        if (!textCopy.enabled || ![textCopy sendAction:textCopy.action to:textCopy.target] || pin.result != 1)
+            return 980;
+        pin.result = 0;
         NSMenu *menu = row.commands;
         NSMenuItem *through = [menu itemWithTag:RSPinRowThrough];
         if (!through.enabled || through.state != NSControlStateValueOn ||
@@ -6128,8 +6475,12 @@ static int pinManagerSmoke(void) {
         pin.history = pinProtectHistory(nil);
         [row applyPinCommand:stale];
         if (owner.locationMarker || [row.commands itemWithTag:RSPinRowLocate].enabled) return 509;
+        [textCopy copyDisplayedPin:textCopy];
+        if (pin.result) return 981;
         pin.history = nil;
         pin.simulatedVisible = NO;
+        [textCopy copyDisplayedPin:textCopy];
+        if (pin.result) return 982;
         if ([row.commands itemWithTag:RSPinRowLocate].enabled) return 510;
         [row applyPinCommand:[row.commands itemWithTag:RSPinRowGroup+2]];
         if (pin.pinGroup != 2 || pin.visible || !pin.compact || pin.zoom != .7) return 511;
@@ -6139,6 +6490,7 @@ static int pinManagerSmoke(void) {
         [owner changePage:nil];
         row = pinFixtureRow(owner);
         if (!row || [pin.managerTitle.stringValue containsString:@"Synthetic"]) return 513;
+        if (!pin.managerCopy || pin.managerCopy.enabled) return 983;
         stale = [row.commands itemWithTag:RSPinRowThrough];
         owner.pages.selectedSegment = 1;
         [owner changePage:nil];
@@ -6164,6 +6516,28 @@ static int pinManagerSmoke(void) {
         pin.png = pngData((__bridge CGImageRef)pixels);
         pin.cost = pinReplacementCost((__bridge CGImageRef)pixels,pin.png.length);
         if (!pin.png) return 518;
+        [owner renderList];
+        RSPinManagerCopyButton *pictureCopy = (RSPinManagerCopyButton *)pin.managerCopy;
+        [textCopy copyDisplayedPin:textCopy];
+        if (pin.result || !pictureCopy.enabled ||
+            ![pictureCopy sendAction:pictureCopy.action to:pictureCopy.target] || pin.result != 1) return 984;
+        pin.result = 0;
+        pin.history = pinProtectHistory(nil);
+        [pictureCopy copyDisplayedPin:pictureCopy]; // Click before the coalesced redraw.
+        if (pin.result) return 985;
+        [pin concealManagerPreview];
+        if (pictureCopy.enabled || pin.managerImage.image) return 986;
+        [owner renderList];
+        RSPinManagerCopyButton *protectedCopy = (RSPinManagerCopyButton *)pin.managerCopy;
+        if (!protectedCopy || protectedCopy.enabled || protectedCopy.source) return 987;
+        pin.history = nil;
+        [owner renderList];
+        [pictureCopy copyDisplayedPin:pictureCopy];
+        [protectedCopy copyDisplayedPin:protectedCopy];
+        NSButton *current = pin.managerCopy;
+        if (pin.result || !current.enabled || ![current sendAction:current.action to:current.target] ||
+            pin.result != 1) return 988;
+        pin.result = 0;
         void (^digit)(NSUInteger,BOOL) = ^(NSUInteger n,BOOL repeated) {
             NSString *text = @(n).stringValue;
             [view keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
@@ -6177,7 +6551,7 @@ static int pinManagerSmoke(void) {
         [view selectTool:RSCrop];
         digit(4,NO);
         [view selectTool:RSNone];
-        if (pin.lastTransform || pinImageKey(@"0") || pinImageKey(@"９") || pinImageKey(@"10")) return 519;
+        if (pin.lastTransform || pinImageKey(@"0") != RSResetImage || pinImageKey(@"９") || pinImageKey(@"10")) return 519;
         RSPinOperation expected[] = {RSRight,RSLeft,RSMirrorX,RSMirrorY,RSGray,RSInvert,RSLighter,RSDarker};
         for (NSUInteger i=0; i<8; ++i) {
             digit(i+1,NO);
@@ -6185,6 +6559,10 @@ static int pinManagerSmoke(void) {
                 pin.picture.size.width != (i == 0 ? 100 : 200)) return 520+(int)i;
         }
         if (owner.manager.visible || !pin.history.past.count || owner.pending) return 528;
+        // Even a visible replacement cannot be copied through the old row.
+        [current sendAction:current.action to:current.target];
+        if (pin.result) return 989;
+        puts("Pin manager copied visible rows and refused hidden, protected and replaced content.");
         puts("Open pin controls, group filters, location and image shortcuts passed.");
         return 0;
     } @finally {
@@ -6972,6 +7350,8 @@ int rustshot_pin_shortcuts_smoke(void) {
         @try {
             int layers = pinLayerSmoke();
             if (layers) return layers;
+            int colors = pinColorSmoke();
+            if (colors) return colors;
             int comparison = pinComparisonSmoke();
             if (comparison) return comparison;
             int duplicate = pinDuplicateSmoke();
