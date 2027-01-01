@@ -51,6 +51,8 @@ pub(super) const PAGES: &[Page] = &[
     #[cfg(windows)]
     page!("translation","shot-capture","ocr","翻译","Translate","翻译 OCR 识别 提供方 翻译引擎 图片翻译 译文 language translation text recognition provider"),
     page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 快速保存位置 快速保存目录 截图保存路径 上次保存位置 文件名 目录 格式 导出 模板 quick save naming folder path export output"),
+    #[cfg(target_os = "macos")]
+    page!("record","shot-capture","record","录屏","Recording","录屏设置 录制 视频 帧率 分辨率 倒计时 延迟 鼠标指针 标注 GIF 色数 MP4 recording defaults frame rate fps resolution countdown cursor annotation palette"),
     #[cfg(windows)]
     page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
     #[cfg(windows)]
@@ -295,7 +297,7 @@ impl SettingsWindow {
             if !self.host.capture_enabled() || !crate::macos_capture_feature::enabled() {
                 // A settings reload may retire the capture backend while a
                 // local draft is open. Keep Cancel available in that case.
-                if !matches!(page.id, "shot-save" | "shot-capture") || !self.capture_edit_pending(cx) {
+                if page.parent != "shot-capture" || !self.capture_edit_pending(cx) {
                     return column.into_any_element();
                 }
             }

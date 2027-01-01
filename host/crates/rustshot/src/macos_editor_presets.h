@@ -80,6 +80,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"rgb"]) return YES;
     if ([key isEqual:@"opacity"]) return t != RSECover && n <= 100;
     if ([key isEqual:@"filled"]) return rseFigure(t) && t != RSEHighlightBox && n <= 1;
+    if ([key isEqual:@"smooth"]) return (t == RSEPen || t == RSEPolyline) && n <= 1;
     if ([key isEqual:@"arrow"]) return t == RSEArrow && n <= RSEADart && n != RSEALine;
     if ([key isEqual:@"dashed"]) return rseArrowTool(t) && n <= 1;
     if ([key isEqual:@"level"]) return t == RSELens ? (n == 2 || n == 3 || n == 4 || n == 6) :

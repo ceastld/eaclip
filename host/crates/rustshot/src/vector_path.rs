@@ -1,5 +1,5 @@
 //! 共用矢量路径：保角铅笔、曲线箭头和可编辑折线的预览、导出、命中几何。
-use crate::annotation::{distance_to_segment, Point};
+use crate::geometry::{distance_to_segment, Point};
 use std::fmt::Write;
 const FLATNESS: f32 = 0.03;
 pub use crate::rectangle_corners::Span;
@@ -91,7 +91,7 @@ impl VectorPath {
         }
         d
     }
-    pub fn bounds(&self) -> Option<crate::annotation::Bounds> {
+    pub fn bounds(&self) -> Option<crate::geometry::Bounds> {
         let first = self
             .spans
             .first()
@@ -155,7 +155,7 @@ impl VectorPath {
         for &p in self.fills.iter().flatten() {
             include(p);
         }
-        Some(crate::annotation::Bounds {
+        Some(crate::geometry::Bounds {
             x,
             y,
             width: right - x,
@@ -163,17 +163,17 @@ impl VectorPath {
         })
     }
     /// 基础图形保留贝塞尔几何，避免固定数量的短线段在放大后变成折边。
-    pub fn rectangle(b: crate::annotation::Bounds, radius: f32) -> Self {
+    pub fn rectangle(b: crate::geometry::Bounds, radius: f32) -> Self {
         Self::rectangle_corners(b, [radius; 4])
     }
     /// 四角按对象局部 TL/TR/BR/BL 编号。
-    pub fn rectangle_corners(b: crate::annotation::Bounds, radii: [f32; 4]) -> Self {
+    pub fn rectangle_corners(b: crate::geometry::Bounds, radii: [f32; 4]) -> Self {
         Self {
             spans: crate::rectangle_corners::path(b, radii),
             ..Self::default()
         }
     }
-    pub fn ellipse(b: crate::annotation::Bounds) -> Self {
+    pub fn ellipse(b: crate::geometry::Bounds) -> Self {
         let mut path = Self::arc(
             Point {
                 x: b.x + b.width / 2.,
@@ -199,6 +199,7 @@ impl VectorPath {
             ..Default::default()
         }
     }
+    #[cfg(windows)]
     pub fn arrow(a: Point, b: Point, mid: Point, style: crate::annotation::Style) -> Self {
         crate::arrow_geometry::path(a, b, mid, style)
     }
@@ -283,7 +284,7 @@ pub fn contour_edges(points: &[Point]) -> Vec<(Point, Point)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotation::Bounds;
+    use crate::geometry::Bounds;
 
     #[test]
     fn rectangle_corner_effective_equal_radii_keep_exact_legacy_path() {

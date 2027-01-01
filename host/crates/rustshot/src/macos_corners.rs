@@ -18,11 +18,31 @@ impl Corners {
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Segment {
-    cubic: u32,
-    controls: [f32; 4],
-    end: [f32; 2],
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Segment {
+    pub(crate) cubic: u32,
+    pub(crate) controls: [f32; 4],
+    pub(crate) end: [f32; 2],
+}
+
+impl From<&Span> for Segment {
+    fn from(span: &Span) -> Self {
+        let end = span.end();
+        let mut segment = Segment {
+            end: [end.x, end.y],
+            ..Self::default()
+        };
+        if let Span::Cubic {
+            control1: a,
+            control2: b,
+            ..
+        } = span
+        {
+            segment.cubic = 1;
+            segment.controls = [a.x, a.y, b.x, b.y];
+        }
+        segment
+    }
 }
 
 fn bounds(x: f32, y: f32, width: f32, height: f32) -> Option<Bounds> {
@@ -60,17 +80,7 @@ unsafe extern "C" fn rustshot_corner_path(
     }
     let mut segments = [Segment::default(); 12];
     for (slot, span) in segments.iter_mut().zip(&spans) {
-        let end = span.end();
-        slot.end = [end.x, end.y];
-        if let Span::Cubic {
-            control1: a,
-            control2: b,
-            ..
-        } = span
-        {
-            slot.cubic = 1;
-            slot.controls = [a.x, a.y, b.x, b.y];
-        }
+        *slot = Segment::from(span);
     }
     unsafe { out.write(segments) };
     spans.len()

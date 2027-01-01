@@ -2,6 +2,10 @@
 //!
 //! Interactive entry points run on the AppKit thread. The programmatic API
 //! waits for delegate callbacks and must be used on worker threads.
+pub use crate::macos_record_defaults::{
+    recording_defaults, save_recording_defaults, RecordingDefaults, DELAY_CHOICES, FPS_CHOICES,
+    GIF_COLOR_CHOICES, SHORT_SIDE_CHOICES,
+};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     fmt,

@@ -38,7 +38,7 @@ impl Tool {
     }
 }
 
-pub use crate::geometry::{Bounds, Point};
+pub use crate::geometry::{distance_to_segment, Bounds, Point};
 
 /// 旧样式缺少该字段时保留半透明合成；新工具默认值由 ToolPresets 决定。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1135,17 +1135,6 @@ pub fn polygon_corners(tool: Tool, b: Bounds) -> Vec<Point> {
         }
         _ => Vec::new(),
     }
-}
-pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let length = dx * dx + dy * dy;
-    let t = if length > 0. {
-        ((p.x - a.x) * dx + (p.y - a.y) * dy) / length
-    } else {
-        0.
-    }
-    .clamp(0., 1.);
-    (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy)
 }
 
 // 奇偶填充共用轮廓，凹多边形和自交区域的命中不退化成外接矩形。

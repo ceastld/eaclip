@@ -1086,14 +1086,28 @@ impl ClipboardPreview {
             let target = target
                 .filter(|shown| crate::macos_return::destination(&host).as_ref() == Some(shown));
             add_return_actions(&mut actions, target.as_ref().and(item.return_mode));
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            // Only the attached, unmasked menu can show live pairing aliases.
+            // Use the native detailed chooser when no safe snapshot is available.
+            let recipients = (anchor.is_some() && !masked && actions.contains(&ItemAction::SendToDevice))
+                .then(|| host.macos_history_recipients(&request, lease, &item.ids))
+                .flatten();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
             let summary = displayed_summary(item.summary, masked);
             let target_name = target.as_ref().map(|target| target.name.as_str());
             let site = link.as_ref().map(|url| url.site());
             let attached = if let Some(anchor) = anchor {
+                let peers = recipients.as_ref().into_iter().flat_map(|r| r.rows())
+                    .enumerate()
+                    .map(|(index, (name, online, icon))| crate::menu::HistoryMenuPeer {
+                        id: index.to_string(),
+                        name: name.to_owned(),
+                        icon: icon.to_owned(),
+                        online,
+                        paired: true,
+                    }).collect();
                 let shown = this.update(cx, |this, cx| {
                     let Some(handle) = crate::menu::ContextMenuPopup::show_mac_history(
-                        &host, lease, anchor, &actions, &submenu, target_name, site, summary,
+                        &host, lease, anchor, &actions, &submenu, target_name, site, summary, peers,
                         this.tokens.clone(), this.dark, tx, cx,
                     ) else { return false };
                     this.menu = Some(handle);
@@ -1111,14 +1125,29 @@ impl ClipboardPreview {
                 macos_pin::history_item_menu(
                     &actions, &submenu, target_name, site, summary,
                     move |action| {
-                        let _ = tx.send((action, std::time::Instant::now()));
+                        let _ = tx.send((action, std::time::Instant::now(), None));
                     },
                 );
                 false
             };
-            let (choice, clicked) = rx
-                .await
-                .unwrap_or_else(|_| (None, std::time::Instant::now()));
+            let answer = loop {
+                tokio::select! {
+                    picked = &mut rx => break picked.ok(),
+                    _ = gpui::Timer::after(std::time::Duration::from_millis(100)), if attached => {
+                        if !host.native_context_menu_is_current(lease)
+                            || !host.is_native_clipboard_action_current(&request)
+                            || !this.update(cx, |view, app| {
+                                view.menu_lease.as_ref().is_some_and(|(active, _)| *active == lease)
+                                    && macos_menu_url::masked(app) == masked
+                            }).unwrap_or(false)
+                        {
+                            break None;
+                        }
+                    }
+                }
+            };
+            let (choice, clicked, recipient_index) =
+                answer.unwrap_or_else(|| (None, std::time::Instant::now(), None));
             if attached {
                 // Close the view while retaining the original host lease.
                 // Prepared file, link and return offers revalidate it below.
@@ -1173,10 +1202,23 @@ impl ClipboardPreview {
             } else {
                 None
             };
-            let share_notice = if choice == Some(ItemAction::SendToDevice) {
-                match share::run(&host, owner, lease, &request, &item.ids, None, cx, |cx| {
+            let share_notice = if choice == Some(ItemAction::SendToDevice) && masked {
+                Some(tr(
+                    "隐私遮罩开启时无法发送历史。",
+                    "History sharing is unavailable while sensitive content is masked.",
+                ).to_owned())
+            } else if choice == Some(ItemAction::SendToDevice) {
+                let receiver = match (&recipients, recipient_index) {
+                    (Some(snapshot), Some(index)) => share::Receiver::Menu(snapshot, index),
+                    (None, None) => share::Receiver::Prompt,
+                    _ => {
+                        host.release_native_context_menu(lease);
+                        return;
+                    }
+                };
+                match share::run(&host, owner, lease, &request, &item.ids, receiver, cx, |cx| {
                     this.update(cx, |view, cx| {
-                        view.macos_selection(cx).as_ref() == Some(&item)
+                        !macos_menu_url::masked(cx) && view.macos_selection(cx).as_ref() == Some(&item)
                     })
                     .unwrap_or(false)
                 })

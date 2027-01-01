@@ -6,7 +6,7 @@ enum { RSEToolbarMore = 48000 };
 enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator,
        RSEBarOpen, RSEBarFit, RSEBarActual, RSEBarZoomOut, RSEBarZoomIn, RSEBarScale,
        RSEBarReset, RSEBarDimensions, RSEBarChevron,
-       RSEBarFamily, RSEBarBold, RSEBarItalic, RSEBarUnderline, RSEBarStrike, RSEBarTypography };
+       RSEBarFamily, RSEBarBold, RSEBarItalic, RSEBarUnderline, RSEBarStrike, RSEBarTypography, RSEBarSmooth };
 #ifdef RUSTSHOT_SMOKE
 static NSDictionary *rseTestToolbarSettings;
 static NSNumber *rseTestToolbarChinese;
@@ -121,6 +121,7 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEToolbarMore):@"more", @(RSEComplete):@"confirm",
             @(RSEObjects):@"layers", @(RSEBarOpen):@"folder", @(RSEBarFit):@"fit",
             @(RSEBarChevron):@"chevron-up", @(RSEApplyPin):@"confirm",
+            @(RSEBarSmooth):@"smooth",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),
             @(RSEBarItalic):rseGlyphName(RSEBarItalic,NO), @(RSEBarUnderline):rseGlyphName(RSEBarUnderline,NO),
             @(RSEBarStrike):rseGlyphName(RSEBarStrike,NO)

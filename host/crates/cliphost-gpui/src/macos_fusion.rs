@@ -86,7 +86,7 @@ impl Workspace {
                     cx,
                 )
             }
-            "shot-capture" | "shot-save" => {
+            "shot-capture" | "shot-save" | "shot-record" => {
                 let editor = self
                     .preferences
                     .get_or_insert_with(|| cx.new(|cx| capture_settings::Page::new(window, cx)));
@@ -135,10 +135,12 @@ impl SettingsWindow {
                 let (count, pins, ready) = shot.media().unwrap().settings_diagnostics(cx);
                 pins == (target == "shot-pins") && count == (if pins { 2 } else { 93 }) && ready > 0
             }
-            "shot-capture" | "shot-save" => {
+            "shot-capture" | "shot-save" | "shot-record" => {
                 let page = shot.preferences.as_ref().unwrap().clone();
                 if target == "shot-save" {
                     page.update(cx, |p, cx| p.verify(window, cx));
+                } else if target == "shot-record" {
+                    page.update(cx, |p, cx| p.verify_recording(window, cx));
                 }
                 page.read(cx).can_leave(cx)
             }
@@ -172,6 +174,8 @@ mod tests {
             ("分组", "shot-pins"),
             ("完成动作", "shot-capture"),
             ("快速保存目录", "shot-save"),
+            ("帧率", "shot-record"),
+            ("countdown", "shot-record"),
         ] {
             assert!(
                 index
@@ -186,6 +190,7 @@ mod tests {
             );
         }
         assert!(!sidebar_settings_page("shot-save"));
+        assert!(!sidebar_settings_page("shot-record"));
         assert_eq!(macos::route_target("shot-hotkeys"), "clip");
     }
 }

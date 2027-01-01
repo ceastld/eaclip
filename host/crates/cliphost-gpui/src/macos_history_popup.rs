@@ -34,6 +34,7 @@ struct Offer {
     entries: Vec<MenuEntry>,
     choices: BTreeMap<&'static str, ItemAction>,
     context: HistoryMenuContext,
+    peers: Vec<HistoryMenuPeer>,
 }
 
 fn command(
@@ -151,6 +152,7 @@ fn command(
 }
 
 impl Offer {
+    #[cfg(any(debug_assertions, test))]
     fn new(
         actions: &[ItemAction],
         secondary: &[ItemAction],
@@ -158,7 +160,23 @@ impl Offer {
         site: Option<&str>,
         summary: HistoryMenuSummary,
     ) -> Option<Self> {
+        Self::with_devices(actions, secondary, target, site, summary, Vec::new())
+    }
+
+    fn with_devices(
+        actions: &[ItemAction],
+        secondary: &[ItemAction],
+        target: Option<&str>,
+        site: Option<&str>,
+        summary: HistoryMenuSummary,
+        peers: Vec<HistoryMenuPeer>,
+    ) -> Option<Self> {
         if summary.count == 0 {
+            return None;
+        }
+        if !peers.is_empty() && (!actions.contains(&ItemAction::SendToDevice)
+            || peers.iter().enumerate().any(|(i, peer)| !peer.paired || peer.id != i.to_string()))
+        {
             return None;
         }
         let target = target.filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control));
@@ -167,6 +185,13 @@ impl Offer {
         let mut tools = Vec::new();
         let mut extra = Vec::new();
         for &action in actions {
+            if action == ItemAction::SendToDevice && !peers.is_empty() {
+                if choices.insert("lan-share", action).is_some() {
+                    return None;
+                }
+                entries.push(MenuAction::row("lan-share", tr("发送到设备…", "Send to device…")));
+                continue;
+            }
             let Some(entry) = command(action, target, site, summary) else {
                 continue;
             };
@@ -233,11 +258,34 @@ impl Offer {
             entries,
             choices,
             context,
+            peers,
         })
     }
 }
 
-type Reply = oneshot::Sender<(Option<ItemAction>, Instant)>;
+type Reply = oneshot::Sender<(Option<ItemAction>, Instant, Option<usize>)>;
+
+fn selected_action(
+    choices: &BTreeMap<&'static str, ItemAction>,
+    peer_count: usize,
+    selection: MenuSelection,
+) -> Option<(ItemAction, Option<usize>)> {
+    let index = match selection {
+        MenuSelection::Action("lan-share") if can_choose_all(peer_count) => peer_count,
+        MenuSelection::Action("lan-share") => return None,
+        MenuSelection::Action(key) => return choices.get(key).copied().map(|action| (action, None)),
+        MenuSelection::LanDevice(id) => {
+            let index = id.parse::<usize>().ok()?;
+            if index >= peer_count || index.to_string() != id {
+                return None;
+            }
+            index
+        }
+        MenuSelection::Dismiss => return None,
+    };
+    (choices.get("lan-share") == Some(&ItemAction::SendToDevice))
+        .then_some((ItemAction::SendToDevice, Some(index)))
+}
 
 fn command_groups() -> Groups {
     let mut groups = Groups::default();
@@ -308,7 +356,7 @@ impl ContextMenuPopup {
             count: 0,
         };
         Self::present_mac_cards(
-            host, lease, display, anchor, snapshot, command_groups(), context, tokens,
+            host, lease, display, anchor, snapshot, command_groups(), context, Vec::new(), tokens,
             dark, handler, cx,
         )
     }
@@ -323,6 +371,7 @@ impl ContextMenuPopup {
         target: Option<&str>,
         site: Option<&str>,
         summary: HistoryMenuSummary,
+        peers: Vec<HistoryMenuPeer>,
         tokens: DesignTokens,
         dark: bool,
         reply: Reply,
@@ -334,7 +383,7 @@ impl ContextMenuPopup {
             .into_iter()
             .find(|d| u32::from(d.id()) == snapshot.display)?
             .id();
-        let offer = Offer::new(actions, submenu, target, site, summary)?;
+        let offer = Offer::with_devices(actions, submenu, target, site, summary, peers)?;
         Self::present_mac_history(
             host,
             lease,
@@ -366,23 +415,22 @@ impl ContextMenuPopup {
             entries,
             choices,
             context,
+            peers,
         } = offer;
         let groups = Groups::new(entries);
+        let peer_count = peers.len();
         let tx = RefCell::new(Some(reply));
         let selected: HistorySelectHandler = Rc::new(move |current, selection, _| {
             if current != lease {
                 return;
             }
-            let choice = match selection {
-                MenuSelection::Action(key) => choices.get(key).copied(),
-                MenuSelection::Dismiss | MenuSelection::LanDevice(_) => None,
-            };
+            let choice = selected_action(&choices, peer_count, selection);
             if let Some(tx) = tx.borrow_mut().take() {
-                let _ = tx.send((choice, Instant::now()));
+                let _ = tx.send((choice.map(|c| c.0), Instant::now(), choice.and_then(|c| c.1)));
             }
         });
         Self::present_mac_cards(
-            host, lease, display, anchor, snapshot, groups, context, tokens, dark, selected, cx,
+            host, lease, display, anchor, snapshot, groups, context, peers, tokens, dark, selected, cx,
         )
     }
 
@@ -395,6 +443,7 @@ impl ContextMenuPopup {
         snapshot: popup::Anchor,
         groups: Groups,
         context: HistoryMenuContext,
+        peers: Vec<HistoryMenuPeer>,
         tokens: DesignTokens,
         dark: bool,
         selected: HistorySelectHandler,
@@ -408,7 +457,7 @@ impl ContextMenuPopup {
             snapshot.work.tuple(),
             1.,
             groups.height(model::ROOT_WIDTH, context.count > 1),
-            groups.max_child_height(0),
+            groups.max_child_height(peers.len()),
         );
         let mut handle = None;
         if Self::show_history_layout(
@@ -418,7 +467,7 @@ impl ContextMenuPopup {
             lease,
             groups,
             context,
-            Vec::new(),
+            peers,
             layout,
             tokens,
             dark,
@@ -434,6 +483,23 @@ impl ContextMenuPopup {
         }
         handle
     }
+}
+
+#[cfg(any(debug_assertions, test))]
+fn fixture_peers(count: usize) -> Vec<HistoryMenuPeer> {
+    (0..count)
+        .map(|index| HistoryMenuPeer {
+            id: index.to_string(),
+            name: match index {
+                0 => "工作电脑".into(),
+                1 => "设计笔记本".into(),
+                _ => format!("移动设备 {}", index + 1),
+            },
+            icon: match index { 0 => "desktop", 1 => "laptop", _ => "phone" }.into(),
+            online: index == 0,
+            paired: true,
+        })
+        .collect()
 }
 
 #[cfg(debug_assertions)]
@@ -452,12 +518,12 @@ impl ContextMenuPopup {
             std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(),
             Ok("1")
         );
-        let create = |app: &mut App| {
+        let create = |app: &mut App, device_count: usize| {
             let display = app.primary_display().unwrap().id();
             host.request_show();
             let lease = crate::menu::next_lease();
             assert!(host.acquire_native_context_menu(lease, "clipboard"));
-            let offer = Offer::new(
+            let offer = Offer::with_devices(
                 &[
                     Copy,
                     CopyReversed,
@@ -485,6 +551,7 @@ impl ContextMenuPopup {
                     images: 2,
                     ..Default::default()
                 },
+                fixture_peers(device_count),
             )
             .unwrap();
             let snap = popup::Anchor {
@@ -508,7 +575,7 @@ impl ContextMenuPopup {
             .unwrap();
             (handle, lease, rx)
         };
-        let (handle, lease, mut rx) = cx.update(&create).unwrap();
+        let (handle, lease, mut rx) = cx.update(|app| create(app, 0)).unwrap();
         let draw = |app: &mut App| {
             AnyWindowHandle::from(handle)
                 .update(app, |_, window, cx| {
@@ -545,7 +612,7 @@ impl ContextMenuPopup {
         assert!(host.release_native_context_menu(lease));
         cx.update(|app| {
             Self::hide(handle, app);
-            let (handle, lease, mut rx) = create(app);
+            let (handle, lease, mut rx) = create(app, 0);
             assert!(host.release_native_context_menu(lease));
             assert!(!Self::handle_history_key(handle, lease, "delete", app));
             assert!(rx.try_recv().is_err());
@@ -553,6 +620,54 @@ impl ContextMenuPopup {
         })
         .unwrap();
         println!("Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.");
+
+        // Reuse the real menu with synthetic peers. Stop at the review
+        // request: no store, device, network or native confirmation sheet.
+        for count in [1, 9, 3] {
+            let (handle, lease, mut rx) = cx.update(|app| {
+                let result = create(app, count);
+                let handle = result.0;
+                let draw = |app: &mut App| {
+                    AnyWindowHandle::from(handle).update(app, |_, window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear();
+                    }).unwrap();
+                };
+                draw(app);
+                handle.update(app, |view, window, cx| {
+                    view.history_pointer_focus(Target::Action("lan-share"), window, cx);
+                    if count == 3 {
+                        assert!(view.history_key("right", window, cx));
+                        assert_eq!(view.history.as_ref().unwrap().active, Some(Target::AllDevices));
+                        assert!(view.history_key("down", window, cx));
+                        assert!(view.history_key("down", window, cx));
+                    } else {
+                        assert!(view.history_key("enter", window, cx));
+                        assert!(!view.history.as_ref().unwrap().finished);
+                        assert_eq!(view.history.as_ref().unwrap().active, Some(Target::Peer("0".into())));
+                    }
+                }).unwrap();
+                draw(app);
+                result
+            }).unwrap();
+            assert!(rx.try_recv().is_err());
+            if count == 3 {
+                Self::exercise_card_click(
+                    handle, Target::Peer("1".into()), "history-devices-light.png", cx,
+                ).await;
+            } else {
+                cx.update(|app| {
+                    assert!(Self::handle_history_key(handle, lease, "enter", app));
+                }).unwrap();
+                Timer::after(Duration::from_millis(30)).await;
+            }
+            let (action, _, index) = rx.try_recv().unwrap();
+            assert_eq!(action, Some(SendToDevice));
+            assert_eq!(index, Some(if count == 3 { 1 } else { 0 }));
+            assert!(host.release_native_context_menu(lease));
+            cx.update(|app| Self::hide(handle, app)).unwrap();
+        }
+        println!("Shared GPUI history devices chose an offline receiver on Metal without sending.");
         Self::exercise_mac_favorites(host, tokens, cx).await;
         Self::exercise_mac_commands(host, tokens, cx).await;
     }
@@ -703,6 +818,44 @@ impl ContextMenuPopup {
 mod tests {
     use super::*;
     use ItemAction::*;
+    #[test]
+    fn macos_history_device_menu_preserves_review_and_chooser_fallback() {
+        let summary = HistoryMenuSummary { count: 1, texts: 1, ..Default::default() };
+        let actions = [Copy, SendToDevice, ExportFavorites];
+        let offer = Offer::with_devices(&actions, &[], None, None, summary, fixture_peers(3)).unwrap();
+        let groups = Groups::new(offer.entries);
+        assert!(groups.rows.iter().any(|a| a.key == "lan-share"));
+        assert_eq!(groups.submenus["more-actions"].len(), 1);
+        assert!(!offer.choices.contains_key("send-to-device"));
+        let resolve = |s| selected_action(&offer.choices, offer.peers.len(), s);
+        assert_eq!(resolve(MenuSelection::LanDevice("1".into())), Some((SendToDevice, Some(1))));
+        assert_eq!(resolve(MenuSelection::Action("lan-share")), Some((SendToDevice, Some(3))));
+        assert_eq!(resolve(MenuSelection::Action("copy-only")), Some((Copy, None)));
+        for id in ["", "-1", "01", "3", "dm:0"] {
+            assert_eq!(resolve(MenuSelection::LanDevice(id.into())), None);
+        }
+        let fallback = Offer::new(&actions, &[], None, None, summary).unwrap();
+        assert_eq!(selected_action(&fallback.choices, 0, MenuSelection::Action("send-to-device")),
+            Some((SendToDevice, None)));
+        assert_eq!(selected_action(&fallback.choices, 0, MenuSelection::LanDevice("0".into())), None);
+        assert!(Offer::with_devices(&[Copy], &[], None, None, summary, fixture_peers(1)).is_none());
+    }
+
+    #[test]
+    fn macos_history_device_menu_keyboard_and_pointer_share_the_same_group_limit() {
+        let summary = HistoryMenuSummary { count: 1, texts: 1, ..Default::default() };
+        for count in [1, 2, 8, 9, 32] {
+            let offer = Offer::with_devices(&[Copy, SendToDevice], &[], None, None, summary, fixture_peers(count)).unwrap();
+            let groups = Groups::new(offer.entries);
+            let targets = child_targets("lan-share", &groups, &offer.peers);
+            let all = (2..=8).contains(&count);
+            assert_eq!(targets.contains(&Target::AllDevices), all);
+            assert_eq!(targets.len(), count + usize::from(all));
+            assert_eq!(targets[usize::from(all)], Target::Peer("0".into()));
+            assert_eq!(selected_action(&offer.choices, count, MenuSelection::Action("lan-share")).is_some(), all);
+        }
+    }
+
     #[test]
     fn macos_history_commands_match_footer_and_reject_item_commands() {
         let groups = command_groups();

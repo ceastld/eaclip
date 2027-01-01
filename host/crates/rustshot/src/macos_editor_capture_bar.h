@@ -191,6 +191,8 @@
             [[self fontMenu:item.tag == RSEBarTypography] popUpMenuPositioningItem:nil
                 atLocation:NSMakePoint(0,NSMinY(item.bounds)) inView:item];
         else self.typographyCommit(item.tag,nil);
+    } else if (item.tag == RSEBarSmooth) {
+        if (item.superview == bar.properties && !bar.properties.hidden) [self toggleSmooth];
     } else if (item.tag == RSEBarSize) {
         [self editSelectionSize:item];
     } else if (item.tag == RSEBoxRadius) {
@@ -246,6 +248,16 @@
             item.toolTip = item.accessibilityLabel = state == NSControlStateValueMixed ?
                 [title stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : title;
         }
+    } else if (tag == RSEBarSmooth) {
+        item.enabled = self.canSmooth;
+        NSControlStateValue state = self.smoothState;
+        item.selectedTool = state == NSControlStateValueOn;
+        RSETool tool = self.picked ? self.picked.tool : self.tool;
+        NSString *title = self.picks.count > 1 ? rseBarText(@"平滑线条",@"Smooth strokes") :
+            tool == RSEPen ? rseBarText(@"保角平滑",@"Smooth pen · Preserve corners") :
+            rseBarText(@"平滑折线",@"Smooth polyline");
+        item.toolTip = item.accessibilityLabel = state == NSControlStateValueMixed ?
+            [title stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : title;
     } else if (tag == RSEBarSeparator) {
         item.enabled = NO;
         [item setAccessibilityElement:NO];
@@ -498,6 +510,7 @@
                 for (NSInteger tag=RSEBarFamily;tag<=RSEBarStrike;tag++) [properties addObject:@(tag)];
             } else [properties addObject:@(RSEBarTypography)];
         }
+        if (self.hasSmoothTarget) [properties addObject:@(RSEBarSmooth)];
         if (self.hasCornerTarget) [properties addObject:@(RSEBoxRadius)];
         if (self.picks.count) [properties addObject:@(RSEObjects)];
     }
@@ -508,7 +521,7 @@
         for (NSNumber *tag in properties) {
             NSInteger key = tag.integerValue;
             required += key == RSEBarFamily ? 114 :
-                key == RSEColour || key == RSEObjects || (key >= RSEBarBold && key <= RSEBarTypography) ? 38 : 56;
+                key == RSEColour || key == RSEObjects || (key >= RSEBarBold && key <= RSEBarSmooth) ? 38 : 56;
         }
         for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
             [properties insertObject:@(RSEBarSwatch) atIndex:1];

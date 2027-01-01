@@ -42,6 +42,7 @@ fn main() -> anyhow::Result<()> {
                     | "--shot-gallery-fixture"
                     | "--shot-pins-fixture"
                     | "--shot-save-fixture"
+                    | "--shot-record-fixture"
                     | "--shot-capture-fixture"
             )
             && matches!(args[1].as_str(), "light" | "dark")
@@ -192,9 +193,10 @@ fn main() -> anyhow::Result<()> {
                 "--shot-gallery-fixture" => &["shot-gallery"],
                 "--shot-pins-fixture" => &["shot-pins"],
                 "--shot-save-fixture" => &["shot-save"],
+                "--shot-record-fixture" => &["shot-record"],
                 "--shot-capture-fixture" => &["shot-capture"],
                 "--resize-fixture" => &["shot-gallery", "shot-pins", "shot-gallery",
-                    "shot-capture", "shot-save", "home"],
+                    "shot-capture", "shot-save", "shot-record", "home"],
                 _ => &[],
             };
             for &page in pages {

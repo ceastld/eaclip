@@ -70,6 +70,14 @@ static CGRect rseMarqueeBounds(RSEMark *m) {
         return box;
     }
     if (m.tool != RSEPen && m.tool != RSEHighlight && m.tool != RSEPolyline) return rseInkBounds(m);
+    CGPathRef curve = rseCreateSmoothPath(m);
+    if (curve) {
+        CGPathRef rotated = CGPathCreateCopyByTransformingPath(curve,&t);
+        CGRect bounds = CGPathGetPathBoundingBox(rotated);
+        CGPathRelease(rotated);
+        CGPathRelease(curve);
+        if (!CGRectIsNull(bounds)) return CGRectInset(bounds,-rseInkWidth(m)/2,-rseInkWidth(m)/2);
+    }
     CGRect box = CGRectUnion((CGRect){a,CGSizeZero},(CGRect){b,CGSizeZero});
     CGAffineTransform trace = CGAffineTransformConcat(rseTrace(m),t);
     for (NSValue *v in m.path)

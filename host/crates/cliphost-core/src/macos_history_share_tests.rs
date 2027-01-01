@@ -119,6 +119,83 @@ fn macos_history_share_reviews_order_and_persists_only_confirmed_snapshots() {
 }
 
 #[test]
+fn macos_history_share_menu_binds_pairings_order_selection_and_mask() {
+    let (_dir, host, page) = fixture();
+    let row = ClipRecord::new_text("hello menu", "fixture");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    let ids = vec![row.id.clone()];
+    let capture = || MacHistoryRecipients::capture(&host, &page, LEASE, &ids);
+    let plan = || MacHistoryShare::prepare(&host, ids.clone(), page.clone(), LEASE).unwrap();
+    // Production entry points never expose the user's peers to a fixture.
+    assert!(host.macos_history_recipients(&page, LEASE, &ids).is_none());
+    let single = capture().unwrap();
+    assert_eq!(single.review_index(&plan(), 0), Ok(0));
+    assert!(single.review_index(&plan(), 1).is_err());
+    let mut other = peer("second");
+    other.alias = "Phone".into();
+    other.device_kind = crate::lan_device::DeviceKind::Phone;
+    other.online = true;
+    host.lan.lock().discovered.insert(other.device_id.clone(), other);
+    assert!(single.review_index(&plan(), 0).is_err());
+    let menu = capture().unwrap();
+    assert_eq!(menu.rows().next(), Some(("Phone", true, "phone")));
+    assert_eq!(menu.review_index(&plan(), 1), Ok(1));
+    assert_eq!(menu.review_index(&plan(), 2), Ok(2));
+    assert!(menu.review_index(&plan(), 3).is_err());
+    let mut wrong = plan();
+    wrong.ids.push("other".into());
+    assert!(menu.review_index(&wrong, 0).is_err());
+    let mut wrong = plan();
+    wrong.lease += 1;
+    assert!(menu.review_index(&wrong, 0).is_err());
+    host.lan.lock().discovered.get_mut("second").unwrap().online = false;
+    assert!(menu.review_index(&plan(), 0).is_err());
+    let menu = capture().unwrap();
+    host.lan.lock().discovered.get_mut("second").unwrap().token = Some("new-fixture-token".into());
+    assert!(menu.review_index(&plan(), 2).is_err());
+    let mut menu = capture().unwrap();
+    menu.deadline = Instant::now();
+    assert!(menu.review_index(&plan(), 0).is_err());
+    host.inner.lock().config.mask_sensitive_text = true;
+    assert!(capture().is_none());
+    host.inner.lock().config.mask_sensitive_text = false;
+    assert!(host.release_native_context_menu(LEASE));
+    assert!(capture().is_none());
+}
+
+#[test]
+fn macos_history_share_menu_limits_group_and_uses_detailed_chooser_for_ambiguous_names() {
+    let (_dir, host, page) = fixture();
+    let row = ClipRecord::new_text("fixture", "fixture");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    let ids = vec![row.id];
+    let capture = || MacHistoryRecipients::capture(&host, &page, LEASE, &ids);
+    let plan = || MacHistoryShare::prepare(&host, ids.clone(), page.clone(), LEASE).unwrap();
+    host.lan.lock().discovered.insert("another".into(), peer("another"));
+    assert!(capture().is_none());
+    assert_eq!(plan().choices().len(), 3);
+    for alias in ["desktop", " A", "foo\nbar", "a\u{202e}b", &"x".repeat(41)] {
+        host.lan.lock().discovered.get_mut("another").unwrap().alias = alias.into();
+        assert!(capture().is_none());
+    }
+    host.lan.lock().discovered.remove("another");
+    for n in 2..=MENU_DEVICE_LIMIT + 1 {
+        let id = format!("desk{n}");
+        let mut p = peer(&id);
+        p.alias = format!("Work {n}");
+        host.lan.lock().discovered.insert(id, p);
+        if n == 8 || n == 9 || n == MENU_DEVICE_LIMIT {
+            let menu = capture().unwrap();
+            assert_eq!(menu.rows().count(), n);
+            assert_eq!(menu.review_index(&plan(), n - 1), Ok(n - 1));
+            assert_eq!(menu.review_index(&plan(), n).is_ok(), n <= 8);
+        }
+    }
+    assert!(capture().is_none());
+    assert_eq!(plan().choices().len(), MENU_DEVICE_LIMIT + 1);
+}
+
+#[test]
 fn macos_history_share_rechecks_device_set_pairing_mask_and_lease() {
     let (_dir, host, page) = fixture();
     let row = ClipRecord::new_text("fixture", "fixture");

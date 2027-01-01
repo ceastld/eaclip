@@ -102,7 +102,7 @@ func captureFixture(root: URL, host: URL, workspace: Bool, theme: String,
                   info["active"] as? String == (section ?? "home"), info["home"] as? Bool == true,
                   let pages = info["pages"] as? [String], pages.contains("home"), pages.contains("clip"),
                   pages.contains("shot-gallery") == capture, pages.contains("shot-pins") == capture,
-                  pages.contains("shot-capture") == capture, !pages.contains("shot-save"),
+                  pages.contains("shot-capture") == capture, !pages.contains("shot-save"), !pages.contains("shot-record"),
                   let w = info["width"] as? Double, let h = info["height"] as? Double,
                   (600.0...2400.0).contains(w), (400.0...1800.0).contains(h) else {
                 throw ProbeFailure("\(name) did not reach the isolated GPUI workspace.")
@@ -171,7 +171,7 @@ func checkGPUI(in root: URL) throws {
     for theme in ["light", "dark"] {
         _ = try captureFixture(root: root, host: host, workspace: true, theme: theme, flow: true)
     }
-    for section in ["shot-gallery", "shot-pins", "shot-capture", "shot-save"] {
+    for section in ["shot-gallery", "shot-pins", "shot-capture", "shot-save", "shot-record"] {
         let appearance = section == "shot-pins" || section == "shot-capture" ? "dark" : "light"
         _ = try captureFixture(root: root, host: host, workspace: true, theme: appearance, section: section)
     }
