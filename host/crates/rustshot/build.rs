@@ -48,6 +48,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_loupe.h");
         println!("cargo:rerun-if-changed=src/macos_editor_corners.h");
         println!("cargo:rerun-if-changed=src/macos_editor_corners_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_highlight_radius_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_highlight_radius_pin_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_presets.h");
         println!("cargo:rerun-if-changed=src/macos_editor_preset_store.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");

@@ -247,6 +247,18 @@ pub(crate) fn whole_steps(remainder: &mut f32, notches: f32) -> i32 {
     steps
 }
 
+#[test]
+fn shared_highlight_radius_steps_keep_zero_and_scaled_values() {
+    let tool = Tool::HighlighterRect;
+    let radius = Parameter::for_tool(tool, true, false).unwrap();
+    assert_eq!(radius, Parameter::Radius);
+    assert_eq!(radius.stepped(tool, 0., -1), 0.);
+    assert_eq!(radius.stepped(tool, 0., 1), 1.);
+    assert_eq!(radius.stepped(tool, 49.75, 1), 50.);
+    assert_eq!(radius.stepped(tool, 72.25, 1), 72.25);
+    assert_eq!(radius.stepped(tool, 72.25, -1), 71.25);
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;

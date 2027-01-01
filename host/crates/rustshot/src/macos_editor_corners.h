@@ -14,6 +14,18 @@ static BOOL rseValidCorners(RSEBoxCorners c) {
         (!c.independent && c.values[i] != c.values[0])) return NO;
     return YES;
 }
+// Highlighter rectangles share the same path and local handles as
+// ordinary boxes. Their single radius always moves all four corners.
+static BOOL rseCornerTool(RSETool tool) {
+    return tool == RSEBox || tool == RSEHighlightBox;
+}
+static RSEBoxCorners rseLinkedCorners(float radius) {
+    return (RSEBoxCorners){{radius,radius,radius,radius},0};
+}
+static BOOL rseValidShapeCorners(RSETool tool, RSEBoxCorners c) {
+    return rseCornerTool(tool) && rseValidCorners(c) &&
+        (tool != RSEHighlightBox || (!c.independent && c.values[0] <= 65535));
+}
 static BOOL rseSameCorners(RSEBoxCorners a, RSEBoxCorners b) {
     if (a.independent != b.independent) return NO;
     for (int i=0;i<4;i++) if (a.values[i] != b.values[i]) return NO;

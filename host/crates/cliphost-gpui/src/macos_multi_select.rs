@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 enum Batch {
     ByTime(MacHistoryOrder),
+    TimeCopy(MacHistoryOrder, MacHistoryShortcut),
     Text(MacHistoryShortcut),
 }
 
@@ -26,11 +27,15 @@ pub(super) struct Binding {
     primary: String,
     ids: Vec<String>,
     mode: Option<Mode>,
+    time_copy: bool,
     target: Option<Destination>,
 }
 
 impl Binding {
     pub(super) fn output(&self) -> Output {
+        if self.time_copy && self.mode.is_none() && MacHistoryOrder::text_copy_count(self.ids.len()) {
+            return Output::CopyText;
+        }
         if !self.mode.is_some_and(|mode| mode.permits(false)) || !(2..=50).contains(&self.ids.len())
         {
             Output::ClearOnly
@@ -100,17 +105,18 @@ impl ClipboardPreview {
         if !host.macos_list_action_ready(batch) || macos_return::returning(&host) {
             return None;
         }
+        let idle = host.macos_history_output_idle();
         Some(Binding {
             generation: self.generation,
             session: self.native_session,
             presentation: host.native_clipboard_presentation_stamp(),
             primary: self.selected_id.clone(),
             ids: self.selected_ids.clone(),
-            mode: host
-                .macos_history_output_idle()
+            mode: idle
                 .then(|| self.macos_return_history(cx))
                 .flatten()
                 .map(|selection| selection.mode),
+            time_copy: idle && self.macos_history_time_copy_available(cx),
             target: macos_return::destination(&host),
         })
     }
@@ -125,13 +131,14 @@ impl ClipboardPreview {
         let Some(order) = shown.order(action) else {
             return;
         };
-        self.mac_run_batch(
-            Batch::ByTime(order),
-            shown.target.clone(),
-            shown,
-            window,
-            cx,
-        );
+        if shown.output() == Output::CopyText {
+            let Some(page) = self.mac_text_page(cx) else { return };
+            // Keep the target in the binding for freshness checks. This
+            // command has no receiver and cannot reactivate an application.
+            self.mac_run_batch(Batch::TimeCopy(order, page), None, shown, window, cx);
+        } else {
+            self.mac_run_batch(Batch::ByTime(order), shown.target.clone(), shown, window, cx);
+        }
     }
 
     pub(in crate::view) fn mac_history_text_output(
@@ -154,11 +161,17 @@ impl ClipboardPreview {
             );
             return;
         };
-        let Some(page) = self
+        let Some(page) = self.mac_text_page(cx) else { return };
+        self.cancel_native_hover();
+        self.mac_run_batch(Batch::Text(page), target, Rc::new(shown), window, cx);
+    }
+
+    fn mac_text_page(&mut self, cx: &mut Context<Self>) -> Option<MacHistoryShortcut> {
+        let page = self
             .history_shortcut_stamp
             .clone()
-            .filter(|stamp| self.model.host().is_some_and(|host| stamp.current(&host)))
-        else {
+            .filter(|stamp| self.model.host().is_some_and(|host| stamp.current(&host)));
+        if page.is_none() {
             self.refresh_with_delay(std::time::Duration::ZERO, cx);
             self.show_notice(
                 tr(
@@ -168,10 +181,8 @@ impl ClipboardPreview {
                 .into(),
                 cx,
             );
-            return;
-        };
-        self.cancel_native_hover();
-        self.mac_run_batch(Batch::Text(page), target, Rc::new(shown), window, cx);
+        }
+        page
     }
 
     fn mac_run_batch(
@@ -182,9 +193,14 @@ impl ClipboardPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(mode), Some(host)) = (shown.mode, self.model.host()) else {
+        let Some(host) = self.model.host() else { return };
+        if matches!(batch, Batch::TimeCopy(..)) {
+            if target.is_some() || shown.output() != Output::CopyText {
+                return;
+            }
+        } else if shown.mode.is_none() {
             return;
-        };
+        }
         let plain = matches!(batch, Batch::Text(_));
         let Some(version) = HostState::macos_quick_version() else {
             self.show_notice(
@@ -212,6 +228,9 @@ impl ClipboardPreview {
                     match batch {
                         Batch::ByTime(order) => {
                             worker.macos_prepare_history_batch(&ids, order, version, &ticket)
+                        }
+                        Batch::TimeCopy(order, page) => {
+                            worker.macos_prepare_history_time_copy(&ids, page, order, version, &ticket)
                         }
                         Batch::Text(page) => {
                             worker.macos_prepare_history_text(&ids, page, version, &ticket)
@@ -242,7 +261,7 @@ impl ClipboardPreview {
                 let selection = Selection {
                     ids: shown.ids.clone(),
                     favorite: false,
-                    mode,
+                    mode: shown.mode?,
                 };
                 if let Err(error) =
                     selection.paste_with_batch(host.clone(), target, plain, Some(prepared), cx)
@@ -288,6 +307,7 @@ mod tests {
             primary: "a".into(),
             ids: vec!["b".into(), "a".into()],
             mode: Some(Mode::WithPlainText),
+            time_copy: false,
             target: None,
         }
     }
@@ -309,6 +329,28 @@ mod tests {
         assert_eq!(shown.output(), Output::Paste);
         shown.ids.pop();
         assert!(!shown.allows_text(Some(&target)));
+    }
+
+    #[test]
+    fn macos_multi_select_large_text_is_copy_only_even_with_a_return_target() {
+        let mut live = sample();
+        live.mode = None;
+        live.time_copy = true;
+        live.ids = (0..51).map(|id| id.to_string()).collect();
+        assert_eq!(live.output(), Output::CopyText);
+        let target = Destination::test_destination(14);
+        live.target = Some(target.clone());
+        assert_eq!(live.output(), Output::CopyText);
+        assert_eq!(live.order(MultiAction::OldestFirst), Some(MacHistoryOrder::OldestFirst));
+        assert_eq!(live.order(MultiAction::NewestFirst), Some(MacHistoryOrder::NewestFirst));
+        assert!(!live.allows_text(Some(&target)));
+        live.time_copy = false;
+        assert_eq!(live.output(), Output::ClearOnly);
+        live.time_copy = true;
+        live.ids = (0..501).map(|id| id.to_string()).collect();
+        assert_eq!(live.output(), Output::CopyText);
+        live.ids.truncate(50);
+        assert_eq!(live.output(), Output::ClearOnly);
     }
 
     #[test]

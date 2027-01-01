@@ -1091,29 +1091,29 @@ fn macos_history_text_projection_uses_only_bodies_in_selection_order() {
         ClipRecord::new_text("乙", "fixture"),
     ];
     assert_eq!(
-        mixed_history_text(&rows).unwrap(),
+        join_history_text(&rows, true).unwrap(),
         "  甲\nA<&> \r\n乙\r\n丙\r\nhttps://example.invalid/\r\n乙"
     );
     let mut reverse = rows;
     reverse.reverse();
     assert_eq!(
-        mixed_history_text(&reverse).unwrap(),
+        join_history_text(&reverse, true).unwrap(),
         "乙\r\nhttps://example.invalid/\r\n丙\r\n乙\r\n  甲\nA<&> "
     );
     assert_eq!(
-        mixed_history_text(&[file.clone(), first.clone()]).unwrap(),
+        join_history_text(&[file.clone(), first.clone()], true).unwrap(),
         "  甲\nA<&> "
     );
-    assert!(mixed_history_text(&[file.clone(), image]).is_err());
-    assert!(mixed_history_text(&[first.clone()]).is_err());
+    assert!(join_history_text(&[file.clone(), image], true).is_err());
+    assert!(join_history_text(&[first.clone()], true).is_err());
     for text in ["", "\0", "a\0b"] {
         assert!(
-            mixed_history_text(&[file.clone(), ClipRecord::new_text(text, "fixture")]).is_err()
+            join_history_text(&[file.clone(), ClipRecord::new_text(text, "fixture")], true).is_err()
         );
     }
     let mut action = first;
     action.kind = ClipKind::ActionClipItem;
-    assert!(mixed_history_text(&[file, action]).is_err());
+    assert!(join_history_text(&[file, action], true).is_err());
 }
 
 #[test]
@@ -1124,11 +1124,11 @@ fn macos_history_text_budget_includes_the_join_separator() {
     large.body_text = Some("x".repeat(MAX_LIST_TEXT_BYTES - 3));
     let mut rows = [large, file, ClipRecord::new_text("z", "fixture")];
     assert_eq!(
-        mixed_history_text(&rows).unwrap().len(),
+        join_history_text(&rows, true).unwrap().len(),
         MAX_LIST_TEXT_BYTES
     );
     rows[2].body_text = Some("yz".into());
-    assert!(mixed_history_text(&rows).is_err());
+    assert!(join_history_text(&rows, true).is_err());
 }
 
 fn mixed_history_fixture(host: &HostState) -> [String; 4] {
@@ -1162,6 +1162,7 @@ fn macos_history_text_retires_changed_hidden_missing_or_reordered_records() {
             &host,
             ids,
             page,
+            HistoryText::Mixed,
             &ticket,
             Instant::now() + Duration::from_secs(10),
         )
@@ -1229,7 +1230,9 @@ fn macos_history_text_private_copy_and_paste_recheck_skipped_media_and_board() {
         .is_err());
     // The ordinary preference still keeps non-text items and must check them.
     assert!(prepare(&host, &ids).is_err());
-    let plan = || MacListPaste::prepare_history_text(&host, &ids, page(), &ticket).unwrap();
+    let plan = || {
+        MacListPaste::prepare_history_text(&host, &ids, page(), HistoryText::Mixed, &ticket).unwrap()
+    };
     let copy = plan();
     assert!(host.macos_list_action_ready(Some(&copy)));
     assert!(copy.matches_history_text(&ids, copy.version));
@@ -1276,6 +1279,182 @@ fn macos_history_text_private_copy_and_paste_recheck_skipped_media_and_board() {
         assert_eq!(result.is_ok(), !change);
         assert_eq!(presses.get(), usize::from(!change));
     }
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+fn time_copy_fixture(host: &HostState) -> (Vec<String>, Vec<String>) {
+    let start = Utc::now() - chrono::Duration::minutes(1);
+    let rows: Vec<_> = (0..51)
+        .map(|n| {
+            let text = match n {
+                0 | 12 => "  甲\n🦀 ".to_string(),
+                _ => format!("row {n}"),
+            };
+            let mut row = ClipRecord::new_text(&text, "fixture");
+            row.create_time = start + chrono::Duration::seconds(n / 2);
+            row.sub_index = (n % 2) as i32;
+            row.is_top = n == 28;
+            row
+        })
+        .collect();
+    let mut ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    ids.rotate_left(20);
+    host.store().lock().insert_clips(&rows).unwrap();
+    let expected = rows.into_iter().map(|row| row.body_text.unwrap()).collect();
+    (ids, expected)
+}
+
+#[test]
+fn macos_history_time_copy_orders_complete_text_without_expanding_paste() {
+    let (_root, host) = fixture();
+    let (ids, mut expected) = time_copy_fixture(&host);
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let shown = host.macos_history_page(|| ()).1.unwrap();
+    let read = |ids: &[String], order| {
+        Selection::capture_history_text(
+            &host, ids, shown.clone(), HistoryText::TimeCopy(order), &ticket,
+            Instant::now() + Duration::from_secs(10),
+        )
+    };
+    assert!(capture(&host, &ids, false, false).is_err());
+    assert!(capture(&host, &ids, false, true).is_err());
+    assert!(!MacHistoryOrder::text_copy_count(50));
+    assert!(MacHistoryOrder::text_copy_count(51));
+    for order in [MacHistoryOrder::OldestFirst, MacHistoryOrder::NewestFirst] {
+        let (selection, body) = read(&ids, order).unwrap();
+        assert_eq!(body, expected.join("\r\n"));
+        assert_eq!(selection.ids, ids);
+        assert!(selection.time_copy() && selection.plain && !selection.favorite);
+        assert!(!shown.matches_enter(&selection, &ids));
+        selection.verify(&host).unwrap();
+        expected.reverse();
+    }
+    let order = MacHistoryOrder::OldestFirst;
+    assert!(read(&ids[..50], order).is_err());
+    for bad in ["", "missing", ids[0].as_str()] {
+        let mut invalid = ids.clone();
+        invalid[50] = bad.to_owned();
+        assert!(read(&invalid, order).is_err());
+    }
+    let (live, _) = read(&ids, order).unwrap();
+    host.inner.lock().deferred_hidden.lock().insert(ids[50].clone());
+    assert!(live.verify(&host).is_err());
+    host.inner.lock().deferred_hidden.lock().remove(&ids[50]);
+    let mut row = host.store().lock().get_clip(&ids[50]).unwrap();
+    row.body_text = Some("changed".into());
+    host.store().lock().save_clip(&row).unwrap();
+    assert!(live.verify(&host).is_err());
+    assert!(read(&ids, order).is_err());
+    drop(live);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_history_time_copy_reads_beyond_one_page_and_rechecks_the_last_row() {
+    let (_root, host) = fixture();
+    let timestamp = Utc::now();
+    let mut expected: Vec<_> = (0..501).map(|n| format!("第 {n} 条")).collect();
+    let rows: Vec<_> = expected.iter().enumerate().map(|(n, body)| {
+        let mut row = ClipRecord::new_text(body, "fixture");
+        row.create_time = timestamp;
+        row.sub_index = n as i32;
+        row.is_top = n == 150;
+        row
+    }).collect();
+    host.store().lock().insert_clips(&rows).unwrap();
+
+    // Use the same incremental reads as the list. A 500-row query cap
+    // must not become a selection cap once more records are loaded.
+    let fetch = |skip: usize| host.search_items(&json!({
+        "webSessionId": "time-copy", "skip": skip, "take": 100,
+    })).unwrap();
+    let (mut page, shown) = host.macos_history_page(|| fetch(0));
+    let shown = shown.unwrap();
+    let mut ids = Vec::new();
+    for batch in 0..6 {
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), if batch == 5 { 1 } else { 100 });
+        ids.extend(items.iter().map(|item| item["id"].as_str().unwrap().to_owned()));
+        assert_eq!(page["nextSkip"].as_u64(), Some(ids.len() as u64));
+        assert_eq!(page["hasMore"], batch < 5);
+        if batch < 5 {
+            page = fetch(ids.len());
+        }
+    }
+    assert_eq!(ids.len(), 501);
+    ids.swap(0, 300);
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let read = |order| Selection::capture_history_text(
+        &host, &ids, shown.clone(), HistoryText::TimeCopy(order), &ticket,
+        Instant::now() + Duration::from_secs(10),
+    );
+    assert!(capture(&host, &ids, false, false).is_err());
+    for order in [MacHistoryOrder::OldestFirst, MacHistoryOrder::NewestFirst] {
+        let (selection, body) = read(order).unwrap();
+        assert!(host.macos_history_output_idle());
+        assert_eq!(selection.ids, ids);
+        assert_eq!(body, expected.join("\r\n"));
+        selection.verify(&host).unwrap();
+        expected.reverse();
+    }
+    let (pending, _) = read(MacHistoryOrder::OldestFirst).unwrap();
+    let mut last = host.store().lock().get_clip(&ids[500]).unwrap();
+    last.body_text = Some("edited after loading".into());
+    host.store().lock().save_clip(&last).unwrap();
+    assert!(pending.verify(&host).is_err());
+    assert!(read(MacHistoryOrder::NewestFirst).is_err());
+    drop(pending);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_history_time_copy_never_skips_media_empty_or_oversized_text() {
+    let first = ClipRecord::new_text("visible", "fixture");
+    let mut bad = ClipRecord::new_text("description", "fixture");
+    for kind in [ClipKind::FileClipItem, ClipKind::ImageClipItem, ClipKind::ActionClipItem] {
+        bad.kind = kind;
+        assert!(join_history_text(&[first.clone(), bad.clone()], false).is_err());
+    }
+    for text in ["", "a\0b"] {
+        let bad = ClipRecord::new_text(text, "fixture");
+        assert!(join_history_text(&[first.clone(), bad], false).is_err());
+    }
+    let mut large = ClipRecord::new_text("", "fixture");
+    large.body_text = Some("x".repeat(MAX_LIST_TEXT_BYTES - "visible".len() - 1));
+    assert!(join_history_text(&[first, large], false).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_history_time_copy_private_board_never_returns_to_an_app() {
+    let (_root, host) = fixture();
+    let (ids, _) = time_copy_fixture(&host);
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let plan = || {
+        let page = host.macos_history_page(|| ()).1.unwrap();
+        MacListPaste::prepare_history_text(
+            &host, &ids, page, HistoryText::TimeCopy(MacHistoryOrder::NewestFirst), &ticket,
+        ).unwrap()
+    };
+    let copy = plan();
+    // The prepared copy holds its own presentation. The toolbar rechecks
+    // both conditions before commit and must not disqualify that hold.
+    assert!(!host.macos_list_action_ready(None));
+    assert!(host.macos_list_action_ready(Some(&copy)));
+    assert!(host.macos_history_output_idle());
+    assert!(!copy.matches_history_text(&ids, copy.version));
+    assert!(!copy.matches_history(&ids, copy.version));
+    copy.copy_history(&host).unwrap();
+    assert_eq!(host.store().lock().get_clip(&ids[0]).unwrap().usage_count, 0);
+    let mut stale = plan();
+    stale.version += 1i64 << 32;
+    assert!(stale.copy_history(&host).is_err());
+    assert!(plan().deliver(
+        &host,
+        &AtomicBool::new(false),
+        || panic!("copy cannot activate a destination"),
+        |_, _, _| panic!("copy cannot send a keystroke"),
+    ).is_err());
     assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
 }
 

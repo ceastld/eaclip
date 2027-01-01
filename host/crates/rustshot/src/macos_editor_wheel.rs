@@ -25,9 +25,7 @@ fn route(name: &[u8], shift: bool, control: bool) -> Option<(Tool, Parameter)> {
         _ => return None,
     };
     // Keep system gestures reserved outside tools with matching controls.
-    if (shift && !matches!(tool, Tool::Rectangle | Tool::Spotlight))
-        || (control && tool != Tool::Spotlight)
-    {
+    if (shift && !tool.supports_radius()) || (control && tool != Tool::Spotlight) {
         return None;
     }
     Some((tool, Parameter::for_tool(tool, shift, control)?))
@@ -117,6 +115,7 @@ fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
         b"blurBrush" => (BlurBrush, Parameter::Width),
         b"spotlightWidth" => (Spotlight, Parameter::Width),
         b"spotlightRadius" => (Spotlight, Parameter::Radius),
+        b"highlighterRectRadius" => (HighlighterRect, Parameter::Radius),
         _ => route(name, false, false)?,
     };
     let (mut min, mut max) = parameter.limits(tool)?;
@@ -137,7 +136,7 @@ fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
             6
         }
         (Blur, _) => 6,
-        (Spotlight, Parameter::Radius) => 3,
+        (Spotlight | HighlighterRect, Parameter::Radius) => 3,
         (_, Parameter::Width) => 1,
         (_, Parameter::Font) => 2,
         (_, Parameter::Opacity) => 4,
@@ -269,6 +268,30 @@ mod numeric_tests {
     }
 
     #[test]
+    fn macos_highlight_radius_form_keeps_fractional_values_and_presets() {
+        let mut spec = NumericSpec::default();
+        let key = c"highlighterRectRadius".as_ptr();
+        assert!(unsafe { rustshot_editor_parameter_spec(key, 0., &mut spec) });
+        assert_eq!(
+            (spec.kind, spec.min, spec.max, spec.integer),
+            (3, 0., 50., 0)
+        );
+        assert_eq!(
+            &spec.presets[..spec.count as usize],
+            &crate::rectangle_corners::PRESETS
+        );
+        let parse =
+            |t: &[u8]| unsafe { rustshot_editor_parameter_value(&spec, t.as_ptr(), t.len(), 0.) };
+        assert_eq!(parse(b"0"), 0.);
+        assert_eq!(parse(b"8.125"), 8.125);
+        assert!(parse(b"51").is_nan());
+        assert!(unsafe { rustshot_editor_parameter_spec(key, 72.25, &mut spec) });
+        assert_eq!(spec.max, 72.25);
+        let opacity = numeric_spec(b"highlighterRect", 38.).unwrap();
+        assert_eq!((opacity.kind, opacity.integer), (4, 1));
+    }
+
+    #[test]
     fn numeric_panels_share_bounds_presets_and_slider_precision() {
         let spec = numeric_spec(b"rectangle", 4.).unwrap();
         assert_eq!((spec.panel_width, spec.panel_height), (300., 232.));
@@ -335,6 +358,25 @@ mod tests {
         assert_eq!(change(c"highlighter", false, 5., -2), (1, 4.));
         assert_eq!(change(c"highlighterRect", false, 98., 10), (4, 100.));
         assert_eq!(change(c"highlighterRect", false, 2., -8), (4, 0.));
+    }
+
+    #[test]
+    fn macos_highlight_radius_wheel_routes_shift_without_stealing_control() {
+        let adjust = |shift, control, value, steps| {
+            let key = c"highlighterRect".as_ptr();
+            let change = unsafe { rustshot_editor_wheel_value(key, shift, control, value, steps) };
+            (change.parameter, change.value)
+        };
+        assert_eq!(adjust(false, false, 38., 1), (4, 39.));
+        assert_eq!(adjust(true, false, 0., 0), (3, 0.));
+        assert_eq!(adjust(true, false, 7.25, 2), (3, 9.25));
+        assert_eq!(adjust(true, false, 72.123, 1), (3, 72.123));
+        assert_eq!(adjust(true, false, 72.25, -1), (3, 71.25));
+        for shift in [false, true] {
+            assert_eq!(adjust(shift, true, 8., 1), (0, 0.));
+        }
+        assert!(route(b"highlighter", true, false).is_none());
+        assert!(route(b"highlighterRectRadius", true, false).is_none());
     }
 
     #[test]

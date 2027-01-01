@@ -12,18 +12,35 @@ pub enum MacHistoryOrder {
 }
 
 impl MacHistoryOrder {
+    /// Above the 50-item return limit, only complete plain-text copies are
+    /// offered. Loaded rows may span several pages. Keep the same byte and
+    /// time budgets for reading and verifying the full selection.
+    pub fn text_copy_count(count: usize) -> bool {
+        count > 50
+    }
+
     pub(crate) fn arrange(self, rows: Vec<ClipRecord>) -> Result<Vec<ClipRecord>, String> {
         if !(2..=50).contains(&rows.len()) {
             return Err(retired());
         }
+        Ok(self.sorted(rows))
+    }
+
+    fn sorted(self, rows: Vec<ClipRecord>) -> Vec<ClipRecord> {
         let mode = match self {
             Self::OldestFirst => "ascending",
             Self::NewestFirst => "descending",
         };
         // Use the same full timestamps and batch subindices as Windows.
         // Selection::read keeps the caller's order for the revision check.
-        Ok(order_clips_for_paste(rows, &[], mode))
+        order_clips_for_paste(rows, &[], mode)
     }
+}
+
+#[derive(Clone, Copy)]
+enum HistoryText {
+    Mixed,
+    TimeCopy(MacHistoryOrder),
 }
 
 fn retired() -> String {
@@ -51,10 +68,13 @@ fn options(inner: &HostInner, plain: bool) -> PasteOptions {
     opts
 }
 
-fn distinct_batch(ids: &[String]) -> bool {
-    (1..=50).contains(&ids.len())
-        && ids.iter().all(|id| !id.trim().is_empty())
+fn distinct_ids(ids: &[String]) -> bool {
+    ids.iter().all(|id| !id.trim().is_empty())
         && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+}
+
+fn distinct_batch(ids: &[String]) -> bool {
+    (1..=50).contains(&ids.len()) && distinct_ids(ids)
 }
 
 fn validate_batch(ids: &[String], favorite: bool) -> Result<(), String> {
@@ -95,14 +115,14 @@ fn validate_item(item: &ClipRecord, plain: bool) -> Result<(), String> {
     }
 }
 
-// An explicit mixed-selection command takes only visible bodies. Never use
-// file/image descriptions, link titles, source URLs or a rich payload as text.
-fn mixed_history_text(rows: &[ClipRecord]) -> Result<String, String> {
+// Only the explicit mixed-selection command may skip media. Never substitute
+// file/image descriptions, link titles, source URLs or a raw rich payload.
+fn join_history_text(rows: &[ClipRecord], mixed: bool) -> Result<String, String> {
     let mut text = String::new();
     let mut skipped_media = false;
     for item in rows {
         match item.kind {
-            ClipKind::FileClipItem | ClipKind::ImageClipItem => {
+            ClipKind::FileClipItem | ClipKind::ImageClipItem if mixed => {
                 skipped_media = true;
                 continue;
             }
@@ -136,7 +156,7 @@ fn mixed_history_text(rows: &[ClipRecord]) -> Result<String, String> {
         text.push_str(separator);
         text.push_str(body);
     }
-    if !skipped_media || text.is_empty() {
+    if skipped_media != mixed || text.is_empty() {
         return Err(unsupported());
     }
     Ok(text)
@@ -263,8 +283,8 @@ enum Origin {
     List {
         _presentation: NativeRevealRequest,
         ticket: NativeClipboardActionRequest,
-        // Only the explicit text projection of a mixed history selection.
-        mixed_page: Option<MacHistoryShortcut>,
+        // Both plain-text projections are bound to the exact displayed page.
+        text_page: Option<(MacHistoryShortcut, HistoryText)>,
     },
     #[cfg(target_os = "macos")]
     Drag {
@@ -402,7 +422,7 @@ impl MacHistoryShortcut {
         matches!(
             selection.origin,
             Origin::List {
-                mixed_page: None,
+                text_page: None,
                 ..
             }
         ) && !selection.favorite
@@ -518,7 +538,7 @@ impl Selection {
         let origin = Origin::List {
             _presentation: hold,
             ticket: ticket.clone(),
-            mixed_page: None,
+            text_page: None,
         };
         Self::capture_origin(host, ids, favorite, plain, origin, deadline)
     }
@@ -527,24 +547,40 @@ impl Selection {
         host: &HostState,
         ids: &[String],
         shown: MacHistoryShortcut,
+        projection: HistoryText,
         ticket: &NativeClipboardActionRequest,
         deadline: Instant,
     ) -> Result<(Self, String), String> {
-        validate_batch(ids, false)?;
+        match projection {
+            HistoryText::Mixed => validate_batch(ids, false)?,
+            HistoryText::TimeCopy(_) => {
+                if !MacHistoryOrder::text_copy_count(ids.len()) || !distinct_ids(ids) {
+                    return Err(retired());
+                }
+            }
+        }
         let origin = Origin::List {
             _presentation: host.hold_native_reveal(ticket.clone(), None)?,
             ticket: ticket.clone(),
-            mixed_page: Some(shown),
+            text_page: Some((shown, projection)),
         };
         let (selection, rows) = Self::capture_origin(host, ids, false, true, origin, deadline)?;
-        Ok((selection, mixed_history_text(&rows)?))
+        let text = match projection {
+            HistoryText::Mixed => join_history_text(&rows, true)?,
+            HistoryText::TimeCopy(order) => join_history_text(&order.sorted(rows), false)?,
+        };
+        Ok((selection, text))
     }
 
-    fn mixed_page(&self) -> Option<&MacHistoryShortcut> {
+    fn text_page(&self) -> Option<&(MacHistoryShortcut, HistoryText)> {
         match &self.origin {
-            Origin::List { mixed_page, .. } => mixed_page.as_ref(),
+            Origin::List { text_page, .. } => text_page.as_ref(),
             _ => None,
         }
+    }
+
+    fn time_copy(&self) -> bool {
+        matches!(self.text_page(), Some((_, HistoryText::TimeCopy(_))))
     }
 
     #[cfg(target_os = "macos")]
@@ -693,7 +729,7 @@ impl Selection {
                 return Err(retired());
             }
         }
-        if let Some(page) = self.mixed_page() {
+        if let Some((page, _)) = self.text_page() {
             if !page.store.ptr_eq(&Arc::downgrade(&self.store)) || before != page.changes {
                 return Err(retired());
             }
@@ -734,10 +770,10 @@ impl Selection {
             if item.id != *id {
                 return Err(retired());
             }
-            // Hash even skipped media and validate its row, without resolving
-            // paths or acquiring file handles. Only a page-bound request can
-            // project mixed content. Ordinary plain paste remains text-only.
-            validate_item(&item, self.plain && self.mixed_page().is_none())?;
+            // Hash even skipped media without resolving paths. Chronological
+            // text copies require every row to be text, including on re-read.
+            let mixed = matches!(self.text_page(), Some((_, HistoryText::Mixed)));
+            validate_item(&item, self.plain && !mixed)?;
             bytes += [
                 &item.title,
                 &item.body_text,
@@ -966,7 +1002,7 @@ mod native {
         }
 
         pub fn matches_history_text(&self, ids: &[String], version: i64) -> bool {
-            self.selection.mixed_page().is_some()
+            matches!(self.selection.text_page(), Some((_, HistoryText::Mixed)))
                 && !self.selection.favorite
                 && self.selection.plain
                 && ids.len() >= 2
@@ -980,11 +1016,12 @@ mod native {
             host: &HostState,
             ids: &[String],
             shown: MacHistoryShortcut,
+            projection: HistoryText,
             ticket: &NativeClipboardActionRequest,
         ) -> Result<Self, String> {
             let deadline = Instant::now() + Duration::from_secs(10);
             let (selection, text) =
-                Selection::capture_history_text(host, ids, shown, ticket, deadline)?;
+                Selection::capture_history_text(host, ids, shown, projection, ticket, deadline)?;
             let (payload, version) = crate::clipboard_payload::prepare_history_text(&text)?;
             selection.verify(host)?;
             Ok(Self {
@@ -1000,6 +1037,7 @@ mod native {
         pub(super) fn copy_history(self, host: &HostState) -> Result<(), String> {
             if !self.matches_history(&self.selection.ids, self.version)
                 && !self.matches_history_text(&self.selection.ids, self.version)
+                && !self.selection.time_copy()
             {
                 return Err(retired());
             }
@@ -1057,7 +1095,7 @@ mod native {
             begin: impl FnOnce() -> Result<(), String>,
             target: impl Fn(i64, bool, &dyn Fn() -> bool) -> Result<(), String>,
         ) -> Result<(), String> {
-            if self.selection.origin.panel_source().is_some() {
+            if self.selection.origin.panel_source().is_some() || self.selection.time_copy() {
                 return Err(retired());
             }
             let Self {
@@ -1313,11 +1351,33 @@ mod native {
             version: i64,
             ticket: &NativeClipboardActionRequest,
         ) -> Result<MacListPaste, String> {
+            self.prepare_history_text_output(ids, shown, HistoryText::Mixed, version, ticket)
+        }
+
+        pub fn macos_prepare_history_time_copy(
+            &self,
+            ids: &[String],
+            shown: MacHistoryShortcut,
+            order: MacHistoryOrder,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            self.prepare_history_text_output(ids, shown, HistoryText::TimeCopy(order), version, ticket)
+        }
+
+        fn prepare_history_text_output(
+            &self,
+            ids: &[String],
+            shown: MacHistoryShortcut,
+            projection: HistoryText,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
             self.require_external_effects("prepare history text")?;
             if version < 0 || pasteboard_version() != Some(version) {
                 return Err(retired());
             }
-            let prepared = MacListPaste::prepare_history_text(self, ids, shown, ticket)?;
+            let prepared = MacListPaste::prepare_history_text(self, ids, shown, projection, ticket)?;
             if prepared.version != version || pasteboard_version() != Some(version) {
                 return Err(retired());
             }

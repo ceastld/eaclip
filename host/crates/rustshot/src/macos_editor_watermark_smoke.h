@@ -9,9 +9,17 @@ static int rseSmokeWatermarkRow(id source) {
             v.applyToPin = ^NSString *(CGImageRef image, NSData *png, RSEPinDocument *doc, BOOL sensitive) { return nil; };
         [v configure];
         v.selection = v.full;
+        v.toolLayout = [RSEToolLayout fromProfile:@{@"tools":@[@"pen",@"text"],@"grouped":@YES}];
+        v.tool = RSENumber;
+        NSDictionary *profile = v.toolLayout.profile;
         [v refresh];
         [v layoutSubtreeIfNeeded];
         [v invoke:RSEWatermark];
+        RSEBarButton *active = (RSEBarButton *)[v visibleCommand:RSEWatermark];
+        if (!active.selectedTool || !active.image || active.superview != v.bar ||
+            [v visibleCommand:RSENumber] || ![[v stripOptions:active] containsObject:@(RSEText)] ||
+            ![v.toolLayout.profile isEqual:profile] || ![[v.toolLayout preferred:@(RSEText)] isEqual:@(RSENumber)])
+            return 4025;
         RSEWatermarkRow *row = v.watermarkRow;
         if (!row.ready || !row.field.usesSingleLineMode || row.field.stringValue.length ||
             NSWidth(row.field.frame) != 168 || row.superview != v.captureBar.properties) return 4000+(int)scenario;
@@ -80,6 +88,8 @@ static int rseSmokeWatermarkRow(id source) {
         [v layoutSubtreeIfNeeded];
         [row clearText:nil];
         if (v.watermarkRow || row.superview || v.watermark != turned || v.marks.count) return 4022;
+        if (![v visibleCommand:RSENumber] || [v visibleCommand:RSEWatermark] ||
+            ![v.toolLayout.profile isEqual:profile]) return 4026;
     }
     // The Finish button refuses first responder. It can reclaim the canvas
     // from its own field editor only, and must never publish marked text.
@@ -107,5 +117,6 @@ static int rseSmokeWatermarkRow(id source) {
     } @finally { [window close]; }
     puts("Watermark fields shared capture, image and pin controls, kept composition out of export and rejected stale edits.");
     puts("Watermark dialogs retained bilingual drafts, validated ranges and ignored composition keys.");
+    puts("The active watermark used the text slot without changing its saved tool.");
     return 0;
 }

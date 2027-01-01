@@ -466,6 +466,29 @@ int rustshot_editor_demo(void) {
             ecDemoFrame(ink,@"blend",mode,[active convertPoint:center toView:ink],NO);
             if (!mode) [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEBarAlpha]];
         }
+        // Change only the radius of the selected highlighter. The first
+        // frame shows an uncommitted draft on the original square mark.
+        [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEBarMultiply]];
+        [ink layoutSubtreeIfNeeded];
+        RSEParameterForm *radiusForm = [ink parameterFormFor:RSEWheelRadius];
+        BOOL (^setRadius)(RSEParameterForm *) = [ink parameterCommitFor:RSEWheelRadius];
+        if (!radiusForm || ![ink visibleCommand:RSEUniformRadius].enabled || ink.picked.corners.values[0]) return 59;
+        [widthForm removeFromSuperview];
+        host.frame = NSMakeRect(666,145,NSWidth(radiusForm.frame)+4,NSHeight(radiusForm.frame)+4);
+        [ink addSubview:host];
+        [host.contentView addSubview:radiusForm];
+        [radiusForm setFrameOrigin:NSMakePoint(1,1)];
+        radiusForm.value.stringValue = @"28";
+        [radiusForm refreshDraft:nil];
+        [ink layoutSubtreeIfNeeded];
+        if (radiusForm.window != window || window.visible || !radiusForm.applyButton.enabled) return 60;
+        NSPoint radiusPoint = [radiusForm.applyButton convertPoint:NSMakePoint(32,12) toView:ink];
+        ecDemoFrame(ink,@"radius",0,radiusPoint,NO);
+        [host removeFromSuperview];
+        if (!setRadius(radiusForm) || !rseSameCorners(ink.picked.corners,rseLinkedCorners(28)) ||
+            ink.picked.blend != RSEBlendMultiply || rseMarkOpacity(ink.picked) != 100) return 61;
+        [ink layoutSubtreeIfNeeded];
+        ecDemoFrame(ink,@"radius",1,NSMakePoint(446,388),NO);
         // Use a fresh, in-memory profile so neither the old highlight nor
         // user preferences can affect the line-mode and numbering controls.
         RSECanvas *stroke = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
@@ -582,7 +605,7 @@ int rustshot_editor_demo(void) {
         }
         [spots refresh];
         [spots layoutSubtreeIfNeeded];
-        if (spots.marks.count != 3 || ![spots visibleCommand:RSESpotRadius] ||
+        if (spots.marks.count != 3 || ![spots visibleCommand:RSEUniformRadius] ||
             ![spots visibleCommand:RSEEffect]) return 52;
         ecDemoFrame(spots,@"spot",0,NSMakePoint(674,380),NO);
         RSEParameterForm *border = spots.parameterForm;

@@ -28,7 +28,7 @@ static int rseSmokeSpotlightEditor(id source) {
     };
     if (!enter(RSEEffect,RSEWheelOpacity,@"0") || [v levelFor:RSESpotlight] != 0 ||
         !enter(RSEWeight,RSEWheelWidth,@"0") || v.weight != 0 ||
-        !enter(RSESpotRadius,RSEWheelRadius,@"17.5") || v.history.count) return 3923;
+        !enter(RSEUniformRadius,RSEWheelRadius,@"17.5") || v.history.count) return 3923;
     NSDictionary *saved = [v.toolPresets style:RSESpotlight];
     if (![saved[@"widthPx"] isEqual:@0] || ![saved[@"level"] isEqual:@0] ||
         ![saved[@"radiusE5"] isEqual:@1750000] || ![saved[@"rgb"] isEqual:@0xffffff] ||
@@ -89,15 +89,15 @@ static int rseSmokeSpotlightEditor(id source) {
         !wheel(4,NSEventModifierFlagControl|NSEventModifierFlagShift,4.1) ||
         v.picked.spotRadius != 21.5 || v.marks[1].spotRadius != 17.5 || v.marks[1].weight) return 3935;
     if (!enter(RSEWeight,RSEWheelWidth,@"2.25") || v.marks[1].weight != 2.25 ||
-        !enter(RSESpotRadius,RSEWheelRadius,@"0") || v.marks[0].spotRadius || v.marks[1].spotRadius != 17.5 ||
+        !enter(RSEUniformRadius,RSEWheelRadius,@"0") || v.marks[0].spotRadius || v.marks[1].spotRadius != 17.5 ||
         ![v changeSpotInk:rseRGBColour(0x0077cc) alpha:@87] || !rseSameSpotStyle(v.picked,v.marks[1]) ||
         rseColourRGB(v.marks[1].colour) != 0x0077cc || rseMarkOpacity(v.picked) != 87 ||
         [v.toolPresets style:RSESpotlight] != defaults) return 3936;
     RSEMark *scaled = rseScaledMark(v.marks[1],CGPointZero,2,2,YES,NO);
     if (scaled.weight != 2.25 || scaled.spotRadius != 35) return 3937;
     v.picks = v.marks;
-    RSEParameterForm *mixed = open(RSESpotRadius);
-    if (!mixed.mixed || !enter(RSESpotRadius,RSEWheelRadius,@"9") ||
+    RSEParameterForm *mixed = open(RSEUniformRadius);
+    if (!mixed.mixed || !enter(RSEUniformRadius,RSEWheelRadius,@"9") ||
         v.marks[0].spotRadius != 9 || v.marks[1].spotRadius != 9) return 3938;
     RSEMark *mask = rseEffectFixture(RSECover,CGPointMake(220,120),CGPointMake(244,140));
     v.marks = [v.marks arrayByAddingObject:mask];
