@@ -174,7 +174,7 @@ unsafe extern "C" fn rustshot_batch_filename(
     source: *const u8,
     source_len: usize,
     moment: SaveMoment,
-    jpeg: bool,
+    format: u32,
     width: u32,
     height: u32,
     number: usize,
@@ -207,10 +207,11 @@ unsafe extern "C" fn rustshot_batch_filename(
         };
         Some(name)
     };
-    let format = if jpeg {
-        SaveFormat::Jpeg
-    } else {
-        SaveFormat::Png
+    let format = match format {
+        0 => SaveFormat::Png,
+        1 => SaveFormat::Jpeg,
+        2 | 3 => SaveFormat::Webp,
+        _ => return false,
     };
     let (valid, text) = match batch_name(rule, leaf, moment, format, (width, height), number) {
         Ok(name) => (true, name),
@@ -254,6 +255,8 @@ unsafe extern "C" {
     fn rustshot_batch_edits_test() -> i32;
     #[cfg(test)]
     fn rustshot_batch_naming_test() -> i32;
+    #[cfg(test)]
+    fn rustshot_batch_webp_test() -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -445,5 +448,11 @@ mod tests {
     #[test]
     fn macos_batch_rotations_flips_and_color_match_preview_before_watermark() {
         assert_eq!(unsafe { rustshot_batch_edits_test() }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webp_batch_preview_split_names_and_atomic_publication() {
+        assert_eq!(unsafe { rustshot_batch_webp_test() }, 0);
     }
 }

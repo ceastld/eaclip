@@ -132,8 +132,8 @@ static void resumeAsk(RSPinShelf *owner, NSString *root) {
     alert.informativeText = disable
         ? label(@"将删除本机自动恢复文件。当前贴图和手动快照不变。",
                 @"Deletes the automatic recovery file. Open pins and manual snapshots are unchanged.")
-        : label(@"每次正常退出时，所有打开的贴图（包括隐藏贴图）及布局会以未加密文件保存在本机。下次启动读取一次后删除。请先完成隐私打码。手动快照独立保存。",
-                @"Each normal quit saves every open pin, including hidden pins, and its layout in an unencrypted local file. The next launch consumes the file once. Finish redactions first. Manual snapshots are separate.");
+        : label(@"每次正常退出时，所有打开的贴图（包括隐藏贴图）、标题及布局会以未加密文件保存在本机。下次启动读取一次后删除。请先完成隐私打码。手动快照独立保存。",
+                @"Each normal quit saves every open pin, including hidden pins, its title and layout in an unencrypted local file. The next launch consumes the file once. Finish redactions first. Manual snapshots are separate.");
     [alert addButtonWithTitle:label(@"取消",@"Cancel")];
     [alert addButtonWithTitle:disable ? label(@"关闭并清除",@"Turn Off and Clear") : label(@"开启",@"Turn On")];
     owner.confirming = YES;
@@ -236,6 +236,8 @@ static BOOL resumeIdle(RSPinShelf *owner) {
         if (!_pins) continue;
         RSSessionPin *pin = sessionCaptureOne(panel);
         if (!pin || (pin.text && ![pin.text isEqual:_pins[i].text])) return NO;
+        if (pin.titleAbove != _pins[i].titleAbove || ![(pin.pinTitle ?: @"") isEqual:(_pins[i].pinTitle ?: @"")])
+            return NO;
         RSSessionLayout a = pin.layout, b = _pins[i].layout;
         if (memcmp(&a,&b,sizeof(a))) return NO;
     }
@@ -405,6 +407,7 @@ int rustshot_macos_pin_test_resume(bool guardrails) {
             RSPinExit *job = [RSPinExit new];
             job.profile = profile;
             text.text = @"next launch";
+            text.pinTitle = @"待办";
             job.pins = @[text];
             if (![job write] || !faccessat(dir,resumeFile,F_OK,0)) return 5;
             [job discard];
@@ -412,6 +415,7 @@ int rustshot_macos_pin_test_resume(bool guardrails) {
             if (!guardrails) {
                 NSArray<RSSessionPin *> *restored = sessionLoadNamed(root,resumeFile,YES,MaxPins,MaxResident);
                 if (restored.count != 1 || ![restored[0].text isEqual:@"next launch"] ||
+                    ![restored[0].pinTitle isEqual:@"待办"] || restored[0].titleAbove ||
                     restored[0].layout.flags != (SessionText|SessionHidden) ||
                     sessionLoadNamed(root,resumeFile,YES,MaxPins,MaxResident)) return 7;
                 if (![job write] || ![job publish]) return 8;
@@ -470,6 +474,8 @@ static int pinResumeSmoke(void) {
     RSPinShelf *owner = [RSPinShelf new];
     RSSessionPin *item = [RSSessionPin new];
     item.text = @"offscreen";
+    item.pinTitle = @"隐藏标题";
+    item.titleAbove = YES;
     item.layout = (RSSessionLayout){SessionText|SessionHidden|SessionLocked|SessionThrough,
         3,UINT32_MAX,0,-100000,100000,1,.7,1};
     @try {
@@ -479,10 +485,14 @@ static int pinResumeSmoke(void) {
         if (!screen || NSIsEmptyRect(screen.visibleFrame)) return restored || owner.pins.count ? 82 : 0;
         RSPinPanel *panel = owner.pins.firstObject;
         if (!restored || owner.pins.count != 1 || panel.visible || !panel.locked ||
-            !panel.ignoresMouseEvents || panel.pinGroup != 3 ||
+            !panel.ignoresMouseEvents || panel.pinGroup != 3 || panel.titleUI.strip ||
+            !panel.titleUI.above || ![panel.titleUI.value isEqual:item.pinTitle] ||
             !NSContainsRect(screen.visibleFrame,panel.frame)) return 83;
         RSPinExit *job = resumeCapture(owner,nil,NO);
         if (!job || ![job matches:owner]) return 84;
+        panel.titleUI.value = @"new";
+        if ([job matches:owner]) return 92;
+        panel.titleUI.value = item.pinTitle;
         panel.alphaValue = .6;
         if ([job matches:owner]) return 85;
         job = resumeCapture(owner,nil,NO);

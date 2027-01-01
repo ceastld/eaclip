@@ -9,6 +9,9 @@
 enum { SessionSave, SessionRestore, SessionClear };
 enum { SessionText = 1, SessionHidden = 2, SessionLocked = 4, SessionThrough = 8 };
 enum { SessionMagic = 0x4E495045, ResumeMagic = 0x52495045, SessionVersion = 1, SessionLimit = 256 * 1024 * 1024 };
+// Untitled snapshots retain v1. In v2 the payload of each pin is followed
+// by a little-endian byte count (high bit = above) and canonical UTF-8.
+enum { SessionTitles = 2, SessionAbove = 0x8000 };
 static const char sessionFolder[] = "PinSession";
 static const char sessionFile[] = "Current.eapins";
 static const char sessionStage[] = "Pending.eapins";
@@ -24,6 +27,8 @@ _Static_assert(sizeof(RSSessionLayout) == 56, "Unexpected pin layout");
 
 @interface RSSessionPin : RSPreparedPin
 @property(nonatomic, copy) NSString *text;
+@property(nonatomic, copy) NSString *pinTitle;
+@property(nonatomic) BOOL titleAbove;
 @property(nonatomic) RSSessionLayout layout;
 @property(nonatomic) NSUInteger residentCost;
 // In-memory history only. Neither field is part of RSSessionLayout on disk.
@@ -49,9 +54,11 @@ static RSSessionPin *sessionCaptureOne(RSPinPanel *panel) {
     // recovery. A disk round-trip would otherwise discard the privacy flag.
     if (!panel || panel.privacy.current) return nil;
     RSPinCanvas *canvas = (RSPinCanvas *)panel.contentView;
-    if (panel.working || panel.redacting || canvas.tool != RSNone ||
+    if (panel.working || panel.redacting || panel.titleUI.field || canvas.tool != RSNone ||
         canvas.reading.reviewing || canvas.readingRequest) return nil;
     RSSessionPin *pin = [RSSessionPin new];
+    pin.pinTitle = panel.titleUI.value;
+    pin.titleAbove = pin.pinTitle.length && panel.titleUI.above;
     RSSessionLayout layout = {
         .group = (uint32_t)panel.pinGroup,
         .display = [panel.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],
@@ -340,6 +347,7 @@ static BOOL sessionEncode(int fd, NSArray<RSSessionPin *> *pins, uint32_t magic)
     CC_SHA256_CTX digest;
     CC_SHA256_Init(&digest);
     uint32_t header[] = {magic, SessionVersion, (uint32_t)pins.count};
+    for (RSSessionPin *pin in pins) if (pin.pinTitle.length) header[1] = SessionTitles;
     if (!sessionWrite(fd, header, sizeof(header), &digest)) return NO;
     size_t remaining = SessionLimit - sizeof(header) - CC_SHA256_DIGEST_LENGTH;
     NSUInteger budget = MaxResident;
@@ -364,6 +372,16 @@ static BOOL sessionEncode(int fd, NSArray<RSSessionPin *> *pins, uint32_t magic)
             if (!sessionWrite(fd, &m, sizeof(m), &digest) ||
                 !sessionWrite(fd, data.bytes, data.length, &digest)) return NO;
             remaining -= sizeof(m) + data.length;
+            if (header[1] == SessionTitles) {
+                NSData *title = [pin.pinTitle dataUsingEncoding:NSUTF8StringEncoding];
+                if (title.length > RSPinTitleMaxBytes || sizeof(uint16_t)+title.length > remaining ||
+                    (pin.pinTitle.length && (!title.length || ![pinTitleNormalized(pin.pinTitle) isEqual:pin.pinTitle])))
+                    return NO;
+                uint16_t tag = (uint16_t)title.length | (title.length && pin.titleAbove ? SessionAbove : 0);
+                if (!sessionWrite(fd,&tag,sizeof(tag),&digest) ||
+                    (title.length && !sessionWrite(fd,title.bytes,title.length,&digest))) return NO;
+                remaining -= sizeof(tag)+title.length;
+            }
         }
     }
     uint8_t sum[CC_SHA256_DIGEST_LENGTH];
@@ -433,7 +451,8 @@ static NSArray<RSSessionPin *> *sessionLoadNamed(NSString *root, const char *nam
         if (fstat(fd, &before) || (consume && before.st_nlink) ||
             before.st_size <= (off_t)(sizeof(header) + CC_SHA256_DIGEST_LENGTH) ||
             before.st_size > SessionLimit || !sessionRead(fd, header, sizeof(header), &digest) ||
-            header[0] != (consume ? ResumeMagic : SessionMagic) || header[1] != SessionVersion || !header[2] ||
+            header[0] != (consume ? ResumeMagic : SessionMagic) ||
+            (header[1] != SessionVersion && header[1] != SessionTitles) || !header[2] ||
             header[2] > MIN(MaxPins, slots)) return nil;
         size_t remaining = (size_t)before.st_size - sizeof(header) - CC_SHA256_DIGEST_LENGTH;
         NSMutableArray *ready = [NSMutableArray arrayWithCapacity:header[2]];
@@ -458,6 +477,22 @@ static NSArray<RSSessionPin *> *sessionLoadNamed(NSString *root, const char *nam
                     pin.pixels = CFBridgingRelease(image);
                     pin.png = png;
                     budget -= png.length + CGImageGetHeight(image) * CGImageGetBytesPerRow(image);
+                }
+                if (header[1] == SessionTitles) {
+                    uint16_t tag;
+                    if (remaining < sizeof(tag) || !sessionRead(fd,&tag,sizeof(tag),&digest)) return nil;
+                    NSUInteger n = tag & ~SessionAbove;
+                    if (n > RSPinTitleMaxBytes || sizeof(tag)+n > remaining || (!n && tag)) return nil;
+                    remaining -= sizeof(tag)+n;
+                    if (n) {
+                        uint8_t bytes[RSPinTitleMaxBytes];
+                        if (!sessionRead(fd,bytes,n,&digest)) return nil;
+                        NSString *value = [[NSString alloc] initWithBytes:bytes length:n encoding:NSUTF8StringEncoding];
+                        NSData *canonical = [pinTitleNormalized(value) dataUsingEncoding:NSUTF8StringEncoding];
+                        if (canonical.length != n || memcmp(canonical.bytes,bytes,n)) return nil;
+                        pin.pinTitle = value;
+                        pin.titleAbove = (tag & SessionAbove) != 0;
+                    }
                 }
                 [ready addObject:pin];
             }
@@ -525,6 +560,11 @@ static BOOL sessionPublish(RSPinShelf *owner, NSArray<RSSessionPin *> *pins,
             panel.pinGroup = m.group;
             panel.locked = (m.flags & SessionLocked) != 0;
             panel.ignoresMouseEvents = (m.flags & SessionThrough) != 0;
+            if (pin.pinTitle.length) {
+                RSPinTitle *title = pinTitles(panel);
+                title.value = pin.pinTitle;
+                title.above = pin.titleAbove;
+            }
         }
         if (!sessionStillCurrent(owner, pins, generation) || owner.pins.count + staged.count > MaxPins ||
             ![owner canReplace:nil cost:total]) return NO;
@@ -673,8 +713,8 @@ int rustshot_macos_pin_session(int command, const uint8_t *bytes, size_t length)
             alert.messageText = save ? label(@"保存本机贴图快照？", @"Save a local pin snapshot?")
                                      : label(@"清除本机贴图快照？", @"Clear the local pin snapshot?");
             alert.informativeText = save
-                ? label(@"所有贴图（包括隐藏贴图）的当前内容与布局将保存到本机，覆盖旧快照。文件未加密。请先确认隐私打码已应用。",
-                        @"Save all pins, including hidden pins, and their layout on this Mac. This replaces the previous snapshot. The file is not encrypted. Apply any redactions first.")
+                ? label(@"所有贴图（包括隐藏贴图）的当前内容、标题与布局将保存到本机，覆盖旧快照。文件未加密。请先确认隐私打码已应用。",
+                        @"Save all pins, including hidden pins, their titles and layout on this Mac. This replaces the previous snapshot. The file is not encrypted. Apply any redactions first.")
                 : label(@"删除已保存的快照并清除最近关闭记录，当前贴图不变。",
                         @"Delete the saved snapshot and clear all recently closed pins. Open pins will not change.");
             [alert addButtonWithTitle:label(@"取消", @"Cancel")];
@@ -892,6 +932,15 @@ int rustshot_macos_pin_test_session(bool guardrails) {
                     rgba[4*i+2] != 0 || rgba[4*i+3] != 255) return 21;
             }
             if (!guardrails) {
+                picture.pinTitle = @"对照图 📍";
+                picture.titleAbove = YES;
+                if (!sessionSave(root,pair)) return 22;
+                readback = sessionLoad(root,MaxPins,MaxResident);
+                if (readback.count != 2 || readback[0].pinTitle || !readback[1].titleAbove ||
+                    ![readback[1].pinTitle isEqual:picture.pinTitle] ||
+                    ![pinHex((__bridge CGImageRef)readback[1].pixels,4,4) isEqual:@"#000000"]) return 23;
+                picture.pinTitle = [@"字" stringByPaddingToLength:257 withString:@"字" startingAtIndex:0];
+                if (sessionSave(root,pair) || sessionLoad(root,MaxPins,MaxResident).count != 2) return 24;
                 text.text = @"replacement";
                 if (!sessionSave(root, @[text]) || sessionLoad(root, MaxPins, MaxResident).count != 1 ||
                     !sessionClear(root) || sessionLoad(root, MaxPins, MaxResident)) return 9;

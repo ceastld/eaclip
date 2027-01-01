@@ -19,6 +19,36 @@ mod table;
 #[path = "macos_clipboard_rich_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    fn compare(table: &str, text: &str) {
+        let html = format!("<html><body><table>{table}</table></body></html>");
+        assert_eq!(html_text(&html).as_deref(), Some(text), "{table}");
+        let rtf = to_rtf(&html).unwrap();
+        assert_eq!(from_rtf(&rtf).unwrap().0, text, "{table}");
+    }
+
+    #[test]
+    fn macos_rich_cells_keep_leading_internal_and_trailing_empty_columns() {
+        compare("<tr><td>甲</td><td></td><td>乙</td></tr>", "甲\t\t乙");
+        compare("<tr><th></th><th>🦀</th><th> </th><th></th></tr>", "\t🦀\t\t");
+    }
+
+    #[test]
+    fn macos_rich_cells_keep_blank_rows_and_delimit_blocks_inside_cells() {
+        compare("<tr><td></td></tr><tr><td>A</td><td></td></tr>\n<tr><td></td><td></td></tr><tr><td><p>B</p></td><td><div>C</div></td></tr><tr><td></td></tr>", "\nA\t\n\t\nB\tC\n");
+        compare("<tr><td><p>one</p><p>two</p></td><td> three </td></tr>", "one\ntwo\tthree");
+    }
+
+    #[test]
+    fn macos_rich_cells_exclude_hidden_cells_and_restore_nested_rows() {
+        compare("<tr><td>A</td><td hidden>private</td><td></td><td>B</td></tr><tr style='display:none'><td>private</td></tr><tr><td>C</td></tr>", "A\t\tB\nC");
+        compare("<tr><td>A</td><td><table><tr><td>x</td><td>y</td></tr></table></td><td>Z</td></tr>", "A\tx\ty\tZ");
+    }
+}
+
 pub(crate) const MAX_RICH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 96;
 const MAX_RUNS: usize = 8192;
@@ -173,7 +203,7 @@ fn aligned(raw: &str) -> Option<&str> {
 }
 
 /// HTML, generated RTF and missing-body text all use this exact projection.
-/// A successfully hidden table is never replaced with its original bytes.
+/// A hidden or unsafe selection is never replaced with its original bytes.
 fn selected_html(raw: &str) -> Option<Cow<'_, str>> {
     let raw = aligned(raw.trim_end_matches('\0'))?;
     let complete = crate::cf_html::looks_like_complete_format(raw);
@@ -188,27 +218,20 @@ fn selected_html(raw: &str) -> Option<Cow<'_, str>> {
         // A public.html snapshot can arrive without CF_HTML or a plain body.
         // Use the same body boundaries as the clipboard monitor's later save.
         let start = raw.trim_start();
-        if raw.len() > MAX_RICH_BYTES
-            || !(start
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("<html"))
-                || start
-                    .get(..9)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype")))
+        if raw.len() > MAX_RICH_BYTES {
+            return None;
+        }
+        if !(start.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("<html"))
+            || start.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("<!doctype")))
         {
-            return Some(Cow::Borrowed(raw));
+            return table::styled("", raw);
         }
         let wrapped = crate::cf_html::build_clipboard_html(raw, None);
         let (start, end) = crate::cf_html::fragment_range(&wrapped)?;
-        if let Some(styled) = table::styled(&wrapped[..start], wrapped.get(start..end)?) {
-            return (!styled.is_empty()).then_some(Cow::Owned(styled));
-        }
-        return Some(Cow::Borrowed(raw));
+        return table::styled(&wrapped[..start], wrapped.get(start..end)?)
+            .map(|fragment| Cow::Owned(fragment.into_owned()));
     };
-    match table::styled(prefix, selected) {
-        Some(styled) => (!styled.is_empty()).then_some(Cow::Owned(styled)),
-        None => (!selected.is_empty()).then_some(Cow::Borrowed(selected)),
-    }
+    table::styled(prefix, selected)
 }
 
 pub(crate) fn output_fragment(raw: &str) -> Option<String> {
@@ -229,8 +252,18 @@ fn tokenize(html: &str) -> Option<Runs> {
     (!runs.invalid && !runs.units.is_empty()).then_some(runs)
 }
 
+// A table's column boundaries are structural. Unlike spaces between words,
+// two adjacent cell boundaries must never collapse into a single separator.
+#[derive(Clone, Copy, Default)]
+struct Cells {
+    started: bool,
+    next_row: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Frame {
+    cells: Cells,
+    cell_start: usize,
     style: Style,
     hidden: bool,
     pre: bool,
@@ -299,6 +332,41 @@ struct Projection {
     runs: Runs,
     stack: Vec<(String, Frame)>,
     separator: Option<u16>,
+    // CF_HTML can select rows or cells without their enclosing table.
+    fragment: Cells,
+}
+
+impl Projection {
+    fn cells(&mut self) -> &mut Cells {
+        self.stack.iter_mut().rev()
+            .find(|(name, _)| name == "table")
+            .map(|(_, frame)| &mut frame.cells)
+            .unwrap_or(&mut self.fragment)
+    }
+
+    fn flush_space(&mut self, frame: Frame) {
+        if let Some(separator) = self.separator.take() {
+            if self.runs.units.len() > frame.cell_start && self.runs.units.last() != Some(&10) {
+                self.runs.push(frame.style, separator);
+            }
+        }
+    }
+
+    fn enter_cell(&mut self, frame: &mut Frame) {
+        let cells = self.cells();
+        let prior = *cells;
+        cells.started = true;
+        cells.next_row = false;
+        if prior.started {
+            // Count a cell only when its opening tag is visible, including
+            // empty first and last cells. A hidden row adds no blank line.
+            self.separator = None;
+            self.runs.push(frame.style, if prior.next_row { 10 } else { 9 });
+        } else {
+            self.flush_space(*frame);
+        }
+        frame.cell_start = self.runs.units.len();
+    }
 }
 
 #[derive(Default)]
@@ -319,11 +387,7 @@ impl TokenSink for Sink {
                         state.separator.get_or_insert(32);
                         continue;
                     }
-                    if let Some(separator) = state.separator.take() {
-                        if !matches!(state.runs.units.last(), None | Some(10)) {
-                            state.runs.push(frame.style, separator);
-                        }
-                    }
+                    state.flush_space(frame);
                     state.runs.push(frame.style, c);
                 }
             }
@@ -346,12 +410,12 @@ impl TokenSink for Sink {
                         | "section"
                         | "hr"
                 );
-                if block && !frame.hidden {
-                    state.separator = Some(10);
-                }
                 if tag.kind == TagKind::EndTag {
-                    if matches!(name, "td" | "th") && !frame.hidden {
-                        state.separator = Some(9);
+                    if block && !frame.hidden {
+                        state.separator = Some(10);
+                    }
+                    if name == "tr" && !frame.hidden {
+                        state.cells().next_row = true;
                     }
                     if let Some(index) = state.stack.iter().rposition(|(n, _)| n == name) {
                         state.stack.truncate(index);
@@ -368,10 +432,6 @@ impl TokenSink for Sink {
                     "u" | "ins" => frame.style.underline = true,
                     "s" | "strike" | "del" => frame.style.strike = true,
                     "pre" | "textarea" => frame.pre = true,
-                    "br" if !frame.hidden => {
-                        state.separator = None;
-                        state.runs.push(frame.style, 10);
-                    }
                     _ => {}
                 }
                 for a in &tag.attrs {
@@ -381,6 +441,21 @@ impl TokenSink for Sink {
                             frame.css(&a.value.to_ascii_lowercase())
                         }
                         "color" => frame.style.color = color(&a.value),
+                        _ => {}
+                    }
+                }
+                if !frame.hidden {
+                    if block {
+                        state.separator = Some(10);
+                    }
+                    match name {
+                        "table" => frame.cells = Cells::default(),
+                        "tr" => state.cells().next_row = true,
+                        "td" | "th" => state.enter_cell(&mut frame),
+                        "br" => {
+                            state.separator = None;
+                            state.runs.push(frame.style, 10);
+                        }
                         _ => {}
                     }
                 }

@@ -11,6 +11,81 @@ fn styled_document(css: &str, selection: &str) -> String {
 }
 
 #[test]
+fn macos_rich_wrapper_styles_preserve_visibility_and_drop_hidden_text() {
+    let css = ".hide{display:none}.blue{color:#08c;font-weight:700}.private{visibility:hidden}";
+    for (body, expected) in [
+        ("<div><span class=blue>公开</span><span class=hide>内部</span></div>", "公开"),
+        ("<p class=blue>公开<i class=private>内部</i></p>", "公开"),
+        ("<div><table><tr><td class=blue>甲</td><td class=hide>内部</td><td>乙</td></tr></table></div>", "甲\t乙"),
+    ] {
+        for raw in [
+            styled_document(css, body),
+            format!("<html><head><style>{css}</style></head><body>{body}</body></html>"),
+        ] {
+            let html = output_fragment(&raw).unwrap();
+            assert!(!html.contains("内部"), "{html}");
+            assert!(html.contains("color:#0088cc"), "{html}");
+            assert!(html.contains("font-weight:700"), "{html}");
+            assert_eq!(html_text(&raw).as_deref(), Some(expected));
+            let (text, rtf) = from_rtf(&to_rtf(&raw).unwrap()).unwrap();
+            assert_eq!(text, expected);
+            assert!(rtf.contains("color:#0088cc"));
+            assert_eq!(from_rtf(&to_rtf(&html).unwrap()).unwrap().0, expected);
+        }
+    }
+}
+
+#[test]
+fn macos_rich_wrapper_unsafe_projection_falls_back_without_exposing_content() {
+    for (css, body) in [
+        (".hide{display:none}", "<div class=hide>内部</div>"),
+        ("div .hide{visibility:hidden}", "<div><i class=hide>内部</i></div>"),
+        ("@media screen{.hide{display:none}}", "<div class=hide>内部</div>"),
+        (".hide{opacity:0}", "<div class=hide>内部</div>"),
+        (r".hide{displ\61 y:none}", "<div class=hide>内部</div>"),
+        (".hide{display:var(--masked)}", "<div class=hide>内部</div>"),
+        (".hide{display:none}", "<div class=hide>内部"),
+        (".hide{display:none}", "<div><a href='https://example.invalid'>visible</a><i class=hide>内部</i></div>"),
+    ] {
+        let raw = styled_document(css, body);
+        assert!(output_fragment(&raw).is_none(), "{css} {body}");
+        assert!(html_text(&raw).is_none(), "{css} {body}");
+        assert!(to_rtf(&raw).is_none(), "{css} {body}");
+    }
+}
+
+#[test]
+fn macos_rich_wrapper_respects_selection_ancestors_and_style_budgets() {
+    let selection = |css: &str, ancestor: &str| {
+        crate::cf_html::build_clipboard_html(
+            &format!(
+                "<html><head><style>{css}</style></head><body>outside<div {ancestor}>\
+                 <!--StartFragment--><b>正文</b><!--EndFragment--></div>outside</body></html>"
+            ),
+            None,
+        )
+    };
+    let visible = selection(".blue{color:blue}", "class=blue");
+    let html = output_fragment(&visible).unwrap();
+    assert!(html.contains("color:#0000ff"));
+    assert!(html.contains("<b>正文</b>"));
+    assert!(!html.contains("outside"));
+    assert_eq!(html_text(&visible).as_deref(), Some("正文"));
+    for raw in [
+        selection(".private{visibility:hidden}", "class=private"),
+        selection("", "hidden"),
+        selection("", "style='display:none'"),
+        selection(&format!("{}.x{{display:none}}", ".x{color:red}".repeat(257)), "class=x"),
+        selection(&format!("{}.x{{display:none}}", " ".repeat(128 * 1024)), "class=x"),
+        styled_document(".x{display:none}", "<article class=x><span>正文</span></article>"),
+    ] {
+        assert!(output_fragment(&raw).is_none());
+        assert!(html_text(&raw).is_none());
+        assert!(to_rtf(&raw).is_none());
+    }
+}
+
+#[test]
 fn macos_table_css_preserves_excel_cells_and_inline_precedence_in_html_and_rtf() {
     let css = r#"<!--
         /* Excel */ table {border-collapse:collapse}
@@ -128,7 +203,8 @@ fn macos_table_css_falls_back_to_the_selection_only_at_limits_or_with_attachment
         );
     }
     for fragment in [
-        "<b class=x>keep this</b>",
+        "<b class=unrelated>keep this</b>",
+        "<a style='display:inline-block' href='https://example.invalid/hidden'>kept</a>",
         "<table><tr><td class=x><img src='data:image/png;base64,YQ=='></td></tr></table>",
         "<table><tr><td class=x><a href='https://example.invalid'>A</a></td></tr></table>",
         "<table><tr><td class=x>malformed",
@@ -168,11 +244,16 @@ fn macos_table_css_honors_utf8_fragment_offsets_and_ignores_fake_styles() {
     let malicious = crate::cf_html::build_clipboard_html(
         &format!(
             "<html><head><script>\"<style>{css}</style>\"</script></head>\
-             <body><style>{css}</style><!--StartFragment-->{fragment}<!--EndFragment--></body></html>"
+             <body><!--StartFragment-->{fragment}<!--EndFragment--></body></html>"
         ),
         Some("https://source.invalid/<head><style>.x{color:red}</style></head>"),
     );
     assert_eq!(output_fragment(&malicious).unwrap(), fragment);
+    let body_style = format!(
+        "<html><body><style>{css}</style><!--StartFragment-->{fragment}<!--EndFragment--></body></html>"
+    );
+    // Unsupported styles outside the document head must not unhide a cell.
+    assert!(output_fragment(&body_style).is_none());
 }
 
 #[test]

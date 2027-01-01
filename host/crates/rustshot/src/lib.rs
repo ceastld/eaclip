@@ -60,6 +60,10 @@ mod ocr_sensitive_formats;
 mod macos_pin_ocr;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_pin_paragraph;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_pin_title;
+#[cfg(any(windows, target_os = "macos"))]
+mod pin_title_rules;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -179,6 +183,8 @@ mod macos_record_defaults;
 
 #[cfg(target_os = "macos")]
 pub mod macos_image_tools;
+#[cfg(target_os = "macos")]
+mod image_webp_encode;
 
 #[cfg(target_os = "macos")]
 mod image_collage;

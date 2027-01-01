@@ -1,4 +1,4 @@
-//! Carry a bounded subset of spreadsheet styles into selected table markup.
+//! Carry a bounded subset of document styles into selected clipboard markup.
 //! No document loader, stylesheet fetches, CSS evaluation or unselected tags.
 use super::{color, MAX_DEPTH, MAX_RICH_BYTES};
 use html5ever::{
@@ -8,6 +8,7 @@ use html5ever::{
     },
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, HashSet},
     fmt::Write,
@@ -39,11 +40,22 @@ fn attr<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
 
 #[derive(Default)]
 struct Head {
-    open: bool,
+    closed: bool,
     style: bool,
-    done: bool,
+    invalid: bool,
     sheets: Vec<String>,
     size: usize,
+    // A CF_HTML slice can start inside a styled (or entirely hidden) container.
+    // Retain only open tags, never the surrounding document's text.
+    parents: Vec<Tag>,
+}
+
+fn void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "col" | "wbr" | "hr" | "img" | "meta" | "link" | "base" | "area"
+            | "embed" | "input" | "param" | "source" | "track"
+    )
 }
 
 #[derive(Default)]
@@ -52,36 +64,53 @@ impl TokenSink for HeadSink {
     type Handle = ();
     fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
         let mut head = self.0.borrow_mut();
-        if head.done {
+        if head.invalid {
             return TokenSinkResult::Continue;
         }
         match token {
             Token::TagToken(tag) => {
                 let start = tag.kind == TagKind::StartTag;
+                if start && !void_tag(tag.name.as_ref()) {
+                    if head.parents.len() >= MAX_DEPTH {
+                        head.invalid = true;
+                        return TokenSinkResult::Continue;
+                    }
+                    head.parents.push(tag.clone());
+                } else if !start {
+                    if let Some(at) = head.parents.iter().rposition(|t| t.name == tag.name) {
+                        head.parents.truncate(at);
+                    }
+                }
                 match tag.name.as_ref() {
-                    "html" | "meta" | "link" | "base" => {}
-                    "head" if start => head.open = true,
+                    "head" if !start => head.closed = true,
+                    "body" => head.closed = true,
                     "style" if start => {
-                        head.style = head.open
+                        // HTML permits the <head> opener to be omitted. Never
+                        // treat a nested style block as document metadata.
+                        head.style = !head.closed
+                            && head.parents.iter().all(|t| {
+                                matches!(t.name.as_ref(), "html" | "head" | "style")
+                            })
                             && attr(&tag, "type")
                                 .is_none_or(|v| v.eq_ignore_ascii_case("text/css"))
                             && attr(&tag, "media")
                                 .is_none_or(|v| matches!(v, "all" | "screen" | ""))
                             && attr(&tag, "disabled").is_none();
-                        if head.style {
-                            if head.sheets.len() >= 32 {
-                                head.done = true;
-                            } else {
-                                head.sheets.push(String::new());
-                            }
+                        if !head.style || head.sheets.len() >= 32 {
+                            head.invalid = true;
+                        } else {
+                            head.sheets.push(String::new());
                         }
                         return TokenSinkResult::RawData(RawKind::Rawtext);
                     }
                     "style" => head.style = false,
                     "script" if start => return TokenSinkResult::RawData(RawKind::ScriptData),
                     "title" if start => return TokenSinkResult::RawData(RawKind::Rcdata),
-                    "script" | "title" => {}
-                    _ => head.done = true,
+                    "textarea" if start => return TokenSinkResult::RawData(RawKind::Rcdata),
+                    "iframe" | "noembed" | "noframes" if start => {
+                        return TokenSinkResult::RawData(RawKind::Rawtext);
+                    }
+                    _ => {}
                 }
             }
             Token::CharacterTokens(s) if head.style => {
@@ -91,7 +120,7 @@ impl TokenSink for HeadSink {
                         css.push_str(&s);
                     }
                 } else {
-                    head.done = true;
+                    head.invalid = true;
                 }
             }
             _ => {}
@@ -278,7 +307,7 @@ fn declaration(field: &str) -> Option<(&'static str, String)> {
         "white-space" if matches!(v, "normal" | "nowrap" | "pre" | "pre-wrap") => v.into(),
         "border-collapse" if matches!(v, "collapse" | "separate") => v.into(),
         "display" if v == "none" => v.into(),
-        "visibility" if v == "hidden" => v.into(),
+        "visibility" if matches!(v, "hidden" | "collapse") => "hidden".into(),
         "border" | "border-top" | "border-bottom" | "border-left" | "border-right" => border(v)?,
         _ => return None,
     };
@@ -289,6 +318,62 @@ struct Rule {
     tag: String,
     class: String,
     properties: Rc<Properties>,
+}
+
+// A discarded stylesheet may have kept a selection private. Losing an
+// unsupported colour is acceptable. Making a hidden run visible is not.
+fn visible_display(value: &str) -> bool {
+    matches!(
+        value,
+        "inline" | "block" | "inline-block" | "table" | "table-cell" | "table-row" | "flex"
+            | "grid" | "inline-flex" | "list-item" | "contents"
+    )
+}
+
+fn visibility_hint(lower: &str) -> bool {
+    ["visibility", "opacity", "mso-hide", "\\"].iter().any(|word| lower.contains(*word))
+        || lower.match_indices("display").any(|(offset, word)| {
+            // Common links and inline images specify display:inline-block.
+            // Their original attributes are still useful when we cannot
+            // safely reserialize an attachment.
+            let Some(rest) = lower[offset + word.len()..].trim_start().strip_prefix(':') else {
+                return true;
+            };
+            let value = rest.trim_start().split([';', '}', '"', '\'', '!']).next().unwrap_or("");
+            !visible_display(value.trim())
+        })
+}
+
+fn may_hide(markup: &str) -> bool {
+    if !markup.contains('<') {
+        return false;
+    }
+    let lower = markup.to_ascii_lowercase();
+    // A URL containing "/display" or "/hidden" alone is not a style.
+    (lower.contains("style") && (visibility_hint(&lower) || lower.contains("&#")))
+        || lower.match_indices("hidden").any(|(index, _)| {
+            index > 0 && lower.as_bytes()[index - 1].is_ascii_whitespace()
+        })
+}
+
+fn visibility_property(key: &str) -> bool {
+    matches!(key, "display" | "visibility")
+}
+
+fn unsafe_declaration(field: &str) -> bool {
+    let (key, value) = field.split_once(':').unwrap_or((field, ""));
+    let key = key.trim().to_ascii_lowercase();
+    if !visibility_hint(&key) {
+        return false;
+    }
+    let value = value.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "display" => !visible_display(&value),
+        "visibility" => value != "visible",
+        "opacity" => value != "1",
+        "mso-hide" => value != "none",
+        _ => true,
+    }
 }
 
 fn rules(css: &str, out: &mut Vec<Rule>) -> Option<()> {
@@ -313,7 +398,11 @@ fn rules(css: &str, out: &mut Vec<Rule>) -> Option<()> {
         if depth == 1 {
             if let Some((key, value)) = declaration(part) {
                 group.insert(key, value);
+            } else if unsafe_declaration(part) {
+                return None;
             }
+        } else if depth > 1 && unsafe_declaration(part) {
+            return None;
         }
         if terminator != b'}' {
             continue;
@@ -328,11 +417,14 @@ fn rules(css: &str, out: &mut Vec<Rule>) -> Option<()> {
             if selector.is_empty()
                 || selector.len() > 96
                 || selector.ends_with('.')
-                || !tag.bytes().all(|b| b.is_ascii_alphabetic())
+                || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 || !class
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             {
+                if properties.keys().any(|key| visibility_property(key)) {
+                    return None;
+                }
                 continue;
             }
             if out.len() == MAX_RULES {
@@ -353,7 +445,7 @@ struct Table<'a> {
     output: String,
     stack: Vec<(String, bool)>,
     matched: bool,
-    cells: usize,
+    visible: bool,
     tags: usize,
     budget: usize,
     limit: usize,
@@ -403,6 +495,8 @@ impl Table<'_> {
                     props.retain(|key, _| !key.starts_with("border-") || *key == "border-collapse");
                 }
                 props.insert(key, value);
+            } else if unsafe_declaration(field) {
+                return None;
             }
         }
         Some(props)
@@ -412,6 +506,7 @@ impl Table<'_> {
         let inside_hidden = self.stack.last().is_some_and(|(_, hidden)| *hidden);
         match token {
             Token::CharacterTokens(text) if !inside_hidden => {
+                self.visible |= !text.trim().is_empty();
                 for ch in text.chars() {
                     match ch {
                         '<' => self.output.push_str("&lt;"),
@@ -430,6 +525,10 @@ impl Table<'_> {
                     return None;
                 }
                 let name: &str = tag.name.as_ref();
+                // Never parse body styles or apply them to other fragments.
+                if name == "style" && !inside_hidden {
+                    return None;
+                }
                 if tag.kind == TagKind::EndTag {
                     let (opening, hidden) = self.stack.pop()?;
                     if opening != name {
@@ -493,6 +592,15 @@ impl Table<'_> {
                         | "ins"
                         | "a"
                         | "code"
+                        | "section"
+                        | "article"
+                        | "blockquote"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
                 );
                 // Unsupported visible content must not silently disappear.
                 // Only known non-text/active elements may be discarded.
@@ -521,12 +629,16 @@ impl Table<'_> {
                     return None;
                 }
                 let mut hidden = inside_hidden || !allowed || attr(&tag, "hidden").is_some();
+                if !inside_hidden && attr(&tag, "hidden").is_some() {
+                    self.matched = true;
+                }
                 if !hidden {
                     let props = self.properties(&tag)?;
-                    hidden = props.contains_key("display") || props.contains_key("visibility");
+                    hidden = props.keys().any(|key| visibility_property(key));
+                    self.matched |= hidden;
                     if !hidden {
                         if matches!(name, "td" | "th") {
-                            self.cells += 1;
+                            self.visible = true;
                         }
                         write!(self.output, "<{name}").ok()?;
                         for key in [
@@ -556,22 +668,7 @@ impl Table<'_> {
                         self.output.push('>');
                     }
                 }
-                if !matches!(
-                    name,
-                    "br" | "col"
-                        | "wbr"
-                        | "hr"
-                        | "img"
-                        | "meta"
-                        | "link"
-                        | "base"
-                        | "area"
-                        | "embed"
-                        | "input"
-                        | "param"
-                        | "source"
-                        | "track"
-                ) {
+                if !void_tag(name) {
                     if tag.self_closing || self.stack.len() >= MAX_DEPTH {
                         return None;
                     }
@@ -603,73 +700,101 @@ impl TokenSink for TableSink<'_> {
     }
 }
 
-pub(super) fn styled(prefix: &str, selected: &str) -> Option<String> {
-    if prefix.len() > MAX_PREFIX || selected.len() > MAX_RICH_BYTES {
+pub(super) fn styled<'s>(prefix: &str, selected: &'s str) -> Option<Cow<'s, str>> {
+    if selected.is_empty() || selected.len() > MAX_RICH_BYTES {
         return None;
     }
-    let first = selected
-        .trim_start()
-        .split(['>', ' ', '\t', '\n', '\r'])
-        .next()?;
-    if first.len() > 6
-        || !matches!(
-            first.to_ascii_lowercase().as_str(),
-            "<table" | "<tbody" | "<tr" | "<td" | "<th"
-        )
-    {
-        return None;
-    }
-    // StartHTML is a byte offset. Never interpret the CF_HTML header (in
-    // particular an untrusted SourceURL) as part of a document's head.
+    // Do not scan a CF_HTML header or SourceURL as a stylesheet or as
+    // selected text. A marker-only payload may lack a usable StartHTML.
     let prefix = if crate::cf_html::looks_like_complete_format(prefix) {
-        prefix.get(super::start_html(prefix)?..)?
+        let Some(document) = super::start_html(prefix).and_then(|i| prefix.get(i..)) else {
+            return (!may_hide(prefix) && !may_hide(selected)).then_some(Cow::Borrowed(selected));
+        };
+        document
     } else {
         prefix
     };
-    if !prefix.trim_start().starts_with('<') {
+    // Use only the selected bytes for a safe no-op. Errors and budget limits
+    // must never drop a visibility rule and then emit the unfiltered markup.
+    match project(prefix, selected) {
+        Some(fragment) => (!fragment.is_empty()).then_some(fragment),
+        None if may_hide(prefix) || may_hide(selected) => None,
+        None => Some(Cow::Borrowed(selected)),
+    }
+}
+
+fn project<'s>(prefix: &str, selected: &'s str) -> Option<Cow<'s, str>> {
+    if prefix.len() > MAX_PREFIX {
         return None;
     }
     let head = tokens(prefix, HeadSink::default()).0.into_inner();
-    if head.size > MAX_CSS || head.sheets.is_empty() {
+    if head.invalid || head.size > MAX_CSS {
         return None;
     }
     let mut parsed = Vec::new();
     for css in head.sheets {
         rules(&css, &mut parsed)?;
     }
-    if parsed.is_empty() {
-        return None;
-    }
     // Stable source order within each specificity level.
     parsed.sort_by_key(|r| (!r.class.is_empty(), !r.tag.is_empty()));
-    let table = Table {
+    let mut table = Table {
         rules: &parsed,
-        output: String::with_capacity(selected.len()),
+        output: String::new(),
         stack: Vec::new(),
         matched: false,
-        cells: 0,
+        visible: false,
         tags: 0,
         budget: 32768,
         limit: MAX_RICH_BYTES.min(selected.len() + MAX_EXTRA),
     };
+    let mut inherited = Properties::new();
+    for parent in &head.parents {
+        if attr(parent, "hidden").is_some()
+            || matches!(
+                parent.name.as_ref(),
+                "head" | "script" | "style" | "template" | "noscript" | "iframe"
+                    | "object" | "noembed" | "noframes" | "title"
+            )
+        {
+            return Some(Cow::Borrowed(""));
+        }
+        for (key, value) in table.properties(parent)? {
+            if visibility_property(key) {
+                return Some(Cow::Borrowed(""));
+            }
+            if matches!(
+                key,
+                "color" | "background-color" | "font-size" | "font-weight"
+                    | "font-style" | "text-decoration" | "text-align" | "white-space"
+            ) {
+                inherited.insert(key, value);
+            }
+        }
+    }
+    if parsed.is_empty() && inherited.is_empty() && !may_hide(selected) {
+        return Some(Cow::Borrowed(selected));
+    }
+    table.output.reserve(selected.len());
+    if !inherited.is_empty() {
+        table.matched = true;
+        table.output.push_str("<div style=\"");
+        for (key, value) in &inherited {
+            write!(table.output, "{key}:{value};").ok()?;
+        }
+        table.output.push_str("\">");
+    }
     let result = tokens(selected, TableSink(RefCell::new(Some(table))))
         .0
         .into_inner();
-    let Some(table) = result.filter(|t| t.stack.is_empty()) else {
-        // Unsupported markup may be kept as-is only when removing the
-        // stylesheet cannot make class-hidden cells visible.
-        return parsed
-            .iter()
-            .any(|r| {
-                r.properties.contains_key("display") || r.properties.contains_key("visibility")
-            })
-            .then(String::new);
-    };
+    let mut table = result.filter(|t| t.stack.is_empty())?;
     if !table.matched {
-        return None;
+        return Some(Cow::Borrowed(selected));
     }
-    if table.cells == 0 {
-        return Some(String::new());
+    if !table.visible {
+        return Some(Cow::Borrowed(""));
     }
-    Some(table.output)
+    if !inherited.is_empty() {
+        table.output.push_str("</div>");
+    }
+    (table.output.len() <= table.limit).then_some(Cow::Owned(table.output))
 }

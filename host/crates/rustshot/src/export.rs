@@ -237,12 +237,7 @@ fn encode_image_with_cancel(
         for pixel in image.bgra.chunks_exact(4) {
             rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
-        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes).encode(
-            &rgba,
-            image.width,
-            image.height,
-            image::ExtendedColorType::Rgba8,
-        )?;
+        crate::image_webp_encode::write_lossless_rgba(&rgba, image.width, image.height, &mut bytes)?;
         return Ok(bytes);
     }
     let mut rgb = Vec::with_capacity(expected / 4 * 3);

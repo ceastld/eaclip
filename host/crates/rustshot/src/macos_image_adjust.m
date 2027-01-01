@@ -18,7 +18,7 @@ enum { AdjustMaxBytes = 64*1024*1024 };
 typedef struct {
     ToolSize size;
     RSImageEdits edits;
-    BOOL jpeg;
+    RSStillFormat format;
     int quality;
     uint16_t sharpen;
 } RSAdjustment;
@@ -26,7 +26,7 @@ typedef struct {
 static BOOL adjustValid(RSAdjustment p, ToolLimits limits) {
     return p.size.width && p.size.height && p.size.width <= limits.side && p.size.height <= limits.side &&
         (uint64_t)p.size.width*p.size.height <= limits.pixels && rsEditsValid(p.edits) &&
-        p.quality >= 1 && p.quality <= 100 && p.sharpen <= 200;
+        p.format <= RSStillWebPLossy && p.quality >= 1 && p.quality <= 100 && p.sharpen <= 200;
 }
 
 // Always use the source ratio. Repeated changes must not accumulate rounding.
@@ -149,17 +149,57 @@ static size_t adjustAppend(void *context, const void *bytes, size_t length) {
     return length;
 }
 
+extern bool rustshot_webp_encode(const uint8_t *,size_t,uint32_t,uint32_t,uint64_t,bool,uint32_t,
+    void *,RSImageCancelled,void *,bool (*)(void *,const uint8_t *,size_t));
+static bool storeWebP(void *sink, const uint8_t *bytes, size_t length) {
+    NSMutableData *buffer = (__bridge NSMutableData *)sink;
+    if (!buffer || buffer.length || !bytes || !length || length > AdjustMaxBytes) return false;
+    // Never unwind an Objective-C exception through the Rust codec.
+    @try { [buffer appendBytes:bytes length:length]; return true; }
+    @catch (NSException *error) { return false; }
+}
+
+// The context always comes from newBitmap. Read its premultiplied RGBA
+// directly while the worker owns it, after all edits and any watermark.
+int rsEncodeWebP(CGContextRef context, uint64_t sourceBytes, RSStillFormat format, int quality,
+                 void *job, RSImageCancelled cancelled, NSMutableData *result) {
+    if (!context || !sourceBytes || !rsWebP(format) || !cancelled || !job || !result || result.length)
+        return ToolInput;
+    if (cancelled(job)) return ToolCancel;
+    size_t w = CGBitmapContextGetWidth(context), h = CGBitmapContextGetHeight(context);
+    if (!w || !h || w > 16384 || h > 16384 || w*h > 32000000 ||
+        CGBitmapContextGetBytesPerRow(context) != 4*w) return ToolWebP;
+    CGContextFlush(context);
+    bool ok = rustshot_webp_encode(CGBitmapContextGetData(context),4*w*h,(uint32_t)w,(uint32_t)h,
+        sourceBytes,format==RSStillWebPLossy,quality,job,cancelled,
+        (__bridge void *)result,storeWebP);
+    if (cancelled(job)) return ToolCancel;
+    if (!ok || !result.length) return ToolWebP;
+    CGImageSourceRef check = CGImageSourceCreateWithData((__bridge CFDataRef)result,NULL);
+    if (!check) return ToolWebP;
+    @try {
+        CFStringRef type = CGImageSourceGetType(check);
+        if (!type || !CFEqual(type,CFSTR("org.webmproject.webp")) || CGImageSourceGetCount(check) != 1)
+            return ToolWebP;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(check,0,NULL));
+        if ([props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue] != w ||
+            [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue] != h ||
+            CGImageSourceGetStatus(check) != kCGImageStatusComplete) return ToolWebP;
+    } @finally { CFRelease(check); }
+    return cancelled(job) ? ToolCancel : ToolOK;
+}
+
 static int adjustEncode(CGImageRef frame, RSAdjustment p, RSAdjustJob *job) {
     job.buffer = [NSMutableData data];
     CGDataConsumerCallbacks callbacks = {adjustAppend,NULL};
     CGDataConsumerRef sink = CGDataConsumerCreate((__bridge void *)job,&callbacks);
     if (!sink) return ToolSave;
-    CFStringRef type = p.jpeg ? CFSTR("public.jpeg") : CFSTR("public.png");
+    CFStringRef type = p.format == RSStillJPEG ? CFSTR("public.jpeg") : CFSTR("public.png");
     CGImageDestinationRef dest = CGImageDestinationCreateWithDataConsumer(sink,type,1,NULL);
     CGDataConsumerRelease(sink);
     if (!dest) return ToolSave;
     @try {
-        NSDictionary *options = p.jpeg ? @{
+        NSDictionary *options = p.format == RSStillJPEG ? @{
             (__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(p.quality/100.0)
         } : nil;
         CGImageDestinationAddImage(dest,frame,(__bridge CFDictionaryRef)options);
@@ -175,15 +215,22 @@ static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
     if (!input) return ToolInput;
     if (!adjustValid(p,limits)) return ToolSizeError;
     if (job.cancelled) return ToolCancel;
+    if (rsWebP(p.format) && !rsWebPSizeOK(p.format,p.size)) return ToolWebP;
     CGContextRef context = newBitmap(p.size);
     if (!context) return ToolSizeError;
     @try {
-        int status = rsRenderAdjusted(context,input,p.edits,p.sharpen,p.jpeg,(__bridge void *)job,adjustCancelled);
+        int status = rsRenderAdjusted(context,input,p.edits,p.sharpen,p.format==RSStillJPEG,(__bridge void *)job,adjustCancelled);
         if (status || job.cancelled) return status ?: ToolCancel;
-        CGImageRef frame = CGBitmapContextCreateImage(context);
-        if (!frame) return ToolSizeError;
-        @try { status = adjustEncode(frame,p,job); }
-        @finally { CGImageRelease(frame); }
+        if (rsWebP(p.format)) {
+            job.buffer = [NSMutableData data];
+            status = rsEncodeWebP(context,rsImageBytes(input),p.format,p.quality,
+                                  (__bridge void *)job,adjustCancelled,job.buffer);
+        } else {
+            CGImageRef frame = CGBitmapContextCreateImage(context);
+            if (!frame) return ToolSizeError;
+            @try { status = adjustEncode(frame,p,job); }
+            @finally { CGImageRelease(frame); }
+        }
         if (status) return status;
     } @finally { CGContextRelease(context); }
 
@@ -192,7 +239,9 @@ static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
     if (!source) return ToolSave;
     @try {
         CFStringRef type = CGImageSourceGetType(source);
-        if (!type || !CFEqual(type,p.jpeg ? CFSTR("public.jpeg") : CFSTR("public.png")) ||
+        CFStringRef expected = rsWebP(p.format) ? CFSTR("org.webmproject.webp") :
+            p.format == RSStillJPEG ? CFSTR("public.jpeg") : CFSTR("public.png");
+        if (!type || !CFEqual(type,expected) ||
             CGImageSourceGetCount(source) != 1) return ToolSave;
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,0,NULL));
         if ([props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue] != p.size.width ||
@@ -220,8 +269,11 @@ static int adjustRender(CGImageRef input, RSAdjustment p, ToolLimits limits,
 // pre-compression render. The worker uses only in-memory, immutable inputs.
 static id adjustComparedPixels(NSData *data, RSAdjustment p, ToolLimits limits, RSAdjustJob *job) {
     if (job.cancelled || !adjustValid(p,limits) || !data.length || data.length > AdjustMaxBytes) return nil;
-    if (p.jpeg ? (data.length < 2 || memcmp(data.bytes,"\xff\xd8",2)) :
-                 (data.length < 8 || memcmp(data.bytes,"\x89PNG\r\n\x1a\n",8))) return nil;
+    if (rsWebP(p.format)) {
+        if (data.length < 12 || memcmp(data.bytes,"RIFF",4) ||
+            memcmp((const uint8_t *)data.bytes+8,"WEBP",4)) return nil;
+    } else if (p.format == RSStillJPEG ? (data.length < 2 || memcmp(data.bytes,"\xff\xd8",2)) :
+               (data.length < 8 || memcmp(data.bytes,"\x89PNG\r\n\x1a\n",8))) return nil;
     uint64_t budget = (uint64_t)p.size.width*p.size.height;
     CGImageRef frame = NULL;
     int code = rustshot_decode_still(data,&budget,&frame);
@@ -237,9 +289,10 @@ static BOOL adjustLocalURL(NSURL *url) {
         !url.user && !url.password && !url.port && !url.query && !url.fragment && gPathOK(url.path);
 }
 
-static int adjustTarget(NSURL *target, BOOL jpeg, struct stat *parent) {
+static int adjustTarget(NSURL *target, RSStillFormat format, struct stat *parent) {
     NSString *ext = target.pathExtension.lowercaseString;
-    BOOL match = jpeg ? ([ext isEqual:@"jpg"] || [ext isEqual:@"jpeg"]) : [ext isEqual:@"png"];
+    BOOL match = format <= RSStillWebPLossy && ([ext isEqual:rsStillExtension(format)] ||
+        (format == RSStillJPEG && [ext isEqual:@"jpeg"]));
     if (!match || !adjustLocalURL(target)) return ToolSave;
     int dir = gLocal(target.URLByDeletingLastPathComponent.path,YES);
     if (dir < 0) return ToolSave;
@@ -262,7 +315,7 @@ static int adjustSave(RSAdjustResult *result, NSURL *target, struct stat expecte
     NSData *data = result.data;
     if (!data.length || data.length > AdjustMaxBytes) return ToolOutputLimit;
     struct stat parent;
-    int status = adjustTarget(target,result.options.jpeg,&parent);
+    int status = adjustTarget(target,result.options.format,&parent);
     if (status) return status;
     if (parent.st_dev != expected.st_dev || parent.st_ino != expected.st_ino) return ToolSave;
     NSURL *folder = target.URLByDeletingLastPathComponent;
@@ -331,6 +384,7 @@ NSPopUpButton *rsSharpenControl(NSRect frame, id target, SEL changed) {
 }
 
 static NSString *adjustError(int status) {
+    if (status == ToolWebP) return rsWebPError(rsUIIsChinese());
     if (status == ToolSizeError) return adjustText(@"宽高各限 1 至 65535 像素，总计最多 3200 万像素。",
         @"Choose dimensions up to 65,535 px per side and 32 MP total.");
     if (rsUIIsChinese()) return rsImageToolError(status);
@@ -391,6 +445,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     NSTextField *_sourceLabel, *_status, *_width, *_height, *_angle, *_note;
     NSButton *_lock, *_mirrorX, *_mirrorY, *_save, *_cancel, *_compare;
     NSPopUpButton *_format, *_sharpen;
+    RSQualityMemory _qualityMemory;
     NSMutableArray<NSSlider *> *_sliders;
     NSMutableArray<NSTextField *> *_values;
     int _turns;
@@ -486,7 +541,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     [_window.contentView addSubview:_sharpen];
     [self label:adjustText(@"格式",@"Format") rect:NSMakeRect(526,192,82,20)];
     _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(612,190,212,27) pullsDown:NO];
-    [_format addItemsWithTitles:@[@"PNG",@"JPEG"]];
+    [_format addItemsWithTitles:rsStillFormats(rsUIIsChinese())];
     _format.target = self;
     _format.action = @selector(changed:);
     [_window.contentView addSubview:_format];
@@ -525,16 +580,18 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
         if ([item isKindOfClass:NSButton.class] || [item isKindOfClass:NSSlider.class] ||
             item == _width || item == _height) ((NSControl *)item).enabled = enabled;
     }
-    BOOL jpeg = _format.indexOfSelectedItem == 1;
-    _sliders[3].enabled = enabled && jpeg;
-    _values[3].hidden = !jpeg;
+    RSStillFormat format = (RSStillFormat)_format.indexOfSelectedItem;
+    _sliders[3].enabled = enabled && rsHasQuality(format);
+    _values[3].hidden = !rsHasQuality(format);
     _save.enabled = enabled && _ready != nil;
     _compare.enabled = _save.enabled && !_comparisonJob;
     [self compareLanguage:nil];
     _cancel.enabled = !_panel && !(_saving && _job.cancelled);
     _cancel.title = _saving ? adjustText(@"取消保存",@"Cancel Save") : adjustText(@"关闭",@"Close");
-    _note.stringValue = jpeg
+    _note.stringValue = format == RSStillJPEG
         ? adjustText(@"有损压缩，透明区域填充为白色。",@"Lossy compression. Transparent areas become white.")
+        : format == RSStillWebPLossy
+        ? adjustText(@"有损压缩颜色，保留透明度。",@"Lossy color compression preserves transparency.")
         : adjustText(@"无损压缩，保留透明区域。",@"Lossless compression preserves transparency.");
 }
 
@@ -543,7 +600,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     NSString *bytes = [NSByteCountFormatter stringFromByteCount:(int64_t)_ready.data.length
                                                      countStyle:NSByteCountFormatterCountStyleFile];
     _status.stringValue = [NSString stringWithFormat:@"%@   ·   %u × %u px   ·   %@",
-        p.jpeg ? @"JPEG" : @"PNG",p.size.width,p.size.height,bytes];
+        rsStillName(p.format),p.size.width,p.size.height,bytes];
 }
 
 - (void)retireComparison {
@@ -576,7 +633,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 #else
     NSRect visible = (_window.screen ?: NSScreen.mainScreen).visibleFrame;
 #endif
-    NSWindow *window = rsAdjustmentComparison(source,pixels,result.options.jpeg,visible);
+    NSWindow *window = rsAdjustmentComparison(source,pixels,result.options.format,visible);
     if (!window) {
         _status.stringValue = adjustText(@"无法对比当前成品。仍可另存副本或重试。",
             @"Cannot compare the current output. Save a copy or try again.");
@@ -673,6 +730,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     _sliders[0].intValue = 0;
     _sliders[1].intValue = _sliders[2].intValue = 100;
     _sliders[3].intValue = 90;
+    _qualityMemory = (RSQualityMemory){0};
     [self changed:nil];
 }
 
@@ -680,6 +738,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     if (!_source || _panel || _saving) return;
     [self retireComparison];
     if (sender == _lock) [self linked];
+    rsSelectQuality(&_qualityMemory,(RSStillFormat)_format.indexOfSelectedItem,_sliders[3]);
     [_delay invalidate];
     _delay = nil;
     [_job cancel];
@@ -694,7 +753,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
         .edits={.turns=_turns,.mirrorX=_mirrorX.state == NSControlStateValueOn,
                 .mirrorY=_mirrorY.state == NSControlStateValueOn,.brightness=_sliders[0].intValue,
                 .contrast=_sliders[1].intValue-100,.saturation=_sliders[2].intValue-100},
-        .jpeg=_format.indexOfSelectedItem == 1,.quality=_sliders[3].intValue,
+        .format=(RSStillFormat)_format.indexOfSelectedItem,.quality=_sliders[3].intValue,
         .sharpen=(uint16_t)_sharpen.selectedItem.tag
     };
     [self controls];
@@ -738,7 +797,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 
 - (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)error {
     struct stat parent;
-    int status = adjustTarget(url,_ready.options.jpeg,&parent);
+    int status = adjustTarget(url,_ready.options.format,&parent);
     if (!status) return YES;
     if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain
         code:status == ToolExists ? NSFileWriteFileExistsError : NSFileWriteNoPermissionError
@@ -749,7 +808,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 - (void)publish:(NSURL *)target {
     RSAdjustResult *output = _ready;
     struct stat parent;
-    int check = adjustTarget(target,output.options.jpeg,&parent);
+    int check = adjustTarget(target,output.options.format,&parent);
     if (check) {
         _status.stringValue = adjustError(check);
         [self controls];
@@ -789,12 +848,15 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
 - (void)save:(id)sender {
     if (!_ready || _saving || _panel) return;
     [self retireComparison];
-    BOOL jpeg = _ready.options.jpeg;
+    RSStillFormat format = _ready.options.format;
+    UTType *type = rsWebP(format) ? [UTType typeWithFilenameExtension:@"webp"] :
+        format == RSStillJPEG ? UTTypeJPEG : UTTypePNG;
+    if (!type) { _status.stringValue = adjustError(ToolWebP); return; }
     _panel = [NSSavePanel savePanel];
     _panel.title = adjustText(@"另存图片副本",@"Save Image Copy");
-    _panel.allowedContentTypes = @[jpeg ? UTTypeJPEG : UTTypePNG];
+    _panel.allowedContentTypes = @[type];
     _panel.canCreateDirectories = YES;
-    _panel.nameFieldStringValue = jpeg ? @"EaClip-copy.jpg" : @"EaClip-copy.png";
+    _panel.nameFieldStringValue = [@"EaClip-copy" stringByAppendingPathExtension:rsStillExtension(format)];
     _panel.delegate = self;
     [self controls];
     [_panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
@@ -911,6 +973,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     id original = CFBridgingRelease(adjustFixtureImage());
     if (!original) return 30;
     RSAdjustResult *png = [RSAdjustResult new], *jpeg = [RSAdjustResult new];
+    RSAdjustResult *webp = [RSAdjustResult new];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block dispatch_block_t reply = nil;
     __block BOOL worker = NO;
@@ -929,9 +992,13 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
                 @try {
                     CGImageRef input = (__bridge CGImageRef)original;
                     RSAdjustment a = {.size={24,40},.edits={.turns=1},.quality=90};
-                    RSAdjustment b = {.size={1200,720},.jpeg=YES,.quality=25};
+                    RSAdjustment b = {.size={1200,720},.format=RSStillJPEG,.quality=25};
                     if (adjustRender(input,a,limits,[RSAdjustJob new],png) ||
                         adjustRender(input,b,limits,[RSAdjustJob new],jpeg)) return;
+                    RSAdjustment c = a;
+                    c.format = RSStillWebPLossy;
+                    if (adjustRender(input,c,limits,[RSAdjustJob new],webp) ||
+                        !adjustPixel(webp,0,0,0,255,255) || !adjustPixel(webp,2,0,0,0,0)) return;
                     // Both the low-quality JPEG matte and the rotated PNG
                     // must survive full decoding. Neither can use the thumbnail.
                     if (CGImageGetWidth((__bridge CGImageRef)jpeg.preview) > 1100) return;
@@ -962,6 +1029,13 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
             NSIntersectsRect(owner->_compare.frame,owner->_cancel.frame)) return 32;
         owner->_source = original;
         owner->_original = (ToolSize){80,48};
+        if (owner->_format.numberOfItems != 4) return 61;
+        [owner->_format selectItemAtIndex:RSStillWebP];
+        [owner controls];
+        if (owner->_sliders[3].enabled || !owner->_values[3].hidden) return 62;
+        [owner->_format selectItemAtIndex:RSStillWebPLossy];
+        [owner controls];
+        if (!owner->_sliders[3].enabled || owner->_values[3].hidden) return 63;
         BOOL (^request)(RSAdjustResult *) = ^BOOL(RSAdjustResult *output) {
             owner->_ready = output;
             [owner controls];
@@ -979,7 +1053,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
         reply();
         if (owner->_comparison || !owner->_compare.enabled || !owner->_save.enabled ||
             ![owner->_status.stringValue containsString:adjustText(@"无法对比",@"Cannot compare")]) return 44;
-        for (RSAdjustResult *output in @[png,jpeg]) {
+        for (RSAdjustResult *output in @[png,webp,jpeg]) {
             NSData *bytes = output.data;
             if (!request(output)) return 33;
             reply();
@@ -987,10 +1061,10 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
             NSWindow *child = owner->_comparison;
             if (!child || !owner->_save.enabled || !owner->_compare.enabled ||
                 owner->_ready != output || output.data != bytes ||
-                ![owner->_status.stringValue hasPrefix:output.options.jpeg ? @"JPEG" : @"PNG"]) return 34;
-            int code = rsCheckAdjustmentComparison(child,original,output.options.jpeg,output.options.size);
+                ![owner->_status.stringValue hasPrefix:rsStillName(output.options.format)]) return 34;
+            int code = rsCheckAdjustmentComparison(child,original,output.options.format,output.options.size);
             if (code) return code;
-            if (output == png) {
+            if (output != jpeg) {
                 [child close];
                 if (!owner->_ready || !owner->_finished) return 35;
             } else {
@@ -998,7 +1072,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
                 [owner changed:nil];
                 if (owner->_compare.enabled || owner->_ready) return 36;
             }
-            if (owner->_comparison || rsCheckAdjustmentComparison(child,nil,NO,(ToolSize){0})) return 37;
+            if (owner->_comparison || rsCheckAdjustmentComparison(child,nil,RSStillPNG,(ToolSize){0})) return 37;
         }
         // The exact same ready object can be selected again. The old job
         // cannot claim the new action even if its inputs compare equal.
@@ -1026,6 +1100,7 @@ int rsAdjustmentComparisonSmoke(void) {
     if (!NSThread.isMainThread || !NSApp) return 42;
     int status = [RSAdjustmentWindow checkComparison];
     if (!status) puts("Image adjustments compared the original with the encoded PNG or JPEG and retired stale previews.");
+    if (!status) puts("WebP adjustment previews and comparisons used the encoded bytes.");
     return status;
 }
 #endif
@@ -1080,7 +1155,7 @@ static BOOL adjustPixel(RSAdjustResult *result, unsigned quadrant, int red, int 
     CGContextDrawImage(surface,CGRectMake(0,0,1,1),sample);
     CGImageRelease(sample);
     uint8_t *pixel = CGBitmapContextGetData(surface);
-    int tolerance = result.options.jpeg ? 20 : 5;
+    int tolerance = rsHasQuality(result.options.format) ? 20 : 5;
     BOOL match = abs(pixel[0]-red) <= tolerance && abs(pixel[1]-green) <= tolerance &&
                  abs(pixel[2]-blue) <= tolerance && abs(pixel[3]-alpha) <= 1;
     CGContextRelease(surface);
@@ -1098,7 +1173,7 @@ static int adjustFixtureSave(RSAdjustResult *png, RSAdjustResult *jpeg, ToolLimi
         NSURL *file = [folder URLByAppendingPathComponent:@"copy.png"];
         NSURL *photo = [folder URLByAppendingPathComponent:@"copy.jpg"];
         struct stat expected, published;
-        if (adjustTarget(file,NO,&expected) || adjustSave(png,file,expected,[RSAdjustJob new],&published) ||
+        if (adjustTarget(file,RSStillPNG,&expected) || adjustSave(png,file,expected,[RSAdjustJob new],&published) ||
             !currentToolPath(file,NO,&published) ||
             ![[NSData dataWithContentsOfURL:file] isEqualToData:png.data]) return 22;
         uint64_t remaining = limits.pixels;
@@ -1109,7 +1184,7 @@ static int adjustFixtureSave(RSAdjustResult *png, RSAdjustResult *jpeg, ToolLimi
         RSAdjustJob *cancelled = [RSAdjustJob new];
         [cancelled cancel];
         if (adjustSave(jpeg,photo,expected,cancelled,&published) != ToolCancel ||
-            adjustTarget(photo,YES,&expected)) return 24;
+            adjustTarget(photo,RSStillJPEG,&expected)) return 24;
         if (adjustSave(jpeg,photo,expected,[RSAdjustJob new],&published) ||
             ![[NSData dataWithContentsOfURL:photo] isEqualToData:jpeg.data]) return 25;
         if (renameat(dir,"copy.png",dir,"previous.png") ||
@@ -1119,7 +1194,7 @@ static int adjustFixtureSave(RSAdjustResult *png, RSAdjustResult *jpeg, ToolLimi
         if (mkdirat(dir,"out",0700)) return 27;
         NSURL *nested = [[folder URLByAppendingPathComponent:@"out" isDirectory:YES]
             URLByAppendingPathComponent:@"try.png"];
-        if (adjustTarget(nested,NO,&expected) || renameat(dir,"out",dir,"moved") ||
+        if (adjustTarget(nested,RSStillPNG,&expected) || renameat(dir,"out",dir,"moved") ||
             mkdirat(dir,"out",0700) || adjustSave(png,nested,expected,[RSAdjustJob new],&published) != ToolSave ||
             unlinkat(dir,"out",AT_REMOVEDIR) || unlinkat(dir,"moved",AT_REMOVEDIR)) return 28;
         NSArray *contents = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL];
@@ -1134,6 +1209,49 @@ static int adjustFixtureSave(RSAdjustResult *png, RSAdjustResult *jpeg, ToolLimi
             close(dir);
         }
         rmdir(path);
+    }
+}
+
+int rustshot_image_adjust_webp_fixture(ToolLimits limits) {
+    @autoreleasepool {
+        char root[] = "/private/tmp/eaclip-webp-adjust-XXXXXX";
+        if (!mkdtemp(root)) return 1;
+        CGImageRef input = adjustFixtureImage();
+        NSURL *dir = [NSURL fileURLWithFileSystemRepresentation:root isDirectory:YES relativeToURL:nil];
+        NSURL *target = [dir URLByAppendingPathComponent:@"result.webp"];
+        @try {
+            if (!input) return 2;
+            RSAdjustment p = {.size={80,48},.format=RSStillWebP,.quality=90};
+            RSAdjustResult *exact = [RSAdjustResult new], *photo = [RSAdjustResult new];
+            if (adjustRender(input,p,limits,[RSAdjustJob new],exact) ||
+                !adjustPixel(exact,0,255,0,0,255) || !adjustPixel(exact,2,0,0,255,255) ||
+                !adjustPixel(exact,3,0,0,0,0) || !adjustComparedPixels(exact.data,p,limits,[RSAdjustJob new]))
+                return 3;
+            p.format = RSStillWebPLossy;
+            if (adjustRender(input,p,limits,[RSAdjustJob new],photo) ||
+                [photo.data isEqual:exact.data] || !adjustPixel(photo,0,255,0,0,255) ||
+                !adjustPixel(photo,3,0,0,0,0)) return 4;
+            RSAdjustJob *stop = [RSAdjustJob new];
+            [stop cancel];
+            struct stat parent, published;
+            NSURL *wrong = [dir URLByAppendingPathComponent:@"result.jpg"];
+            if (adjustTarget(wrong,RSStillWebP,&parent) != ToolSave ||
+                adjustTarget(target,RSStillJPEG,&parent) != ToolSave ||
+                adjustTarget(target,RSStillWebP,&parent)) return 5;
+            if (adjustSave(exact,target,parent,stop,&published) != ToolCancel ||
+                adjustSave(exact,target,parent,[RSAdjustJob new],&published) ||
+                !currentToolPath(target,NO,&published) ||
+                adjustSave(photo,target,parent,[RSAdjustJob new],&published) != ToolExists ||
+                ![[NSData dataWithContentsOfURL:target] isEqual:exact.data]) return 6;
+            p.size = (ToolSize){16384,1};
+            if (adjustRender(input,p,limits,[RSAdjustJob new],[RSAdjustResult new]) != ToolWebP) return 7;
+            return 0;
+        } @catch (NSException *error) { return 8; }
+        @finally {
+            if (input) CGImageRelease(input);
+            unlink(target.fileSystemRepresentation);
+            rmdir(root);
+        }
     }
 }
 
@@ -1175,7 +1293,7 @@ int rustshot_image_adjust_fixture(ToolLimits limits) {
             if (adjustRender(input,p,limits,[RSAdjustJob new],edit) ||
                 !adjustPixel(edit,0,142,142,142,255) || !adjustPixel(edit,3,0,0,0,0)) return 9;
             p = png.options;
-            p.jpeg = YES;
+            p.format = RSStillJPEG;
             RSAdjustResult *jpeg = [RSAdjustResult new];
             if (adjustRender(input,p,limits,[RSAdjustJob new],jpeg) ||
                 !adjustPixel(jpeg,0,255,0,0,255) || !adjustPixel(jpeg,3,255,255,255,255)) return 10;

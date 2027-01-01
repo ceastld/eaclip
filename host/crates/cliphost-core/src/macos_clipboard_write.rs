@@ -828,6 +828,58 @@ mod tests {
     }
 
     #[test]
+    fn macos_rich_wrapper_private_pasteboard_suppresses_hidden_content_in_every_representation() {
+        let mut row = record(ClipKind::HtmlClipItem, "");
+        let document = |css: &str| cf_html::build_clipboard_html(
+            &format!("<html><head><style>{css}</style></head><body>outside<!--StartFragment-->\
+                <div><span class=shown>公开</span><span class=hidden>内部</span></div>\
+                <!--EndFragment-->outside</body></html>"), None,
+        );
+        row.html_data = Some(document(".shown{color:#08c}.hidden{display:none}"));
+        let html = clipboard::macos_rich::output_fragment(row.html_data.as_deref().unwrap()).unwrap();
+        assert!(html.contains("#0088cc") && !html.contains("内部") && !html.contains("outside"));
+        let rtf = clipboard::macos_rich::to_rtf(&html).unwrap();
+        assert_eq!(clipboard::macos_rich::from_rtf(&rtf).unwrap().0, "公开");
+        for body in [None, Some("公开".to_owned())] {
+            row.body_text = body;
+            let board = isolated(records(std::slice::from_ref(&row), false, false, false).unwrap());
+            board.write_queue(board.version, || Ok(())).unwrap();
+            expect(&board, 0, TEXT, "公开".as_bytes());
+            expect(&board, 0, HTML, html.as_bytes());
+            expect(&board, 0, RTF, &rtf);
+        }
+
+        row.html_data = Some(document("div .hidden{display:none}"));
+        let board = isolated(records(std::slice::from_ref(&row), false, false, false).unwrap());
+        board.write_queue(board.version, || Ok(())).unwrap();
+        expect(&board, 0, TEXT, "公开".as_bytes());
+        expect(&board, 0, HTML, b"");
+        expect(&board, 0, RTF, b"");
+        row.body_text = None;
+        assert!(records(&[row], false, false, false).is_err());
+    }
+
+    #[test]
+    fn macos_rich_cells_private_pasteboard_keeps_column_positions_with_or_without_plain_text() {
+        let table = "<table><tr><td></td><td>甲</td><td></td><td>乙</td><td></td></tr></table>";
+        let expected = "\t甲\t\t乙\t";
+        let rtf = clipboard::macos_rich::to_rtf(table).unwrap();
+        assert_eq!(clipboard::macos_rich::from_rtf(&rtf).unwrap().0, expected);
+        for plain in [false, true] {
+            for body in [None, Some(expected.to_owned())] {
+                let mut row = record(ClipKind::HtmlClipItem, "");
+                row.body_text = body;
+                row.html_data = Some(cf_html::build_clipboard_html(table, None));
+                let prepared = isolated(records(&[row], plain, false, false).unwrap());
+                prepared.write_queue(prepared.version, || Ok(())).unwrap();
+                expect(&prepared, 0, TEXT, expected.as_bytes());
+                expect(&prepared, 0, HTML, if plain { &[] } else { table.as_bytes() });
+                expect(&prepared, 0, RTF, if plain { &[] } else { rtf.as_slice() });
+            }
+        }
+    }
+
+    #[test]
     fn macos_table_css_private_pasteboard_hidden_cells_never_supply_missing_body() {
         let mut row = record(ClipKind::HtmlClipItem, "");
         row.body_text = None;

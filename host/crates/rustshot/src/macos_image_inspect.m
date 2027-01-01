@@ -765,16 +765,16 @@ static bool copyColor(NSString *color) {
 
 #ifdef RUSTSHOT_SMOKE
 // Called on the real, hidden comparison window from the adjustment smoke.
-- (int)checkAdjustment:(id)source jpeg:(BOOL)jpeg expected:(ToolSize)expected {
+- (int)checkAdjustment:(id)source output:(RSStillFormat)output expected:(ToolSize)expected {
     if (!source) return _images ? 51 : 0;
-    NSString *format = jpeg ? @"JPEG" : @"PNG";
+    NSString *format = rsStillName(output);
     if (self.window.visible || self.mode != InspectSideBySide || _images.count != 2 ||
         _images[0] != source || _images[1] == source || _sizes[0].width != 80 || _sizes[0].height != 48 ||
         _sizes[1].width != expected.width || _sizes[1].height != expected.height ||
         ![self.window.title containsString:format] ||
         ![self.window.title containsString:inspectText(@"A 原图",@"A Original")]) return 52;
     if (![sampleHex((__bridge CGImageRef)_images[0],CGPointMake(60,36)) isEqual:@"#00000000"]) return 53;
-    if (!jpeg && ![sampleHex((__bridge CGImageRef)_images[1],
+    if (output != RSStillJPEG && ![sampleHex((__bridge CGImageRef)_images[1],
         CGPointMake(expected.width/4,expected.height*3/4)) isEqual:@"#00000000"]) return 54;
     InspectLayout before = self.inspectLayout;
     [self larger:nil];
@@ -890,7 +890,7 @@ static bool copyColor(NSString *color) {
 
 // Do not close or replace a standalone viewer while inspecting an edit.
 // A remains the unmodified oriented source even when the sides are swapped.
-NSWindow *rsAdjustmentComparison(id original, id encoded, BOOL jpeg, NSRect visible) {
+NSWindow *rsAdjustmentComparison(id original, id encoded, RSStillFormat format, NSRect visible) {
     if (!NSThread.isMainThread || !original || !encoded ||
         NSWidth(visible) < 760 || NSHeight(visible) < 340) return nil;
     NSWindow *window = nil;
@@ -906,7 +906,7 @@ NSWindow *rsAdjustmentComparison(id original, id encoded, BOOL jpeg, NSRect visi
         window.restorable = NO;
         window.contentMinSize = NSMakeSize(760,300);
         window.contentView = view;
-        view.adjustmentFormat = jpeg ? @"JPEG" : @"PNG";
+        view.adjustmentFormat = rsStillName(format);
         [view prepareForPair:YES pick:NO];
         [view showImages:@[original,encoded] startPicking:NO];
         [window setFrameOrigin:NSMakePoint(floor(NSMidX(visible)-NSWidth(window.frame)/2),
@@ -1219,10 +1219,10 @@ int rustshot_inspect_compare_fixture(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
-int rsCheckAdjustmentComparison(NSWindow *window, id source, BOOL jpeg, ToolSize expected) {
+int rsCheckAdjustmentComparison(NSWindow *window, id source, RSStillFormat format, ToolSize expected) {
     RSInspectView *view = (RSInspectView *)window.contentView;
     if (![view isKindOfClass:RSInspectView.class]) return source ? 50 : 0;
-    return [view checkAdjustment:source jpeg:jpeg expected:expected];
+    return [view checkAdjustment:source output:format expected:expected];
 }
 
 int rustshot_inspect_controls_smoke(void) {

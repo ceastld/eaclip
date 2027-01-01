@@ -234,6 +234,8 @@ struct EncodeContext<'a> {
     max_encoded_bytes: usize,
     resident_bytes: u64,
     cancel: &'a AtomicBool,
+    #[cfg(any(target_os = "macos", test))]
+    poll: Option<&'a dyn Fn() -> bool>,
     failure: Option<CallbackFailure>,
     #[cfg(test)]
     cancel_on_progress: bool,
@@ -248,6 +250,8 @@ impl<'a> EncodeContext<'a> {
             max_encoded_bytes,
             resident_bytes,
             cancel,
+            #[cfg(any(target_os = "macos", test))]
+            poll: None,
             failure: None,
             #[cfg(test)]
             cancel_on_progress: false,
@@ -264,6 +268,10 @@ impl<'a> EncodeContext<'a> {
     }
 
     fn check_cancel(&mut self) -> bool {
+        #[cfg(any(target_os = "macos", test))]
+        if self.poll.is_some_and(|poll| poll()) {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
         if self.cancel.load(Ordering::Relaxed) {
             self.fail(CallbackFailure::Cancelled)
         } else {
@@ -385,6 +393,22 @@ fn native_error(error: webp::WebPEncodingError) -> Box<dyn std::error::Error> {
     trf!("WebP编码失败：{error:?}", "WebP encoding failed: {error:?}").into()
 }
 
+/// Both platforms pass straight-alpha RGBA to the lossless encoder.
+pub(crate) fn write_lossless_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    sink: impl std::io::Write,
+) -> image::ImageResult<()> {
+    image::codecs::webp::WebPEncoder::new_lossless(sink).encode(
+        rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )
+}
+
+#[cfg(windows)]
 /// external_resident_bytes仅为本图片之外的驻留量；来源按BGRA actual capacity单独计。
 /// 本入口约束来源、已建模平面/工作区和输出Vec，不宣称C内部heap的完整256MiB硬界。
 /// 取消为合作式：导入和两个回调之间的原生阶段可能延迟响应；失败不返回部分编码。
@@ -405,13 +429,13 @@ pub(crate) fn encode_lossy_bgra(
     )
 }
 
-fn encode_configured(
+fn encode_configured<'a>(
     image: &Image,
     quality: u8,
     external_resident_bytes: u64,
     max_encoded_bytes: usize,
-    cancel: &AtomicBool,
-    configure: impl FnOnce(&mut EncodeContext<'_>),
+    cancel: &'a AtomicBool,
+    configure: impl FnOnce(&mut EncodeContext<'a>),
 ) -> crate::Result<Vec<u8>> {
     let result = (|| {
         cancelled(cancel)?;
@@ -512,6 +536,11 @@ fn encode_configured(
     result
 }
 
-#[cfg(test)]
+// Existing Windows integration tests also exercise the Windows image decoder.
+#[cfg(all(windows, test))]
 #[path = "image_webp_encode_tests.rs"]
 mod tests;
+
+#[cfg(any(target_os = "macos", all(windows, test)))]
+#[path = "macos_webp.rs"]
+mod macos_webp;
