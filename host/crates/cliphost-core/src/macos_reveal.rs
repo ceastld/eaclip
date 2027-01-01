@@ -9,6 +9,9 @@ use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
+#[path = "macos_inline_file.rs"]
+mod inline_file;
+
 #[cfg(test)]
 #[path = "macos_reveal_tests.rs"]
 mod tests;
@@ -96,7 +99,7 @@ impl<'a> Source<'a> {
     // Only Finder reveal may resolve an image record. Preview must never
     // probe a replacement record's image path, even for a stale file menu.
     fn read(&self, db: &AppStore, reveal_paths: Option<&AppPaths>) -> Result<Selection, String> {
-        let (kind, files, image, updated, revision) = match self {
+        let (kind, files, image, created, updated, revision) = match self {
             Self::History(id) | Self::ContainingFolder(id) => {
                 let row = db.get_clip(id).map_err(item_not_found)?;
                 if row.id != *id {
@@ -106,6 +109,7 @@ impl<'a> Source<'a> {
                     row.kind,
                     row.file_paths,
                     row.image_path,
+                    row.create_time,
                     row.update_time,
                     row.storage_revision,
                 )
@@ -119,6 +123,7 @@ impl<'a> Source<'a> {
                     row.kind,
                     row.file_paths,
                     row.image_path,
+                    row.create_time,
                     row.update_time,
                     row.storage_revision,
                 )
@@ -142,6 +147,7 @@ impl<'a> Source<'a> {
         Ok(Selection {
             kind,
             files,
+            created,
             updated,
             revision,
         })
@@ -152,6 +158,7 @@ impl<'a> Source<'a> {
 struct Selection {
     kind: ClipKind,
     files: Vec<String>,
+    created: DateTime<Utc>,
     updated: DateTime<Utc>,
     revision: Option<String>,
 }

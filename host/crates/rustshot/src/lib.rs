@@ -211,6 +211,8 @@ pub mod macos_image_batch;
 
 #[cfg(target_os = "macos")]
 pub mod macos_image_inspect;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_inspect_colors;
 
 #[cfg(target_os = "macos")]
 #[path = "image_tool_geometry.rs"]

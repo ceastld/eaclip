@@ -99,6 +99,9 @@ fn command(
             ))
         }
         TextTools => ("text-tools", tr("文本操作…", "Text actions…")),
+        EditableText if summary.count == 1 && summary.texts == 1 =>
+            ("text-pin", tr("贴为文本悬浮窗", "Pin editable text")),
+        EditableText => return None,
         Favorite => ("favorite", tr("收藏到总目录", "Save to Favorites")),
         FavoriteTo => ("favorite-to", tr("选择收藏夹…", "Save to folder…")),
         MoveToTop => ("pin-toggle", tr("置顶", "Pin")),
@@ -538,7 +541,7 @@ impl ContextMenuPopup {
     /// Draw the production menu and select a real card in an isolated Metal window.
     #[doc(hidden)]
     pub async fn exercise_mac_history(
-        host: &HostState,
+        host: &std::sync::Arc<HostState>,
         tokens: &DesignTokens,
         cx: &mut gpui::AsyncApp,
     ) {
@@ -704,6 +707,8 @@ impl ContextMenuPopup {
         Self::exercise_mac_favorites(host, tokens, cx).await;
         Self::exercise_mac_commands(host, tokens, cx).await;
         Self::exercise_mac_gallery(host, tokens, cx).await;
+        cx.update(|app| crate::editor::TextPin::exercise_mac(host.clone(), tokens.clone(), app))
+            .unwrap();
     }
 
     // Bound fixture failures without imposing an idle timeout on actual menus.
@@ -937,6 +942,21 @@ mod tests {
             assert_eq!(command_choice(MenuSelection::Action(key)), None);
         }
         assert_eq!(command_choice(MenuSelection::Dismiss), None);
+    }
+
+    #[test]
+    fn macos_history_popup_offers_editable_text_without_image_tools() {
+        let summary = HistoryMenuSummary { count: 1, texts: 1, ..Default::default() };
+        let offer = Offer::new(&[Copy, EditableText], &[], None, None, summary).unwrap();
+        assert_eq!(
+            selected_action(&offer.choices, 0, MenuSelection::Action("text-pin")),
+            Some((EditableText, None))
+        );
+        assert!(!offer.choices.contains_key("raishot-pin"));
+        for count in [0, 2] {
+            let summary = HistoryMenuSummary { count, texts: count, ..Default::default() };
+            assert!(command(EditableText, None, None, summary).is_none());
+        }
     }
 
     #[test]

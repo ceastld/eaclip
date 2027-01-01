@@ -112,6 +112,13 @@ impl TextPin {
         }
         let slot = (0..OFFSETS.len()).min_by_key(|&i| occupied[i]).unwrap();
         let bounds = Bounds::centered(None, size(px(width as f32), px(height as f32)), cx);
+        #[cfg(target_os = "macos")]
+        let bounds = {
+            // The Mac uses creation bounds directly. Offset successive pins
+            // like the Windows geometry helper so the previous pin stays reachable.
+            let delta = px(OFFSETS[slot] as f32);
+            Bounds::new(bounds.origin + gpui::point(delta, delta), bounds.size)
+        };
         let hidden = cfg!(debug_assertions) && cliphost_core::is_headless();
         let handle = cx
             .open_window(
@@ -302,15 +309,20 @@ impl TextPin {
         }
     }
 
-    fn copy(&mut self, full: bool, cx: &mut Context<Self>) {
+    fn copy_snapshot(&self, full: bool, cx: &App) -> Option<(String, bool)> {
         let input = self.input.read(cx);
         if self.copying || input.is_read_only() || input.is_composing() || input.text().is_empty() {
-            return;
+            return None;
         }
         let text = input.text();
         let selection = input.selection().0;
         let all = full || selection.is_empty() || selection == (0..text.len());
         let snapshot = if all { text } else { &text[selection] }.to_owned();
+        Some((snapshot, all))
+    }
+
+    fn copy(&mut self, full: bool, cx: &mut Context<Self>) {
+        let Some((snapshot, all)) = self.copy_snapshot(full, cx) else { return };
         self.copying = true;
         self.confirm_close = false;
         self.copied = None;
@@ -517,6 +529,41 @@ impl Render for TextPin {
                     )
                 })
             })
+    }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions, feature = "fusion"))]
+impl TextPin {
+    pub(crate) fn exercise_mac(host: Arc<HostState>, tokens: DesignTokens, cx: &mut App) {
+        use gpui::{AnyWindowHandle, EntityInputHandler};
+        assert!(cliphost_core::is_headless());
+        let original = "海岸漫步导览\n入口集合 10:00";
+        let handle = Self::open(host, tokens, false, original.into(), cx).unwrap();
+        let input = handle.update(cx, |pin, _, _| pin.input.clone()).unwrap();
+        AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+            assert_eq!(input.read(cx).text(), original);
+            let pos = original.find("10:00").unwrap();
+            let start = original[..pos].encode_utf16().count();
+            input.update(cx, |field, cx| {
+                field.replace_text_in_range(Some(start..start + 5), "11:30", window, cx);
+                field.set_selection(pos..pos + 5, false, cx);
+            });
+            window.refresh();
+            window.draw(cx).clear();
+        }).unwrap();
+        handle.update(cx, |pin, window, cx| {
+            assert_eq!(pin.baseline, original);
+            assert_eq!(pin.copy_snapshot(false, cx), Some(("11:30".to_owned(), false)));
+            let (full, all) = pin.copy_snapshot(true, cx).unwrap();
+            assert!(all && full == original.replace("10:00", "11:30"));
+            assert!(!pin.can_close(cx) && pin.confirm_close);
+            pin.last_full_copy = Some(full);
+            assert!(pin.can_close(cx));
+            window.remove_window();
+        }).unwrap();
+        println!("Shared GPUI text pin drew on Metal and preserved draft edits, copy selection and close confirmation.");
     }
 }
 

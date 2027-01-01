@@ -151,7 +151,7 @@ impl HomeSettingsPage {
             div().id(id).flex().min_w_0().items_center().gap(px(8.)).py(px(6.))
                 .text_size(px(13.)).text_color(color(&t.text))
                 .child(div().min_w_0().truncate().child(label))
-                .child(self.switch(state.on(control), t, p))
+                .child(widgets::switch(state.on(control), s, t, p))
                 .when(!enabled, |d| d.opacity(0.5))
                 .when(enabled, |d| d.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.change_session(control, cx))))

@@ -213,9 +213,9 @@ fn file_paths(item: &FavorItemDto) -> Vec<String> {
 }
 
 /// Keep original DTO positions for the shared file projection and hover plan.
-/// The established summary fallback is used only when no DTO path is present.
+/// Mac never infers file actions from a comma-separated summary.
 fn favorite_file_source_paths(item: &FavorItemDto) -> Vec<String> {
-    if item.file_paths.iter().any(|path| !path.trim().is_empty()) {
+    if cfg!(target_os = "macos") || item.file_paths.iter().any(|path| !path.trim().is_empty()) {
         item.file_paths.clone()
     } else {
         file_paths(item)
@@ -1298,6 +1298,11 @@ impl NativeFavoritesView {
         let search_subscription =
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 SearchEvent::Changed(query) => {
+                    // The list changes before the debounced reload reaches core.
+                    #[cfg(target_os = "macos")]
+                    if this.active && this.query != *query {
+                        this.host.retire_native_clipboard_list_input();
+                    }
                     this.query = query.clone();
                     this.refresh(cx);
                 }
@@ -2616,6 +2621,12 @@ impl NativeFavoritesView {
         if self.menu_lease.as_ref().is_some_and(|(_, id)| !rows.contains(id)) {
             self.close_menu(cx);
         }
+        #[cfg(target_os = "macos")]
+        if self.sidebar.as_ref().is_some_and(|(old, ids)| {
+            old.tree.drag_revision != snapshot.tree.drag_revision || ids.as_slice() != rows.as_slice()
+        }) {
+            self.host.retire_native_clipboard_list_input();
+        }
         self.sidebar = Some((snapshot, rows));
     }
 
@@ -2623,6 +2634,8 @@ impl NativeFavoritesView {
         if self.sidebar.take().is_none() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.host.retire_native_clipboard_list_input();
         self.generation += 1;
         self.dialog_generation += 1;
         if self.dialog.take().is_some() {
@@ -3829,6 +3842,10 @@ impl NativeFavoritesView {
         index: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(target_os = "macos")]
+        if !item.file_paths.contains(&path) || !native_content::inline_open::valid_path(&path) {
+            return gpui::div().into_any_element();
+        }
         let id = item.id.clone();
         let generation = self.generation;
         let session = self.native_session;
@@ -3847,10 +3864,7 @@ impl NativeFavoritesView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.open_content(
-                    ContentOpenRequest {
-                        item_id: id.clone(),
-                        target: OpenTarget::ShellPath(path.clone()),
-                    },
+                    ContentOpenRequest::file(&id, &path),
                     generation,
                     session,
                     &key,
@@ -3872,6 +3886,18 @@ impl NativeFavoritesView {
         })
     }
 
+    fn content_open_current(&self, id: &str, generation: u64, session: u64, key: &str) -> bool {
+        self.actions_presented()
+            && (!self.active || self.native_owner_enabled)
+            && !self.loading && !self.busy
+            && self.dialog.is_none() && self.menu_lease.is_none()
+            && !self.native_dragging && !self.content_drag_blocks_click()
+            && !self.native_suppress_click.is_some_and(|until| Instant::now() < until)
+            && self.generation == generation
+            && self.native_session == session
+            && self.presented_item(id).is_some_and(|item| preview_key(item) == key)
+    }
+
     fn open_content(
         &mut self,
         request: ContentOpenRequest,
@@ -3880,21 +3906,7 @@ impl NativeFavoritesView {
         key: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.actions_presented()
-            || (self.active && !self.native_owner_enabled)
-            || self.loading
-            || self.busy
-            || self.dialog.is_some()
-            || self.menu_lease.is_some()
-            || self.native_dragging
-            || self.content_drag_blocks_click()
-            || self
-                .native_suppress_click
-                .is_some_and(|until| Instant::now() < until)
-            || self.generation != generation
-            || self.native_session != session
-            || !self.presented_item(&request.item_id).is_some_and(|item| preview_key(item) == key)
-        {
+        if !self.content_open_current(&request.item_id, generation, session, key) {
             return;
         }
         let ticket = match self.host.capture_native_clipboard_action(None) {
@@ -3905,8 +3917,20 @@ impl NativeFavoritesView {
                 return;
             }
         };
-        // The accepted original ticket travels to core's actual Shell boundary;
-        // leaving/reopening cannot manufacture a fresh ticket on the worker.
+        #[cfg(target_os = "macos")]
+        {
+            let Some(item) = self.presented_item(&request.item_id).cloned() else { return };
+            let revision = self.action_tree().drag_revision.clone();
+            let key = key.to_owned();
+            native_content::inline_open::start(
+                cx, self.host.clone(), ticket, cliphost_core::host::MacListItem::Favorite(item),
+                Some(revision.clone()), request,
+                move |view, id| view.content_open_current(id, generation, session, &key)
+                    && view.action_tree().drag_revision == revision,
+                |view, error| view.error = Some(error),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
         self.run(false, cx, move |host| match request.target {
             OpenTarget::Http(uri) => host.shell_open_uri_native(&json!({"uri":uri}), &ticket),
             OpenTarget::ShellPath(path) => {

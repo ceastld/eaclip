@@ -1,8 +1,11 @@
 #pragma once
 #import <CoreText/CoreText.h>
 
-// Private to macos_editor.m. Like TextCorePress on Windows, the down owns
-// one immutable label. It must never become a move or a new text insertion.
+// Each down owns either a new seed or one immutable existing label. Crossing
+// another label never changes the gesture from width to selection or vice versa.
+typedef struct { double x, width; } RSEWrapWidth;
+extern RSEWrapWidth rustshot_editor_text_wrap(double start, double pointer, double font, double left, double right);
+
 typedef struct {
     CGFloat x, y, height;
     NSUInteger index;
@@ -14,7 +17,9 @@ typedef struct {
 static NSData *rseTextStops(RSEMark *mark) {
     NSUInteger length = mark.label.length;
     if (!length || length > RSETextLimit) return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:(length+1)*sizeof(RSETextStop)];
+    // Soft line boundaries have two caret positions at one string offset.
+    NSUInteger capacity = mark.wrapWidth > 0 ? 2*length+1 : length+1;
+    NSMutableData *data = [NSMutableData dataWithLength:capacity*sizeof(RSETextStop)];
     RSETextStop *stops = data.mutableBytes;
     __block NSUInteger count = 0, base = 0;
     __block BOOL valid = YES;
@@ -32,13 +37,14 @@ static NSData *rseTextStops(RSEMark *mark) {
         }
         for (NSUInteger offset=0;;) {
             CGFloat x = rect.origin.x + (line ? CTLineGetOffsetForStringIndex(line,(CFIndex)offset,NULL) : 0);
-            if (!isfinite(x) || count > length) { valid = NO; break; }
+            if (!isfinite(x) || count >= capacity) { valid = NO; break; }
             stops[count++] = (RSETextStop){x,rect.origin.y,rect.size.height,base+offset};
             if (offset == row.length) break;
             offset = NSMaxRange([row rangeOfComposedCharacterSequenceAtIndex:offset]);
         }
         if (line) CFRelease(line);
-        base += row.length+1; // the explicit LF, including consecutive blank lines
+        base += row.length;
+        if (base < length && [mark.label characterAtIndex:base] == '\n') ++base;
     });
     if (!valid || !count || stops[count-1].index != length) return nil;
     data.length = count*sizeof(RSETextStop);
@@ -73,8 +79,8 @@ static BOOL rseTextCoreSafe(RSECanvas *v, RSEMark *mark) {
 @property(nonatomic) NSRect crop, frame;
 @property(nonatomic) NSPoint down;
 @property(nonatomic) NSUInteger revision, anchor, head;
-@property(nonatomic) BOOL dragged;
-- (instancetype)initWithView:(RSECanvas *)view mark:(RSEMark *)mark point:(NSPoint)point;
+@property(nonatomic) BOOL dragged, creating;
+- (instancetype)initWithView:(RSECanvas *)view mark:(RSEMark *)mark point:(NSPoint)point creating:(BOOL)creating;
 - (BOOL)current:(RSECanvas *)view;
 - (void)dragTo:(NSPoint)point scale:(CGFloat)scale;
 - (NSRange)selection;
@@ -99,12 +105,19 @@ static BOOL rseTextCoreSafe(RSECanvas *v, RSEMark *mark) {
     }
     return best;
 }
-- (instancetype)initWithView:(RSECanvas *)view mark:(RSEMark *)mark point:(NSPoint)point {
-    if (!(self = [super init]) || !rseTextCoreSafe(view,mark)) return nil;
-    _stops = rseTextStops(mark);
-    if (!_stops) return nil;
-    _owner = view;
+- (instancetype)initWithView:(RSECanvas *)view mark:(RSEMark *)mark point:(NSPoint)point creating:(BOOL)creating {
+    if (!(self = [super init])) return nil;
+    _creating = creating;
     _mark = mark;
+    if (creating) {
+        if (mark.tool != RSEText || mark.label.length || [view.marks containsObject:mark]) return nil;
+    } else {
+        if (!rseTextCoreSafe(view,mark)) return nil;
+        _stops = rseTextStops(mark);
+        if (!_stops) return nil;
+        _anchor = _head = [self nearest:point];
+    }
+    _owner = view;
     _source = view.source;
     _shape = view.shape;
     _marks = view.marks;
@@ -113,7 +126,6 @@ static BOOL rseTextCoreSafe(RSECanvas *v, RSEMark *mark) {
     _frame = view.frameForImage;
     _revision = view.editRevision;
     _down = point;
-    _anchor = _head = [self nearest:point];
     return self;
 }
 - (BOOL)current:(RSECanvas *)v {
@@ -124,16 +136,41 @@ static BOOL rseTextCoreSafe(RSECanvas *v, RSEMark *mark) {
         [(v.groupScope ?: @[]) isEqual:(_scope ?: @[])];
 }
 - (void)dragTo:(NSPoint)point scale:(CGFloat)scale {
+    if (_creating) {
+        RSEWrapWidth box = rustshot_editor_text_wrap(_down.x,point.x,rseFontSize(_mark),
+                                                     NSMinX(_crop),NSMaxX(_crop));
+        _mark.start = _mark.end = NSMakePoint(box.x,_down.y);
+        _mark.wrapWidth = box.width;
+        return;
+    }
     // Crossing the three-point threshold is sticky, even on a return drag.
     if (MAX(fabs(point.x-_down.x),fabs(point.y-_down.y))*scale >= 3) _dragged = YES;
     if (_dragged) _head = [self nearest:point];
 }
 - (NSRange)selection {
+    if (_creating) return NSMakeRange(0,0);
     const RSETextStop *stops = _stops.bytes;
     NSUInteger first = stops[MIN(_anchor,_head)].index, end = stops[MAX(_anchor,_head)].index;
     return NSMakeRange(first,end-first);
 }
 - (void)drawIn:(CGContextRef)c unit:(CGFloat)unit {
+    if (_creating) {
+        if (!_mark.wrapWidth) return;
+        CGContextSaveGState(c);
+        CGContextClipToRect(c,_crop);
+        CGRect box = CGRectMake(_mark.start.x,_mark.start.y,_mark.wrapWidth,ceil(rseFontSize(_mark)*1.2));
+        CGContextSetRGBFillColor(c,.06,.48,1,.12);
+        CGContextFillRect(c,box);
+        CGContextSetLineWidth(c,unit);
+        CGContextSetRGBStrokeColor(c,1,1,1,.95);
+        CGContextStrokeRect(c,box);
+        CGFloat dash[] = {4*unit,3*unit};
+        CGContextSetLineDash(c,0,dash,2);
+        CGContextSetRGBStrokeColor(c,0,.3,.85,1);
+        CGContextStrokeRect(c,box);
+        CGContextRestoreGState(c);
+        return;
+    }
     const RSETextStop *stops = _stops.bytes;
     CGContextSaveGState(c);
     CGContextClipToRect(c,_crop);
@@ -142,6 +179,7 @@ static BOOL rseTextCoreSafe(RSECanvas *v, RSEMark *mark) {
     CGContextBeginPath(c);
     for (NSUInteger i=MIN(_anchor,_head); i<MAX(_anchor,_head); ++i) {
         RSETextStop a = stops[i], b = stops[i+1];
+        if (a.index == b.index) continue;
         CGFloat end = a.y == b.y ? b.x : a.x+3*unit;
         CGContextAddRect(c,CGRectMake(MIN(a.x,end),a.y,MAX(unit,fabs(end-a.x)),a.height));
     }

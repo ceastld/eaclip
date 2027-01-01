@@ -4,7 +4,7 @@ mod colors;
 #[path = "image_tool_measure.rs"]
 mod model;
 
-use self::colors::{ColorFormat, ColorValue};
+use self::colors::{ColorFormat, ColorValue, MAX_SAMPLES};
 use self::model::{measure, ruler_ticks, sample, ContentRect, PixelPoint, PixelSample};
 use crate::{
     capture::Image,
@@ -29,7 +29,6 @@ use std::sync::{
     Arc, Mutex,
 };
 
-const MAX_SAMPLES: usize = 8;
 const RULER_LEFT: f64 = 48.;
 const RULER_TOP: f64 = 20.;
 

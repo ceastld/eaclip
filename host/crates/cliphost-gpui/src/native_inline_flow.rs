@@ -338,11 +338,10 @@ pub(super) fn render_text_inline_with_observer(
             ellipsis: true,
             max_height,
             links: Some(FlowLinks {
-                item_id: item_id.into(),
                 targets: projection
                     .links
                     .iter()
-                    .map(|link| link.target.clone())
+                    .map(|link| ContentOpenRequest::inline(item_id, &projection.text, link))
                     .collect(),
                 on_open,
             }),
@@ -354,8 +353,7 @@ pub(super) fn render_text_inline_with_observer(
 }
 
 struct FlowLinks {
-    item_id: String,
-    targets: Vec<super::links::OpenTarget>,
+    targets: Vec<Option<ContentOpenRequest>>,
     on_open: OpenHandler,
 }
 
@@ -1252,7 +1250,7 @@ impl Element for InlineFlow {
                 areas
                     .iter()
                     .find(|area| area.index == index && bounds.intersects(&area.bounds)),
-                links.targets.get(index),
+                links.targets.get(index).and_then(Option::as_ref).filter(|_| ContentOpenRequest::unmasked(cx)),
             ) {
                 let width = px(40.0).min(bounds.size.width);
                 let x = area
@@ -1272,10 +1270,7 @@ impl Element for InlineFlow {
                     .min(bounds.bottom() - height)
                     .max(bounds.top());
                 let origin = point(x, y);
-                let request = ContentOpenRequest {
-                    item_id: links.item_id.clone(),
-                    target: target.clone(),
-                };
+                let request = target.clone();
                 let on_open = links.on_open.clone();
                 let mut open = rsx! {
                     <div id={("inline-color-open", index)} w={width} h={height} flex items_center

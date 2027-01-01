@@ -24,6 +24,17 @@ static void ecDemoFrame(NSView *view, NSString *prefix, int index, NSPoint mouse
         if (!frame) abort();
         [light performAsCurrentDrawingAppearance:^{
             [view cacheDisplayInRect:bounds toBitmapImageRep:frame];
+            // The comparison controls normally draw over the window's own
+            // background, which is outside the cached content view.
+            if ([prefix isEqualToString:@"compare"]) {
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext.currentContext =
+                    [NSGraphicsContext graphicsContextWithBitmapImageRep:frame];
+                [view.window.backgroundColor setFill];
+                NSRectFillUsingOperation(NSMakeRect(0, 0, NSWidth(bounds), NSHeight(bounds)),
+                                         NSCompositingOperationDestinationOver);
+                [NSGraphicsContext restoreGraphicsState];
+            }
         }];
 
         // A local event has no WindowServer cursor. Paint the system pointer

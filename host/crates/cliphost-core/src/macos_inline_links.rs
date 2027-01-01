@@ -1,7 +1,7 @@
 //! A hover card displays one page. Never interpret an arbitrary selection,
 //! truncated token, rich link label or shell path as a destination.
 use super::validated_url;
-use crate::content_links::{collect_inline_links, OpenTarget};
+use crate::content_links::{collect_inline_links, InlineLink, OpenTarget};
 use std::ops::Range;
 
 #[derive(Clone, Debug)]
@@ -50,6 +50,75 @@ fn boundary(ch: char) -> bool {
                 | '《'
                 | '》'
         )
+}
+
+// Reject inner targets in file URLs and command-line assignments.
+fn valid_start(text: &str, start: usize) -> bool {
+    !text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !boundary(c) && !matches!(c, '<' | '(' | '[' | '"' | '\'' | '【'))
+}
+
+// The shared highlighter stops at prose punctuation. A following open
+// bracket may instead begin part of the path or query. Never open a prefix.
+fn cut_token(raw: &str, tail: &str) -> bool {
+    raw.ends_with('…') || tail.starts_with(['…', '(', '[', '{', '\'']) || tail.starts_with("...")
+}
+
+/// Preserve the spelling shown in the list. Normalization can hide a truncated
+/// target or turn a misleading numeric host into a different address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacListAddress {
+    raw: String,
+    address: String,
+}
+
+impl MacListAddress {
+    pub fn from_display(
+        text: &str,
+        link: &InlineLink,
+        sensitive: fn(&str) -> bool,
+    ) -> Option<Self> {
+        let OpenTarget::Http(address) = &link.target else {
+            return None;
+        };
+        let raw = text.get(link.range.clone())?;
+        let tail = &text[link.range.end..];
+        if raw.is_empty()
+            || raw.len() > super::MAX_URL_BYTES
+            || !valid_start(text, link.range.start)
+            || cut_token(raw, tail)
+        {
+            return None;
+        }
+        // The shared recognizer also accepts bare domains with a public suffix.
+        let checked = if raw.contains("://") {
+            validated_url(raw)?
+        } else {
+            validated_url(&format!("https://{raw}"))?
+        };
+        if checked != *address || sensitive(raw) || sensitive(&checked) {
+            return None;
+        }
+        Some(Self {
+            raw: raw.to_owned(),
+            address: checked,
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn matches_body(&self, body: &str) -> bool {
+        body.len() <= 1024 * 1024
+            && collect_inline_links(body).iter().any(|link| {
+                body.get(link.range.clone()) == Some(self.raw.as_str())
+                    && Self::from_display(body, link, |_| false).as_ref() == Some(self)
+            })
+    }
 }
 
 /// Invoke the shared recognizer only on complete tokens within a single
@@ -102,16 +171,11 @@ pub fn hover_addresses(
             if range.start < start || range.end > end {
                 return None;
             }
-            // Require an explicit protocol and reject disguised inner targets,
-            // e.g. an address inside a file URL or a command-line assignment.
-            let before = shown[..range.start].chars().next_back();
-            if before
-                .is_some_and(|c| !boundary(c) && !matches!(c, '<' | '(' | '[' | '"' | '\'' | '【'))
-            {
+            if !valid_start(shown, range.start) {
                 return None;
             }
             let raw = shown.get(range.clone())?;
-            if raw.ends_with('…')
+            if cut_token(raw, &shown[range.end..])
                 || validated_url(raw)? != address
                 || sensitive(raw)
                 || sensitive(&address)
@@ -132,6 +196,56 @@ pub fn hover_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_inline_url_keeps_visible_spelling_and_complete_targets() {
+        let text = "搜索：例子 https://例子.测试/文件，另见 example.com/path";
+        let urls: Vec<_> = collect_inline_links(text)
+            .iter()
+            .filter_map(|l| MacListAddress::from_display(text, l, |_| false))
+            .collect();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].address().starts_with("https://xn--"));
+        assert_eq!(urls[1].address(), "https://example.com/path");
+        assert!(urls.iter().all(|l| l.matches_body(text)));
+        assert!(!urls[1].matches_body("example.com/path?access_token=secret"));
+        assert!(!urls[1].matches_body("https://example.com/path"));
+        assert!(!urls[1].matches_body("example.com/path..."));
+        for text in [
+            "https://example.com/wiki/Swift_(language)",
+            "https://example.com/?filters[0]=id",
+            "https://example.com/it's-a-path",
+        ] {
+            assert!(hover_addresses(text, 0..text.len(), |_| false).is_empty());
+            assert!(collect_inline_links(text)
+                .iter()
+                .all(|l| MacListAddress::from_display(text, l, |_| false).is_none()));
+        }
+        let wrapped = "(https://example.com/path)";
+        assert_eq!(
+            hover_addresses(wrapped, 0..wrapped.len(), |_| false).len(),
+            1
+        );
+        for s in [
+            "https://127.1/file",
+            "https://example.com/truncated...",
+            "https://a:b@example.com/",
+            "https://example.com/…",
+            "https://example.com/?token=x",
+            "file:///tmp/https://example.com/",
+            r"C:\tmp\example.com",
+        ] {
+            assert!(
+                collect_inline_links(s)
+                    .iter()
+                    .all(|l| MacListAddress::from_display(s, l, |_| false).is_none()),
+                "{s}"
+            );
+        }
+        for link in collect_inline_links(text) {
+            assert!(MacListAddress::from_display(text, &link, |_| true).is_none());
+        }
+    }
 
     #[test]
     fn macos_hover_inline_addresses_preserve_unicode_ranges_and_normalized_targets() {

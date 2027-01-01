@@ -4,7 +4,6 @@
 use gpui_rsx::rsx;
 use super::{
     files::{self, FileEntryProjection, FileListProjection, LocalPathProjection},
-    links::OpenTarget,
     model::{self, ContentMode},
     ContentImage, ContentMetrics, ContentOpenRequest, ContentPaintObserver, ContentResources,
     ContentRole, HistoryThumbnailTarget, HistoryThumbnailWrapper, OpenHandler,
@@ -84,11 +83,12 @@ fn open_button(
     on_open: OpenHandler,
     reveal: Option<SharedString>,
 ) -> AnyElement {
+    #[cfg(target_os = "macos")]
+    if !super::inline_open::valid_path(&entry.path) {
+        return gpui::div().into_any_element();
+    }
     let t = tokens.theme(dark);
-    let request = ContentOpenRequest {
-        item_id: item_id.into(),
-        target: OpenTarget::ShellPath(entry.path.clone()),
-    };
+    let request = ContentOpenRequest::file(item_id, &entry.path);
     rsx! {
         <div id={SharedString::from(format!(
             "history-file-open-{item_id}-{}",
@@ -120,19 +120,13 @@ fn open_button(
             }
         })
         .tooltip(tooltip(
-            tr(
-                if is_missing {
-                    "路径不存在"
-                } else {
-                    "在资源管理器或默认应用中打开"
-                },
-                if is_missing {
-                    "Path unavailable"
-                } else {
-                    "Open in Explorer or default application"
-                },
-            )
-            .into(),
+            if is_missing {
+                tr("路径不存在", "Path unavailable")
+            } else if cfg!(target_os = "macos") {
+                tr("在访达或默认应用中打开", "Open in Finder or the default app")
+            } else {
+                tr("在资源管理器或默认应用中打开", "Open in Explorer or default application")
+            }.into(),
         ))
         .child(tr("打开", "Open"))
         .into_any_element()

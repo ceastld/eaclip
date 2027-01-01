@@ -519,6 +519,39 @@ int rustshot_editor_demo(void) {
         if (!rendered || [rendered colorAtX:1000 y:300].alphaComponent < .99) return 47;
         [guide closeShortcutHelp:nil];
         if (guide.shortcutHelp || window.visible) return 46;
+
+        // A reverse drag sets the width in poster pixels. The input has no
+        // manual line breaks, so the visible rows all come from text layout.
+        RSEWrapProbe *wrap = [[RSEWrapProbe alloc] initWithFrame:window.contentView.bounds];
+        wrap.overlay = YES;
+        wrap.source = v.source;
+        wrap.toolPresets = [RSEToolPresets new];
+        window.contentView = wrap;
+        [wrap configure];
+        wrap.selection = NSMakeRect(76,42,1048,568);
+        [wrap invoke:RSEText];
+        wrap.sample = ecPosterInk(0xfff9e9);
+        [wrap layoutSubtreeIfNeeded];
+        [wrap mouseDown:rseLassoEvent(wrap,NSEventTypeLeftMouseDown,1072,391)];
+        [wrap mouseDragged:rseLassoEvent(wrap,NSEventTypeLeftMouseDragged,702,460)];
+        [wrap mouseUp:rseLassoEvent(wrap,NSEventTypeLeftMouseUp,702,460)];
+        RSETextForm *caption = wrap.wrapForm;
+        if (!caption || fabs(caption.draft.wrapWidth-370)>.01) return 48;
+        caption.input.string = @"海岸漫步导览从一号展厅出发，沿潮汐步道抵达灯塔。请于 10:00 前到入口集合。";
+        caption.sizeSlider.integerValue = 25;
+        caption.alignment.selectedSegment = 1;
+        caption.background.hex.stringValue = @"#103454";
+        [caption.background controlTextDidChange:nil];
+        caption.background.slider.integerValue = 93;
+        caption.radius.integerValue = 10;
+        [caption refreshDraft:caption.radius];
+        [wrap applyText:[caption result:NSModalResponseOK] replacing:nil];
+        if (wrap.marks.count != 1 || rseTextLayout(wrap.marks.firstObject,nil).height < 60) return 49;
+        [wrap invoke:RSEEdit];
+        wrap.picks = wrap.marks;
+        [wrap refresh];
+        [wrap layoutSubtreeIfNeeded];
+        ecDemoFrame(wrap,@"wrap",0,NSMakePoint(1058,493),NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

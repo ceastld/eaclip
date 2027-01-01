@@ -987,6 +987,18 @@ impl ClipboardPreview {
                     && r.item.summary.ends_with("...")
             });
         let mut actions = item.actions.clone();
+        // A temporary editable GPUI window is available independently of
+        // RustShot and its desktop pin manager. Retain the original row.
+        let text_pin = if !masked && item.ids.len() == 1 {
+            self.page.rows.iter().find(|r| {
+                r.item.id == item.id && super::history_context_menu::can_pin_text(&r.item)
+            }).and_then(|r| host.macos_finder_epoch().map(|epoch| (r.item.clone(), epoch)))
+        } else {
+            None
+        };
+        if text_pin.is_some() {
+            actions.push(ItemAction::EditableText);
+        }
         offer_device_share(&mut actions, item.favorite, item.ids.len());
         let target = item
             .return_mode
@@ -1295,6 +1307,31 @@ impl ClipboardPreview {
             {
                 return;
             }
+            if choice == Some(ItemAction::EditableText) {
+                let Some((row, epoch)) = text_pin else { return };
+                let worker = host.clone();
+                let ticket = request.clone();
+                let ready = cx.background_executor().spawn(async move {
+                    cliphost_core::host::MacListItem::History(row).prepare_text_pin(
+                        worker, epoch, ticket, clicked, super::TextPin::load,
+                    )
+                }).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.exit_pending || macos_menu_url::masked(cx)
+                        || view.macos_selection(cx).as_ref() != Some(&item)
+                        || !host.is_native_clipboard_action_current(&request)
+                    {
+                        return;
+                    }
+                    let result = ready.and_then(|claim| claim()).and_then(|body| {
+                        super::TextPin::open(host, view.tokens.clone(), view.dark, body, cx)
+                    });
+                    if let Err(error) = result {
+                        view.show_notice(error, cx);
+                    }
+                });
+                return;
+            }
             if matches!(item.return_mode, Some(Mode::Mixed { .. }))
                 && matches!(
                     choice,
@@ -1328,7 +1365,7 @@ impl ClipboardPreview {
                 }
                 match action {
                     // Completed above while the original menu lease was still held.
-                    ItemAction::SaveImageToHistory => {}
+                    ItemAction::SaveImageToHistory | ItemAction::EditableText => {}
                     ItemAction::OpenUrl => {
                         if let Err(error) = macos_menu_url::open(&host, open_url, cx) {
                             this.show_notice(error, cx);
@@ -1794,6 +1831,7 @@ mod tests {
         }
         assert!(!needs_capture(PreviewImage) && !needs_capture(PreviewVideo));
         assert!(!needs_capture(SaveImageToHistory));
+        assert!(!needs_capture(EditableText));
         assert!(!needs_capture(Unpin) && !needs_capture(MoveToTop));
     }
 

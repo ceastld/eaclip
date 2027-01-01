@@ -100,6 +100,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     // A text background can obscure the original. Never retain it underneath
     // a removable object, even if the current opacity is less than 100%.
     if (m.tool == RSEText && (!m.label.length || m.label.length > RSETextLimit ||
+        !isfinite(m.wrapWidth) || m.wrapWidth < 0 ||
         m.decoration.background || !rseValidDecoration(rseDecoration(m)) ||
         !(rseFontSize(m) >= RSEFontMin && rseFontSize(m) <= RSEFontMax))) return nil;
     if (m.tool == RSENumber && (!m.label.length || m.label.length > 9 ||
@@ -154,6 +155,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         layer.underline = m.underline;
         layer.strike = m.strike;
         layer.alignment = m.alignment;
+        layer.wrapWidth = m.wrapWidth;
         layer.decoration = m.decoration;
     } else {
         layer.end = CGPointMake(m.end.x + m.offset.x - crop.origin.x,

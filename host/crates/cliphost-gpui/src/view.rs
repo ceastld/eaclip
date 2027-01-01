@@ -4653,38 +4653,6 @@ impl ClipboardPreview {
         }
     }
 
-    fn open_file(&mut self, id: String, path: String, cx: &mut Context<Self>) {
-        let Some(host) = self.model.host() else {
-            return;
-        };
-        if !self.history_active()
-            || self.list_dialog_open()
-            || self.process_editor.is_some()
-            || self.process_open_pending
-            || self.exit_pending
-            || self.loading
-            || self.native_dragging
-            || self
-                .native_suppress_click
-                .is_some_and(|until| Instant::now() < until)
-            || self.page_generation != self.generation
-            || !self.page.rows.iter().any(|row| row.item.id == id)
-        {
-            return;
-        }
-        let request = match host.capture_native_clipboard_action(None) {
-            Ok(request) => request,
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        self.run_host(false, None, cx, move |host| {
-            host.open_item_path_native(&json!({"id":id, "path":path}), &request)
-        });
-    }
-
     fn window_action(&mut self, action: &str, key: &str, cx: &mut Context<Self>) {
         if let Some(host) = self.model.host() {
             let value = !self
@@ -5720,6 +5688,21 @@ impl ClipboardPreview {
         cx.notify();
     }
 
+    fn content_open_current(&self, id: &str, index: usize, generation: u64, session: u64) -> bool {
+        self.history_active()
+            && !self.list_dialog_open()
+            && self.process_editor.is_none()
+            && !self.process_open_pending
+            && !self.exit_pending
+            && !self.loading
+            && !self.native_dragging
+            && !self.native_suppress_click.is_some_and(|until| Instant::now() < until)
+            && self.generation == generation
+            && self.page_generation == generation
+            && self.native_session == session
+            && self.page.rows.get(index).is_some_and(|row| row.item.id == id)
+    }
+
     fn open_content(
         &mut self,
         request: ContentOpenRequest,
@@ -5728,25 +5711,7 @@ impl ClipboardPreview {
         session: u64,
         cx: &mut Context<Self>,
     ) {
-        if !self.history_active()
-            || self.list_dialog_open()
-            || self.process_editor.is_some()
-            || self.process_open_pending
-            || self.exit_pending
-            || self.loading
-            || self.native_dragging
-            || self
-                .native_suppress_click
-                .is_some_and(|until| Instant::now() < until)
-            || generation != self.generation
-            || self.page_generation != generation
-            || session != self.native_session
-            || !self
-                .page
-                .rows
-                .get(index)
-                .is_some_and(|row| row.item.id == request.item_id)
-        {
+        if !self.content_open_current(&request.item_id, index, generation, session) {
             return;
         }
         let Some(host) = self.model.host() else {
@@ -5760,9 +5725,29 @@ impl ClipboardPreview {
                 return;
             }
         };
+        #[cfg(target_os = "macos")]
+        {
+            if self.menu_lease.is_some() || self.favorite_lease.is_some() || self.list_overlay_open() {
+                return;
+            }
+            let row = self.page.rows[index].item.clone();
+            native_content::inline_open::start(
+                cx, host, source, cliphost_core::host::MacListItem::History(row), None, request,
+                move |view, id| view.content_open_current(id, index, generation, session)
+                    && view.menu_lease.is_none() && view.favorite_lease.is_none()
+                    && !view.list_overlay_open(),
+                |view, error| view.error = Some(error),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        let file_row = self.page.rows[index].item.kind == "FileClipItem";
+        #[cfg(not(target_os = "macos"))]
         self.run_host(false, None, cx, move |host| match request.target {
             native_content::links::OpenTarget::Http(uri) => {
                 host.shell_open_uri_native(&json!({"uri":uri}), &source)
+            }
+            native_content::links::OpenTarget::ShellPath(path) if file_row => {
+                host.open_item_path_native(&json!({"id":request.item_id, "path":path}), &source)
             }
             native_content::links::OpenTarget::ShellPath(path) => {
                 host.shell_open_path_native(&json!({"path":path}), &source)
@@ -6970,7 +6955,6 @@ impl ClipboardPreview {
                             }
                         }) as native_content::HistoryThumbnailWrapper
                     });
-                let file_row = row.item.kind == "FileClipItem";
                 content = content.child(native_content::render_history_content_with_raster_scale(
                     &id,
                     &projection,
@@ -6982,19 +6966,7 @@ impl ClipboardPreview {
                     self.dark,
                     Rc::new(move |request, _, cx| {
                         let _ = owner.update(cx, |this, cx| {
-                            if file_row {
-                                if generation != this.page_generation || generation != this.generation
-                                    || session != this.native_session
-                                    || !this.page.rows.get(index).is_some_and(|row| row.item.id == request.item_id)
-                                {
-                                    return;
-                                }
-                                if let native_content::links::OpenTarget::ShellPath(path) = request.target {
-                                    this.open_file(request.item_id, path, cx);
-                                }
-                            } else {
-                                this.open_content(request, index, generation, session, cx);
-                            }
+                            this.open_content(request, index, generation, session, cx);
                         });
                     }),
                     observer,

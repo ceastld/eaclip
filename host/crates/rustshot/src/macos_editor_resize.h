@@ -157,6 +157,7 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     if (rseSizeLabel(m)) {
         copy.fontSize = MIN(RSEFontMax,MAX(RSEFontMin,round(rseFontSize(m)*sx)));
         if (!group && copy.fontSize == rseFontSize(m)) return m;
+        if (m.tool == RSEText && m.wrapWidth > 0) copy.wrapWidth = m.wrapWidth * copy.fontSize / rseFontSize(m);
         if (m.tool == RSEText && (m.decoration.outline || m.decoration.background)) {
             RSETextDecoration d = rseDecoration(m);
             CGFloat scale = copy.fontSize/rseFontSize(m);

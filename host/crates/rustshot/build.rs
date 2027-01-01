@@ -39,6 +39,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_table.h");
         println!("cargo:rerun-if-changed=src/macos_editor_recognition_actions.h");
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
+        println!("cargo:rerun-if-changed=src/macos_inspect_colors.h");
     println!("cargo:rerun-if-changed=src/macos_image_tools_collage.h");
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");

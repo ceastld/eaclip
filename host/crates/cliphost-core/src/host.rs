@@ -97,7 +97,7 @@ pub use macos_hover_request::MacHoverRequest;
 #[path = "macos_hover_link.rs"]
 mod macos_hover_link;
 #[cfg(target_os = "macos")]
-pub use macos_hover_link::{MacHoverDocument, MacHoverLink, MacMenuUrl};
+pub use macos_hover_link::{MacHoverDocument, MacHoverLink, MacListItem, MacMenuUrl};
 #[cfg(any(windows, target_os = "macos", test))]
 #[path = "favorite_transfer.rs"]
 mod favorite_transfer;

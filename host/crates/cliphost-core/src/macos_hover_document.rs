@@ -119,17 +119,7 @@ impl MacHoverDocument {
         stamp: (u64, i64),
         open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        {
-            let store = self.store.upgrade().ok_or_else(stale)?;
-            let db = store.try_lock().ok_or_else(stale)?;
-            if db.change_stamp().ok() != Some(stamp) {
-                return Err(stale());
-            }
-            let inner = host.inner.try_lock().ok_or_else(stale)?;
-            if !Arc::ptr_eq(&store, &inner.store) || !self.source.current(host, &inner) {
-                return Err(stale());
-            }
-        }
+        self.source.verify_read(host, &self.store, stamp, |_| true)?;
         open(link.address())
     }
 
