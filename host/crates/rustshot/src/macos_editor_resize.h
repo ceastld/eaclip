@@ -171,10 +171,11 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
         if (!isfinite(radius) || radius > 65535.) return m;
         copy.spotRadius = radius;
     }
-    if (m.tool == RSEBox && (uniform || fabs(sx-sy)<1e-7)) {
+    if (rseCornerTool(m.tool)) {
         RSEBoxCorners c = m.corners;
-        for (int i=0;i<4;i++) c.values[i] *= sx;
-        if (!rseValidCorners(c)) return m;
+        if (uniform || fabs(sx-sy)<1e-7)
+            for (int i=0;i<4;i++) c.values[i] *= sx;
+        if (!rseValidShapeCorners(m.tool,c)) return m;
         copy.corners = c;
     }
     if (m.path.count) {

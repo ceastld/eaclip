@@ -184,6 +184,8 @@ function regexOptionBit(optionId: string): number {
       return 0x1;
     case "Multiline":
       return 0x2;
+    case "ExplicitCapture":
+      return 0x4;
     case "Singleline":
       return 0x10;
     case "RightToLeft":

@@ -38,6 +38,7 @@ static NSString *rseNumberText(float value) {
 @property(strong) NSSlider *slider;
 @property(strong) NSButton *applyButton;
 @property(strong) NSMutableArray<NSButton *> *choices;
+@property(copy) void (^completion)(RSEParameterForm *,BOOL);
 @property float fraction;
 @property NSTimeInterval lastScroll;
 - (instancetype)initWithSpec:(RSEParameterSpec)spec value:(float)value mixed:(BOOL)mixed count:(NSUInteger)count spotlight:(BOOL)spotlight;
@@ -177,12 +178,22 @@ static NSString *rseNumberText(float value) {
         [self showNumber:MAX(_spec.min,MIN(_spec.max,value + steps*(fast ? 5 : 1)))];
     }
 }
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)command {
+    if (!self.completion || control != self.value || view.hasMarkedText) return NO;
+    if (command == @selector(cancelOperation:)) [self cancelOperation:control];
+    else if (command == @selector(insertNewline:)) [self confirm:control];
+    else return NO;
+    return YES;
+}
 - (void)confirm:(id)sender {
     if ([(NSTextView *)self.value.currentEditor hasMarkedText]) return;
     [self refreshDraft:nil];
-    if (self.applyButton.enabled) [self.window.sheetParent endSheet:self.window returnCode:NSModalResponseOK];
+    if (!self.applyButton.enabled) return;
+    if (self.completion) self.completion(self,YES);
+    else [self.window.sheetParent endSheet:self.window returnCode:NSModalResponseOK];
 }
 - (void)cancelOperation:(id)sender {
-    [self.window.sheetParent endSheet:self.window returnCode:NSModalResponseCancel];
+    if (self.completion) self.completion(self,NO);
+    else [self.window.sheetParent endSheet:self.window returnCode:NSModalResponseCancel];
 }
 @end

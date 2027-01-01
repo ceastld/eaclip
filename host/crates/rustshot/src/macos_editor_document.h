@@ -114,9 +114,10 @@ static BOOL rsePinCopyStroke(RSEMark *m, RSEMark *layer, CGRect crop) {
     return YES;
 }
 
-// Check the same stroke styles when exporting and reopening. A tapered
-// arrow has a filled outline and cannot carry a dashed shaft.
+// Check the same geometry on export and reopen. Only a regular rectangle
+// can have four independent radii. A tapered arrow cannot be dashed.
 static BOOL rsePinLineStyle(RSEMark *m) {
+    if (rseCornerTool(m.tool) && !rseValidShapeCorners(m.tool,m.corners)) return NO;
     if (rseArrowTool(m.tool)) {
         RSEArrowKind kind = rseKind(m);
         if (kind < RSEAClassic || kind > RSEADart || !rsePinPoint(m.bend) ||
@@ -166,8 +167,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     if (m.tool == RSESpotlight) {
         layer.level = m.level;
         layer.spotRadius = m.spotRadius;
-    } else if (m.tool == RSEBox) {
-        if (!rseValidCorners(m.corners)) return nil;
+    } else if (rseCornerTool(m.tool)) {
         layer.corners = m.corners;
     }
     layer.groupPath = m.groupPath;

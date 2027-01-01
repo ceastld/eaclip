@@ -186,6 +186,7 @@
     return menu;
 }
 
+#import "macos_editor_property_popup.h"
 #import "macos_editor_angle.h"
 
 - (void)pressStripButton:(RSEBarButton *)item {
@@ -195,7 +196,12 @@
         return;
     self.finishClick = (RSEFinishClick){0};
     if (item.tag == RSEBarAngle) { [self toggleAnglePopup:item]; return; }
+    if (bar.flyout.propertyContext && bar.flyoutOwner == item) { [bar dismiss]; return; }
     [bar dismiss];
+    if (item.tag == RSEColour && item.superview == bar.properties) {
+        if ([[item.cell representedObject] isEqual:self.annotationContext]) [self showColourPopup:item];
+        return;
+    }
     if (item.tag >= RSEBarFamily && item.tag <= RSEBarTypography) {
         if (item.superview != bar.properties || !self.canStyleText) return;
         if (item.tag == RSEBarFamily || item.tag == RSEBarTypography)
@@ -219,8 +225,9 @@
             rseDeleteVertex(self);
     } else if (item.tag == RSEBarSize) {
         [self editSelectionSize:item];
-    } else if (item.tag == RSESpotRadius) {
-        if (item.superview == bar.properties && !bar.properties.hidden && self.canAdjustSpots &&
+    } else if (item.tag == RSEUniformRadius) {
+        if (item.superview == bar.properties && !bar.properties.hidden &&
+            (self.canAdjustSpots || (self.hasHighlightRadius && self.canEditCorners)) &&
             [[item.cell representedObject] isEqual:self.annotationContext])
             [self editParameterFor:RSEWheelRadius];
     } else if (item.tag == RSEBoxRadius) {
@@ -355,14 +362,25 @@
         item.title = rseBarText(@"外观  ⌄",@"Style  ⌄");
         item.image = nil;
         item.selectedTool = rsfEnabled(self.finishStyle);
-    } else if (tag == RSESpotRadius) {
+    } else if (tag == RSEUniformRadius) {
         [item.cell setRepresentedObject:self.annotationContext];
-        item.enabled = self.canAdjustSpots;
         item.image = nil;
-        CGFloat radius = [self spotValue:RSEWheelRadius mark:self.draft ?: self.picked];
-        item.title = [NSString stringWithFormat:rseBarText(@"圆角 %.4g",@"R %.4g"),radius];
-        item.accessibilityLabel = item.toolTip = rseBarText(@"聚光灯圆角 · 按住 ⇧ 滚动调整",
-            @"Spotlight radius · Hold ⇧ and scroll to adjust");
+        BOOL spot = self.effectTool == RSESpotlight;
+        BOOL mixed = NO;
+        float radius = 0;
+        RSEParameterSpec spec = {0};
+        item.enabled = [self parameterSpec:&spec value:&radius mixed:&mixed kind:RSEWheelRadius];
+        if (spot && self.draft) radius = self.draft.spotRadius;
+        NSString *amount = mixed ? @"—" : [NSString stringWithFormat:@"%.4g",radius];
+        item.title = [NSString stringWithFormat:!spot && NSWidth(self.bounds)<420 ?
+            @"R %@" : rseBarText(@"圆角 %@",@"R %@"),amount];
+        NSString *name = spot ? rseBarText(@"聚光灯圆角",@"Spotlight radius") :
+            self.hasCornerTarget ? rseBarText(@"统一圆角",@"Corner radius") : rseBarText(@"高亮框圆角",@"Highlight radius");
+        item.accessibilityLabel = [NSString stringWithFormat:@"%@ %@",name,
+            mixed ? rseBarText(@"混合",@"Mixed") : amount];
+        item.toolTip = [item.accessibilityLabel stringByAppendingString:self.overlay ?
+            rseBarText(@" · 按住 ⇧ 滚动调整",@" · ⇧-scroll to adjust") :
+            rseBarText(@" · 按住 ⌥⇧ 滚动调整",@" · ⌥⇧-scroll to adjust")];
     } else if (tag == RSEEffect && self.effectTool == RSESpotlight) {
         [item.cell setRepresentedObject:self.annotationContext];
         item.image = nil;
@@ -381,6 +399,7 @@
         item.accessibilityLabel = item.toolTip = rseBarText(@"矩形圆角 · 四角联动或分离",
                                                            @"Rectangle corners · Link or separate");
     } else if (tag == RSEWeight) {
+        [item.cell setRepresentedObject:self.annotationContext];
         item.image = nil;
         __weak RSECanvas *weak = self;
         item.secondaryClick = ^{
@@ -391,10 +410,14 @@
             [v invoke:RSEWeight];
         };
     } else if (tag == RSEColour) {
+        [item.cell setRepresentedObject:self.annotationContext];
+        item.toolTip = [NSString stringWithFormat:@"%@   %@",source.accessibilityHelp ?: @"",
+            rseBarText(@"点按选色，右键或 ⇧⌘K 自定义颜色与不透明度。",
+                       @"Click for colors. Right-click or press ⇧⌘K for custom color and opacity.")];
         item.swatch = source.contentTintColor;
         item.image = nil;
         __weak RSECanvas *weak = self;
-        item.secondaryClick = ^{ [weak editColour]; };
+        item.secondaryClick = ^{ [weak.captureBar dismiss]; [weak editColour]; };
     }
     return item;
 }
@@ -407,7 +430,7 @@
     }
     if (tag == RSEArrowStyle || (tag == RSEFigures && NSWidth(self.bounds) < 480)) return height-6;
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
-    if (tag == RSESpotRadius) return 76;
+    if (tag == RSEUniformRadius) return self.hasHighlightRadius && NSWidth(self.bounds)<420 ? 46 : 76;
     return tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
         tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
         tag == RSEWeight || tag == RSEEffect || tag == RSEFigures ||
@@ -427,7 +450,7 @@
         CGFloat width = [self stripItemWidth:tag height:height];
         if (tag == RSEBarSwatch) {
             NSUInteger i = index-1;
-            item.swatch = self.palette[i];
+            item.swatch = rseRGBColour(rustshot_property_swatch((uint32_t)i));
             item.enabled = self.allowsCustomColour;
             item.selectedTool = rseColourRGB(item.swatch) == rseColourRGB([self commandForTag:RSEColour].contentTintColor);
             item.toolTip = [NSString stringWithFormat:@"#%06X",rseColourRGB(item.swatch)];
@@ -436,7 +459,8 @@
         }
         item.frame = tag == RSEBarAngle ? NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle && tag != RSESpotRadius && tag != RSEEffect) ||
+        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle && tag != RSEUniformRadius && tag != RSEEffect &&
+            tag != RSEColour && tag != RSEWeight) ||
             [[old.cell representedObject] isEqual:[item.cell representedObject]]) && (tag != RSEBarDeleteVertex ||
             ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
@@ -446,7 +470,7 @@
             old.image = item.image;
             old.swatch = item.swatch;
             old.accessibilityLabel = item.accessibilityLabel;
-            old.selectedTool = item.selectedTool || (tag == RSEBarAngle && self.captureBar.flyoutOwner == old);
+            old.selectedTool = item.selectedTool || (self.captureBar.flyout.propertyContext && self.captureBar.flyoutOwner == old);
             old.needsDisplay = YES;
         } else if (old) [panel replaceSubview:old with:item];
         else [panel addSubview:item];
@@ -461,7 +485,8 @@
     if (button.tag == RSERecognize) return @[@(RSERecognize),@(RSETable),@(RSECode)];
     for (NSNumber *slot in self.toolLayout.slots) {
         NSArray *members = [self.toolLayout members:slot];
-        if (![members containsObject:@(button.tag)] || members.count < 2) continue;
+        if (members.count < 2 || (![members containsObject:@(button.tag)] &&
+            !(button.tag == RSEWatermark && slot.integerValue == RSEText))) continue;
         if (slot.integerValue == RSEMosaic) return [members arrayByAddingObject:@(RSESmart)];
         if (slot.integerValue == RSEText) return [members arrayByAddingObject:@(RSEWatermark)];
         return members;
@@ -471,7 +496,7 @@
 - (void)stripHover:(uint32_t)event key:(uint32_t)key timer:(uint64_t)token {
     RSEStrip *bar = self.captureBar;
     if (!bar || self.shortcutHelp) return;
-    if (bar.flyoutOwner.tag == RSEBarAngle) {
+    if (bar.flyout.propertyContext) {
         if (event != RSEHoverShow) return;
         [bar dismiss];
     }
@@ -559,8 +584,15 @@
 
 - (NSArray<NSButton *> *)drawingSlots:(NSArray<NSButton *> *)ordered {
     NSMutableArray<NSButton *> *tools = [NSMutableArray array];
-    for (NSButton *button in ordered)
-        if ([button isKindOfClass:RSEToolButton.class]) [tools addObject:button];
+    for (NSButton *button in ordered) {
+        if (![button isKindOfClass:RSEToolButton.class]) continue;
+        // Temporarily present the chosen command in the text group. Keep
+        // the preferred text/number tool and customized slot order intact.
+        NSButton *shown = button;
+        if (self.tool == RSEWatermark && [[self stripOptions:button] containsObject:@(RSEWatermark)])
+            shown = [self commandForTag:RSEWatermark] ?: button;
+        [tools addObject:shown];
+    }
     return tools;
 }
 - (NSString *)imageToolCaption:(NSButton *)button {
@@ -612,8 +644,7 @@
             (!NSEqualRects(button.frame,box) || !button.enabled || [self stripOptions:button].count < 2))
             [bar dismiss];
         button.frame = box;
-        button.selectedTool = button.tag == self.tool ||
-            (self.tool == RSEWatermark && [[self stripOptions:button] containsObject:@(RSEWatermark)]);
+        button.selectedTool = button.tag == self.tool;
         button.primaryAction = button.tag == RSEComplete;
         button.keyBadge = @{@(RSEEdit):@"0",@(RSEScroll):@"L",@(RSEMovie):@"G"}[@(button.tag)];
         if (item.kind == 3 && item.index < 9) button.keyBadge = @(item.index+1).stringValue;
@@ -645,9 +676,8 @@
 - (void)updateStripProperties:(BOOL)valid {
     RSEStrip *bar = self.captureBar;
     CGFloat width = NSWidth(self.bounds);
-    if (bar.flyoutOwner.tag == RSEBarAngle &&
-        (!valid || !self.canOpenAngle || ![[bar.flyoutOwner.cell representedObject] isEqual:self.annotationContext]))
-        [bar dismiss];
+    if (bar.flyout.propertyContext && (!valid || ![bar.flyout.propertyContext isEqual:self.annotationContext] ||
+        (bar.flyoutOwner.tag == RSEBarAngle && !self.canOpenAngle))) [bar dismiss];
     BOOL inlineText = valid && self.tool == RSEWatermark && !self.watermark.logo;
     if (!inlineText || !self.watermarkRow.bound) [self.watermarkRow detach];
     if (inlineText) {
@@ -669,7 +699,7 @@
             }
             for (NSNumber *tag in @[@(RSEWeight),@(RSEArrowStyle),@(RSEEffect)])
                 if ([self commandForTag:tag.integerValue].enabled) [properties addObject:tag];
-            if (tool == RSESpotlight) [properties addObject:@(RSESpotRadius)];
+            if (tool == RSESpotlight || self.hasHighlightRadius) [properties addObject:@(RSEUniformRadius)];
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
         if (self.hasBlendTarget) {
@@ -688,7 +718,7 @@
             } else [properties addObject:@(RSEBarTypography)];
         }
         if (self.hasSmoothTarget) [properties addObject:@(RSEBarSmooth)];
-        if (self.hasCornerTarget) [properties addObject:@(RSEBoxRadius)];
+        if (self.hasCornerTarget && !self.hasHighlightRadius) [properties addObject:@(RSEBoxRadius)];
         if (rseSinglePolyline(self)) [properties addObject:@(RSEBarDeleteVertex)];
         if (self.picks.count && self.tool == RSEEdit && rseCanTurn(self)) [properties addObject:@(RSEBarAngle)];
         if (self.picks.count) [properties addObject:@(RSEObjects)];
@@ -773,7 +803,7 @@
             [selection setFrameOrigin:NSMakePoint(sx,y)];
         }
     }
-    [self syncAnglePopup];
+    [self syncPropertyPopup];
     [bar syncPropertiesVisibility];
     // Keep dynamic error and operation hints live. The selection controls
     // already display size, so suppress the normal duplicate status line.

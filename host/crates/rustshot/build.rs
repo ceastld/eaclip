@@ -48,6 +48,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_loupe.h");
         println!("cargo:rerun-if-changed=src/macos_editor_corners.h");
         println!("cargo:rerun-if-changed=src/macos_editor_corners_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_highlight_radius_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_highlight_radius_pin_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_presets.h");
         println!("cargo:rerun-if-changed=src/macos_editor_preset_store.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
@@ -67,6 +69,10 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_dash_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_spotlight_pin_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_angle.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_property_popup.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_property_popup_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_colour_popup.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_colour_popup_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_style.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");

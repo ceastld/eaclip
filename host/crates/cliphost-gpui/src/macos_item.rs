@@ -835,6 +835,19 @@ impl ClipboardPreview {
         })
     }
 
+    /// Reuse the item menu's authorization. Above the mixed-selection
+    /// limit, CopyPlain requires text in every row. The worker checks again.
+    pub(super) fn macos_history_time_copy_available(&self, cx: &gpui::App) -> bool {
+        self.history_active()
+            && self.history_shortcut_stamp.is_some()
+            && cliphost_core::host::MacHistoryOrder::text_copy_count(self.selected_ids.len())
+            && self.macos_selection(cx).is_some_and(|item| {
+                !item.favorite
+                    && item.ids == self.selected_ids
+                    && item.actions.contains(&ItemAction::CopyPlain)
+            })
+    }
+
     pub(super) fn macos_return_history(&self, cx: &gpui::App) -> Option<Selection> {
         if !self.history_active() || self.selected_ids.len() > 50 {
             return None;
@@ -2037,6 +2050,19 @@ mod tests {
         assert!(!allowed(&[]));
         for kind in ["FileClipItem", "Directory", "QuickerAction", "Unknown"] {
             assert!(!allowed(&[text, (kind, true), image]));
+        }
+    }
+
+    #[test]
+    fn macos_multi_select_large_copy_requires_plain_text_in_every_row() {
+        let mut rows = vec![("TextClipItem", false); 51];
+        for kind in ["TextClipItem", "HtmlClipItem", "QQRichTextItem", "LinkClipItem"] {
+            rows[50] = (kind, true);
+            assert!(menu_actions(&rows, false).contains(&ItemAction::CopyPlain));
+        }
+        for kind in ["FileClipItem", "ImageClipItem", "ActionClipItem", "Unknown"] {
+            rows[50] = (kind, false);
+            assert!(!menu_actions(&rows, false).contains(&ItemAction::CopyPlain));
         }
     }
 

@@ -72,6 +72,7 @@ fn regex_bit(id: &str) -> u64 {
     match id {
         "IgnoreCase" => 1,
         "Multiline" => 2,
+        "ExplicitCapture" => 4,
         "Singleline" => 16,
         "RightToLeft" => 64,
         _ => 0,
@@ -1099,6 +1100,12 @@ impl TextActionsPage {
                             ))
                         }),
                     ));
+                    if flags & regex_bit("ExplicitCapture") != 0 {
+                        body = body.child(div().text_size(px(11.)).text_color(color(&t.text_muted)).child(tr(
+                            "例如用 (?<id>[0-9]+) 捕获数字，替换时写 ${id}。普通括号只分组，不占捕获编号。",
+                            "Use (?<id>[0-9]+) to capture digits and ${id} in replacements. Unnamed groups do not count toward capture numbers.",
+                        )));
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 if draft["data"]["UseRegex"] == true {
@@ -1350,6 +1357,8 @@ mod tests {
         ] {
             assert_eq!(default_data(kind)["ObjType"], object_type);
         }
+        assert_eq!(regex_bit("ExplicitCapture"), 4);
+        assert_eq!(default_data("SingleReplace")["Options"], 0);
         assert_eq!(regex_bit("RightToLeft"), 64);
         assert_eq!(default_data("SingleReplace")["EscapeReplaceMent"], true);
     }

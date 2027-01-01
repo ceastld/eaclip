@@ -22,8 +22,7 @@
     NSInteger index = button.tag-RSEBarAngleFirst;
     if (!bar.flyout || anchor.tag != RSEBarAngle || button.superview != bar.flyout ||
         button.target != self || index < 0 || index >= 8) return;
-    BOOL valid = button.enabled && anchor.enabled && anchor.superview == bar.properties &&
-        !bar.hidden && !bar.moving && !bar.legacy && bar.flyout.superview == self &&
+    BOOL valid = button.enabled && anchor.tag == RSEBarAngle && [self currentPropertyPopup:bar.flyout] &&
         self.canOpenAngle && [[button.cell representedObject] isEqual:self.annotationContext] &&
         [[anchor.cell representedObject] isEqual:[button.cell representedObject]];
     [bar dismiss];
@@ -34,37 +33,15 @@
     if (reset || delta) [self applyRotationDelta:delta reset:reset];
 }
 
-// Send the visible strip frames in canvas coordinates. Both renderers
-// use Placement::popup for the anchor, edge insets, flip and side choice.
-- (NSRect)anglePopupFrame:(NSButton *)anchor {
-    RSEStrip *bar = self.captureBar;
-    NSRect p = bar.frame, a = bar.properties.frame;
-    NSPoint center = [anchor convertPoint:NSMakePoint(NSMidX(anchor.bounds),NSMidY(anchor.bounds)) toView:self];
-    float main[] = {p.origin.x,p.origin.y,p.size.width,p.size.height};
-    float properties[] = {a.origin.x,a.origin.y,a.size.width,a.size.height};
-    float out[4];
-    if (!rustshot_angle_popup(NSWidth(self.bounds),NSHeight(self.bounds),self.overlay,
-        main,properties,center.x,center.y,out)) return NSZeroRect;
-    return NSMakeRect(out[0],out[1],out[2],out[3]);
-}
-
-- (void)syncAnglePopup {
-    RSEStrip *bar = self.captureBar;
-    if (bar.flyoutOwner.tag == RSEBarAngle && (bar.flyoutOwner.superview != bar.properties ||
-        !NSEqualRects(bar.flyout.frame,[self anglePopupFrame:bar.flyoutOwner]))) [bar dismiss];
-}
 
 - (void)toggleAnglePopup:(RSEBarButton *)anchor {
     RSEStrip *bar = self.captureBar;
     BOOL close = bar.flyoutOwner == anchor;
     [bar dismiss];
-    if (close || !anchor.enabled || anchor.superview != bar.properties || bar.properties.hidden ||
-        bar.legacy || bar.moving || !self.canOpenAngle ||
-        ![[anchor.cell representedObject] isEqual:self.annotationContext]) return;
-    NSRect frame = [self anglePopupFrame:anchor];
-    if (NSIsEmptyRect(frame)) return;
-    [self hideLoupe];
-    RSEStrip *popup = [[RSEStrip alloc] initWithFrame:frame];
+    if (close || !self.canOpenAngle) return;
+    RSEStrip *popup = [self propertyPopupFor:anchor kind:RSEPopupAngle];
+    if (!popup) return;
+    NSRect frame = popup.frame;
     BOOL multi = self.picks.count > 1;
     NSTextField *title = [NSTextField labelWithString:multi ?
         rseBarText(@"主项角度",@"Primary angle") : rseBarText(@"角度",@"Angle")];
@@ -122,12 +99,7 @@
         hint.textColor = rseBarColour(self,RSEMuted);
         [popup addSubview:hint];
     }
-    bar.flyout = popup;
-    bar.flyoutOwner = anchor;
-    anchor.selectedTool = YES;
-    anchor.needsDisplay = YES;
-    [self addSubview:popup];
-    [bar syncPropertiesVisibility];
+    [self showPropertyPopup:popup anchor:anchor];
 }
 
 #ifdef RUSTSHOT_SMOKE

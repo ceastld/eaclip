@@ -62,7 +62,7 @@ static CGFloat rsepDimming(NSDictionary *style) {
 }
 
 static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
-    if (t == RSESpotlight && [key isEqual:@"radiusE5"]) return n <= 5000000;
+    if ((t == RSESpotlight || t == RSEHighlightBox) && [key isEqual:@"radiusE5"]) return n <= 5000000;
     if (t == RSESpotlight && [key isEqual:@"levelE5"]) return n <= 10000000;
     if (t == RSEBox && [key isEqual:@"separate"]) return n <= 1;
     if (t == RSEBox && [@[@"cornerTL",@"cornerTR",@"cornerBR",@"cornerBL"] containsObject:key])

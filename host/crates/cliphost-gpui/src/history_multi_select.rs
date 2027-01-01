@@ -14,6 +14,7 @@ pub(super) struct MultiSelection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Output {
     Copy,
+    CopyText,
     Paste,
     ClearOnly,
 }
@@ -152,6 +153,7 @@ impl ClipboardPreview {
         let shown = shown?;
         let output = shown.output();
         let copy = output == Output::Copy;
+        let text = output == Output::CopyText;
         let t = self.tokens.theme(self.dark);
         let shortcuts = self.multi_select_keys_active(window, cx);
         let mut bar = div()
@@ -181,20 +183,24 @@ impl ClipboardPreview {
                 MultiAction::OldestFirst,
                 "A",
                 "arrow-down",
-                if copy { tr("从旧到新复制", "Copy oldest first") }
+                if text { tr("从旧到新复制文字", "Copy text oldest first") }
+                else if copy { tr("从旧到新复制", "Copy oldest first") }
                 else if cfg!(target_os = "macos") { tr("从旧到新粘贴", "Paste oldest first") }
                 else { tr("顺序粘贴", "Oldest first") },
-                if copy { tr("按复制时间从旧到新复制", "Copy from oldest to newest") }
+                if text { tr("按复制时间从旧到新复制纯文本，不回贴", "Copy plain text from oldest to newest without pasting") }
+                else if copy { tr("按复制时间从旧到新复制", "Copy from oldest to newest") }
                 else { tr("按复制时间从旧到新粘贴", "Paste from oldest to newest") },
             ),
             (
                 MultiAction::NewestFirst,
                 "B",
                 "arrow-up",
-                if copy { tr("从新到旧复制", "Copy newest first") }
+                if text { tr("从新到旧复制文字", "Copy text newest first") }
+                else if copy { tr("从新到旧复制", "Copy newest first") }
                 else if cfg!(target_os = "macos") { tr("从新到旧粘贴", "Paste newest first") }
                 else { tr("逆序粘贴", "Newest first") },
-                if copy { tr("按复制时间从新到旧复制", "Copy from newest to oldest") }
+                if text { tr("按复制时间从新到旧复制纯文本，不回贴", "Copy plain text from newest to oldest without pasting") }
+                else if copy { tr("按复制时间从新到旧复制", "Copy from newest to oldest") }
                 else { tr("按复制时间从新到旧粘贴", "Paste from newest to oldest") },
             ),
             (
@@ -271,7 +277,7 @@ mod tests {
 
     #[test]
     fn multi_select_chronological_actions_require_a_complete_batch() {
-        for output in [Output::Copy, Output::Paste, Output::ClearOnly] {
+        for output in [Output::Copy, Output::CopyText, Output::Paste, Output::ClearOnly] {
             assert!(MultiAction::Clear.offered(output));
             assert_eq!(MultiAction::OldestFirst.offered(output), output != Output::ClearOnly);
             assert_eq!(MultiAction::NewestFirst.offered(output), output != Output::ClearOnly);

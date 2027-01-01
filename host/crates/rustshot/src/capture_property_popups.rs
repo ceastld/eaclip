@@ -56,14 +56,7 @@ impl CaptureView {
     /// 二级栏弹层的外框尺寸（含内边距）：截图按锚点放置，贴图小窗按它定窗口大小。
     pub(crate) fn property_popup_size(&self, panel: ToolbarPanel) -> Option<(f32, f32)> {
         Some(match panel {
-            ToolbarPanel::Colors => (
-                236.,
-                if self.colors_with_opacity() {
-                    198.
-                } else {
-                    160.
-                },
-            ),
+            ToolbarPanel::Colors => crate::toolbar_popup::color_size(self.colors_with_opacity()),
             ToolbarPanel::Choice(_) => (164., 2. * 33. + 8.),
             ToolbarPanel::ToolStyle => {
                 let rows = items::style_rows(&self.property_context(self.popup_tool())).len();

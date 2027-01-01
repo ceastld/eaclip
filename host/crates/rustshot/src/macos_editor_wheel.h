@@ -1,5 +1,10 @@
 // Private RSECanvas methods. Wheel gestures adjust the active tool's defaults
 // or edit a selection, never both. Core input is in unscaled image pixels.
+- (RSEBoxCorners)drawingCornersFor:(RSETool)tool {
+    if (tool == RSEHighlightBox)
+        return rseLinkedCorners([[self.toolPresets style:tool][@"radiusE5"] doubleValue]/100000.);
+    return self.boxCorners;
+}
 - (CGFloat)wheelValue:(uint32_t)parameter mark:(RSEMark *)m {
     RSETool tool = m ? m.tool : self.tool;
     switch (parameter) {
@@ -20,9 +25,14 @@
         return;
     }
     if (parameter == RSEWheelRadius) {
-        RSEBoxCorners c = m ? m.corners : self.boxCorners;
-        if (m.tool != RSEBox) for (RSEMark *item in self.picks)
-            if (item.tool == RSEBox) { c = item.corners; break; }
+        if (self.draft) m = self.draft;
+        if (!rseCornerTool(m.tool)) for (RSEMark *item in self.picks)
+            if (rseCornerTool(item.tool)) { m = item; break; }
+        RSEBoxCorners c = m ? m.corners : [self drawingCornersFor:self.tool];
+        if ((m ? m.tool : self.tool) == RSEHighlightBox) {
+            self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"圆角  %g px",@"Radius  %g px"),c.values[0]];
+            return;
+        }
         self.hint.stringValue = [NSString stringWithFormat:
             rseBarText(@"圆角（左上 / 右上 / 右下 / 左下）  %g / %g / %g / %g px",
                        @"Corners (TL / TR / BR / BL)  %g / %g / %g / %g px"),
@@ -41,10 +51,12 @@
     BOOL shift = (flags & NSEventModifierFlagShift) != 0;
     BOOL control = (flags & NSEventModifierFlagControl) != 0;
     BOOL spotlight = self.effectTool == RSESpotlight;
+    BOOL roundDraft = shift && self.draft && self.tool == self.draft.tool &&
+        rseCornerTool(self.tool) && !self.picks.count && self.canChangeDrawingParameters;
     if ((!self.overlay && !(flags & NSEventModifierFlagOption)) ||
         (flags & NSEventModifierFlagCommand) || (control && !spotlight) ||
         !delta || !isfinite(delta) || !isfinite(time) || !self.source ||
-        !(spotlight ? self.canAdjustSpots : self.canArrangeTools) ||
+        !(spotlight ? self.canAdjustSpots : (roundDraft || self.canArrangeTools)) ||
         self.rendering || self.marquee || self.stitchJob || self.pinAccess.revoked ||
         self.captureBar.flyout || self.captureBar.moving || self.automatic || self.regionAction ||
         (self.window && (!self.window.isKeyWindow || self.window.firstResponder != self)) ||
@@ -58,8 +70,10 @@
 
     NSArray<RSEMark *> *picks = self.picks;
     if (picks.count && self.tool != RSEEdit) return NO;
-    // As on Windows, Shift targets just rectangles within a mixed group.
-    RSETool tool = shift && self.hasCornerTarget ? RSEBox : (picks.count ? self.picked.tool : self.tool);
+    // Pick a supported route even when the primary item is a label.
+    RSETool tool = picks.count ? self.picked.tool : self.tool;
+    if (shift && !rseCornerTool(tool) && (self.hasCornerTarget || self.hasHighlightRadius))
+        tool = self.hasCornerTarget ? RSEBox : RSEHighlightBox;
     uint32_t parameter = rustshot_editor_wheel_value(rsepKeys()[@(tool)].UTF8String,shift,control,0,0).parameter;
     if (!parameter || (!picks.count && parameter == RSEWheelWidth &&
         rseFigure(tool) && self.figureFilled)) return NO;
@@ -67,7 +81,7 @@
         if (rseProtected(m) || m.cut) return NO;
         if (spotlight) continue;
         if (m.tool == RSESpotlight) return NO;
-        if (parameter == RSEWheelRadius && m.tool != RSEBox) continue;
+        if (parameter == RSEWheelRadius && !rseCornerTool(m.tool)) continue;
         // Different types of pen/line can be adjusted together, but mixing
         // a label and a shape must not silently change two different units.
         if ((parameter == RSEWheelWidth && m.filled) ||
@@ -113,23 +127,30 @@
     }
     NSMutableArray<RSEMark *> *next = [picks mutableCopy];
     for (NSUInteger i=0; i<MAX((NSUInteger)1,picks.count); i++) {
-        RSEMark *m = picks.count ? picks[i] : nil;
+        RSEMark *m = picks.count ? picks[i] : (roundDraft ? self.draft : nil);
         RSETool kind = m ? m.tool : tool;
         NSString *key = rsepKeys()[@(kind)];
         if (parameter == RSEWheelRadius) {
-            if (kind != RSEBox) continue;
-            RSEBoxCorners current = m ? m.corners : self.boxCorners, adjusted = current;
-            if (!rseValidCorners(current)) return YES;
+            if (!rseCornerTool(kind)) continue;
+            RSEBoxCorners current = m ? m.corners : [self drawingCornersFor:kind], adjusted = current;
+            if (!rseValidShapeCorners(kind,current)) return YES;
             for (int k=0;k<4;k++) {
                 RSEWheelValue out = rustshot_editor_wheel_value(key.UTF8String,true,false,current.values[k],steps);
                 if (out.parameter != RSEWheelRadius) return YES;
                 adjusted.values[k] = out.value;
             }
             if (rseSameCorners(adjusted,current)) continue;
-            if (m) {
+            if (roundDraft) {
+                // The drag owns this change until mouse-up. Escape discards
+                // it together with the shape and keeps the next tool preset.
+                if (rseResizeAllowed(@[m],self.marks,self.selection,self.shape)) m.corners = adjusted;
+                self.needsDisplay = YES;
+            } else if (m) {
                 RSEMark *copy = [m copy];
                 copy.corners = adjusted;
                 next[i] = copy;
+            } else if (kind == RSEHighlightBox) {
+                [self rememberParameters:@{@"radiusE5":@(lround(adjusted.values[0]*100000.))}];
             } else {
                 [self rememberParameters:rsepCornerFields(adjusted)];
                 self.boxCorners = rsepCorners([self.toolPresets style:tool]);

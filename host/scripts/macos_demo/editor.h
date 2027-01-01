@@ -389,16 +389,49 @@ int rustshot_editor_demo(void) {
         if (![rect cornerHandles:handles marks:rect.picks]) return 35;
         ecDemoFrame(rect,@"corner",1,handles[0],NO);
 
-        // Exercise the same numeric control and commit as the property bar.
-        // The unconfirmed draft must not affect the selected rectangle.
-        RSEParameterForm *widthForm = rect.parameterForm;
-        BOOL (^setWeight)(RSEParameterForm *) = rect.parameterCommit;
-        if (!widthForm || !setWeight || rect.picked.weight != 5) return 36;
+        // Open through the real button. Do not place a detached copy of
+        // the form on top of the canvas, even for this offscreen fixture.
         [radii removeFromSuperview];
-        host.frame = NSMakeRect(678,110,NSWidth(widthForm.frame)+4,NSHeight(widthForm.frame)+4);
-        [rect addSubview:host];
-        [host.contentView addSubview:widthForm];
-        [widthForm setFrameOrigin:NSMakePoint(1,1)];
+        // Record frames from the actual controls after each layout pass.
+        __block int propertyFrame = 0;
+        __block NSPoint at = NSMakePoint(608,321);
+        void (^recordProperty)(BOOL) = ^(BOOL down) {
+            @autoreleasepool {
+                [rect layoutSubtreeIfNeeded];
+                ecDemoFrame(rect,@"property",propertyFrame++,at,down);
+            }
+        };
+        void (^until)(int) = ^(int stop) {
+            while (propertyFrame < stop) recordProperty(NO);
+        };
+        void (^flyTo)(NSView *,int) = ^(NSView *view,int stop) {
+            NSPoint start = at;
+            NSPoint aim = [view convertPoint:NSMakePoint(NSMidX(view.bounds),NSMidY(view.bounds)) toView:rect];
+            int count = stop-propertyFrame;
+            for (int i=1;i<=count;i++) {
+                CGFloat t = (CGFloat)i/count;
+                t = t*t*(3-2*t);
+                at = NSMakePoint(start.x+(aim.x-start.x)*t,start.y+(aim.y-start.y)*t);
+                recordProperty(NO);
+            }
+        };
+        BOOL (^hitProperty)(NSButton *,int) = ^BOOL(NSButton *button,int stop) {
+            if (!button.enabled || button.hidden || button.window != window) return NO;
+            flyTo(button,stop);
+            [button highlight:YES];
+            recordProperty(YES);
+            [button highlight:NO];
+            return [button sendAction:button.action to:button.target];
+        };
+        if (!hitProperty([rect visibleCommand:RSEWeight],16)) return 64;
+        RSEParameterForm *widthForm = (RSEParameterForm *)rect.captureBar.flyout.subviews.firstObject;
+        if (![widthForm isKindOfClass:RSEParameterForm.class] || rect.picked.weight != 5 ||
+            ![rect currentPropertyPopup:rect.captureBar.flyout]) return 36;
+        until(25);
+        flyTo(widthForm.value,36);
+        widthForm.value.stringValue = @"1";
+        [widthForm refreshDraft:nil];
+        until(41);
         widthForm.value.stringValue = @"17";
         [widthForm refreshDraft:nil];
         [rect layoutSubtreeIfNeeded];
@@ -406,11 +439,32 @@ int rustshot_editor_demo(void) {
         NSPoint input = [widthForm.value convertPoint:NSMakePoint(NSMidX(widthForm.value.bounds),
                                                                  NSMidY(widthForm.value.bounds)) toView:rect];
         ecDemoFrame(rect,@"parameter",0,input,NO);
-        [host removeFromSuperview];
-        if (!setWeight(widthForm) || rect.picked.weight != 17 ||
+        until(51);
+        if (!hitProperty(widthForm.applyButton,62)) return 65;
+        if (rect.captureBar.flyout || rect.picked.weight != 17 ||
             !rseSameCorners(rect.picked.corners,(RSEBoxCorners){{44,8,44,8},1})) return 38;
         [rect layoutSubtreeIfNeeded];
         ecDemoFrame(rect,@"parameter",1,NSMakePoint(671,232),NO);
+        RSEBarButton *paletteButton = (RSEBarButton *)[rect visibleCommand:RSEColour];
+        until(78);
+        if (!hitProperty(paletteButton,90)) return 66;
+        RSEStrip *palettePanel = rect.captureBar.flyout;
+        if (![rect currentPropertyPopup:palettePanel] || palettePanel.propertyKind != RSEPopupColour) return 62;
+        ecDemoFrame(rect,@"palette",0,[palettePanel convertPoint:NSMakePoint(106,63) toView:rect],NO);
+        RSEBarButton *teal = nil;
+        for (NSView *child in palettePanel.subviews) {
+            if (child.tag == RSEBarSwatch && [child isKindOfClass:RSEBarButton.class] &&
+                rseColourRGB(((RSEBarButton *)child).swatch) == 0x2bb8c8) teal = (RSEBarButton *)child;
+        }
+        until(104);
+        if (!hitProperty(teal,118) || rect.captureBar.flyout || rect.picked.weight != 17 ||
+            rseColourRGB(rect.picked.colour) != 0x2bb8c8) return 63;
+        until(132);
+        [rect invoke:RSEUndo];
+        [rect layoutSubtreeIfNeeded];
+        if (rect.picked.weight != 17 || rseColourRGB(rect.picked.colour) != 0xe6563c) return 67;
+        until(144);
+        if (propertyFrame != 144 || window.visible) return 68;
 
         // Trace the wave with the same selected mark and property button as
         // the live editor. The saved samples are still editable after smoothing.
@@ -466,6 +520,25 @@ int rustshot_editor_demo(void) {
             ecDemoFrame(ink,@"blend",mode,[active convertPoint:center toView:ink],NO);
             if (!mode) [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEBarAlpha]];
         }
+        // Change only the radius of the selected highlighter. The first
+        // frame shows an uncommitted draft on the original square mark.
+        [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEBarMultiply]];
+        [ink layoutSubtreeIfNeeded];
+        [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEUniformRadius]];
+        RSEParameterForm *radiusForm = (RSEParameterForm *)ink.captureBar.flyout.subviews.firstObject;
+        if (![radiusForm isKindOfClass:RSEParameterForm.class] || ![ink currentPropertyPopup:ink.captureBar.flyout] ||
+            ink.picked.corners.values[0]) return 59;
+        radiusForm.value.stringValue = @"28";
+        [radiusForm refreshDraft:nil];
+        [ink layoutSubtreeIfNeeded];
+        if (radiusForm.window != window || window.visible || !radiusForm.applyButton.enabled) return 60;
+        NSPoint radiusPoint = [radiusForm.applyButton convertPoint:NSMakePoint(32,12) toView:ink];
+        ecDemoFrame(ink,@"radius",0,radiusPoint,NO);
+        [radiusForm confirm:nil];
+        if (ink.captureBar.flyout || !rseSameCorners(ink.picked.corners,rseLinkedCorners(28)) ||
+            ink.picked.blend != RSEBlendMultiply || rseMarkOpacity(ink.picked) != 100) return 61;
+        [ink layoutSubtreeIfNeeded];
+        ecDemoFrame(ink,@"radius",1,NSMakePoint(446,388),NO);
         // Use a fresh, in-memory profile so neither the old highlight nor
         // user preferences can affect the line-mode and numbering controls.
         RSECanvas *stroke = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
@@ -582,7 +655,7 @@ int rustshot_editor_demo(void) {
         }
         [spots refresh];
         [spots layoutSubtreeIfNeeded];
-        if (spots.marks.count != 3 || ![spots visibleCommand:RSESpotRadius] ||
+        if (spots.marks.count != 3 || ![spots visibleCommand:RSEUniformRadius] ||
             ![spots visibleCommand:RSEEffect]) return 52;
         ecDemoFrame(spots,@"spot",0,NSMakePoint(674,380),NO);
         RSEParameterForm *border = spots.parameterForm;
