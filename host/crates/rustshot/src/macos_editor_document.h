@@ -118,6 +118,10 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     layer.colour = [NSColor colorWithSRGBRed:colour.redComponent green:colour.greenComponent
                                        blue:colour.blueComponent alpha:colour.alphaComponent];
     layer.opacity = @(rseMarkOpacity(m));
+    if (rseHighlighter(m.tool)) {
+        if (m.blend > RSEBlendAlpha) return nil;
+        layer.blend = m.blend;
+    }
     layer.start = CGPointMake(m.start.x + m.offset.x - crop.origin.x,
                               m.start.y + m.offset.y - crop.origin.y);
     if (m.rotationCount) {

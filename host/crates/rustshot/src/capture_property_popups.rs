@@ -695,12 +695,6 @@ fn set_style(v: &mut CaptureView, update: impl FnOnce(&mut Style)) {
 
 fn set_blend(v: &mut CaptureView, blend: HighlighterBlend) {
     set_style(v, |s| {
-        if s.highlighter_blend != blend {
-            s.highlighter_blend = blend;
-            s.opacity = match blend {
-                HighlighterBlend::Alpha => 96. / 255.,
-                HighlighterBlend::Multiply => 1.,
-            };
-        }
+        s.highlighter_blend.switch_to(blend, &mut s.opacity);
     });
 }

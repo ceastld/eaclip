@@ -4398,8 +4398,9 @@ impl NativeFavoritesView {
                     return;
                 }
                 this.cancel_native_hover();
-                let modifiers = event.modifiers();
-                if modifiers.control || modifiers.platform || modifiers.shift { return; }
+                if crate::history_keyboard::row_gesture(event) != crate::history_keyboard::RowGesture::Activate {
+                    return;
+                }
                 this.collapse_drag_selection(index);
                 cx.notify();
                 if is_folder {

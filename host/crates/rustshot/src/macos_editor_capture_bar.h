@@ -193,6 +193,15 @@
         else self.typographyCommit(item.tag,nil);
     } else if (item.tag == RSEBarSmooth) {
         if (item.superview == bar.properties && !bar.properties.hidden) [self toggleSmooth];
+    } else if (item.tag == RSEBarBlend || item.tag == RSEBarMultiply || item.tag == RSEBarAlpha) {
+        if (item.superview != bar.properties || bar.properties.hidden || !self.canBlend) return;
+        if (item.tag == RSEBarBlend)
+            [self.blendMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
+        else self.blendCommit(item.tag);
+    } else if (item.tag == RSEBarDeleteVertex) {
+        if (item.superview == bar.properties && !bar.properties.hidden &&
+            [item isKindOfClass:RSEVertexButton.class] && ((RSEVertexButton *)item).choice == self.chosenVertex)
+            rseDeleteVertex(self);
     } else if (item.tag == RSEBarSize) {
         [self editSelectionSize:item];
     } else if (item.tag == RSEBoxRadius) {
@@ -218,7 +227,8 @@
     }
 }
 - (RSEBarButton *)stripButton:(NSInteger)tag size:(CGFloat)size {
-    RSEBarButton *item = [[RSEBarButton alloc] initWithFrame:NSZeroRect];
+    RSEBarButton *item = tag == RSEBarDeleteVertex ? [[RSEVertexButton alloc] initWithFrame:NSZeroRect] :
+        [[RSEBarButton alloc] initWithFrame:NSZeroRect];
     item.target = self;
     item.action = @selector(pressStripButton:);
     item.bordered = NO;
@@ -258,6 +268,26 @@
             rseBarText(@"平滑折线",@"Smooth polyline");
         item.toolTip = item.accessibilityLabel = state == NSControlStateValueMixed ?
             [title stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : title;
+    } else if (tag == RSEBarBlend || tag == RSEBarMultiply || tag == RSEBarAlpha) {
+        item.enabled = self.canBlend;
+        NSControlStateValue state = self.multiplyState;
+        NSString *label = [self blendTitle:tag];
+        if (tag == RSEBarBlend) {
+            item.title = rseBarText(@"叠加 ⌄",@"Blend ⌄");
+            label = state == NSControlStateValueMixed ? rseBarText(@"叠加方式",@"Blend") :
+                [self blendTitle:state == NSControlStateValueOn ? RSEBarMultiply : RSEBarAlpha];
+        } else {
+            item.selectedTool = state != NSControlStateValueMixed &&
+                ((state == NSControlStateValueOn) == (tag == RSEBarMultiply));
+        }
+        item.accessibilityLabel = item.toolTip = state == NSControlStateValueMixed ?
+            [label stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : label;
+    } else if (tag == RSEBarDeleteVertex) {
+        ((RSEVertexButton *)item).choice = self.chosenVertex;
+        item.enabled = rseCanDeleteVertex(self);
+        item.toolTip = item.accessibilityLabel = item.enabled ? rseBarText(@"删除顶点    Delete",@"Delete point    Delete") :
+            self.picked.path.count == 1 ? rseBarText(@"折线至少保留两个顶点",@"Keep at least two points on a polyline.") :
+            rseBarText(@"删除顶点 · 先在折线上点选一个顶点",@"Delete point · Select a point on the polyline first.");
     } else if (tag == RSEBarSeparator) {
         item.enabled = NO;
         [item setAccessibilityElement:NO];
@@ -310,7 +340,7 @@
         CGFloat width = tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
             tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
             tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
-            tag == RSEBoxRadius ? 54 : side;
+            tag == RSEBoxRadius || tag == RSEBarBlend ? 54 : side;
         if (tag == RSEBarSwatch) {
             NSUInteger i = index-1;
             item.swatch = self.palette[i];
@@ -322,7 +352,8 @@
         }
         item.frame = NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag) {
+        if (old && old.tag == tag && (tag != RSEBarDeleteVertex ||
+            ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
             old.title = item.title;
             old.enabled = item.enabled;
@@ -505,6 +536,10 @@
                 if ([self commandForTag:tag.integerValue].enabled) [properties addObject:tag];
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
+        if (self.hasBlendTarget) {
+            if (width >= 430) [properties addObjectsFromArray:@[@(RSEBarMultiply),@(RSEBarAlpha)]];
+            else [properties addObject:@(RSEBarBlend)];
+        }
         if (self.textTargets) {
             if (width >= 430) {
                 for (NSInteger tag=RSEBarFamily;tag<=RSEBarStrike;tag++) [properties addObject:@(tag)];
@@ -512,6 +547,7 @@
         }
         if (self.hasSmoothTarget) [properties addObject:@(RSEBarSmooth)];
         if (self.hasCornerTarget) [properties addObject:@(RSEBoxRadius)];
+        if (rseSinglePolyline(self)) [properties addObject:@(RSEBarDeleteVertex)];
         if (self.picks.count) [properties addObject:@(RSEObjects)];
     }
     // Reserve the real controls first. A mixed selection can show line,
@@ -521,7 +557,9 @@
         for (NSNumber *tag in properties) {
             NSInteger key = tag.integerValue;
             required += key == RSEBarFamily ? 114 :
-                key == RSEColour || key == RSEObjects || (key >= RSEBarBold && key <= RSEBarSmooth) ? 38 : 56;
+                key == RSEBarMultiply || key == RSEBarAlpha || key == RSEColour ||
+                key == RSEObjects || key == RSEBarDeleteVertex ||
+                (key >= RSEBarBold && key <= RSEBarSmooth) ? 38 : 56;
         }
         for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
             [properties insertObject:@(RSEBarSwatch) atIndex:1];

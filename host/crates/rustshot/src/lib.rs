@@ -11,6 +11,8 @@ mod geometry;
 #[cfg(any(windows, target_os = "macos"))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod annotation_tool;
+#[cfg(any(windows, target_os = "macos", test))]
+mod highlighter_blend;
 #[cfg(any(windows, target_os = "macos"))]
 mod text_typography;
 #[cfg(any(windows, target_os = "macos"))]
@@ -27,6 +29,8 @@ mod pencil;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // GPUI uses the additional shape and flattening helpers.
 mod vector_path;
+#[cfg(any(windows, target_os = "macos"))]
+mod polyline_vertices;
 #[cfg(target_os = "macos")]
 mod macos_corners;
 #[cfg(target_os = "macos")]

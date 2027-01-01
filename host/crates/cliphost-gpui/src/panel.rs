@@ -79,10 +79,7 @@ fn panel_context_release(event: &gpui::ClickEvent) -> bool {
 }
 
 fn panel_selection_release(event: &gpui::ClickEvent) -> bool {
-    panel_context_release(event)
-        || (cfg!(all(target_os = "macos", feature = "fusion"))
-            && matches!(event, gpui::ClickEvent::Mouse(e)
-                if e.down.modifiers.platform || e.down.modifiers.shift))
+    crate::history_keyboard::row_gesture(event) != crate::history_keyboard::RowGesture::Activate
 }
 
 fn panel_folder_entries(sidebar: bool) -> Vec<MenuEntry> {
@@ -106,6 +103,19 @@ fn sidebar_width(viewport_width: f32) -> f32 {
 
 fn action_available(busy: bool, loading: bool, current: bool) -> bool {
     !busy && !loading && current
+}
+
+// A key can change while the pointer stays over the same folder. Validate
+// again on release using the same platform modifier as the drag preview.
+fn panel_drop(
+    tree: &Value,
+    drag: &ContentDrag,
+    target: Option<DropTarget>,
+    modifiers: &gpui::Modifiers,
+) -> Option<(DropTarget, bool)> {
+    let target = target?;
+    let copy = crate::favorite_drag::copy_requested(modifiers);
+    drag_support::valid_target(tree, drag, &target, copy).then_some((target, copy))
 }
 
 struct PanelTooltip {
@@ -2226,7 +2236,7 @@ impl PanelWindow {
         &mut self,
         drag: &ContentDrag,
         target: Option<DropTarget>,
-        copy: bool,
+        modifiers: &gpui::Modifiers,
         cx: &mut Context<Self>,
     ) {
         if !self.current() || self.busy || self.loading || !drag.active() {
@@ -2244,7 +2254,7 @@ impl PanelWindow {
                 drag_support::occurrence_path(&self.tree, &self.root, parent).unwrap_or_default()
             }
         });
-        let target = target.filter(|target| drag_support::valid_target(&self.tree, drag, target, copy));
+        let target = panel_drop(&self.tree, drag, target, modifiers).map(|(target, _)| target);
         if self.drop_target != target {
             self.drop_target = target;
             cx.notify();
@@ -2300,14 +2310,14 @@ impl PanelWindow {
         &mut self,
         drag: &ContentDrag,
         target: Option<DropTarget>,
-        copy: bool,
+        modifiers: &gpui::Modifiers,
         cx: &mut Context<Self>,
     ) {
         if !self.current() || self.busy || self.loading || !drag.active() {
             self.finish_drag(cx);
             return;
         }
-        let Some(target) = target.filter(|target| drag_support::valid_target(&self.tree, drag, target, copy)) else {
+        let Some((target, copy)) = panel_drop(&self.tree, drag, target, modifiers) else {
             self.finish_drag(cx);
             return;
         };
@@ -3736,11 +3746,8 @@ impl PanelWindow {
                 {
                     return;
                 }
-                let modifiers = event.modifiers();
-                if !modifiers.control && !modifiers.platform && !modifiers.shift {
-                    this.select(index, false, false, cx);
-                    this.execute_item(item.clone(), None, cx);
-                }
+                this.select(index, false, false, cx);
+                this.execute_item(item.clone(), None, cx);
             }))
             .when(can_drag, move |tile| {
                 tile.on_drag(drag, move |drag: &ContentDrag, _, window, cx| {
@@ -3772,7 +3779,7 @@ impl PanelWindow {
                         parent_id: Some(if placement == Placement::Into { target_id.clone() } else { target_parent.clone() }),
                         anchor_id: (placement != Placement::Into).then(|| target_id.clone()), placement,
                     });
-                    this.set_drag_target(drag, target, event.event.modifiers.control, cx);
+                    this.set_drag_target(drag, target, &event.event.modifiers, cx);
                     let bounds = this.drop_target.as_ref().map_or(event.bounds, |target| {
                         drag_support::placement_bounds(event.bounds, folder, style == Style::List, this.can_drag_order(), target.placement)
                     });
@@ -3788,7 +3795,7 @@ impl PanelWindow {
                 let target = this.drop_candidate.clone().filter(|target|
                     target.anchor_id.as_deref() == Some(&drop_id)
                         || (target.placement == Placement::Into && target.parent_id.as_deref() == Some(&drop_id)));
-                this.drop_content(drag, target, window.modifiers().control, cx);
+                this.drop_content(drag, target, &window.modifiers(), cx);
             }))
             .into_any_element();
         hover_binding::wrap_hover_row(
@@ -3907,12 +3914,12 @@ impl PanelWindow {
                 let Some(drag) = event.dragged_item().downcast_ref::<ContentDrag>() else { return; };
                 let velocity = drag_support::edge_velocity(f32::from(event.event.position.y), f32::from(event.bounds.origin.y), f32::from(event.bounds.size.height));
                 this.set_drag_scroll(true, velocity, event.bounds);
-                this.set_drag_target(drag, Some(DropTarget { parent_id: None, anchor_id: None, placement: Placement::Into }), event.event.modifiers.control, cx);
+                this.set_drag_target(drag, Some(DropTarget { parent_id: None, anchor_id: None, placement: Placement::Into }), &event.event.modifiers, cx);
                 this.offer_content_target(drag, event.bounds, window);
             }))
             .on_drop(cx.listener(|this, drag: &ContentDrag, window, cx| {
                 let target = this.drop_candidate.clone().filter(|target| target.parent_id.is_none() && target.anchor_id.is_none());
-                this.drop_content(drag, target, window.modifiers().control, cx);
+                this.drop_content(drag, target, &window.modifiers(), cx);
             }))
             .on_any_mouse_down(
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -4037,7 +4044,7 @@ impl PanelWindow {
                             parent_id: if placement == Placement::Into { Some(target_id.clone()) } else { target_parent.clone() },
                             anchor_id: (placement != Placement::Into).then(|| target_id.clone()), placement,
                         }, &target_id, first_child.as_deref()));
-                        this.set_drag_target(drag, target, event.event.modifiers.control, cx);
+                        this.set_drag_target(drag, target, &event.event.modifiers, cx);
                         if let Some(target) = &this.drop_candidate {
                             this.drop_path = Some(if target.parent_id.as_deref() == Some(&target_id) { target_path.clone() }
                                 else { target_path[..target_path.len().saturating_sub(1)].to_vec() });
@@ -4058,7 +4065,7 @@ impl PanelWindow {
                         // with this folder as parent.
                         let target = this.drop_candidate.clone().filter(|target| target.anchor_id.as_deref() == Some(&drop_id)
                             || target.parent_id.as_deref() == Some(&drop_id));
-                        this.drop_content(drag, target, window.modifiers().control, cx);
+                        this.drop_content(drag, target, &window.modifiers(), cx);
                     })),
             );
         }
@@ -4341,7 +4348,7 @@ impl Render for PanelWindow {
                         if !event.bounds.contains(&event.event.position) || this.page["canGoBack"].as_bool() != Some(true) { return; }
                         let Some(drag) = event.dragged_item().downcast_ref::<ContentDrag>() else { return; };
                         let Some(parent) = this.parent_folder().filter(|parent| !parent.is_empty()) else { return; };
-                        this.set_drag_target(drag, Some(DropTarget { parent_id:Some(parent.clone()), anchor_id:None, placement:Placement::Into }), event.event.modifiers.control, cx);
+                        this.set_drag_target(drag, Some(DropTarget { parent_id:Some(parent.clone()), anchor_id:None, placement:Placement::Into }), &event.event.modifiers, cx);
                         this.offer_content_target(drag, event.bounds, window);
                         if this.drop_target.is_some() {
                             this.drag_hover_folder(parent.clone(), this.root.clone(), Some(parent), true, event.bounds);
@@ -4350,7 +4357,7 @@ impl Render for PanelWindow {
                     .on_drop(cx.listener(|this, drag: &ContentDrag, window, cx| {
                         let parent = this.parent_folder();
                         let target = this.drop_candidate.clone().filter(|target| target.placement == Placement::Into && target.parent_id == parent);
-                        this.drop_content(drag, target, window.modifiers().control, cx);
+                        this.drop_content(drag, target, &window.modifiers(), cx);
                     })),
             )
             .child(
@@ -4426,13 +4433,13 @@ impl Render for PanelWindow {
                 let viewport = this.list.viewport_bounds();
                 let velocity = drag_support::edge_velocity(f32::from(event.event.position.y), f32::from(viewport.origin.y), f32::from(viewport.size.height));
                 this.set_drag_scroll(false, velocity, viewport);
-                this.set_drag_target(drag, Some(DropTarget { parent_id:Some(text(&this.page, "currentFavorId")), anchor_id:None, placement:Placement::Into }), event.event.modifiers.control, cx);
+                this.set_drag_target(drag, Some(DropTarget { parent_id:Some(text(&this.page, "currentFavorId")), anchor_id:None, placement:Placement::Into }), &event.event.modifiers, cx);
                 this.offer_content_target(drag, event.bounds, window);
             }))
             .on_drop(cx.listener(|this, drag: &ContentDrag, window, cx| {
                 let parent = text(&this.page, "currentFavorId");
                 let target = this.drop_candidate.clone().filter(|target| target.placement == Placement::Into && target.parent_id.as_deref() == Some(&parent));
-                this.drop_content(drag, target, window.modifiers().control, cx);
+                this.drop_content(drag, target, &window.modifiers(), cx);
             }))
             .on_any_mouse_down(
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -4496,7 +4503,7 @@ impl Render for PanelWindow {
                 let name = self.tree["items"][parent]["title"].as_str().unwrap_or(tr("顶层", "Top level"));
                 let verb = if self.active_content_drag.as_ref().is_some_and(|drag| matches!(drag.source, DragSource::History { .. })) {
                     tr("收藏到", "Save to")
-                } else if window.modifiers().control { tr("复制到", "Copy to") } else { tr("移动到", "Move to") };
+                } else if crate::favorite_drag::copy_requested(&window.modifiers()) { tr("复制到", "Copy to") } else { tr("移动到", "Move to") };
                 format!("{verb} {name}")
             }).unwrap_or_else(|| tr("此处不能放置；Esc 取消。切回原有顺序后可调整位置", "Cannot drop here; Esc cancels. Return to original order to reorder").into());
             content = content.child(rsx! {
@@ -4626,6 +4633,38 @@ impl Render for PanelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_panel_drop_matches_the_preview_and_rechecks_copy_on_release() {
+        let tree = json!({"items":{"note":{"isFolder":false},"to":{"isFolder":true}}});
+        let drag = ContentDrag::favorite(
+            Some("from".into()), vec!["note".into()], vec![vec!["from".into(), "note".into()]],
+            "revision".into(), 2, 3, "Note".into(),
+        );
+        let target = DropTarget {
+            parent_id: Some("to".into()), anchor_id: None, placement: Placement::Into,
+        };
+        let option = gpui::Modifiers { alt: true, ..Default::default() };
+        let control = gpui::Modifiers { control: true, ..Default::default() };
+        let command = gpui::Modifiers { platform: true, ..Default::default() };
+        for (modifiers, expected) in [
+            (option, cfg!(target_os = "macos")),
+            (control, !cfg!(target_os = "macos")),
+            (command, false),
+            (gpui::Modifiers::default(), false),
+        ] {
+            let (destination, copy) = panel_drop(&tree, &drag, Some(target.clone()), &modifiers).unwrap();
+            let request = drag.request(&destination, copy);
+            assert_eq!(request["copy"], expected);
+            assert_eq!(request["sourceParentId"], "from");
+            assert_eq!(request["targetParentId"], "to");
+        }
+        // Inserting beside the dragged item is valid only while copying.
+        let beside = DropTarget { anchor_id: Some("note".into()), placement: Placement::After, ..target };
+        let copy_key = if cfg!(target_os = "macos") { option } else { control };
+        assert!(panel_drop(&tree, &drag, Some(beside.clone()), &copy_key).is_some());
+        assert!(panel_drop(&tree, &drag, Some(beside), &Default::default()).is_none());
+    }
 
     #[test]
     fn panel_picker_admission_rejects_busy_loading_and_retired_displays() {

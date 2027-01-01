@@ -54,9 +54,9 @@ pub fn default_style(tool: Tool) -> Style {
         style.opacity = 0.35;
         style.width = 24.;
         if tool != Tool::Watermark {
-            style.color = 0xffd43b;
-            style.highlighter_blend = HighlighterBlend::Multiply;
-            style.opacity = 1.;
+            style.color = HighlighterBlend::YELLOW;
+            style.highlighter_blend = HighlighterBlend::INITIAL;
+            style.opacity = style.highlighter_blend.opacity();
         }
     } else if tool == Tool::LocalFill {
         style.width = 10.;
@@ -77,7 +77,7 @@ fn existing_section_style(tool: Tool) -> Style {
     let mut style = default_style(tool);
     if matches!(tool, Tool::Highlighter | Tool::HighlighterRect) {
         style.highlighter_blend = HighlighterBlend::Alpha;
-        style.opacity = 0.35;
+        style.opacity = HighlighterBlend::LEGACY_OPACITY;
     }
     style
 }

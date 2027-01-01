@@ -43,6 +43,50 @@ async fn ready(
     panic!("Panel never became ready for its current page");
 }
 
+fn check_option_drop(host: &HostState, root: &str, folder: &str, note: &str) {
+    let before = host.favor_tree().unwrap();
+    let drag = ContentDrag::favorite(
+        Some(root.into()),
+        vec![note.into()],
+        vec![vec![root.into(), note.into()]],
+        text(&before, "dragRevision"),
+        2,
+        3,
+        "海岸艺术中心".into(),
+    );
+    let target = DropTarget {
+        parent_id: Some(folder.into()),
+        anchor_id: None,
+        placement: Placement::Into,
+    };
+    let option = gpui::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let (target, copy) = panel_drop(&before, &drag, Some(target), &option).unwrap();
+    let result = host
+        .favorite_drag_apply(&drag.request(&target, copy))
+        .unwrap();
+    let after = host.favor_tree().unwrap();
+    let clone = result["selectedIds"][0].as_str().unwrap();
+    assert_ne!(clone, note);
+    assert_eq!(after["childrenById"][root], before["childrenById"][root]);
+    assert!(after["childrenById"][folder]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == clone));
+    host.favorite_drag_undo(
+        &json!({"undoId":result["undoId"],"expectedRevision":result["revision"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        before["childrenById"],
+        host.favor_tree().unwrap()["childrenById"]
+    );
+    println!("Mac panel Option-drop copied to a separate folder without moving the original and undo restored both.");
+}
+
 pub async fn exercise_mac_panel(
     host: Arc<HostState>,
     tokens: DesignTokens,
@@ -84,9 +128,17 @@ pub async fn exercise_mac_panel(
     let folder = folder["id"].as_str().unwrap();
     host.favor_add_text_items(&json!({"parentId":folder, "text":"从东侧入口领取导览手册"}))
         .unwrap();
-    host.favor_add_text_items(&json!({"parentId":root, "lineByLine":true,
+    let added = host.favor_add_text_items(&json!({"parentId":root, "lineByLine":true,
         "text":"海岸艺术中心\n开幕日程\n工作坊报名\n展位说明\n媒体联络\n交通指南\n嘉宾邀请函\n常用回复"
     })).unwrap();
+    if smoke {
+        check_option_drop(
+            &host,
+            root,
+            folder,
+            added["createdIds"][0].as_str().unwrap(),
+        );
+    }
     cx.update(|app| open(&host, &tokens, &mut existing, root, app))
         .unwrap();
     ready(handle, &host, root, cx).await;

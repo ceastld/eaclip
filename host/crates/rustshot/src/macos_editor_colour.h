@@ -6,10 +6,20 @@ static BOOL rseHighlighter(RSETool tool) {
     return tool == RSEHighlight || tool == RSEHighlightBox;
 }
 
+enum { RSEBlendLegacy, RSEBlendMultiply, RSEBlendAlpha, RSEBlendInitial };
+typedef struct { uint32_t multiply, rgb, percent; float alpha; } RSEBlendStyle;
+extern RSEBlendStyle rustshot_highlighter_style(uint32_t mode);
+typedef BOOL (^RSEBlendCommit)(NSInteger tag);
+
+static uint32_t rseBlendMode(NSDictionary *style) {
+    if (style) return [style[@"blend"] unsignedIntValue];
+    return rustshot_highlighter_style(RSEBlendInitial).multiply ? RSEBlendMultiply : RSEBlendAlpha;
+}
+
 static NSUInteger rseMarkOpacity(RSEMark *mark) {
     if (rseProtected(mark)) return 100;
     if (mark.opacity) return MIN(100,mark.opacity.unsignedIntegerValue);
-    return rseHighlighter(mark.tool) ? 35 : 100;
+    return rseHighlighter(mark.tool) ? rustshot_highlighter_style(mark.blend).percent : 100;
 }
 
 static NSColor *rseRGBColour(uint32_t rgb) {

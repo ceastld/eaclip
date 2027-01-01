@@ -7183,9 +7183,12 @@ impl ClipboardPreview {
                 {
                     return;
                 }
-                let modifiers = event.modifiers();
-                let multi_select = crate::history_keyboard::shortcut_modifier(&modifiers);
-                this.click_select(index, multi_select, modifiers.shift);
+                use crate::history_keyboard::{row_gesture, RowGesture};
+                let gesture = row_gesture(event);
+                if gesture == RowGesture::Ignore {
+                    return;
+                }
+                this.click_select(index, gesture == RowGesture::Toggle, gesture == RowGesture::Range);
                 this.focus.focus(window);
                 if this.editor_owns_history_clicks(cx) {
                     this.sync_editor_selection(cx);
@@ -7242,7 +7245,7 @@ impl ClipboardPreview {
                 let mode = this.configuration["clipListExecuteMode"]
                     .as_i64()
                     .unwrap_or(1);
-                if multi_select || modifiers.shift {
+                if gesture != RowGesture::Activate {
                     cx.notify();
                     return;
                 }
@@ -8957,6 +8960,54 @@ mod tests {
         // `/main/lan` keeps opening the companion beside the clipboard.
         assert_eq!(settings_page_from_route("/main/lan"), None);
         assert_eq!(normalize_main_settings_route("/main/settings/explorer".into()), "/main/settings/user");
+    }
+
+    #[test]
+    fn macos_row_selection_survives_modifier_release_and_preserves_ranges() {
+        use crate::history_keyboard::{row_gesture, RowGesture};
+        let toggle = gpui::Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+        let shift = gpui::Modifiers { shift: true, ..Default::default() };
+        let plain = gpui::Modifiers::default();
+        let click = |down, up| gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: gpui::MouseDownEvent {
+                button: MouseButton::Left, click_count: 1, modifiers: down, ..Default::default()
+            },
+            up: gpui::MouseUpEvent {
+                button: MouseButton::Left, modifiers: up, ..Default::default()
+            },
+        });
+        let rows = ["a", "b", "c", "d"];
+        let mut state = SelectionState::default();
+        click_selection(&rows, &mut state, 0, false, false);
+        for (modifiers, expected, index, ids) in [
+            (toggle, RowGesture::Toggle, 3, vec!["a", "d"]),
+            (shift, RowGesture::Range, 1, vec!["b", "c", "d"]),
+        ] {
+            let event = click(modifiers, plain);
+            assert_eq!(event.modifiers(), plain);
+            let gesture = row_gesture(&event);
+            assert_eq!(gesture, expected);
+            assert_eq!(row_gesture(&click(plain, modifiers)), expected);
+            assert_eq!(row_gesture(&click(modifiers, modifiers)), expected);
+            assert_eq!(history_click_route(true, &event), HistoryClickRoute::SelectionOnly);
+            click_selection(&rows, &mut state, index,
+                gesture == RowGesture::Toggle, gesture == RowGesture::Range);
+            assert_eq!(state.1, ids);
+        }
+        // Changing modifiers after a press must agree with the selection
+        // that the favorites list already made for its drag source.
+        assert_eq!(row_gesture(&click(toggle, shift)), RowGesture::Toggle);
+        assert_eq!(row_gesture(&click(shift, toggle)), RowGesture::Range);
+        assert_eq!(row_gesture(&click(plain, plain)), RowGesture::Activate);
+        assert_eq!(row_gesture(&gpui::ClickEvent::default()), RowGesture::Activate);
+        let mut secondary = gpui::MouseClickEvent::default();
+        secondary.down.button = MouseButton::Left;
+        secondary.up.button = MouseButton::Right;
+        assert_eq!(row_gesture(&gpui::ClickEvent::Mouse(secondary)), RowGesture::Ignore);
     }
 
     #[test]

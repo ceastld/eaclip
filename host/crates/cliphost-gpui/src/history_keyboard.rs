@@ -10,6 +10,39 @@ pub(crate) fn shortcut_modifier(modifiers: &gpui::Modifiers) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowGesture {
+    Activate,
+    Toggle,
+    Range,
+    Ignore,
+}
+
+/// GPUI's ClickEvent::modifiers only describes release. Favorites select on
+/// press to support dragging a batch, while history waits for the click. Keep
+/// the initial selection gesture on both, including when a key is released
+/// first. A modifier added later still prevents ordinary row activation.
+pub(crate) fn row_gesture(event: &gpui::ClickEvent) -> RowGesture {
+    let gpui::ClickEvent::Mouse(click) = event else {
+        return RowGesture::Activate;
+    };
+    if click.down.button != gpui::MouseButton::Left || click.up.button != gpui::MouseButton::Left {
+        return RowGesture::Ignore;
+    }
+    for modifiers in [&click.down.modifiers, &click.up.modifiers] {
+        if modifiers.shift {
+            return RowGesture::Range;
+        }
+        if shortcut_modifier(modifiers) {
+            return RowGesture::Toggle;
+        }
+        if modifiers.control || modifiers.platform {
+            return RowGesture::Ignore;
+        }
+    }
+    RowGesture::Activate
+}
+
 /// Mac digits are local to the focused list. The row labels and dispatch
 /// evaluate the same rules, without relying on the Windows keyboard hook.
 #[cfg(any(target_os = "macos", test))]

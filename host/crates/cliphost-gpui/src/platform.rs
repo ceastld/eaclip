@@ -1296,8 +1296,16 @@ pub fn set_clipboard_geometry(
 // AppKit defers ordering until GPUI has released its mutable window borrow.
 // Passive tools may surface alongside a keyboard owner without taking focus.
 #[cfg(target_os = "macos")]
-pub fn show(window: &mut gpui::Window, _: bool, activate: bool) -> Result<(), String> {
-    macos_retained_window(window, if activate { 1 } else { 3 })
+pub fn show(window: &mut gpui::Window, explicit: bool, focus: bool) -> Result<(), String> {
+    if focus {
+        activate(window)
+    } else if explicit {
+        show_no_activate(window)
+    } else {
+        // A fold or unfold only updates the existing list's geometry. It
+        // must not surface a background or individually minimized window.
+        Ok(())
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1678,14 +1686,14 @@ pub fn set_companion_visible(_: &gpui::Window, _: bool) -> Result<(), String> { 
 
 #[cfg(target_os = "macos")]
 pub(crate) fn show_companion(window: &gpui::Window) -> Result<(), String> {
-    macos_retained_window(window, 1)
+    activate(window)
 }
 
 #[cfg(target_os = "macos")]
 pub fn set_companion_visible(window: &gpui::Window, visible: bool) -> Result<(), String> {
     // Reopening the clipboard must not redirect its keyboard input to the chat.
     if visible && cliphost_core::is_headless() { return Ok(()); }
-    macos_retained_window(window, if visible { 3 } else { 0 })
+    if visible { show_no_activate(window) } else { hide(window) }
 }
 
 #[cfg(windows)]
@@ -1704,7 +1712,7 @@ pub fn begin_companion_move(window: &gpui::Window, host: &HostState) -> Result<(
 
 #[cfg(target_os = "macos")]
 pub fn begin_companion_move(window: &gpui::Window, _: &HostState) -> Result<(), String> {
-    macos_retained_window(window, 2)
+    begin_owned_move(window)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -2534,7 +2542,7 @@ pub fn begin_host_move_at_client(
         if !state.visible || state.hwnd != window.window_handle().window_id().as_u64() as isize {
             return Ok(());
         }
-        return macos_retained_window(window, 2);
+        return begin_owned_move(window);
     }
     #[cfg(not(windows))] { let _ = (host, label, origin); begin_owned_move(window) }
 }
@@ -2609,7 +2617,12 @@ fn raw_show_no_activate(hwnd: windows::Win32::Foundation::HWND) -> Result<(), St
     .map_err(|error| error.to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn show_no_activate(window: &gpui::Window) -> Result<(), String> {
+    macos_retained_window(window, 3)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show_no_activate(_: &gpui::Window) -> Result<(), String> {
     Ok(())
 }
