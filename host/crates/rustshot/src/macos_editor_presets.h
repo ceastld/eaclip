@@ -51,6 +51,14 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
         (t == RSEPixelEraser || t == RSEFillBrush) && n >= 4 && n <= 80;
     if ([key isEqual:@"weight"]) return t != RSEHighlightBox && !rseEraser(t) && t != RSEFillBrush &&
         n < RSEWeightCount;
+    // Weight remains the legacy four-position button index. The optional
+    // physical width is the precise wheel override, including a highlighter's
+    // 5x stroke. Old highlighter presets can start at 70 px.
+    if ([key isEqual:@"widthPx"]) {
+        if (t == RSEHighlight) return n >= 4 && n <= 70;
+        return (t == RSEPen || rseArrowTool(t) || (rseFigure(t) && t != RSEHighlightBox)) &&
+            n >= 1 && n <= 50;
+    }
     if (!rsepInk(t)) return NO;
     if ([key isEqual:@"palette"]) return n < 8;
     if ([key isEqual:@"rgb"]) return YES;
@@ -60,8 +68,8 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"dashed"]) return rseArrowTool(t) && n <= 1;
     if ([key isEqual:@"level"]) return t == RSELens ? (n == 2 || n == 3 || n == 4 || n == 6) :
         t == RSESpotlight && (n == 30 || n == 50 || n == 70 || n == 85);
+    if ([key isEqual:@"font"]) return (t == RSEText || t == RSENumber) && n >= RSEFontMin && n <= RSEFontMax;
     if (t != RSEText) return NO;
-    if ([key isEqual:@"font"]) return n >= RSEFontMin && n <= RSEFontMax;
     if ([key isEqual:@"alignment"]) return n == NSTextAlignmentLeft ||
         n == NSTextAlignmentCenter || n == NSTextAlignmentRight;
     if ([key isEqual:@"strokeWidth"]) return n >= 1 && n <= RSEOutlineMax;
@@ -137,7 +145,10 @@ static dispatch_queue_t rsepQueue(void) {
     NSMutableDictionary *style = [_styles[name] mutableCopy] ?: [NSMutableDictionary dictionary];
     if (changes[@"rgb"]) [style removeObjectForKey:@"palette"];
     if (changes[@"palette"]) [style removeObjectForKey:@"rgb"];
-    if (changes[@"weight"] && tool == RSEText) [style removeObjectForKey:@"font"];
+    if (changes[@"weight"]) {
+        [style removeObjectForKey:@"widthPx"];
+        if (tool == RSEText || tool == RSENumber) [style removeObjectForKey:@"font"];
+    }
     [style addEntriesFromDictionary:changes];
     if (!rsepValid(tool,style) || [style isEqual:_styles[name]]) return;
     _styles[name] = style.copy;

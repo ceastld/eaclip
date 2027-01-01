@@ -27,9 +27,10 @@ mod video_view_smoke;
 #[path = "video_view_subtitle_gate.rs"]
 mod video_view_subtitle_gate;
 #[path = "video_view_subtitle_timing.rs"]
-mod video_view_subtitle_timing;
+pub(super) mod video_view_subtitle_timing;
 #[path = "video_view_subtitles.rs"]
-mod video_view_subtitles;
+pub(super) mod video_view_subtitles;
+use video_view_subtitles::subtitle_text;
 #[path = "video_view_visibility.rs"]
 mod video_view_visibility;
 
@@ -2079,39 +2080,6 @@ fn retire_scene_frame(
     {
         retiring.push(previous.image);
     }
-}
-
-fn subtitle_text(track: &video_view_subtitles::SubtitleTrack, pts: Duration) -> Option<String> {
-    let mut visible = track.visible_at(pts);
-    let mut text = String::new();
-    let mut remaining = 1000;
-    let mut lines = 1;
-    let mut truncated = false;
-    'cues: for cue in visible.by_ref().take(8) {
-        if !text.is_empty() {
-            if lines == 4 {
-                truncated = true;
-                break;
-            }
-            text.push('\n');
-            lines += 1;
-        }
-        for character in cue.text.chars() {
-            if remaining == 0 || (character == '\n' && lines == 4) {
-                truncated = true;
-                break 'cues;
-            }
-            if character == '\n' {
-                lines += 1;
-            }
-            text.push(character);
-            remaining -= 1;
-        }
-    }
-    if truncated || visible.next().is_some() {
-        text.push('…');
-    }
-    (!text.is_empty()).then_some(text)
 }
 
 fn pin_origin(window: &Window) -> (i32, i32) {

@@ -19,7 +19,13 @@ enum {
     ECQuickPanelOpenLink = 5,
     ECQuickPanelPreviewFile = 6,
     ECQuickPanelHideFile = 7,
+    ECQuickPanelReveal = 8,
 };
+
+// Fixed slot values shared with MacQuickSession::row_actions.
+enum { ECQuickRowNone, ECQuickRowPin, ECQuickRowLink, ECQuickRowReveal };
+// Slots are 1-based. A release must still match the armed, painted action.
+uint32_t ec_quick_panel_action(uint64_t session, uint32_t index, uint32_t slot, bool arm);
 
 bool ec_quick_panel_show(uint64_t session, const uint8_t *json, size_t len,
                          bool english, bool paste, ECQuickPanelEvent event);

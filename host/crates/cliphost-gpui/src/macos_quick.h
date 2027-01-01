@@ -7,10 +7,10 @@
 // ownership of any +1 paste target, including on rejection.
 enum { ECQuickStart=1, ECQuickCancel, ECQuickRemember, ECQuickPreview,
        ECQuickCopy, ECQuickPaste, ECQuickArm, ECQuickDelete, ECQuickPin, ECQuickOpenLink,
-       ECQuickPreviewFile, ECQuickHideFile };
+       ECQuickPreviewFile, ECQuickHideFile, ECQuickReveal };
 typedef bool (*ECQuickSend)(uint64_t session, uint32_t action, uint32_t index,
                             int64_t clipboardVersion, uint64_t queueToken, void *target);
-// Low to high bytes are delete, queue, previous, next (single-key VK).
+// Low to high bytes are delete, queue, previous, next, primary, secondary (single-key VK).
 // High word is the cancellation generation. UINT64_MAX indicates busy.
 typedef uint64_t (*ECQuickKeys)(void);
 void ec_quick_install(ECQuickSend send, ECQuickKeys keys, bool english);

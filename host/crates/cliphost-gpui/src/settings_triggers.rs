@@ -974,7 +974,13 @@ impl SettingsForm {
         let value = text_value(field);
         let default = global_hotkey::shortcut(&key)
             .map(|s| s.default_chord())
-            .or_else(|| cliphost_core::quick_paste::QuickPasteKeys::default_for_field(&key))
+            .or_else(|| {
+                #[cfg(target_os = "macos")]
+                if let Some(default) = cliphost_core::settings_form::macos_quick_keys::default_for_field(&key) {
+                    return Some(default);
+                }
+                cliphost_core::quick_paste::QuickPasteKeys::default_for_field(&key)
+            })
             .unwrap_or_default();
         let palette = self.palette(t);
         let id = SharedString::from(format!("hotkey-{key}"));

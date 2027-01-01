@@ -7,7 +7,7 @@
 #include <string.h>
 
 static const CGFloat rowHeight = 40, rowsTop = 50;
-static const NSInteger fileHit = -5, linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
+static const NSInteger revealHit = -6, fileHit = -5, linkHit = -4, pinHit = -3, closeHit = -2, noHit = -1;
 typedef NS_ENUM(NSInteger, ECWheelTarget) {
     ECWheelIdle, ECWheelList, ECWheelPreview, ECWheelCancelled,
 };
@@ -31,7 +31,8 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic) NSUInteger queueNext;
 @property(nonatomic) BOOL pinHovered, allowPin;
 @property(nonatomic) BOOL linkPainted, imagePainted, staleAction;
-@property(nonatomic) BOOL filePainted, fileExpanded;
+@property(nonatomic) BOOL filePainted, fileExpanded, revealPainted, revealHovered;
+@property(nonatomic) NSUInteger actionSlot;
 @property(nonatomic) NSInteger selected, first, visibleRows, pressed;
 @property(nonatomic) NSPoint hoverAnchor;
 @property(nonatomic) CGFloat scrollRemainder;
@@ -109,8 +110,8 @@ static NSString *actionLabel(NSNumber *number) {
 }
 
 static BOOL validActionKeys(NSArray *keys) {
-    if (![keys isKindOfClass:NSArray.class] || keys.count != 4) return NO;
-    for (NSUInteger i = 0; i < 4; ++i) {
+    if (![keys isKindOfClass:NSArray.class] || (keys.count != 4 && keys.count != 6)) return NO;
+    for (NSUInteger i = 0; i < keys.count; ++i) {
         if (!richNumber(keys[i], 0x83)) return NO;
         NSUInteger vk = [keys[i] unsignedIntegerValue];
         if (!vk || (i == 2 && vk == 0x26) || (i == 3 && vk == 0x28)) continue;
@@ -142,7 +143,8 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         next.unsignedIntegerValue + items.count - 1 > 50 || selected.unsignedIntegerValue ||
         [model[@"canArm"] boolValue] || [model[@"canDelete"] boolValue] ||
         [model[@"canPin"] boolValue] || !keys || [keys[0] unsignedIntegerValue] ||
-        [keys[1] unsignedIntegerValue])) return nil;
+        [keys[1] unsignedIntegerValue] ||
+        (keys.count == 6 && ([keys[4] unsignedIntegerValue] || [keys[5] unsignedIntegerValue])))) return nil;
     NSArray *types = @[@"text", @"html", @"image", @"link", @"file", @"masked"];
     for (NSDictionary *item in items) {
         if (![item isKindOfClass:NSDictionary.class] || !isFlag(item[@"pinned"]) ||
@@ -151,6 +153,7 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
             return nil;
         if ((item[@"canOpen"] && !isFlag(item[@"canOpen"])) ||
             (item[@"canPreviewFile"] && !isFlag(item[@"canPreviewFile"])) ||
+            (item[@"canReveal"] && !isFlag(item[@"canReveal"])) ||
             (item[@"previewTruncated"] && !isFlag(item[@"previewTruncated"]))) return nil;
         if (item[@"rowImage"] && (!isFlag(item[@"rowImage"]) ||
             ([item[@"rowImage"] boolValue] && (![item[@"kind"] isEqual:@"image"] ||
@@ -158,12 +161,34 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         if (item[@"fileCount"] && (![item[@"kind"] isEqual:@"file"] ||
             !richNumber(item[@"fileCount"], 50) || ![item[@"fileCount"] unsignedIntegerValue] ||
             ([item[@"canPreviewFile"] boolValue] && [item[@"fileCount"] unsignedIntegerValue] != 1))) return nil;
-        if ([item[@"canPreviewFile"] boolValue] &&
+        BOOL reveal = [item[@"canReveal"] boolValue];
+        if (reveal && (next || [item[@"fileCount"] unsignedIntegerValue] != 1)) return nil;
+        if ((reveal || [item[@"canPreviewFile"] boolValue]) &&
             (![item[@"kind"] isEqual:@"file"] || [item[@"canOpen"] boolValue] ||
              [item[@"previewTruncated"] boolValue] || ![item[@"preview"] length] ||
              [item[@"preview"] containsString:@"/"] || [item[@"preview"] containsString:@"\n"] ||
              [item[@"preview"] containsString:@"\r"]))
             return nil;
+        NSArray *slots = item[@"rowActions"];
+        if (slots) {
+            if (![slots isKindOfClass:NSArray.class] || slots.count != 2) return nil;
+            for (NSNumber *action in slots) {
+                if (!richNumber(action, ECQuickRowReveal)) return nil;
+                if (!action.unsignedIntegerValue) continue;
+                if (next || keys.count != 6) return nil;
+                switch (action.unsignedIntegerValue) {
+                    case ECQuickRowPin:
+                        if (![model[@"canPin"] boolValue] || ![item[@"kind"] isEqual:@"image"]) return nil;
+                        break;
+                    case ECQuickRowLink:
+                        if (![item[@"canOpen"] boolValue] || !linkRow(item)) return nil;
+                        break;
+                    case ECQuickRowReveal:
+                        if (!reveal) return nil;
+                        break;
+                }
+            }
+        }
         NSArray *swatch = item[@"swatch"];
         if (swatch) {
             if (![swatch isKindOfClass:NSArray.class] || swatch.count != 4 ||
@@ -448,11 +473,24 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (NSRect)closeRect { return NSMakeRect(NSMaxX(self.bounds) - 38, 9, 26, 26); }
 - (NSRect)pinRect { return NSMakeRect(NSMinX(self.closeRect) - 68, 9, 60, 26); }
-- (NSRect)fileRect { return NSMakeRect(NSMinX(self.closeRect) - 98, 9, 90, 26); }
+- (BOOL)revealRow {
+    return _selected >= 0 && _selected < (NSInteger)_items.count &&
+        [_items[_selected][@"canReveal"] boolValue];
+}
+- (BOOL)compactFiles { return self.revealRow && NSWidth(self.bounds) < 480; }
+- (NSRect)fileRect {
+    CGFloat width = self.compactFiles ? 60 : 90;
+    return NSMakeRect(NSMinX(self.closeRect) - width - 8, 9, width, 26);
+}
 - (BOOL)fileRow {
     return _selected >= 0 && _selected < (NSInteger)_items.count &&
         [_items[_selected][@"kind"] isEqual:@"file"] &&
         [_items[_selected][@"canPreviewFile"] boolValue];
+}
+- (NSRect)revealRect {
+    CGFloat width = self.compactFiles ? 52 : 74;
+    CGFloat edge = NSMinX(self.fileRow ? self.fileRect : self.closeRect);
+    return NSMakeRect(edge - width - 8, 9, width, 26);
 }
 - (BOOL)imageRow {
     return _selected >= 0 && _selected < (NSInteger)_items.count &&
@@ -460,6 +498,18 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (BOOL)canPin {
     return _allowPin && _preview && !_animatedSource && !_unavailable && self.imageRow;
+}
+
+- (uint32_t)rowAction:(NSUInteger)slot {
+    if (!_paste || _queueNext || _staleAction || _actionKeys.count != 6 || slot < 1 || slot > 2 ||
+        ![_actionKeys[3 + slot] unsignedIntegerValue]) return ECQuickRowNone;
+    NSArray *slots = _items[_selected][@"rowActions"];
+    if (slots.count != 2) return ECQuickRowNone;
+    uint32_t action = [slots[slot - 1] unsignedIntValue];
+    if ((action == ECQuickRowPin && self.canPin && _imagePainted) ||
+        (action == ECQuickRowLink && _linkPainted) ||
+        (action == ECQuickRowReveal && self.revealRow && _revealPainted)) return action;
+    return ECQuickRowNone;
 }
 
 - (void)clearImage {
@@ -504,6 +554,7 @@ static NSString *kindSymbol(NSString *type) {
 }
 - (NSInteger)hit:(NSPoint)point {
     if (NSPointInRect(point, self.closeRect)) return closeHit;
+    if (_revealPainted && self.revealRow && NSPointInRect(point, self.revealRect)) return revealHit;
     if (_filePainted && self.fileRow && NSPointInRect(point, self.fileRect)) return fileHit;
     if (_linkPainted && NSPointInRect(point, self.pinRect)) return linkHit;
     if (_imagePainted && self.canPin && NSPointInRect(point, self.pinRect)) return pinHit;
@@ -527,7 +578,9 @@ static NSString *kindSymbol(NSString *type) {
     if (index == _selected) return;
     [self clearImage];
     _selected = index;
-    if (_linkPainted || _filePainted) _staleAction = YES;
+    if (_linkPainted || _filePainted || _revealPainted) _staleAction = YES;
+    _actionSlot = 0;
+    _revealPainted = _revealHovered = NO;
     _filePainted = _fileExpanded = NO;
     _linkPainted = NO;
     _pinHovered = NO;
@@ -593,7 +646,8 @@ static NSString *kindSymbol(NSString *type) {
     _previewMomentum = NO;
     NSInteger hit = [self hit:point];
     BOOL actionHovered = hit == pinHit || hit == linkHit || hit == fileHit;
-    if (_closeHovered != (hit == closeHit) || _pinHovered != actionHovered) {
+    if (_closeHovered != (hit == closeHit) || _pinHovered != actionHovered || _revealHovered != (hit == revealHit)) {
+        _revealHovered = hit == revealHit;
         _pinHovered = actionHovered;
         _closeHovered = hit == closeHit;
         self.needsDisplay = YES;
@@ -607,7 +661,7 @@ static NSString *kindSymbol(NSString *type) {
 - (void)mouseEntered:(NSEvent *)event { [self pointerMoved:[self eventPoint:event]]; }
 - (void)mouseExited:(NSEvent *)event {
     _hoverAnchor = [self eventPoint:event];
-    _closeHovered = NO;
+    _closeHovered = _revealHovered = NO;
     _pinHovered = NO;
     self.needsDisplay = YES;
 }
@@ -725,9 +779,12 @@ static NSString *kindSymbol(NSString *type) {
             return;
         }
     }
-    if ((NSPointInRect(point, self.fileRect) && (_staleAction || (self.fileRow && !_filePainted))) ||
+    BOOL staleHeader = _staleAction && point.y >= 9 && point.y < 35 &&
+        point.x >= MAX(self.split, NSMinX(self.closeRect) - 180) && point.x < NSMinX(self.closeRect);
+    if (staleHeader || (self.revealRow && !_revealPainted && NSPointInRect(point, self.revealRect)) ||
+        (self.fileRow && !_filePainted && NSPointInRect(point, self.fileRect)) ||
         (!_queueNext && NSPointInRect(point, self.pinRect) && self.imageRow && (!_imagePainted || !_allowPin))) {
-        // Pin, Open and Preview share this slot. A click on an old button, or before
+        // Pin, Open, Reveal and Preview share this area. A click on an old button, or before
         // the matching image and button are painted, must consume the gesture
         // now so that a later Option-up cannot turn it into a paste. Reserve
         // the slot even after the tool was removed by a preference change.
@@ -748,6 +805,11 @@ static NSString *kindSymbol(NSString *type) {
     if (_paste && _pressed == closeHit) {
         _pressed = noHit;
         [self emit:ECQuickPanelCancel];
+        return;
+    }
+    if (_pressed == revealHit) {
+        _pressed = noHit;
+        [self emit:ECQuickPanelReveal];
         return;
     }
     if (_pressed == fileHit) {
@@ -1017,12 +1079,26 @@ static NSString *kindSymbol(NSString *type) {
     else [self drawTextPreview:item inside:inside];
 }
 
+- (NSString *)actionLabelForSlot:(NSUInteger)slot {
+    switch ([self rowAction:slot]) {
+        case ECQuickRowPin: return _english ? @"Pin" : @"贴图";
+        case ECQuickRowLink: return _english ? @"Open" : @"打开网址";
+        case ECQuickRowReveal: return _english ? @"Reveal" : @"定位文件";
+        default: return nil;
+    }
+}
+
 - (NSString *)footerKeys:(BOOL)compact {
+    if (_actionSlot) return _english ? @"Esc Cancel" : @"Esc 取消";
     if (!_paste) {
         if (_items.count == 1) return _english ? @"Right-click to cancel" : @"右键取消";
         return _english ? @"Scroll list to select     Right-click to cancel" : @"滚动列表选择     右键取消";
     }
     NSMutableArray *parts = [NSMutableArray array];
+    for (NSUInteger slot = 1; slot <= 2; ++slot) {
+        NSString *action = [self actionLabelForSlot:slot];
+        if (action) [parts addObject:[NSString stringWithFormat:@"%@ %@", actionLabel(_actionKeys[3+slot]), action]];
+    }
     if (_items.count > 1) {
         NSString *previous = actionLabel(_actionKeys[2]);
         NSString *next = actionLabel(_actionKeys[3]);
@@ -1039,6 +1115,11 @@ static NSString *kindSymbol(NSString *type) {
 }
 
 - (NSString *)primaryHint {
+    if (_actionSlot) {
+        NSString *action = [self actionLabelForSlot:_actionSlot];
+        if (!action) return _english ? @"Action unavailable" : @"操作已失效";
+        return [(_english ? @"Release ⌥ to " : @"松开 ⌥ ") stringByAppendingString:_english ? action.lowercaseString : action];
+    }
     if (_queueNext && _selected) return _english ? @"Release ⌥ to paste once" : @"松开 ⌥ 仅粘贴此项";
     if (_queueNext) return _english ? @"Release ⌥ for next" : @"松开 ⌥ 粘贴下一项";
     return _paste ? (_english ? @"Release ⌥ to paste" : @"松开 ⌥ 粘贴") :
@@ -1087,17 +1168,35 @@ static NSString *kindSymbol(NSString *type) {
     NSRect area = self.previewRect;
     NSAttributedString *link = [self linkFitting:area];
     NSString *kind = link ? @"link" : _items[_selected][@"kind"];
-    drawSymbol(self.tableFits ? @"tablecells" : kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
+    BOOL showKind = !(self.compactFiles && self.fileRow);
+    if (showKind) drawSymbol(self.tableFits ? @"tablecells" : kindSymbol(kind), NSMakeRect(split + 16, 14, 16, 16), NSColor.controlAccentColor);
     CGFloat titleWidth = width - split - 84;
+    if (self.revealRow) {
+        NSRect button = self.revealRect;
+        titleWidth -= NSWidth(button) + 8;
+        NSColor *tint = NSColor.controlAccentColor;
+        fillRound(button, 13, [tint colorWithAlphaComponent:_revealHovered ? .24 : .12]);
+        if (!self.compactFiles) {
+            drawSymbol(@"folder", NSMakeRect(NSMinX(button)+8,15,14,14), tint);
+            button.origin.x += 21;
+            button.size.width -= 23;
+        }
+        drawLine(_english ? @"Reveal" : @"定位", button,
+                 [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
+    }
     if (self.fileRow) {
         NSRect button = self.fileRect;
-        titleWidth -= 98;
+        titleWidth -= NSWidth(button) + 8;
         NSColor *tint = NSColor.controlAccentColor;
         fillRound(button, 13, [tint colorWithAlphaComponent:_pinHovered ? .24 : .12]);
-        drawSymbol(_fileExpanded ? @"chevron.up" : @"photo", NSMakeRect(NSMinX(button)+8,15,14,14), tint);
+        if (!self.compactFiles) {
+            drawSymbol(_fileExpanded ? @"chevron.up" : @"photo", NSMakeRect(NSMinX(button)+8,15,14,14), tint);
+            button.origin.x += 24;
+            button.size.width -= 30;
+        }
         NSString *action = _fileExpanded ? (_english ? @"Hide" : @"收起") :
                                             (_english ? @"Preview" : @"预览图片");
-        drawLine(action, NSMakeRect(NSMinX(button)+24,9,60,26),
+        drawLine(action, button,
                  [NSFont systemFontOfSize:12 weight:NSFontWeightMedium], tint, NSTextAlignmentCenter);
     } else if (self.canPin || link) {
         NSRect pin = self.pinRect;
@@ -1137,7 +1236,10 @@ static NSString *kindSymbol(NSString *type) {
     }
     [self drawPreview:area link:link];
     if (NSContainsRect(dirty, area)) _pagerPainted = _pages > 1;
-    if (NSContainsRect(dirty, area) && NSContainsRect(dirty, self.pinRect)) {
+    if (NSContainsRect(dirty, area) && NSContainsRect(dirty, self.pinRect) &&
+        (!self.fileRow || NSContainsRect(dirty, self.fileRect)) &&
+        (!self.revealRow || NSContainsRect(dirty, self.revealRect))) {
+        _revealPainted = self.revealRow;
         _linkPainted = link != nil;
         _filePainted = self.fileRow;
         // A full redraw of the loading placeholder doesn't authorize the
@@ -1240,6 +1342,19 @@ bool ec_quick_panel_select(uint64_t session, uint32_t index) {
     [view resetPointer];
     [view selectRow:index];
     return true;
+}
+
+uint32_t ec_quick_panel_action(uint64_t session, uint32_t index, uint32_t slot, bool arm) {
+    if (!NSThread.isMainThread) return 0;
+    ECQuickSurface *view = surface();
+    if (!view || session != view.session || index != view.selected ||
+        ((!arm || view.actionSlot) && view.actionSlot != slot)) return 0;
+    uint32_t action = [view rowAction:slot];
+    if (action && arm && !view.actionSlot) {
+        view.actionSlot = slot;
+        view.needsDisplay = YES;
+    }
+    return action;
 }
 
 bool ec_quick_panel_contains_pointer(uint64_t session) {
@@ -1693,6 +1808,63 @@ static int checkRowImages(void) {
         ec_quick_panel_close(session);
         CHECK(!view.rowImages.count && !ec_quick_panel_row(session,revision,0,4,4,rgba,sizeof(rgba)));
         CHECK(NSApp.keyWindow == key);
+    }
+    return 0;
+}
+
+static int checkRowActions(void) {
+    NSDictionary *file = @{@"kind":@"file", @"title":@"青屿.png", @"preview":@"青屿.png",
+        @"pinned":@NO, @"canPreviewFile":@YES, @"canReveal":@YES, @"fileCount":@1, @"rowActions":@[@3,@0]};
+    NSDictionary *link = @{@"kind":@"link", @"title":@"Site", @"preview":@"https://example.org",
+        @"pinned":@NO, @"canOpen":@YES, @"rowActions":@[@0,@2]};
+    NSDictionary *image = @{@"kind":@"image", @"title":@"", @"preview":@"", @"pinned":@NO,
+        @"rowImage":@NO, @"rowActions":@[@1,@0]};
+    NSDictionary *model = @{@"items":@[file, link, image], @"selected":@0, @"canPin":@YES,
+        @"actionKeys":@[@68,@70,@81,@40,@80,@79]};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:model options:0 error:NULL];
+    CHECK(!validActionKeys(@[@68,@70,@81,@40,@68,@79]));
+    CHECK(!validActionKeys(@[@68,@70,@81,@40,@49,@79]));
+    for (NSDictionary *patch in @[@{@"fileCount":@2}, @{@"preview":@"/demo/青屿.png"},
+              @{@"rowActions":@[@1,@2]}, @{@"rowActions":@[@3]}, @{@"rowActions":@[@YES,@0]},
+              @{@"canReveal":@NO}, @{@"previewTruncated":@YES}]) {
+        NSMutableDictionary *row = [file mutableCopy], *invalid = [model mutableCopy];
+        [row addEntriesFromDictionary:patch];
+        invalid[@"items"] = @[row];
+        NSData *bad = [NSJSONSerialization dataWithJSONObject:invalid options:0 error:NULL];
+        CHECK(!readModel(bad.bytes,bad.length));
+    }
+    uint64_t id = 305;
+    unsigned calls = testCount;
+    CHECK(ec_quick_panel_show(id,data.bytes,data.length,true,true,fixtureEvent));
+    ECQuickSurface *view = surface();
+    CHECK(!ec_quick_panel_action(id,0,1,true) && paintFixture(view,NSAppearanceNameAqua));
+    CHECK(!NSIntersectsRect(view.revealRect,view.fileRect));
+    CHECK([[view footerKeys:NO] containsString:@"P Reveal"] && !ec_quick_panel_action(id,0,2,true));
+    CHECK(!ec_quick_panel_action(id,0,1,false) && !ec_quick_panel_action(id+1,0,1,true));
+    CHECK(ec_quick_panel_action(id,0,1,true) == ECQuickRowReveal);
+    CHECK([view.primaryHint containsString:@"reveal"] && ec_quick_panel_action(id,0,1,false) == ECQuickRowReveal);
+    CHECK(ec_quick_panel_select(id,1) && !ec_quick_panel_action(id,0,1,false));
+    CHECK(!ec_quick_panel_action(id,1,2,true) && paintFixture(view,NSAppearanceNameDarkAqua));
+    CHECK([[view footerKeys:NO] containsString:@"O Open"] && !ec_quick_panel_action(id,1,1,true));
+    CHECK(ec_quick_panel_action(id,1,2,true) == ECQuickRowLink);
+    ec_quick_panel_language(id,false);
+    CHECK([view.primaryHint containsString:@"打开网址"] && ec_quick_panel_action(id,1,2,false) == ECQuickRowLink);
+    CHECK(ec_quick_panel_select(id,2) && !ec_quick_panel_action(id,2,1,true));
+    NSData *png = testPNG(2);
+    ec_quick_panel_image(id,2,png.bytes,png.length);
+    CHECK(waitForPreview() && view.preview && paintFixture(view,NSAppearanceNameAqua));
+    CHECK(ec_quick_panel_action(id,2,1,true) == ECQuickRowPin);
+    ec_quick_panel_disable_pin(id);
+    CHECK(!ec_quick_panel_action(id,2,1,false) && testCount == calls);
+    ec_quick_panel_close(id);
+    for (int paste = 0; paste < 2; ++paste) {
+        ++id;
+        CHECK(ec_quick_panel_show(id,data.bytes,data.length,false,paste != 0,fixtureEvent));
+        view = surface();
+        CHECK(paintFixture(view,NSAppearanceNameAqua));
+        if (!paste) CHECK(!ec_quick_panel_action(id,0,1,true));
+        [view pressAt:fixturePoint(view.revealRect)];
+        CHECK(testCount == ++calls && testAction == ECQuickPanelReveal && testIndex == 0 && !surface());
     }
     return 0;
 }
@@ -2473,6 +2645,8 @@ int main(void) {
         CHECK(checkFilePreviews() == 0);
         puts("Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.");
         CHECK(checkRowImages() == 0);
+        CHECK(checkRowActions() == 0);
+        puts("Quick Paste row action labels followed painted buttons and Finder selection without exposing paths.");
         puts("Quick Copy and Paste painted visible managed thumbnails and rejected stale or masked rows.");
         puts("Quick Copy and Paste scrolled text and rich previews without switching or confirming rows.");
         puts("Quick Paste web links required a complete painted address and one explicit click.");

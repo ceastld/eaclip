@@ -2,12 +2,12 @@
 use std::{
     borrow::Cow,
     fmt,
-    fs::File,
     io::{self, Read},
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+#[cfg(windows)]
+use std::{fs::File, path::Path};
 
 pub(crate) const MAX_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUBTITLE_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -81,6 +81,7 @@ pub(crate) struct SubtitleTrack {
 impl SubtitleTrack {
     /// 文件只由用户显式选择；每次重开前检查本地文件及祖先属性，再有界读取。
     /// 包含文件操作，应在后台调用；回到界面后仍须确认来源和请求身份。
+    #[cfg(windows)]
     pub(crate) fn load_explicit(path: &Path, cancel: &AtomicBool) -> SubtitleResult<Self> {
         check_cancel(cancel)?;
         let path =
@@ -182,10 +183,12 @@ impl SubtitleTrack {
         })
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn format(&self) -> SubtitleFormat {
         self.format
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn cues(&self) -> &[SubtitleCue] {
         &self.cues
     }
@@ -200,6 +203,40 @@ impl SubtitleTrack {
             .iter()
             .filter(move |cue| pts < cue.end)
     }
+}
+
+/// Shared, bounded plain-text overlay for the GPUI and AppKit players.
+pub(crate) fn subtitle_text(track: &SubtitleTrack, pts: Duration) -> Option<String> {
+    let mut visible = track.visible_at(pts);
+    let mut text = String::new();
+    let mut remaining = 1000;
+    let mut lines = 1;
+    let mut truncated = false;
+    'cues: for cue in visible.by_ref().take(8) {
+        if !text.is_empty() {
+            if lines == 4 {
+                truncated = true;
+                break;
+            }
+            text.push('\n');
+            lines += 1;
+        }
+        for character in cue.text.chars() {
+            if remaining == 0 || (character == '\n' && lines == 4) {
+                truncated = true;
+                break 'cues;
+            }
+            if character == '\n' {
+                lines += 1;
+            }
+            text.push(character);
+            remaining -= 1;
+        }
+    }
+    if truncated || visible.next().is_some() {
+        text.push('…');
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 fn decode_text<'a>(bytes: &'a [u8], cancel: &AtomicBool) -> SubtitleResult<Cow<'a, str>> {
@@ -275,7 +312,7 @@ fn text_byte_limit() -> SubtitleError {
     SubtitleError::LimitExceeded(tr!("解码后文本字节数", "decoded text byte count"))
 }
 
-fn read_bounded(reader: impl Read, cancel: &AtomicBool) -> SubtitleResult<Vec<u8>> {
+pub(crate) fn read_bounded(reader: impl Read, cancel: &AtomicBool) -> SubtitleResult<Vec<u8>> {
     let mut reader = reader.take((MAX_SUBTITLE_BYTES + 1) as u64);
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];

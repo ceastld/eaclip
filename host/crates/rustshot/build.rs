@@ -5,11 +5,13 @@ fn main() {
         let mut build = cc::Build::new();
         println!("cargo:rerun-if-changed=src/macos_display_filter.h");
         println!("cargo:rerun-if-changed=src/macos_scroll_trim.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_wheel.h");
         println!("cargo:rerun-if-changed=src/macos_language.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_record_sync_test.h");
         println!("cargo:rerun-if-changed=src/macos_local_file.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_gif.h");
+        println!("cargo:rerun-if-changed=src/macos_movie_subtitles.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_search.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_embedded.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");

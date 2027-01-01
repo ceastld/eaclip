@@ -239,6 +239,25 @@ int main(void) {
         ecDemoFrame(list,@"queue",1,fixturePoint([list rowRect:4]),NO);
         CHECK(!unexpected && confirmations == 4 && !activePanel.visible);
         ec_quick_panel_close(702);
+
+        rest[3] = @{@"kind":@"file", @"title":@"青屿设计周主海报.png", @"preview":@"青屿设计周主海报.png",
+            @"pinned":@NO, @"fileCount":@1, @"canReveal":@YES, @"canPreviewFile":@YES, @"rowActions":@[@3,@0]};
+        rest[4] = @{@"kind":@"image", @"pinned":@NO, @"title":@"", @"preview":@"",
+            @"rowImage":@YES, @"rowActions":@[@1,@0]};
+        NSData *actions = wireData(@{@"items":rest, @"selected":@3, @"canPin":@YES, @"canDelete":@YES,
+            @"canArm":@YES, @"actionKeys":@[@68,@70,@81,@40,@80,@79]});
+        CHECK(ec_quick_panel_show(703,actions.bytes,actions.length,false,true,showSelection));
+        list = surface();
+        revision = ec_quick_panel_rows(703,&first,&visible,&loaded);
+        CHECK(revision && ec_quick_panel_row(703,revision,4,60,48,small.bitmapData,60*48*4));
+        CHECK(paintFixture(list, NSAppearanceNameAqua) && [list rowAction:1] == ECQuickRowReveal);
+        ecDemoFrame(list,@"action",0,fixturePoint(list.revealRect),NO);
+        [list changeTo:4];
+        CHECK(waitForPreview() && list.canPin && paintFixture(list, NSAppearanceNameAqua));
+        CHECK(ec_quick_panel_action(703,4,1,true) == ECQuickRowPin);
+        ecDemoFrame(list,@"action",1,outside,NO);
+        CHECK(!unexpected && confirmations == 4 && !activePanel.visible);
+        ec_quick_panel_close(703);
         return 0;
     }
 }

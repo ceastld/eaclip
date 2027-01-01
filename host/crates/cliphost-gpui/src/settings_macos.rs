@@ -144,6 +144,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                 key,
                 "ListLimit"
                     | "EnableDeleteShortcut"
+                    | "QuickPastePrimaryKey"
+                    | "QuickPasteSecondaryKey"
                     | "QuickPasteDeleteKey"
                     | "QuickPasteFifoKey"
                     | "QuickPastePreviousKey"
@@ -855,7 +857,17 @@ mod tests {
             ("SessionIdleSeconds", 90),
         ] {
             let form = project_schema("quickPaste", schema("quickPaste", &quick));
-            assert_eq!(form["fields"].as_array().unwrap().len(), if cfg!(target_os = "macos") { 11 } else { 10 });
+            let keys: Vec<_> = form["fields"].as_array().unwrap().iter()
+                .map(|field| field["key"].as_str().unwrap())
+                .collect();
+            assert_eq!(keys, [
+                "ListLimit", "RememberSelection", "SelectionMemorySeconds",
+                "BurstGapSeconds", "MaxQueueLength", "SessionIdleSeconds",
+                #[cfg(target_os = "macos")]
+                "EnableDeleteShortcut",
+                "QuickPastePrimaryKey", "QuickPasteSecondaryKey", "QuickPasteDeleteKey",
+                "QuickPasteFifoKey", "QuickPastePreviousKey", "QuickPasteNextKey",
+            ]);
             let value = number_json(field(&form, key), number as f64);
             apply_quick_paste(&mut quick, &json!({(key): value}));
         }
@@ -878,6 +890,8 @@ mod tests {
             .map(|field| (field["key"].as_str().unwrap(), field["value"].as_str().unwrap()))
             .collect();
         assert_eq!(recorders, [
+            ("QuickPastePrimaryKey", if cfg!(target_os = "macos") { "" } else { "D1" }),
+            ("QuickPasteSecondaryKey", if cfg!(target_os = "macos") { "" } else { "D2" }),
             ("QuickPasteDeleteKey", "D"), ("QuickPasteFifoKey", "F"),
             ("QuickPastePreviousKey", "Q"), ("QuickPasteNextKey", "Down"),
         ]);

@@ -64,6 +64,10 @@ struct DisplayRow<'a> {
     can_open: bool,
     #[serde(rename = "canPreviewFile")]
     can_preview_file: bool,
+    #[serde(rename = "canReveal")]
+    can_reveal: bool,
+    #[serde(rename = "rowActions")]
+    row_actions: [u8; 2],
     #[serde(rename = "rowImage")]
     row_image: bool,
     #[serde(rename = "fileCount", skip_serializing_if = "Option::is_none")]
@@ -118,6 +122,8 @@ fn display_row<'a>(
             pinned,
             can_open: false,
             can_preview_file: false,
+            can_reveal: false,
+            row_actions: [0; 2],
             row_image: false,
             file_count: None,
             preview_truncated: false,
@@ -131,6 +137,8 @@ fn display_row<'a>(
             kind,
             pinned,
             can_preview_file: false,
+            can_reveal: false,
+            row_actions: [0; 2],
             row_image: !mask && kind == "image",
             file_count: None,
             preview_truncated,
@@ -145,13 +153,25 @@ fn display_row<'a>(
     })
 }
 
+impl DisplayRow<'_> {
+    // Keep Windows slot numbers even when a preceding action is unavailable.
+    fn set_actions(&mut self, actions: [u8; 2], can_pin: bool) {
+        self.row_actions = actions.map(|action| match action {
+            1 if can_pin && self.kind == "image" => 1,
+            2 if self.can_open => 2,
+            3 if self.can_reveal && self.kind == "file" && self.file_count == Some(1) => 3,
+            _ => 0,
+        });
+    }
+}
+
 fn encode(
     rows: &[DisplayRow<'_>],
     selected: usize,
     can_arm: bool,
     can_delete: bool,
     can_pin: bool,
-    mut action_keys: [u8; 4],
+    mut action_keys: [u8; 6],
     queue: Option<(u32, u32)>,
 ) -> Option<Vec<u8>> {
     #[derive(Serialize)]
@@ -162,7 +182,7 @@ fn encode(
         can_arm: bool,
         can_delete: bool,
         can_pin: bool,
-        action_keys: [u8; 4],
+        action_keys: [u8; 6],
         #[serde(skip_serializing_if = "Option::is_none")]
         queue_next: Option<u32>,
     }
@@ -175,11 +195,13 @@ fn encode(
         if next == 0 || next > total || total > cliphost_core::fifo::MAX_MAX_QUEUE_LENGTH as u32
             || rows.len() != (total - next + 1) as usize || selected != 0
             || can_arm || can_delete || can_pin
-            || rows.iter().any(|row| row.can_open || row.can_preview_file)
+            || rows.iter().any(|row| row.can_open || row.can_preview_file
+                || row.can_reveal || row.row_actions != [0; 2])
         {
             return None;
         }
         action_keys[..2].fill(0);
+        action_keys[4..].fill(0);
     }
     let bytes = serde_json::to_vec(&Display {
         items: rows,
@@ -234,6 +256,7 @@ mod native {
     const OPEN_LINK: u32 = 10;
     const PREVIEW_FILE: u32 = 11;
     const HIDE_FILE: u32 = 12;
+    const REVEAL: u32 = 13;
 
     unsafe extern "C" {
         fn ec_quick_install(
@@ -335,6 +358,7 @@ mod native {
         Delete,
         Pin,
         OpenLink,
+        Reveal,
     }
 
     enum Output {
@@ -505,6 +529,14 @@ mod native {
                 {
                     Action::OpenLink
                 }
+                (REVEAL, None)
+                    if gesture.version == version
+                        && gesture.preview_current(index)
+                        && gesture.data.get().is_some_and(|s|
+                            visible_row(s, index).is_some_and(|row| row.can_reveal)) =>
+                {
+                    Action::Reveal
+                }
                 (DELETE, None) if gesture.data.get().is_some_and(|s| s.can_delete) => {
                     Action::Delete
                 }
@@ -578,7 +610,13 @@ mod native {
             return Err(tr("连续粘贴已变化，请重试。", "The paste queue changed. Try again.").into());
         }
         let rows = (0..data.rows.len())
-            .map(|index| visible_row(&data, index))
+            .map(|index| {
+                let mut row = visible_row(&data, index)?;
+                if g.queue == 0 {
+                    row.set_actions(data.row_actions(index), g.can_pin());
+                }
+                Some(row)
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| tr("无法预览这组记录。", "Could not preview these items."))?;
         let json = encode(
@@ -587,7 +625,7 @@ mod native {
             data.can_arm,
             data.can_delete,
             g.can_pin(),
-            (data.key_snapshot as u32).to_le_bytes(),
+            data.key_snapshot.to_le_bytes()[..6].try_into().unwrap(),
             data.queue_progress,
         )
         .ok_or_else(|| {
@@ -618,6 +656,11 @@ mod native {
         visible.row_image &= session.can_preview_row(index);
         if visible.kind == "file" && (1..=50).contains(&row.file_count) {
             visible.file_count = Some(row.file_count);
+            visible.can_reveal = session.queue_progress.is_none()
+                && !session.mask_sensitive && row.file_count == 1
+                && !visible.preview_truncated && !visible.preview.is_empty()
+                && !visible.preview.contains(['/', '\r', '\n'])
+                && session.can_reveal_file(index);
         }
         Some(visible)
     }
@@ -707,6 +750,7 @@ mod native {
             }
             Action::Arm => host.macos_quick_arm(data, work.index)?,
             Action::Delete => host.macos_quick_delete(data, work.index, work.received)?,
+            Action::Reveal => host.macos_quick_reveal(data, work.index, work.received)?,
             Action::OpenLink => {
                 host.macos_quick_check_link(data, work.index)?;
                 return Ok(Output::OpenLink {
@@ -1226,7 +1270,7 @@ mod tests {
     use super::*;
 
     fn encode(rows: &[DisplayRow<'_>], selected: usize, arm: bool, delete: bool, pin: bool) -> Option<Vec<u8>> {
-        super::encode(rows, selected, arm, delete, pin, [b'D', b'F', b'Q', 0x28], None)
+        super::encode(rows, selected, arm, delete, pin, [b'D', b'F', b'Q', 0x28, 0, 0], None)
     }
 
     #[test]
@@ -1235,14 +1279,14 @@ mod tests {
             display_row(["name", "private", "token=abc123"], "TextClipItem", false, false, false, true).unwrap(),
             display_row(["image", "", "Notes"], "ImageClipItem", true, false, false, false).unwrap(),
         ];
-        let bytes = super::encode(&rows, 0, false, false, false, *b"DFJK", Some((2, 3))).unwrap();
+        let bytes = super::encode(&rows, 0, false, false, false, *b"DFJKPO", Some((2, 3))).unwrap();
         let json = String::from_utf8(bytes).unwrap();
         let model: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(model["queueNext"], 2);
         assert_eq!(model["items"].as_array().unwrap().len(), 2);
         assert_eq!(model["items"][0]["kind"], "masked");
         assert_eq!(model["items"][1]["kind"], "image");
-        assert_eq!(model["actionKeys"], serde_json::json!([0, 0, 74, 75]));
+        assert_eq!(model["actionKeys"], serde_json::json!([0, 0, 74, 75, 0, 0]));
         for key in ["canPin", "canDelete", "canArm"] {
             assert_eq!(model[key], false);
         }
@@ -1259,7 +1303,7 @@ mod tests {
         let row = || display_row(["a", "b", ""], "TextClipItem", false, false, false, false).unwrap();
         let mut rows = [row(), row()];
         let queue = Some((2, 3));
-        let keys = *b"DFJK";
+        let keys = *b"DFJKPO";
         for bounds in [(0, 1), (3, 2), (1, 3), (2, 2), (50, 51), (1, u32::MAX)] {
             assert!(super::encode(&rows, 0, false, false, false, keys, Some(bounds)).is_none());
         }
@@ -1275,14 +1319,43 @@ mod tests {
     }
 
     #[test]
-    fn macos_quick_keys_panel_receives_only_four_labels() {
+    fn macos_quick_keys_panel_receives_only_six_labels() {
         let row = display_row(["t", "text", ""], "TextClipItem", false, false, false, false).unwrap();
-        let json = super::encode(&[row], 0, true, false, false, [0, 0x83, b'A', 0x28], None).unwrap();
+        let json = super::encode(&[row], 0, true, false, false, [0, 0x83, b'A', 0x28, b'P', b'O'], None).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        assert_eq!(value["actionKeys"], serde_json::json!([0, 131, 65, 40]));
+        assert_eq!(value["actionKeys"], serde_json::json!([0, 131, 65, 40, 80, 79]));
         assert_eq!(value["canDelete"], false);
         assert_eq!(value["canArm"], true);
         assert!(value.get("keySnapshot").is_none());
+    }
+
+    #[test]
+    fn macos_quick_keys_actions_require_the_displayed_capability_and_preserve_slot_order() {
+        let mut image = display_row(["", "", ""], "ImageClipItem", false, false, false, false).unwrap();
+        image.set_actions([1, 3], false);
+        assert_eq!(image.row_actions, [0, 0]);
+        // A large preview may be available without a small list thumbnail.
+        image.row_image = false;
+        image.set_actions([1, 3], true);
+        let mut link = display_row(["", "https://example.org", ""], "LinkClipItem", false, false, false, false).unwrap();
+        link.set_actions([1, 2], true);
+        let mut file = display_row(["report", "report.pdf", "/private/report.pdf"], "FileClipItem", false, false, false, false).unwrap();
+        file.can_reveal = true;
+        file.file_count = Some(2);
+        file.set_actions([3, 2], true);
+        assert_eq!(file.row_actions, [0, 0]);
+        file.file_count = Some(1);
+        file.set_actions([3, 2], true);
+        assert!(super::encode(std::slice::from_ref(&file), 0, false, false, false, *b"DFJKPO", Some((1, 1))).is_none());
+        let mut hidden = display_row(["", "password=abc123", ""], "TextClipItem", false, false, false, true).unwrap();
+        hidden.set_actions([2, 3], true);
+        let json = super::encode(&[image, link, file, hidden], 0, true, true, true, *b"DFJKPO", None).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        for (i, slots) in [[1, 0], [0, 2], [3, 0], [0, 0]].iter().enumerate() {
+            assert_eq!(wire["items"][i]["rowActions"], serde_json::json!(slots));
+        }
+        assert_eq!(wire["items"][2]["canReveal"], true);
+        assert!(!wire.to_string().contains("/private/"));
     }
 
     #[test]

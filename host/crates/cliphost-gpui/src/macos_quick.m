@@ -21,7 +21,7 @@ static const OSType signature = 0x45435150; // ECQP
 static EventHandlerRef handler;
 static EventHotKeyRef trigger;
 enum { ECKeyNext = 1, ECKeyUp, ECKeyDown, ECKeyEscape, ECKeyArm, ECKeyDelete,
-       ECKeyPreviousAlias, ECKeyNextAlias, ECKeyOne, ECKeyLast = ECKeyOne + 9 };
+       ECKeyPreviousAlias, ECKeyNextAlias, ECKeyPrimary, ECKeySecondary, ECKeyOne, ECKeyLast = ECKeyOne + 9 };
 _Static_assert(ECKeyLast < 32, "Temporary commands must fit in the event ID");
 static const UInt32 digits[] = {
     kVK_ANSI_1,kVK_ANSI_2,kVK_ANSI_3,kVK_ANSI_4,kVK_ANSI_5,
@@ -41,7 +41,7 @@ static const NSTimeInterval maxWaitAfterRelease = .35;
 @property int32_t pid;
 @property void *target;
 @property BOOL paste, requested, ready, canArm, canDelete, armed, submitting, openingLink;
-@property uint32_t count, selected;
+@property uint32_t count, selected, actionSlot, rowAction;
 @property NSInteger offset;
 @property NSTimeInterval began, lastTick, optionUpAt, checked;
 @property(strong) NSTimer *timer;
@@ -164,8 +164,10 @@ static BOOL installTemporary(ECQuickGesture *g) {
     };
     g.keySnapshot = readQuickKeys();
     if (g.keySnapshot == UINT64_MAX) return NO;
-    const UInt32 slots[] = {ECKeyDelete, ECKeyArm, ECKeyPreviousAlias, ECKeyNextAlias};
-    for (NSUInteger index = 0; index < 4; ++index) {
+    const UInt32 slots[] = {ECKeyDelete, ECKeyArm, ECKeyPreviousAlias, ECKeyNextAlias,
+                            ECKeyPrimary, ECKeySecondary};
+    const NSUInteger count = sizeof(slots) / sizeof(slots[0]);
+    for (NSUInteger index = 0; index < count; ++index) {
         uint8_t vk = (uint8_t)(g.keySnapshot >> (8 * index));
         if (!vk || (index == 2 && vk == 0x26) || (index == 3 && vk == 0x28)) {
             commands[slots[index]] = UINT32_MAX;
@@ -183,7 +185,7 @@ static BOOL installTemporary(ECQuickGesture *g) {
         if (commands[slots[index]] != UINT32_MAX) continue;
         UInt32 guard = index == 0 ? kVK_ANSI_D : kVK_ANSI_F;
         BOOL taken = NO;
-        for (NSUInteger j = 0; j < 4; ++j) taken |= commands[slots[j]] == guard;
+        for (NSUInteger j = 0; j < count; ++j) taken |= commands[slots[j]] == guard;
         if (!taken) commands[slots[index]] = guard;
     }
     for (UInt32 i = ECKeyOne; i <= ECKeyLast; ++i) commands[i] = digits[i - ECKeyOne];
@@ -284,6 +286,20 @@ static void submit(ECQuickGesture *g, uint32_t action) {
     }
 }
 
+// Both a button and a release use the same checked worker command. Never
+// pass the receiver to a row action, even if the worker rejects the request.
+static void submitRowAction(ECQuickGesture *g, uint32_t action) {
+    uint32_t command;
+    switch (action) {
+        case ECQuickRowPin: command = ECQuickPin; break;
+        case ECQuickRowLink: command = ECQuickOpenLink; break;
+        case ECQuickRowReveal: command = ECQuickReveal; break;
+        default: stop(g, NO); return;
+    }
+    if (g.target) { eaclip_queue_release(g.target); g.target = NULL; }
+    submit(g, command);
+}
+
 static void preview(ECQuickGesture *g) {
     if (!sendQuick(g.session, ECQuickPreview, g.selected, g.version, g.queue, NULL)) {
         stop(g, NO);
@@ -294,7 +310,7 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
     ECQuickGesture *g = active;
     if (!g || g.session != session || g.submitting || !g.ready) return;
     if (action == ECQuickPanelCancel) { cancelByUser(g); return; }
-    if (index >= g.count || !valid(g, NO)) { stop(g, NO); return; }
+    if (g.actionSlot || index >= g.count || !valid(g, NO)) { stop(g, NO); return; }
     if (action == ECQuickPanelPreviewFile || action == ECQuickPanelHideFile) {
         // An inline preview does not confirm a row or give up its original
         // target. Ignore a late click once Option has already been released.
@@ -307,7 +323,7 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
         if (!sendQuick(g.session, command, index, g.version, 0, NULL)) stop(g, NO);
         return;
     }
-    if (action == ECQuickPanelPin || action == ECQuickPanelOpenLink) {
+    if (action == ECQuickPanelPin || action == ECQuickPanelOpenLink || action == ECQuickPanelReveal) {
         // These clicks consume the gesture even when Option was released between
         // drawing the button and the click. Never fall through to a paste.
         if (g.queue || g.selected != index ||
@@ -315,8 +331,8 @@ static void panelEvent(uint64_t session, uint32_t action, uint32_t index) {
             stop(g, NO);
             return;
         }
-        if (g.target) { eaclip_queue_release(g.target); g.target = NULL; }
-        submit(g, action == ECQuickPanelPin ? ECQuickPin : ECQuickOpenLink);
+        submitRowAction(g, action == ECQuickPanelPin ? ECQuickRowPin :
+                           action == ECQuickPanelOpenLink ? ECQuickRowLink : ECQuickRowReveal);
         return;
     }
     // Pointer delivery can race the first modifier poll. Keep the displayed
@@ -383,6 +399,10 @@ static void quickTick(ECQuickGesture *g) {
         g.target = NULL;
         stop(g, NO);
         ec_quick_queue_action(g.queue, false, target);
+    } else if (g.actionSlot) {
+        uint32_t action = ec_quick_panel_action(g.session, g.selected, g.actionSlot, false);
+        if (!action || action != g.rowAction) { stop(g, NO); return; }
+        submitRowAction(g, action);
     } else if (g.ready) {
         submit(g, ECQuickPaste);
     }
@@ -508,6 +528,20 @@ static void useCommand(UInt32 code) {
         stop(g, NO);
         return;
     }
+    if (code == ECKeyPrimary || code == ECKeySecondary) {
+        uint32_t slot = code == ECKeyPrimary ? 1 : 2;
+        if (g.queue || !g.ready || !valid(g, YES) || (g.actionSlot && g.actionSlot != slot)) {
+            stop(g, NO);
+            return;
+        }
+        uint32_t action = ec_quick_panel_action(g.session, g.selected, slot, true);
+        if (!action || (g.actionSlot && g.rowAction != action)) { stop(g, NO); return; }
+        g.actionSlot = slot;
+        g.rowAction = action;
+        return;
+    }
+    // A second command or a selection change invalidates the armed row.
+    if (g.actionSlot) { stop(g, NO); return; }
     if (code == ECKeyArm || code == ECKeyDelete) {
         // Reserve these keys in queue mode too. An unsupported command must
         // not type into the receiver or lead to a paste on Option-up.
@@ -624,7 +658,7 @@ void ec_quick_install(ECQuickSend send, ECQuickKeys keys, bool en) {
 #include <stdio.h>
 // No global hotkey, general pasteboard, AX request, or visible window.
 static unsigned starts, previews, copies, pastes, arms, deletes, remembers, cancels, steps, aborts;
-static unsigned pins, links, fileRequests, fileHides;
+static unsigned pins, links, reveals, fileRequests, fileHides;
 static unsigned queueLists, queuePastes, queueStops;
 static uint64_t pastedToken;
 static unsigned allocations, releases, opens, closes;
@@ -663,6 +697,11 @@ bool ec_quick_panel_select(uint64_t id, uint32_t index) {
     row = index;
     return true;
 }
+static uint32_t mockAction;
+uint32_t ec_quick_panel_action(uint64_t id, uint32_t index, uint32_t slot, bool arm) {
+    if (!shown || id != shown || index != active.selected || !slot || slot > 2) return 0;
+    return mockAction;
+}
 static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t version,
                     uint64_t queue, void *target) {
     if (!!target != (action == ECQuickPaste)) abort();
@@ -689,6 +728,7 @@ static bool deliver(uint64_t id, uint32_t action, uint32_t index, int64_t versio
         case ECQuickDelete: ++deletes; row = index; break;
         case ECQuickPin: ++pins; row = index; break;
         case ECQuickOpenLink: ++links; row = index; break;
+        case ECQuickReveal: ++reveals; row = index; break;
         case ECQuickPreviewFile: ++fileRequests; row = index; break;
         case ECQuickHideFile: ++fileHides; row = index; break;
         default: abort();
@@ -870,7 +910,7 @@ static BOOL checkQuickKeys(void) {
     if (active || shown) return NO;
     useCommand(ECKeyNext);
     list(active.session);
-    mockKeys += UINT64_C(1) << 32;
+    mockKeys += UINT64_C(1) << 48;
     useCommand(ECKeyDelete);
     if (active || shown || deletes != beforeDelete + 1) return NO;
     mockKeys = ('D' << 16) | (0x28u << 24);
@@ -917,6 +957,62 @@ static BOOL checkMaskInterrupt(void) {
     }
     return YES;
 }
+static BOOL checkRowActions(void) {
+    unsigned pasted = pastes, copied = copies, pinned = pins, opened = links, located = reveals;
+    unsigned fast = steps, sent = queuePastes;
+    mockKeys = 'D' | ('F' << 8) | ('J' << 16) | ('K' << 24) |
+               ((uint64_t)'P' << 32) | ((uint64_t)'O' << 40);
+    for (unsigned action = ECQuickRowPin; action <= ECQuickRowReveal; ++action) {
+        mockAction = action;
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        list(active.session);
+        if (!shown || !mockBound[ECKeyPrimary] || mockCode[ECKeyPrimary] != kVK_ANSI_P ||
+            !mockBound[ECKeySecondary] || mockCode[ECKeySecondary] != kVK_ANSI_O) return NO;
+        UInt32 key = action == ECQuickRowLink ? ECKeySecondary : ECKeyPrimary;
+        useCommand(key);
+        useCommand(key);
+        if (!shown || active.submitting || !active.target || active.rowAction != action ||
+            active.actionSlot != (key == ECKeyPrimary ? 1 : 2)) return NO;
+        releaseOption();
+        if (shown || !active.submitting || active.target || row != 1 ||
+            active.openingLink != (action == ECQuickRowLink)) return NO;
+        ec_quick_finish(active.session,NULL,0);
+    }
+    ec_quick_copy();
+    list(active.session);
+    panelEvent(active.session, ECQuickPanelReveal, 1);
+    if (!active.submitting || shown) return NO;
+    ec_quick_finish(active.session,NULL,0);
+    for (unsigned mode = 0; mode < 10; ++mode) {
+        mockAction = mode == 1 ? 0 : ECQuickRowPin;
+        mockFlags = NSEventModifierFlagOption;
+        useCommand(ECKeyNext);
+        if (mode) list(active.session);
+        useCommand(ECKeyPrimary);
+        switch (mode) {
+            case 2: useCommand(ECKeyEscape); break;
+            case 3: useCommand(ECKeyDown); break;
+            case 4: panelEvent(active.session, ECQuickPanelChanged, 2); break;
+            case 5: ++mockVersion; break;
+            case 6: ++mockPID; break;
+            case 7: mockKeys ^= UINT64_C(1) << 48; break;
+            case 8: mockAction = ECQuickRowLink; break;
+            case 9: mockAction = 0; break;
+        }
+        releaseOption();
+        if (active || shown) return NO;
+    }
+    ec_quick_queue_sync(310,1,2,false);
+    mockFlags = NSEventModifierFlagOption;
+    useCommand(ECKeyNext);
+    useCommand(ECKeySecondary);
+    releaseOption();
+    ec_quick_queue_sync(0,0,0,false);
+    return !active && !shown && pins == pinned+1 && links == opened+1 && reveals == located+2 &&
+           pastes == pasted && copies == copied && steps == fast && queuePastes == sent;
+}
+
 int main(void) {
     @autoreleasepool {
         mockPID = getpid()+1;
@@ -1137,6 +1233,8 @@ int main(void) {
         if (!checkMaskInterrupt()) return 40;
         if (!checkQuickKeys()) return 45;
         if (!checkQueueSelection()) return 48;
+        if (!checkRowActions()) return 49;
+        puts("Quick Paste row actions ran once on release and rejected stale selections without pasting.");
         puts("Quick Paste kept taps private, selected remaining queue rows and retired stale gestures.");
         if (opens != closes || allocations != releases || errors || !previews || !cancels) return 16;
         puts("Quick Paste custom keys passed registration, rollback, navigation and stale gesture checks.");

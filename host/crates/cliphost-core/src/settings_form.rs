@@ -804,6 +804,10 @@ fn quick_paste_fields(cfg: &QuickPasteConfig, hotkeys: &GlobalHotkeys) -> Vec<Va
             #[cfg(target_os = "macos")]
             let description = if macos_quick_keys::unavailable(cfg, &keys, index) {
                 tr("原键位不可用，已保留原配置。请录入 A–Z 或 F1–F20。", "The original key is unavailable. Its setting was kept. Record A–Z or F1–F20.")
+            } else if index == 0 {
+                tr("默认未分配。按键选择主操作，松开 ⌥ 执行面板显示的操作，如贴图或在 Finder 中定位。", "Unassigned by default. Select the primary action and release ⌥ to run the action shown, such as Pin or Reveal in Finder.")
+            } else if index == 1 {
+                tr("默认未分配。可选择次操作，如打开已显示的完整网址。数字 1、2 仍选择记录。", "Unassigned by default. Select the secondary action, such as opening a fully displayed URL. Digits 1 and 2 still select items.")
             } else if index == 2 {
                 tr("需开启“允许快捷键删除记录”。按键立即删除，松开 ⌥ 不粘贴。", "Requires Allow shortcut deletion. Deletes immediately without pasting on release.")
             } else { description };
@@ -1225,9 +1229,7 @@ mod tests {
                 "SessionIdleSeconds",
                 #[cfg(target_os = "macos")]
                 "EnableDeleteShortcut",
-                #[cfg(not(target_os = "macos"))]
                 "QuickPastePrimaryKey",
-                #[cfg(not(target_os = "macos"))]
                 "QuickPasteSecondaryKey",
                 "QuickPasteDeleteKey",
                 #[cfg(not(target_os = "macos"))]

@@ -40,6 +40,10 @@ typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_wheel_crop(RSEFrame, uint32_t, uint32_t, int32_t);
+typedef struct { double value; uint32_t parameter; } RSEWheelValue;
+enum { RSEWheelWidth = 1, RSEWheelFont, RSEWheelRadius, RSEWheelOpacity };
+extern RSEWheelValue rustshot_editor_wheel_value(const char *, bool, double, int32_t);
+extern int32_t rustshot_editor_wheel_steps(float *, float);
 extern CGPoint rustshot_editor_snap(RSEFrame, CGPoint, CGPoint, uint32_t);
 extern uint32_t rustshot_local_fill_padding(uint32_t, uint32_t);
 extern int rustshot_local_fill_color(uint8_t *, size_t, uint32_t, uint32_t, const uint8_t *, size_t, uint32_t *);
@@ -382,6 +386,21 @@ typedef struct {
 @property NSRect oldCrop, nextCrop;
 @end
 @implementation RSEChange
+@end
+
+// Keep the active wheel transaction separate from the undo history. Weak
+// references let closing a document or evicting an undo free all its marks.
+@interface RSEWheelBurst : NSObject
+@property(nonatomic,weak) RSEChange *change;
+@property(nonatomic,weak) NSArray *targets;
+@property RSETool tool;
+@property uint32_t parameter;
+@property NSUInteger revision;
+@property NSRect crop;
+@property NSTimeInterval time;
+@property float remainder;
+@end
+@implementation RSEWheelBurst
 @end
 
 static CGContextRef rseBitmap(size_t width, size_t height) {
@@ -1965,6 +1984,10 @@ typedef struct {
 @property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
 @property NSRect wheelCrop;
+@property(nonatomic,strong) RSEWheelBurst *parameterWheel;
+@property BOOL parameterMomentum;
+- (BOOL)wheelParameterAt:(NSPoint)point delta:(CGFloat)delta precise:(BOOL)precise
+                   flags:(NSEventModifierFlags)flags time:(NSTimeInterval)time;
 @property CGFloat wheelRemainder;
 @property NSTimeInterval wheelTime;
 - (void)wheelSelectionAt:(NSPoint)point delta:(CGFloat)delta precise:(BOOL)precise
@@ -2352,6 +2375,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)setTool:(RSETool)tool {
     if (tool == _tool) return;
+    self.parameterWheel = nil;
     self.wheelRemainder = 0;
     _tool = tool;
     if (!self.toolPresets || !rsepKeys()[@(tool)]) return;
@@ -2535,6 +2559,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)windowDidResignKey:(NSNotification *)note {
+    self.parameterWheel = nil;
     self.wheelRemainder = 0;
     [self hideLoupe];
     [self.captureBar dismiss];
@@ -2643,15 +2668,46 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (void)magnifyWithEvent:(NSEvent *)event {
     [self zoomTo:self.zoom*(1+event.magnification) at:[self convertPoint:event.locationInWindow fromView:nil]];
 }
+// Consume inertia from a tool gesture even if Option was released first.
+// Unmapped gestures continue through the normal pan/zoom or crop handler.
+- (BOOL)routeToolWheelAt:(NSPoint)point delta:(NSPoint)delta precise:(BOOL)precise
+                   flags:(NSEventModifierFlags)flags time:(NSTimeInterval)time
+                   phase:(NSEventPhase)phase momentum:(NSEventPhase)momentum {
+    if (momentum) return self.parameterMomentum;
+    if (phase & NSEventPhaseBegan) {
+        self.parameterWheel = nil;
+        self.parameterMomentum = NO;
+    }
+    if ((phase & NSEventPhaseCancelled) || (!delta.x && !delta.y)) {
+        if (phase & (NSEventPhaseCancelled | NSEventPhaseEnded)) self.parameterWheel = nil;
+        return self.parameterMomentum;
+    }
+    // AppKit can translate Shift + mouse wheel into horizontal scrolling.
+    CGFloat value = fabs(delta.x) > fabs(delta.y) ?
+        ((flags & NSEventModifierFlagShift) ? delta.x : 0) : delta.y;
+    BOOL consumed = value && [self wheelParameterAt:point delta:value precise:precise flags:flags time:time];
+    if (consumed) self.wheelRemainder = 0;
+    else self.parameterWheel = nil;
+    self.parameterMomentum = consumed;
+    return consumed;
+}
 - (void)scrollWheel:(NSEvent *)event {
     self.finishClick = (RSEFinishClick){0};
-    if (self.eraseTracking && (event.modifierFlags & NSEventModifierFlagOption)) {
+    NSEventModifierFlags flags = event.modifierFlags;
+    BOOL option = (flags & NSEventModifierFlagOption) != 0;
+    BOOL systemGesture = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+    if (self.eraseTracking && option && !systemGesture) {
+        self.parameterWheel = nil;
+        self.parameterMomentum = YES;
         if (!event.momentumPhase && event.scrollingDeltaY && !self.eraseJob) {
             [self adjustEraser:event.scrollingDeltaY > 0 ? 1 : -1];
             [self trackEraser:event];
         }
         return;
     }
+    if ([self routeToolWheelAt:[self convertPoint:event.locationInWindow fromView:nil]
+        delta:NSMakePoint(event.scrollingDeltaX,event.scrollingDeltaY) precise:event.hasPreciseScrollingDeltas
+        flags:flags time:event.timestamp phase:event.phase momentum:event.momentumPhase]) return;
     if (self.overlay) {
         if (event.phase & (NSEventPhaseBegan | NSEventPhaseCancelled)) self.wheelRemainder = 0;
         CGFloat dx = event.scrollingDeltaX, dy = event.scrollingDeltaY;
@@ -2695,7 +2751,21 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                        MAX(0, MIN(NSHeight(f), (p.y - NSMinY(b))/z)));
 }
 - (CGFloat)weight {
+    NSNumber *width = [self.toolPresets style:self.tool][@"widthPx"];
+    if (width) return width.doubleValue / (self.tool == RSEHighlight ? 5. : 1.);
     return rseWeights[self.weightIndex];
+}
+- (void)cycleToolWeight {
+    NSDictionary *style = [self.toolPresets style:self.tool];
+    BOOL text = self.tool == RSEText || self.tool == RSENumber;
+    NSNumber *override = style[text ? @"font" : @"widthPx"];
+    if (override) {
+        CGFloat current = text ? override.doubleValue : self.weight;
+        NSUInteger i = 0;
+        while (i < RSEWeightCount && (text ? MAX(14,rseWeights[i]*5) : rseWeights[i]) <= current) ++i;
+        self.weightIndex = i % RSEWeightCount;
+    } else self.weightIndex = (self.weightIndex + 1) % RSEWeightCount;
+    [self rememberParameters:@{@"weight":@(self.weightIndex)}];
 }
 - (RSETool)effectTool {
     RSETool tool = self.picked ? self.picked.tool : self.tool;
@@ -3341,10 +3411,12 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             RSETool kind = self.picked ? self.picked.tool : self.tool;
             BOOL text = kind == RSEText || kind == RSENumber;
             CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
-            if (!self.picked && kind == RSEText)
+            if (!self.picked && text)
                 size = [[self.toolPresets style:kind][@"font"] doubleValue] ?: size;
+            CGFloat width = self.picked ? self.picked.weight : self.weight;
+            if (kind == RSEHighlight) width *= 5;
             button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
-                [NSString stringWithFormat:@"%.0f px",self.picked ? self.picked.weight : self.weight];
+                [NSString stringWithFormat:@"%.0f px",width];
             button.toolTip = kind == RSENumber ?
                 rseBarText(@"切换序号字号，编辑模式下可拖四角缩放",@"Cycle number sizes. In Edit mode, drag a corner to resize.") :
                 text ?
@@ -3365,6 +3437,12 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     @"Change brush size in original pixels and adjust mosaic or blur strength.");
             } else if (rseFilter(self.tool)) button.toolTip = rseBarText(@"切换马赛克颗粒大小或模糊强度",
                 @"Change the mosaic block size or blur strength");
+            else if (rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter) {
+                NSString *gesture = self.overlay ? rseBarText(@"滚轮",@"Scroll") : rseBarText(@"⌥滚轮",@"⌥-scroll");
+                button.toolTip = [NSString stringWithFormat:@"%@\n%@%@%@",button.toolTip,gesture,
+                    rseBarText(@"在画布内微调参数",@" on the canvas to fine-tune"),
+                    kind == RSEBox ? rseBarText(@"，加 ⇧ 调整圆角",@", add ⇧ for corners") : @""];
+            }
         }
     }
     self.hint.stringValue = valid ?
@@ -3907,6 +3985,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return nil;
 }
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks {
+    [self updateMarks:marks picks:picks wheel:nil];
+}
+- (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks wheel:(RSEWheelBurst *)wheel {
     if (!marks || [marks isEqualToArray:self.marks]) return;
     if (!rseGroupedPositions(self,picks)) {
         [self refresh];
@@ -3918,11 +3999,21 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         @"The limit is 256 annotations. Copy fewer items."); return; }
     NSString *error = [self checkEffects:marks];
     if (error) { [self refresh]; self.hint.stringValue = error; return; }
+    RSEChange *previous = wheel.change;
+    if (previous && previous == self.history.lastObject && previous.after == self.marks &&
+        [previous.nextPicks isEqualToArray:self.picks] && !self.undone.count) {
+        previous.after = marks;
+        previous.nextPicks = picks;
+        [self applyChange:previous forward:YES];
+        [self refresh];
+        return;
+    }
     RSEChange *change = [RSEChange new];
     change.before = self.marks;
     change.after = marks;
     change.oldPicks = self.picks;
     change.nextPicks = picks;
+    wheel.change = change;
     [self recordChange:change];
 }
 - (void)replacePicks:(NSArray<RSEMark *> *)next {
@@ -4626,6 +4717,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return NSPointInRect(point,self.selection) && (!self.shape ||
         CGPathContainsPoint(self.shape.path,NULL,point,false));
 }
+#import "macos_editor_wheel.h"
+
 - (void)commit:(RSEMark *)mark {
     self.draft = nil;
     [self change:nil to:mark];
@@ -4756,6 +4849,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     mark.colour = self.sample ?: self.palette[self.colourIndex];
     mark.opacity = @(rseProtected(mark) ? 100 : (rseHighlighter(mark.tool) ? self.highlighterOpacity : self.inkOpacity));
     if (mark.tool == RSEText) rsepApplyText(mark,[self.toolPresets style:RSEText]);
+    if (mark.tool == RSENumber) mark.fontSize = [[self.toolPresets style:RSENumber][@"font"] integerValue];
 }
 - (BOOL)allowsCustomColour {
     if (!self.source || NSIsEmptyRect(self.selection) || self.working || self.selecting ||
@@ -5219,9 +5313,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         m.colour = self.palette[self.colourIndex];
         [self rememberParameters:@{@"palette":@(self.colourIndex)}];
     } else if (action == RSEWeight) {
-        self.weightIndex = (self.weightIndex+1)%RSEWeightCount;
+        [self cycleToolWeight];
         m.weight = self.weight;
-        [self rememberParameters:@{@"weight":@(self.weightIndex)}];
     }
     m.end = rseLastVertex(m);
     self.draftPointer = m.end;
@@ -5360,6 +5453,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                    shift:inside && (event.modifierFlags & NSEventModifierFlagShift) clickCount:0];
 }
 - (void)mouseExited:(NSEvent *)event {
+    self.parameterWheel = nil;
     if (self.loupeTracking) [self hideLoupe];
     if (self.eraseTracking) {
         self.erasePointerVisible = NO;
@@ -5448,6 +5542,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     } else [super flagsChanged:event];
 }
 - (void)mouseDown:(NSEvent *)event {
+    self.parameterWheel = nil;
     self.wheelRemainder = 0;
     [self hideLoupe];
     [self.captureBar dismiss];
@@ -6424,6 +6519,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self invoke:tool];
 }
 - (void)invoke:(RSETool)tool {
+    self.parameterWheel = nil;
     self.finishClick = (RSEFinishClick){0};
     [self invoke:tool confirmed:NO];
 }
@@ -6625,13 +6721,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             break;
         case RSEWeight:
             if (rseEraser(self.tool) || self.tool == RSEFillBrush) { [self adjustEraser:0]; return; }
-            if (self.tool == RSEText && [self.toolPresets style:RSEText][@"font"]) {
-                CGFloat font = [[self.toolPresets style:RSEText][@"font"] doubleValue];
-                NSUInteger i = 0;
-                while (i < RSEWeightCount && MAX(14,rseWeights[i]*5) <= font) ++i;
-                self.weightIndex = i % RSEWeightCount;
-            } else self.weightIndex = (self.weightIndex + 1) % RSEWeightCount;
-            [self rememberParameters:@{@"weight":@(self.weightIndex)}];
+            [self cycleToolWeight];
             break;
         case RSECopy: case RSESave: case RSEQuickSave: case RSECopyAndSave: case RSECopyAndPin: case RSEPin: case RSEApplyPin:
         case RSESaveAndPin: case RSECopySaveAndPin: case RSECopyText: case RSECopyTable: case RSECopyQR: case RSEOpenQR:
@@ -12357,6 +12447,132 @@ static BOOL rseSmokeApplyPin(id source) {
     return [canvas performKeyEquivalent:event] && canvas.command == RSEApplyPin;
 }
 
+// No OS scroll events, preference installation or clipboard. Drive the same
+// canvas entry used by -scrollWheel: with synthetic pointer positions.
+static int rseSmokeParameterWheel(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,320,240)];
+    v.overlay = YES;
+    v.source = source;
+    v.toolPresets = [RSEToolPresets new];
+    [v configure];
+    [v commitRectangle:v.full];
+    BOOL (^wheel)(CGFloat,BOOL,NSEventModifierFlags,double) =
+        ^BOOL(CGFloat delta, BOOL precise, NSEventModifierFlags flags, double time) {
+            v.bar.hidden = v.hint.hidden = YES;
+            return [v routeToolWheelAt:NSMakePoint(160,120) delta:NSMakePoint(0,delta) precise:precise
+                flags:flags time:time phase:NSEventPhaseNone momentum:NSEventPhaseNone];
+        };
+    v.tool = RSEPen;
+    if (!wheel(7,YES,0,1) || v.weight != 4 || !wheel(7,YES,0,1.1) || v.weight != 5) return 2100;
+    // Switching tools cannot transfer fractions, even for the same parameter.
+    wheel(7,YES,0,1.2);
+    v.tool = RSELine;
+    if (!wheel(7,YES,0,1.3) || v.weight != 4) return 2101;
+    v.tool = RSEText;
+    if (!wheel(3,NO,0,1.4)) return 2102;
+    RSEMark *text = rseEffectFixture(RSEText,NSMakePoint(48,60),NSMakePoint(48,60));
+    text.label = @"Sample";
+    [v applyInkToMark:text];
+    if (rseFontSize(text) != 23) return 2103;
+    v.tool = RSENumber;
+    wheel(-2,NO,0,1.5);
+    RSEMark *number = rseEffectFixture(RSENumber,NSMakePoint(120,120),NSMakePoint(120,120));
+    [v applyInkToMark:number];
+    if (rseFontSize(number) != 18) return 2104;
+    v.tool = RSEHighlight;
+    wheel(1,NO,0,1.6);
+    if (fabs(v.weight*5-21) > .0001) return 2105;
+    v.tool = RSEHighlightBox;
+    if (!wheel(-5,NO,0,1.7) || v.highlighterOpacity != 30) return 2106;
+    v.tool = RSEBox;
+    wheel(4,NO,NSEventModifierFlagShift,1.8);
+    if (!rseSameCorners(v.boxCorners,(RSEBoxCorners){{4,4,4,4},0})) return 2107;
+    wheel(2,NO,0,1.9);
+    if (v.weight != 6) return 2108;
+    [v invoke:RSEWeight];
+    if (v.weight != 8 || [v.toolPresets style:RSEBox][@"widthPx"]) return 2109;
+    v.tool = RSEPen;
+    if (v.weight != 5 || v.history.count) return 2110;
+    NSDictionary *defaults = [v.toolPresets.styles copy];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"tools":defaults} options:0 error:NULL];
+    if (![rsepDecode(json) isEqual:defaults] || rsepValid(RSECover,@{@"widthPx":@5}) ||
+        rsepValid(RSEPen,@{@"widthPx":@51}) || rsepValid(RSENumber,@{@"font":@500})) return 2111;
+
+    v.tool = RSEEdit;
+    RSEMark *box = rseEffectFixture(RSEBox,NSMakePoint(40,50),NSMakePoint(200,170));
+    box.corners = (RSEBoxCorners){{2,0,7,49},1};
+    RSEMark *oval = rseEffectFixture(RSEOval,NSMakePoint(250,80),NSMakePoint(390,200));
+    oval.weight = 5;
+    NSArray *original = @[box,oval];
+    v.marks = v.picks = original;
+    v.copiedOutput = [RSECopiedOutput new];
+    CGImageRef pixels = (__bridge CGImageRef)source;
+    NSData *before = rseFinishPixels(rseRender(pixels,v.full,v.marks));
+    if (!wheel(1,NO,0,2) || !wheel(2,NO,0,2.1) || v.history.count != 1 ||
+        v.picks.count != 2 || v.picks[0].weight != 5 || v.picks[1].weight != 8 || v.copiedOutput) return 2112;
+    NSData *after = rseFinishPixels(rseRender(pixels,v.full,v.marks));
+    if (!before || !after || [before isEqual:after]) return 2113;
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:original] ||
+        ![before isEqual:rseFinishPixels(rseRender(pixels,v.full,v.marks))]) return 2114;
+    [v invoke:RSERedo];
+    if (![after isEqual:rseFinishPixels(rseRender(pixels,v.full,v.marks))]) return 2115;
+    if (!wheel(3,NO,NSEventModifierFlagShift,2.2) || v.history.count != 2 || v.picks.count != 2 ||
+        !rseSameCorners(v.picks[0].corners,(RSEBoxCorners){{5,3,10,50},1}) || v.picks[1].weight != 8) return 2116;
+
+    v.marks = v.picks = @[text];
+    wheel(1,NO,0,3);
+    if (rseFontSize(v.picked) != 24 || v.history.count != 3 ||
+        ![v.toolPresets.styles isEqual:defaults]) return 2117;
+    // An enlargement must not cross into a mask. A label that is already
+    // concealed cannot be reduced to make the covered characters visible.
+    RSEMark *label = v.picked;
+    CGRect ink = CGRectIntegral(rseInkBounds(label));
+    RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(NSMaxX(ink)+1,NSMinY(ink)),
+        NSMakePoint(NSMaxX(ink)+60,NSMaxY(ink)));
+    v.marks = @[label,cover];
+    wheel(20,NO,0,4);
+    if (v.picked != label || v.history.count != 3) return 2118;
+    cover = rseEffectFixture(RSECover,NSMakePoint(NSMidX(ink),NSMinY(ink)),
+        NSMakePoint(NSMaxX(ink),NSMaxY(ink)));
+    v.marks = @[label,cover];
+    wheel(-5,NO,0,5);
+    if (v.picked != label || v.history.count != 3) return 2119;
+    v.picks = @[cover];
+    if (wheel(1,NO,0,6) || v.history.count != 3) return 2120;
+    v.picks = nil;
+    v.tool = RSEMosaic;
+    if (wheel(1,NO,0,7)) return 2121;
+    v.tool = RSEPen;
+    v.draft = [RSEMark new];
+    if (wheel(1,NO,0,8) || v.weight != 5) return 2122;
+    v.draft = nil;
+    v.working = YES;
+    if (wheel(1,NO,0,9)) return 2123;
+
+    RSECanvas *image = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,920,680)];
+    image.source = source;
+    image.toolPresets = [RSEToolPresets new];
+    [image configure];
+    [image layoutSubtreeIfNeeded];
+    image.tool = RSELine;
+    image.bar.hidden = image.hint.hidden = YES;
+    NSPoint center = NSMakePoint(NSMidX(image.frameForImage),NSMidY(image.frameForImage));
+    if ([image wheelParameterAt:center delta:1 precise:NO flags:0 time:10] ||
+        [image wheelParameterAt:center delta:1 precise:NO flags:NSEventModifierFlagCommand time:10] ||
+        [image wheelParameterAt:center delta:1 precise:NO flags:NSEventModifierFlagControl time:10] ||
+        image.weight != 4) return 2124;
+    if (![image routeToolWheelAt:center delta:NSMakePoint(0,14) precise:YES flags:NSEventModifierFlagOption
+            time:11 phase:NSEventPhaseBegan momentum:NSEventPhaseNone] ||
+        image.weight != 5 || image.history.count || !NSEqualRects(image.selection,image.full)) return 2125;
+    if (![image routeToolWheelAt:center delta:NSMakePoint(0,-30) precise:YES flags:0
+            time:11.2 phase:NSEventPhaseNone momentum:NSEventPhaseBegan] ||
+        [image routeToolWheelAt:center delta:NSMakePoint(0,-30) precise:YES flags:0
+            time:11.4 phase:NSEventPhaseBegan momentum:NSEventPhaseNone] || image.weight != 5) return 2126;
+    puts("Annotation wheel shared tool steps, coalesced object edits and protected masked content.");
+    return 0;
+}
+
 static int rseSmokeSelectionWheel(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,320,240)];
     v.overlay = YES;
@@ -12438,6 +12654,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (!rseSmokeApplyPin(source)) return 31;
             int wheel = rseSmokeSelectionWheel(source);
             if (wheel) return wheel;
+            int parameters = rseSmokeParameterWheel(source);
+            if (parameters) return parameters;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
             int groups = rseSmokeGroups(source);

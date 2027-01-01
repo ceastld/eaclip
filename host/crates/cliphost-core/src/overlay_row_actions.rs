@@ -237,6 +237,23 @@ pub fn row_actions(item: &RowItem, slots: [&str; 2], provider: Option<&str>) -> 
     row_actions_with_capture(item, slots, provider, true)
 }
 
+/// Match the stored action per slot, without compacting unavailable slots.
+/// In particular, a platform that cannot simulate typing must not move an
+/// automatic link action from the second slot into the first one.
+pub(crate) fn configured_slots<T: Clone>(
+    slots: [&str; 2],
+    automatic: [Option<T>; 2],
+    simulate: Option<T>,
+    open: Option<T>,
+) -> [Option<T>; 2] {
+    std::array::from_fn(|i| match slots[i].trim().to_ascii_lowercase().as_str() {
+        "none" => None,
+        "simulate" => simulate.clone(),
+        "open" => open.clone(),
+        _ => automatic[i].clone(),
+    })
+}
+
 pub fn row_actions_with_capture(
     item: &RowItem,
     slots: [&str; 2],
@@ -251,19 +268,18 @@ pub fn row_actions_with_capture(
         .iter()
         .find(|action| matches!(action.kind, RowActionKind::Open { .. }))
         .map(|action| action.kind.clone());
-    slots
+    configured_slots(
+        slots,
+        std::array::from_fn(|i| automatic.get(i).map(|action| action.kind.clone())),
+        simulate.then_some(RowActionKind::Simulate),
+        open,
+    )
         .into_iter()
         .enumerate()
         .filter_map(|(index, slot)| {
-            let kind = match slot.trim().to_ascii_lowercase().as_str() {
-                "none" => None,
-                "simulate" => simulate.then_some(RowActionKind::Simulate),
-                "open" => open.clone(),
-                _ => automatic.get(index).map(|action| action.kind.clone()),
-            }?;
             Some(RowAction {
                 shortcut: index + 1,
-                kind,
+                kind: slot?,
             })
         })
         .collect()
