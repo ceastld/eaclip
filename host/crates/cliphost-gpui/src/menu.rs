@@ -105,6 +105,7 @@ impl MenuAction {
             "copy-plain" | "paste-plain-to" | "preview-text" => "text",
             "copy-reverse" | "reverse-to" => "sort",
             "favorite-to" => "folder-open",
+            "open-panel" => "open-panel",
             "open-url" => "link",
             "preview-video" => "play",
             "preview-image" | "save-history-image" => "image",

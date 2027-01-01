@@ -6057,6 +6057,42 @@ impl HostState {
                 })
         });
         let route = route.ok_or_else(|| "Panel not found.".to_string())?;
+        self.present_panel_route(route, verify)
+    }
+
+    /// A native folder command names a concrete row. Never let a removed
+    /// target fall through to the first folder as legacy numeric verbs do.
+    pub fn native_open_favorites_panel(&self, folder: &str) -> Result<Value, String> {
+        let (store, preferred) = {
+            let inner = self.inner.lock();
+            (inner.store.clone(), inner.extras.panel.default_panel_favor_id.clone())
+        };
+        let items = store.lock().list_favors().map_err(|e| e.to_string())?;
+        let missing = || tr("收藏夹已失效，请重新选择。", "This folder is no longer available. Select it again.").to_owned();
+        let route = if folder.is_empty() {
+            let ordered = self.ensure_root_children_order(&items);
+            let roots = crate::panel::ordered_root_panels(&items, &ordered);
+            let first = roots.iter().find(|item| item.id == preferred).or_else(|| roots.first());
+            let id = first.map(|item| item.id.as_str());
+            #[cfg(target_os = "macos")]
+            let id = id.or(Some(crate::panel::DETACHED_ORPHANS_FOLDER_ID));
+            let id = id.ok_or_else(missing)?;
+            PanelShowRoute { panel_id: id.into(), current_id: id.into() }
+        } else {
+            let (root, item) = crate::panel::walk_to_root_panel(&items, folder)
+                .filter(|(_, item)| item.is_folder)
+                .ok_or_else(missing)?;
+            PanelShowRoute { panel_id: root.id.clone(), current_id: item.id.clone() }
+        };
+        self.present_panel_route(route, &|inner| {
+            if !Arc::ptr_eq(&store, &inner.store) { return Err(missing()); }
+            Ok(())
+        })
+    }
+
+    fn present_panel_route(
+        &self, route: PanelShowRoute, verify: &dyn Fn(&HostInner) -> Result<(), String>,
+    ) -> Result<Value, String> {
         {
             let mut inner = self.inner.lock();
             verify(&inner)?;
@@ -28612,19 +28648,46 @@ mod tests {
     }
 
     #[test]
+    fn macos_panel_launch_honors_the_default_and_never_substitutes_for_a_stale_folder() {
+        crate::clipboard::force_headless(true);
+        let dir = tempdir().unwrap();
+        let host = HostState::open(AppPaths::from_data_root(dir.path().join("Panel")), 28965).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(host.native_open_favorites_panel("").unwrap()["folderId"], crate::panel::DETACHED_ORPHANS_FOLDER_ID);
+        let root = host.favor_folder_create(&json!({"title":"Root"})).unwrap();
+        let nested = host.favor_folder_create(&json!({"title":"Nested","parentId":root["id"]})).unwrap();
+        let other = host.favor_folder_create(&json!({"title":"Other"})).unwrap();
+        let note = host.favor_add_text_items(&json!({"parentId":nested["id"],"text":"note"})).unwrap();
+        host.inner.lock().extras.panel.default_panel_favor_id = other["id"].as_str().unwrap().to_owned();
+        assert_eq!(host.native_open_favorites_panel("").unwrap()["folderId"], other["id"]);
+        let opened = host.native_open_favorites_panel(nested["id"].as_str().unwrap()).unwrap();
+        assert_eq!(opened["favorId"], root["id"]);
+        assert_eq!(opened["folderId"], nested["id"]);
+        let snapshot = host.panel_native_snapshot();
+        for invalid in ["missing-folder", " ", note["createdIds"][0].as_str().unwrap()] {
+            assert!(host.native_open_favorites_panel(invalid).is_err());
+            assert_eq!(host.panel_native_snapshot(), snapshot);
+        }
+        assert!(host.take_pending_nav("panel").unwrap().contains(nested["id"].as_str().unwrap()));
+        assert!(host.take_pending_nav("panel").is_none());
+    }
+
+    #[test]
     fn panel_layout_page_invoke_move_reorder_match_csharp() {
         crate::clipboard::force_headless(true);
         std::env::set_var("CLIPHOST_TAURI_HEADLESS", "1");
         let dir = tempdir().unwrap();
         let host = HostState::open(AppPaths::from_data_root(dir.path().join("BetterClipTauri")), 28965).unwrap();
-        assert_eq!(
-            host.panel_layout().unwrap_err(),
-            "Panel layout not found."
-        );
-        assert_eq!(
-            host.panel_show(&json!({})).unwrap_err(),
-            "Panel not found."
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(host.panel_layout().unwrap_err(), "Panel layout not found.");
+            assert_eq!(host.panel_show(&json!({})).unwrap_err(), "Panel not found.");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(host.panel_layout().unwrap()["defaultFavorItemId"], crate::panel::DETACHED_ORPHANS_FOLDER_ID);
+            assert_eq!(host.panel_show(&json!({})).unwrap()["folderId"], crate::panel::DETACHED_ORPHANS_FOLDER_ID);
+        }
         assert_eq!(
             host.panel_page(&json!({ "favorId": "missing" })).unwrap_err(),
             "Panel page not found."

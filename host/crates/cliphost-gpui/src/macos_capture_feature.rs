@@ -274,6 +274,8 @@ mod tests {
         assert!(!gate.current(before));
         assert!(!gate.current(disabled));
         assert!(gate.current(gate.epoch()));
+        // The standalone panel is available in clipboard-only sessions.
+        assert!(accepts_status(92, 0));
         for command in 1..=89 {
             let clipboard_or_cleanup = matches!(command, 1 | 8 | 12..=17 | 19 | 23);
             assert_eq!(

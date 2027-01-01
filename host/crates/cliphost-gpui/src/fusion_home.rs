@@ -13,8 +13,9 @@ const CLIPS: [Command; 3] = [
     ("super", "grid", "超级菜单", "Super menu"),
 ];
 #[cfg(target_os = "macos")]
-const CLIPS: [Command; 3] = [
+const CLIPS: [Command; 4] = [
     ("favor", "star", "收藏", "Favorites"),
+    ("panel", "open-panel", "面板", "Panel"),
     ("quick-copy", "copy", "便捷复制", "Quick copy"),
     ("search", "search", "搜索", "Search"),
 ];
@@ -220,7 +221,7 @@ impl HomeSettingsPage {
                     " ",
                     secondary_accent,
                     capture_entry.2.clone(),
-                    CAPTURES,
+                    CAPTURES.as_slice(),
                 )
             } else {
                 (
@@ -230,7 +231,7 @@ impl HomeSettingsPage {
                     tr("浏览与粘贴历史记录", "Browse and paste history"),
                     primary,
                     clipboard_keys.clone(),
-                    CLIPS,
+                    CLIPS.as_slice(),
                 )
             };
             let key = shortcut.unwrap_or_else(|| tr("设置快捷键", "Set shortcut").into());
@@ -351,9 +352,11 @@ impl HomeSettingsPage {
                 .gap(px(3.))
                 .px(px(7.))
                 .py(px(7.))
-                .children(tools.map(|(action, icon, zh, en)| {
+                .children(tools.iter().copied().map(|(action, icon, zh, en)| {
                     #[cfg(target_os = "macos")]
-                    let tooltip = self.session.unwrap_or_default().label(action, tr(zh, en));
+                    let tooltip = self.session.unwrap_or_default().label(action, if action == "panel" {
+                    tr("打开收藏面板", "Open Favorites Panel")
+                } else { tr(zh, en) });
                     #[cfg(windows)]
                     let tooltip = TOOLS.iter().find(|tool| tool.action == action).map_or_else(
                         || tr(zh, en).to_string(),

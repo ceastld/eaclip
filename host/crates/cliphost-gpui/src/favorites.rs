@@ -543,6 +543,57 @@ struct FavoriteScope {
     sort_title: bool,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(PartialEq, Eq)]
+struct PanelPress {
+    target: String,
+    path: OccurrencePath,
+    scope: FavoriteScope,
+    revision: String,
+    session: u64,
+    generation: u64,
+    presentation: (isize, u64, u64, bool),
+}
+
+// An empty ID asks the host for the default panel. A stale selection must
+// instead cancel. Shared items use the displayed branch, never parentId.
+#[cfg(any(target_os = "macos", test))]
+fn panel_folder_target(
+    layout: LayoutMode,
+    folder: Option<&str>,
+    selected: &str,
+    path: &[String],
+    rows: &[TreeRow],
+    tree: &FavoriteTree,
+) -> Option<String> {
+    if layout != LayoutMode::Tree {
+        return match folder {
+            None => Some(String::new()),
+            Some(id) => (!id.trim().is_empty() && tree.items.get(id)?.is_folder)
+                .then(|| id.to_owned()),
+        };
+    }
+    if selected.is_empty() && path.is_empty() {
+        return Some(String::new());
+    }
+    if path.last()?.as_str() != selected || !rows.iter().any(|row| {
+        row.item_id == selected && row.path == path && !row.is_missing && !row.is_cycle
+    }) {
+        return None;
+    }
+    let mut target = String::new();
+    for id in path {
+        let item = tree.items.get(id)?;
+        if id.trim().is_empty() || item.id != *id {
+            return None;
+        }
+        if item.is_folder {
+            target.clone_from(id);
+        }
+    }
+    Some(target)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FavoriteRowIdentity {
     path: OccurrencePath,
@@ -845,6 +896,8 @@ pub struct NativeFavoritesView {
     tree_rows: Vec<TreeRow>,
     canonical_paths: BTreeMap<String, OccurrencePath>,
     selected_path: OccurrencePath,
+    #[cfg(target_os = "macos")]
+    panel_press: Option<PanelPress>,
     drag_ui: FavoriteDragUi,
     pending_scroll_anchor: Option<ScrollAnchor>,
     pending_context_restore: bool,
@@ -960,6 +1013,8 @@ impl NativeFavoritesView {
     fn retire_native_interactions(&mut self) {
         self.cancel_scrollbar_drags();
         self.cancel_native_hover();
+        #[cfg(target_os = "macos")]
+        { self.panel_press = None; }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         { self.hover_paste = None; }
         self.native_session = next_native_session();
@@ -1317,6 +1372,8 @@ impl NativeFavoritesView {
             tree_rows: Vec::new(),
             canonical_paths: BTreeMap::new(),
             selected_path: Vec::new(),
+            #[cfg(target_os = "macos")]
+            panel_press: None,
             drag_ui: FavoriteDragUi::default(),
             pending_scroll_anchor: None,
             pending_context_restore: true,
@@ -4469,6 +4526,34 @@ impl NativeFavoritesView {
         let folder = self.folder.clone().unwrap_or_default();
         start_favorite_capture(self.host.clone(), folder, cx);
     }
+    #[cfg(target_os = "macos")]
+    fn panel_request(&self, window: &Window, cx: &gpui::App) -> Option<PanelPress> {
+        if !self.active || !self.memory_ready || self.loading || self.blocks_external_navigation()
+            || self.menu_lease.is_some() || self.display_panel || self.is_composing(cx)
+            || cx.has_active_drag() || !window.is_window_active()
+            || !self.host.native_clipboard_list_presented()
+        {
+            return None;
+        }
+        let scope = self.favorite_scope();
+        if self.rendered_scope.as_ref() != Some(&scope) {
+            return None;
+        }
+        let target = panel_folder_target(
+            self.memory.layout, self.folder.as_deref(), &self.selected, &self.selected_path,
+            &self.tree_rows, &self.tree,
+        )?;
+        Some(PanelPress {
+            target,
+            path: self.selected_path.clone(),
+            scope,
+            revision: self.tree.drag_revision.clone(),
+            session: self.native_session,
+            generation: self.generation,
+            presentation: self.host.native_clipboard_presentation_stamp(),
+        })
+    }
+
     /// Footer (DESIGN 2026-10-14): sidebar toggle and count on the left; add,
     /// sort, list/tree, panel, cloud editor, list display and app settings on the right.
     fn footer(
@@ -4495,6 +4580,28 @@ impl NativeFavoritesView {
                 )
                 .tooltip(favorite_tooltip(tip.into(), tokens.clone(), self.dark))
         };
+        let panel = button("favorite-open-panel", "open-panel", false, tr("打开面板", "Open panel"));
+        #[cfg(target_os = "macos")]
+        let panel = panel
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.panel_press = this.panel_request(window, cx);
+            }))
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                let pressed = this.panel_press.take();
+                let Some(request) = this.panel_request(window, cx) else { return };
+                if let gpui::ClickEvent::Mouse(click) = event {
+                    if click.down.button != MouseButton::Left || click.up.button != MouseButton::Left
+                        || pressed.as_ref() != Some(&request)
+                    {
+                        return;
+                    }
+                }
+                cx.emit(FavoritesEvent::OpenPanel(request.target));
+            }));
+        #[cfg(not(target_os = "macos"))]
+        let panel = panel.on_click(cx.listener(|this, _, _, cx| {
+            cx.emit(FavoritesEvent::OpenPanel(this.folder.clone().unwrap_or_default()))
+        }));
         let count = self.visible.len().max(
             self.total
                 + if layout.is_tree() {
@@ -4599,12 +4706,7 @@ impl NativeFavoritesView {
                     this.choose_layout(layout.with_tree(!layout.is_tree()), cx)
                 })),
             )
-            .child(
-                button("favorite-open-panel", "open-panel", false, tr("打开面板", "Open panel"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.emit(FavoritesEvent::OpenPanel(this.folder.clone().unwrap_or_default()))
-                    })),
-            )
+            .child(panel)
             .child(
                 button("favorite-cloud-editor", "cloud", false, tr("打开云端编辑器", "Open cloud editor"))
                     .on_click(cx.listener(|this, _, _, cx| open_cloud_editor(&this.host, cx))),
@@ -5454,6 +5556,53 @@ mod tests {
             "isFolder":folder,"childrenCount":0,"createTime":"2026-10-12T00:00:00Z","updateTime":"2026-10-12T00:00:00Z",
             "sourceProcessName":"","fileCount":0,"filePaths":[],"textLength":null,"imRichOrigin":null,"imRichSegments":[]})).unwrap()
     }
+    #[test]
+    fn macos_favorites_panel_uses_the_visible_tree_occurrence_and_rejects_stale_targets() {
+        let mut tree = FavoriteTree::default();
+        let path = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        for row in [
+            item("one", "", true), item("two", "", true), item("sub", "two", true),
+            item("shared", "one", false), item("note", "", false),
+        ] {
+            tree.items.insert(row.id.clone(), row);
+        }
+        tree.children_by_id.insert("one".into(), path(&["shared"]));
+        tree.children_by_id.insert("two".into(), path(&["sub"]));
+        tree.children_by_id.insert("sub".into(), path(&["shared", "missing"]));
+        let rows = favorites_tree::project_tree(
+            TreeGraph {
+                items: &tree.items,
+                roots: &path(&["one", "two", "note"]),
+                children_by_id: &tree.children_by_id,
+            },
+            ProjectionOptions::new(&HashSet::from([
+                path(&["one"]), path(&["two"]), path(&["two", "sub"]),
+            ])),
+        ).rows;
+        let target = |id: &str, occurrence: &[&str]| {
+            panel_folder_target(LayoutMode::Tree, None, id, &path(occurrence), &rows, &tree)
+        };
+        assert_eq!(target("sub", &["two", "sub"]).as_deref(), Some("sub"));
+        assert_eq!(target("shared", &["one", "shared"]).as_deref(), Some("one"));
+        assert_eq!(target("shared", &["two", "sub", "shared"]).as_deref(), Some("sub"));
+        assert_eq!(target("", &[]).as_deref(), Some(""));
+        assert_eq!(target("note", &["note"]).as_deref(), Some(""));
+        assert!(target("missing", &["two", "sub", "missing"]).is_none());
+        assert!(target("shared", &["two", "shared"]).is_none());
+        assert!(target("shared", &[]).is_none());
+        assert!(target("", &["one"]).is_none());
+        assert!(target("two", &["one"]).is_none());
+        for layout in [LayoutMode::List, LayoutMode::SidebarList, LayoutMode::SidebarTree] {
+            assert_eq!(
+                panel_folder_target(layout, Some("one"), "two", &path(&["two"]), &rows, &tree)
+                    .as_deref(),
+                Some("one"),
+            );
+            assert!(panel_folder_target(layout, Some("gone"), "", &[], &rows, &tree).is_none());
+            assert!(panel_folder_target(layout, Some("shared"), "", &[], &rows, &tree).is_none());
+        }
+    }
+
     #[test]
     fn action_icons_have_distinct_resources_and_revision_keys_even_in_same_kind() {
         cliphost_core::force_headless(true);

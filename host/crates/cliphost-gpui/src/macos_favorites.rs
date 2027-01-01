@@ -73,12 +73,13 @@ fn popup_with_version(
     }
     async move {
         let (index, version, clicked) = rx.await.ok()?;
-        let index = usize::try_from(index).ok()?;
-        enabled
-            .get(index)
-            .copied()?
-            .then_some((index, version, clicked))
+        Some((native_choice_index(&enabled, index)?, version, clicked))
     }
+}
+
+fn native_choice_index(enabled: &[bool], index: i32) -> Option<usize> {
+    let index = usize::try_from(index).ok()?;
+    enabled.get(index).copied()?.then_some(index)
 }
 
 pub(crate) type Choice = (&'static str, &'static str);
@@ -278,6 +279,9 @@ pub(crate) fn choices(
                 entries.push(("reveal-file", tr("在 Finder 中显示", "Show in Finder")));
             }
             entries.push(SEPARATOR);
+        }
+        if folder {
+            entries.push(("open-panel", tr("在收藏面板中打开", "Open in Favorites Panel")));
         }
         if folder || text || image {
             entries.push((
@@ -1140,6 +1144,11 @@ impl NativeFavoritesView {
                 {
                     return;
                 }
+                if key == "open-panel" && (id.trim().is_empty()
+                    || !this.action_tree().items.get(&id).is_some_and(|item| item.is_folder))
+                {
+                    return;
+                }
                 if let Some(action) = image_command(key) {
                     if !matches!(action, ItemAction::Inspect | ItemAction::Recognize)
                         && !crate::macos_capture_feature::current(capture_epoch)
@@ -1404,6 +1413,26 @@ mod tests {
     }
 
     #[test]
+    fn macos_favorites_panel_command_uses_the_voiceover_folder_index_without_clipboard_actions() {
+        for full in [true, false] {
+            let mut items = choices(Some(("Favorite", true)), full, true, None);
+            filter_capture_tools(&mut items, false);
+            add_return_actions(&mut items, Some(Mode::WithPlainText));
+            let enabled: Vec<_> = items.iter().map(|entry| !entry.1.is_empty()).collect();
+            let index = items.iter().position(|item| item.0 == "open-panel").unwrap();
+            assert_eq!(native_choice_index(&enabled, index as i32), Some(index));
+            assert_eq!(clipboard_indices(&items, "folder-id", full), [-1, -1]);
+            assert_eq!(native_choice_index(&enabled, -1), None);
+            assert_eq!(native_choice_index(&enabled, items.len() as i32), None);
+            let separator = items.iter().position(|item| item.0.is_empty()).unwrap();
+            assert_eq!(native_choice_index(&enabled, separator as i32), None);
+            for row in [None, Some(("Directory", false)), Some(("Text", false)), Some(("Image", false))] {
+                assert!(!keys(row, full).contains(&"open-panel"));
+            }
+        }
+    }
+
+    #[test]
     fn macos_favorites_additions_are_local_and_do_not_read_the_clipboard() {
         assert!(!interactive());
         assert_eq!(
@@ -1615,7 +1644,9 @@ mod tests {
     fn macos_favorites_only_offer_supported_row_commands() {
         let management = ["edit", "rename", "move", "delete"];
         let portable = ["export-favorites", "edit", "rename", "move", "delete"];
-        assert_eq!(keys(Some(("Favorites", true)), true), portable);
+        let folder = keys(Some(("Favorites", true)), true);
+        assert_eq!(folder[0], "open-panel");
+        assert_eq!(&folder[1..], &portable);
         assert_eq!(keys(Some(("QuickerAction", false)), true), management);
         for kind in ["Text", "Html", "QQRichText", "Link"] {
             let actions = keys(Some((kind, false)), true);

@@ -1011,6 +1011,27 @@ impl PanelWindow {
         #[cfg(not(windows))]
         let _ = (index, id, lifetime, session, event, window, cx);
     }
+    /// Repeated launches from a shortcut or the menu should bring the
+    /// existing pane forward without discarding a search or a draft.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn raise_for_launch(handle: WindowHandle<Self>, folder: &str, cx: &mut App) -> bool {
+        handle.update(cx, |view, window, _| {
+            if !view.current() { return false; }
+            if !folder.is_empty() && view.page["currentFavorId"].as_str() != Some(folder)
+                && view.dialog.is_none() && view.settings_forms.is_none()
+                && !view.busy && !view.picker_guard && !view.dragging && !view.native_dragging
+            {
+                return false;
+            }
+            if view.pending_local_close.is_none() {
+                if let Err(error) = platform::activate(window) {
+                    log::warn!("Cannot bring the favorites panel forward: {error}");
+                }
+            }
+            true
+        }).unwrap_or(false)
+    }
+
     pub fn show(
         existing: &mut Option<WindowHandle<Self>>,
         host: Arc<HostState>,

@@ -10,6 +10,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_typography.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smooth.h");
         println!("cargo:rerun-if-changed=src/macos_editor_blend.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_stroke_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_language.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_record_store.h");
@@ -47,6 +48,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_preset_store.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
         println!("cargo:rerun-if-changed=src/macos_editor_find.h");
+        println!("cargo:rerun-if-changed=src/macos_find_marks.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_find_marks_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_ocr_filter.h");
         println!("cargo:rerun-if-changed=src/macos_editor_ocr_filter_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_document.h");

@@ -456,6 +456,37 @@ int rustshot_editor_demo(void) {
             ecDemoFrame(ink,@"blend",mode,[active convertPoint:center toView:ink],NO);
             if (!mode) [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEBarAlpha]];
         }
+        // Use a fresh, in-memory profile so neither the old highlight nor
+        // user preferences can affect the line-mode and numbering controls.
+        RSECanvas *stroke = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        stroke.overlay = YES;
+        stroke.source = v.source;
+        stroke.toolPresets = [RSEToolPresets new];
+        [stroke.toolPresets remember:RSENumber changes:@{@"font":@28, @"family":@"Menlo", @"regular":@1}];
+        window.contentView = stroke;
+        [stroke configure];
+        stroke.selection = NSMakeRect(76,42,1048,568);
+        stroke.tool = RSEHighlight;
+        [stroke refresh];
+        [stroke layoutSubtreeIfNeeded];
+        [stroke pressStripButton:(RSEBarButton *)[stroke visibleCommand:RSEBarStraight]];
+        [stroke mouseDown:rseLassoEvent(stroke,NSEventTypeLeftMouseDown,123,384)];
+        [stroke mouseDragged:rseLassoEvent(stroke,NSEventTypeLeftMouseDragged,420,371)];
+        [stroke mouseUp:rseLassoEvent(stroke,NSEventTypeLeftMouseUp,420,371)];
+        [stroke layoutSubtreeIfNeeded];
+        RSEBarButton *straight = (RSEBarButton *)[stroke visibleCommand:RSEBarStraight];
+        if (!straight.selectedTool || !straight.image || stroke.marks.count != 1 ||
+            stroke.marks.firstObject.path) return 42;
+        NSPoint tip = NSMakePoint(NSMidX(straight.bounds),NSMidY(straight.bounds));
+        ecDemoFrame(stroke,@"stroke",0,[straight convertPoint:tip toView:stroke],NO);
+        [stroke invoke:RSENumber];
+        [stroke mouseDown:rseLassoEvent(stroke,NSEventTypeLeftMouseDown,471,376)];
+        [stroke mouseUp:rseLassoEvent(stroke,NSEventTypeLeftMouseUp,471,376)];
+        [stroke layoutSubtreeIfNeeded];
+        RSEBarButton *family = (RSEBarButton *)[stroke visibleCommand:RSEBarFamily];
+        if (!family || stroke.marks.lastObject.tool != RSENumber) return 43;
+        tip = NSMakePoint(NSMidX(family.bounds),NSMidY(family.bounds));
+        ecDemoFrame(stroke,@"stroke",1,[family convertPoint:tip toView:stroke],NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

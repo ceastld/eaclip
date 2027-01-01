@@ -172,9 +172,20 @@ impl ContextMenuPopup {
         tokens: &DesignTokens,
         cx: &mut gpui::AsyncApp,
     ) {
+        Self::exercise_mac_favorite_menu(host, tokens, false, cx).await;
+        Self::exercise_mac_favorite_menu(host, tokens, true, cx).await;
+    }
+
+    #[cfg(debug_assertions)]
+    async fn exercise_mac_favorite_menu(
+        host: &HostState,
+        tokens: &DesignTokens,
+        folder: bool,
+        cx: &mut gpui::AsyncApp,
+    ) {
         assert!(cliphost_core::is_headless());
-        let items =
-            crate::favorites::macos_favorites::choices(Some(("Image", false)), true, false, None);
+        let row = if folder { ("Favorites", true) } else { ("Image", false) };
+        let items = crate::favorites::macos_favorites::choices(Some(row), true, false, None);
         let labels: Vec<_> = items.iter().map(|item| item.1.to_owned()).collect();
         let (tx, mut rx) = oneshot::channel();
         let lease = crate::menu::next_lease();
@@ -214,23 +225,40 @@ impl ContextMenuPopup {
                 handle
                     .update(app, |view, window, cx| {
                         let history = view.history.as_ref().unwrap();
-                        assert_eq!(history.active, Some(Target::Action("copy-only")));
                         assert!(history.groups.primary.iter().any(|a| a.key == "edit"));
-                        view.history_pointer_focus(Target::Action("image-tools"), window, cx);
-                        assert!(view.history_key("right", window, cx));
+                        if folder {
+                            assert_eq!(history.groups.rows[0].key, "open-panel");
+                            assert!(view.history_key("ctrl-c", window, cx));
+                            assert!(!view.history.as_ref().unwrap().finished);
+                            view.history_pointer_focus(Target::Action("open-panel"), window, cx);
+                        } else {
+                            assert_eq!(history.active, Some(Target::Action("copy-only")));
+                            view.history_pointer_focus(Target::Action("image-tools"), window, cx);
+                            assert!(view.history_key("right", window, cx));
+                        }
                     })
                     .unwrap();
                 draw(app);
                 handle
             })
             .unwrap();
-        Self::exercise_child_click(handle, "image-measure", "favorites-menu-light.png", cx).await;
+        if folder {
+            Self::exercise_card_click(
+                handle, Target::Action("open-panel"), "favorites-folder-menu-light.png", cx,
+            ).await;
+        } else {
+            Self::exercise_child_click(handle, "image-measure", "favorites-menu-light.png", cx).await;
+        }
         let (index, version, _) = rx.try_recv().unwrap().unwrap();
-        assert_eq!(items[index].0, "measure");
+        assert_eq!(items[index].0, if folder { "open-panel" } else { "measure" });
         assert_eq!(version, -1);
         assert!(host.release_native_context_menu(lease));
         cx.update(|app| Self::hide(handle, app)).unwrap();
-        println!("Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.");
+        if folder {
+            println!("Shared GPUI favorites menu opened the folder command on Metal without touching the clipboard.");
+        } else {
+            println!("Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.");
+        }
     }
 }
 
@@ -293,6 +321,15 @@ mod tests {
                 if row.is_some_and(|(_, folder)| folder) {
                     assert_eq!(groups.primary[0].key, "edit");
                     assert!(!indices.contains_key("copy-only"));
+                    assert_eq!(groups.rows[0].key, "open-panel");
+                    let (index, version, _) = choose(
+                        &indices, [-1, -1], MenuSelection::Action("open-panel"),
+                        || panic!("opening a folder cannot read the clipboard"),
+                    ).unwrap();
+                    assert_eq!(items[index].0, "open-panel");
+                    assert_eq!(version, -1);
+                } else {
+                    assert!(!indices.contains_key("open-panel"));
                 }
             }
         }

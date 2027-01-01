@@ -36,10 +36,20 @@
     NSRect crop = self.selection;
     return ^BOOL(NSInteger tag) {
         RSECanvas *v = weak;
-        if ((tag != RSEBarAlpha && tag != RSEBarMultiply) || !v.canBlend ||
+        if (!v.canBlend ||
             v.window != owner || (owner && owner.contentView != v) || v.editRevision != revision ||
             v.tool != tool || [v.toolPresets style:tool] != style || v.marks != marks || v.picks != picks ||
             v.source != source || v.shape != shape || !NSEqualRects(v.selection,crop)) return NO;
+        if (tag == RSEBarFreehand || tag == RSEBarStraight) {
+            if (tool != RSEHighlight || picks.count) return NO;
+            uint32_t shape = tag == RSEBarStraight ? RSEStrokeLine : RSEStrokeFreehand;
+            if ([style[@"stroke"] unsignedIntValue] == shape) return YES;
+            v.parameterWheel = nil;
+            [v rememberParameters:@{@"stroke":@(shape)}];
+            [v refresh];
+            return YES;
+        }
+        if (tag != RSEBarAlpha && tag != RSEBarMultiply) return NO;
         BOOL multiply = tag == RSEBarMultiply;
         uint32_t mode = multiply ? RSEBlendMultiply : RSEBlendAlpha;
         uint32_t percent = rustshot_highlighter_style(mode).percent;
@@ -65,30 +75,41 @@
     };
 }
 - (NSString *)blendTitle:(NSInteger)tag {
+    if (tag == RSEBarFreehand) return rseBarText(@"手绘",@"Freehand");
+    if (tag == RSEBarStraight) return rseBarText(@"拉直",@"Straight");
     return tag == RSEBarMultiply ? rseBarText(@"正片叠底",@"Multiply") :
         rseBarText(@"透明叠加",@"Overlay");
+}
+- (NSString *)strokeTip:(NSInteger)tag {
+    return tag == RSEBarStraight ?
+        rseBarText(@"拉直 · 连续画直线，按住 ⇧ 吸附 45°",@"Straight · Draw lines. Hold ⇧ to snap to 45° steps.") :
+        rseBarText(@"手绘 · 按住 ⇧ 起笔可临时画直线",@"Freehand · Start with ⇧ for one snapped line.");
 }
 - (void)chooseHighlighterBlend:(NSMenuItem *)item {
     RSEBlendCommit commit = item.representedObject;
     if (commit && item.enabled) commit(item.tag);
 }
-- (NSMenu *)blendMenu {
+- (NSMenu *)highlighterMenu:(BOOL)stroke {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
     NSControlStateValue state = self.multiplyState;
+    NSInteger active = state == NSControlStateValueOn ? RSEBarMultiply : RSEBarAlpha;
+    if (stroke) active = [[self.toolPresets style:RSEHighlight][@"stroke"] boolValue] ? RSEBarStraight : RSEBarFreehand;
     RSEBlendCommit commit = self.blendCommit;
-    for (NSNumber *key in @[@(RSEBarMultiply),@(RSEBarAlpha)]) {
+    NSArray *choices = stroke ? @[@(RSEBarFreehand),@(RSEBarStraight)] : @[@(RSEBarMultiply),@(RSEBarAlpha)];
+    for (NSNumber *key in choices) {
         NSInteger tag = key.integerValue;
         NSMenuItem *item = [menu addItemWithTitle:[self blendTitle:tag]
             action:@selector(chooseHighlighterBlend:) keyEquivalent:@""];
-        item.enabled = self.canBlend;
+        item.enabled = self.canBlend && (!stroke || (self.tool == RSEHighlight && !self.picks.count));
+        if (stroke) item.toolTip = [self strokeTip:tag];
         item.tag = tag;
         item.target = self;
         item.image = rseSharedIcon(key);
         item.state = state == NSControlStateValueMixed ? state :
-            ((state == NSControlStateValueOn) == (tag == RSEBarMultiply) ?
-                NSControlStateValueOn : NSControlStateValueOff);
+            (tag == active ? NSControlStateValueOn : NSControlStateValueOff);
         item.representedObject = commit;
     }
     return menu;
 }
+- (NSMenu *)blendMenu { return [self highlighterMenu:NO]; }

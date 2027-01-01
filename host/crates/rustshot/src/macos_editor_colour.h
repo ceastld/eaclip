@@ -9,6 +9,8 @@ static BOOL rseHighlighter(RSETool tool) {
 enum { RSEBlendLegacy, RSEBlendMultiply, RSEBlendAlpha, RSEBlendInitial };
 typedef struct { uint32_t multiply, rgb, percent; float alpha; } RSEBlendStyle;
 extern RSEBlendStyle rustshot_highlighter_style(uint32_t mode);
+enum { RSEStrokeFreehand, RSEStrokeLine, RSEStrokeLocked };
+extern uint32_t rustshot_highlighter_gesture(uint32_t shape, bool shift);
 typedef BOOL (^RSEBlendCommit)(NSInteger tag);
 
 static uint32_t rseBlendMode(NSDictionary *style) {

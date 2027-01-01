@@ -3,12 +3,13 @@
 // by the system Find pasteboard, search history or a user preference.
 @interface RSPinFind : NSPanel <NSTextFieldDelegate, NSWindowDelegate>
 @property(nonatomic,weak) RSPinCanvas *canvas;
-@property(nonatomic,weak) NSImage *image;
+@property(nonatomic,strong) RSPinSelection *markSource;
+@property(nonatomic) RSFindInk ink;
 @property(nonatomic,weak) RSPinReading *reading;
-@property(nonatomic) NSUInteger epoch, generation, index;
+@property(nonatomic) NSUInteger index;
 @property(nonatomic) BOOL leaveReading, restoreTemporary, waiting;
 @property(nonatomic,strong) NSTextField *field, *status;
-@property(nonatomic,strong) NSButton *previous, *nextButton, *selectButton, *highlight;
+@property(nonatomic,strong) NSButton *previous, *nextButton, *selectButton, *highlight, *markOptions;
 @property(nonatomic,strong) RSPinHits *hits;
 @property(nonatomic,copy) NSString *query;
 - (instancetype)initForCanvas:(RSPinCanvas *)canvas;
@@ -19,6 +20,7 @@
 - (void)dismiss;
 - (void)step:(BOOL)backward;
 - (NSArray<NSValue *> *)boxesToMark;
+- (NSMenu *)markMenu;
 @end
 
 @implementation RSPinFind
@@ -30,8 +32,9 @@
     return view && view.find == self && pin.contentView == view && pin.visible &&
         !pin.finishingPin && !pin.ignoresMouseEvents && !pin.working && !pin.input &&
         !pin.redacting && !pin.privacy.current && !view.reading.reviewing &&
-        view.tool == RSReadText && view.reading == _reading && _image && pin.picture == _image &&
-        pin.contentEpoch == _epoch && shelf().generation == _generation &&
+        view.tool == RSReadText && view.reading == _reading &&
+        _markSource.image && pin.picture == _markSource.image && _markSource.png && pin.png == _markSource.png &&
+        pin.contentEpoch == _markSource.epoch && shelf().generation == _markSource.generation &&
         !shelf().confirming && !shelf().recent.terminating && [shelf().pins containsObject:pin];
 }
 - (NSButton *)actionButton:(SEL)action rect:(NSRect)rect {
@@ -42,7 +45,7 @@
     return button;
 }
 - (instancetype)initForCanvas:(RSPinCanvas *)canvas {
-    self = [super initWithContentRect:NSMakeRect(0,0,384,80)
+    self = [super initWithContentRect:NSMakeRect(0,0,440,80)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskUtilityWindow|
                   NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
     if (!self) return nil;
@@ -56,19 +59,18 @@
     self.level = pin.level;
     self.sharingType = NSWindowSharingNone;
     _canvas = canvas;
-    _image = pin.picture;
-    _epoch = pin.contentEpoch;
-    _generation = shelf().generation;
+    _markSource = [RSPinSelection sourceForPin:pin];
+    _ink = (RSFindInk){RSFindHighlight,canvas.textMarkColor};
     _reading = canvas.reading;
     _waiting = !_reading && (canvas.direct.request || canvas.readingRequest);
     _field = [NSTextField textFieldWithString:@""];
     _field.usesSingleLineMode = YES;
-    _field.frame = NSMakeRect(10,45,196,24);
+    _field.frame = NSMakeRect(10,45,252,24);
     _field.delegate = self;
     [self.contentView addSubview:_field];
     self.initialFirstResponder = _field;
-    _previous = [self actionButton:@selector(previousHit:) rect:NSMakeRect(210,41,84,32)];
-    _nextButton = [self actionButton:@selector(nextHit:) rect:NSMakeRect(292,41,84,32)];
+    _previous = [self actionButton:@selector(previousHit:) rect:NSMakeRect(266,41,84,32)];
+    _nextButton = [self actionButton:@selector(nextHit:) rect:NSMakeRect(348,41,84,32)];
     _status = [NSTextField labelWithString:@""];
     _status.frame = NSMakeRect(12,11,157,20);
     _status.font = [NSFont systemFontOfSize:12];
@@ -76,6 +78,7 @@
     [self.contentView addSubview:_status];
     _selectButton = [self actionButton:@selector(selectHit:) rect:NSMakeRect(171,5,84,32)];
     _highlight = [self actionButton:@selector(markHits:) rect:NSMakeRect(254,5,122,32)];
+    _markOptions = [self actionButton:@selector(showMarkOptions:) rect:NSMakeRect(376,5,56,32)];
     [self languageChanged:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(languageChanged:)
         name:RSUILanguageDidChange object:nil];
@@ -90,9 +93,7 @@
     _nextButton.toolTip = @"↩  ·  ⌘G";
     _selectButton.title = label(@"选中",@"Select");
     _selectButton.toolTip = label(@"回到贴图选中文字，可按 ⌘C 复制",@"Select the match on the pin. Use ⌘C to copy it.");
-    _highlight.title = label(@"高亮全部",@"Highlight All");
-    _highlight.toolTip = label(@"按识别框标黄所有结果，可撤销。部分文字按整词或整行标记。",
-        @"Mark all matches in yellow. Undo with ⌘Z. Some boxes cover a whole word or line.");
+    rsFindShowMark(_highlight,_markOptions,_ink,RSPinFindYellow,label);
     if (note) [self updateControls];
 }
 - (void)focus {
@@ -126,7 +127,7 @@
     BOOL active = self.current && !self.composing && _reading && [_query isEqual:self.input];
     _nextButton.enabled = _previous.enabled = active && n > 1;
     _selectButton.enabled = active && n > 0;
-    _highlight.enabled = _selectButton.enabled && !_hits.truncated && !((RSPinPanel *)_canvas.window).locked;
+    _markOptions.enabled = _highlight.enabled = _selectButton.enabled && self.boxesToMark.count > 0;
     if (_waiting) _status.stringValue = label(@"正在本机识字…",@"Reading locally…");
     else if (!_reading) _status.stringValue = label(@"未识别到文字",@"No text recognized");
     else if (self.input.length > RSMaxFindQuery) _status.stringValue = label(@"最多 256 个 UTF-16 单元",@"Limit: 256 UTF-16 units");
@@ -198,14 +199,33 @@
     [self dismiss];
 }
 - (NSArray<NSValue *> *)boxesToMark {
-    if (!self.current || self.composing || ![_query isEqual:self.input]) return nil;
+    if (!self.current || self.composing || ![_query isEqual:self.input] || !_reading ||
+        _hits.truncated || !_hits.count || _canvas.textTracking || _canvas.readingRequest ||
+        _ink.selected != _canvas.textMarkColor || ![_markSource matchesPin:(RSPinPanel *)_canvas.window])
+        return nil;
     return _hits.boxes;
 }
+- (NSMenu *)markMenu {
+    if (!_markOptions.enabled || !self.boxesToMark.count) return nil;
+    return rsFindMarkMenu(self,@selector(chooseFindMark:),_hits,_ink,RSPinFindYellow,label);
+}
+- (void)showMarkOptions:(NSButton *)sender {
+    if (sender == _markOptions)
+        [self.markMenu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
+}
+- (void)chooseFindMark:(NSMenuItem *)item {
+    if (!_markOptions.enabled || !self.boxesToMark.count || !rsFindChooseMark(item,_hits,&_ink)) return;
+    _canvas.textMarkColor = _ink.selected;
+    rsFindShowMark(_highlight,_markOptions,_ink,RSPinFindYellow,label);
+}
 - (void)markHits:(id)sender {
-    if (!self.current || !_highlight.enabled || self.composing || ![_query isEqual:self.input]) return;
+    if (sender != _highlight || !_highlight.enabled || !self.boxesToMark.count) return;
     RSPinPanel *pin = (RSPinPanel *)_canvas.window;
+    RSPinHits *hits = _hits;
+    RSFindInk ink = _ink;
     [pin makeKeyWindow];
-    [pin transform:RSHighlightHits crop:CGRectZero];
+    if (_canvas.find == self && hits == _hits && ink.style == _ink.style && ink.selected == _ink.selected)
+        [pin transform:RSMarkHits crop:CGRectZero];
 }
 - (void)dismiss {
     RSPinCanvas *view = _canvas;

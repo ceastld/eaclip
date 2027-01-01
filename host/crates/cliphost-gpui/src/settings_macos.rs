@@ -70,7 +70,7 @@ pub(super) fn project_schema(id: &str, mut form: Value) -> Value {
     #[cfg(feature = "fusion")]
     if id == HOME_PAGE {
         form["fields"] = json!([
-            {"key":"quickOpen","label":tr("剪贴板与收藏", "Clipboard and favorites"),"description":"便捷复制 搜索历史与收藏 clipboard quick copy history favorites"},
+            {"key":"quickOpen","label":tr("剪贴板与收藏", "Clipboard and favorites"),"description":"便捷复制 搜索历史与收藏 超级面板 打开收藏面板 clipboard quick copy history favorites panel"},
             {"key":"captureEnabled","label":tr("截图与录屏", "Screen capture"),"description":"功能选择 纯剪贴板 开启截图 关闭截图 录屏 剪贴板模式 enable capture disable capture screenshot recording clipboard only"},
             {"key":"capture","label":tr("截图与录屏", "Screen capture"),"description":"区域截图 截图标注 主屏 跨屏 快速保存 截图设置 保存与输出 录屏 贴图 识别并复制 OCR capture screenshot screen recording pin"},
             {"key":"tools","label":tr("素材与工具", "Media & tools"),"description":"图库 贴图管理 图片工具 拼图 GIF 调整图片 图片转 PDF library pins image tools"},
@@ -558,7 +558,7 @@ mod tests {
         let order = [HOME_PAGE.to_owned()];
         let mut index = SettingsSearchIndex::default();
         index_settings_schema(&mut index, HOME_PAGE, home_page_label(), &schema);
-        for term in ["OCR", "录屏", "贴图管理", "便捷复制", "拼图", "GIF", "图片转 PDF",
+        for term in ["OCR", "录屏", "贴图管理", "便捷复制", "收藏面板", "favorites panel", "拼图", "GIF", "图片转 PDF",
             "全局快捷键", "列表回贴", "paste back", "保存与输出"] {
             let hits = index.matches(term, &order);
             assert_eq!(hits.len(), 1, "{term}");
