@@ -16,7 +16,7 @@
     return [NSString stringWithFormat:@"%ld°",(long)self.stripAngle];
 }
 
-- (void)applyAngleButton:(RSEAngleButton *)button {
+- (void)applyAngleButton:(RSEValueButton *)button {
     RSEStrip *bar = self.captureBar;
     NSButton *anchor = bar.flyoutOwner;
     NSInteger index = button.tag-RSEBarAngleFirst;
@@ -66,7 +66,7 @@
         CGFloat cell = absolute ? 39.2 : 68;
         CGFloat x = 12 + (absolute ? i : i-5)*(cell+4);
         CGFloat y = (compact ? 42 : 48) + (absolute ? 0 : (compact ? 34 : 38));
-        RSEAngleButton *entry = [[RSEAngleButton alloc] initWithFrame:
+        RSEValueButton *entry = [[RSEValueButton alloc] initWithFrame:
             NSMakeRect(round(x),y,round(x+cell)-round(x),28)];
         entry.tag = RSEBarAngleFirst+i;
         entry.target = self;
@@ -128,8 +128,8 @@
         BOOL (^press)(NSButton *) = ^BOOL(NSButton *b) {
             return b.enabled && [b sendAction:b.action to:b.target];
         };
-        RSEAngleButton *(^choice)(NSInteger) = ^RSEAngleButton *(NSInteger i) {
-            return (RSEAngleButton *)[bar.flyout viewWithTag:RSEBarAngleFirst+i];
+        RSEValueButton *(^choice)(NSInteger) = ^RSEValueButton *(NSInteger i) {
+            return (RSEValueButton *)[bar.flyout viewWithTag:RSEBarAngleFirst+i];
         };
         BOOL (^choose)(NSInteger) = ^BOOL(NSInteger i) {
             return press(field()) && press(choice(i)) && !bar.flyout;
@@ -137,23 +137,23 @@
         for (NSNumber *zh in @[@NO,@YES]) {
             rseTestToolbarChinese = zh;
             NSButton *anchor = field();
-            if (![anchor isKindOfClass:RSEAngleButton.class] || !anchor.image ||
+            if (![anchor isKindOfClass:RSEValueButton.class] || !anchor.image ||
                 ![anchor.title isEqual:@"0°"] || ![anchor.toolTip containsString:zh.boolValue ? @"角度" : @"Angle"] ||
                 !NSContainsRect(bar.properties.bounds,anchor.frame) || NSHeight(anchor.frame) != 28 ||
                 ![self visibleCommand:RSEObjects] || !press(anchor)) return 3830;
             if (!bar.flyout || !NSContainsRect(self.bounds,bar.flyout.frame) ||
                 !NSEqualSizes(bar.flyout.frame.size,NSMakeSize(236,170)) ||
                 NSIntersectsRect(bar.flyout.frame,bar.frame) || NSIntersectsRect(bar.flyout.frame,bar.properties.frame) ||
-                bar.flyoutOwner != anchor || !((RSEAngleButton *)anchor).selectedTool ||
+                bar.flyoutOwner != anchor || !((RSEValueButton *)anchor).selectedTool ||
                 !choice(2).selectedTool || !choice(5).image || !choice(6).image) return 3831;
             for (NSInteger i=0; i<8; ++i) {
-                RSEAngleButton *entry = choice(i);
+                RSEValueButton *entry = choice(i);
                 if (!entry.enabled || !entry.accessibilityLabel.length ||
                     !NSContainsRect(bar.flyout.bounds,entry.frame)) return 3832;
                 for (NSInteger j=0; j<i; ++j)
                     if (NSIntersectsRect(entry.frame,choice(j).frame)) return 3833;
             }
-            if (!press(anchor) || bar.flyout || ((RSEAngleButton *)anchor).selectedTool) return 3834;
+            if (!press(anchor) || bar.flyout || ((RSEValueButton *)anchor).selectedTool) return 3834;
         }
         NSUInteger count = self.history.count;
         const NSInteger order[] = {1,4,0,3,5,6,7,2};
@@ -169,7 +169,7 @@
         if (self.picked.rotation) return 3844;
         count = self.history.count;
         if (!press(field())) return 3845;
-        RSEAngleButton *old = choice(3);
+        RSEValueButton *old = choice(3);
         self.picks = nil;
         [self applyAngleButton:old];
         if (self.history.count != count || bar.flyout || field()) return 3846;

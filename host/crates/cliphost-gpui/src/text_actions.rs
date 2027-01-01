@@ -74,6 +74,7 @@ fn regex_bit(id: &str) -> u64 {
         "Multiline" => 2,
         "ExplicitCapture" => 4,
         "Singleline" => 16,
+        "IgnorePatternWhitespace" => 32,
         "RightToLeft" => 64,
         _ => 0,
     }
@@ -1106,6 +1107,12 @@ impl TextActionsPage {
                             "Use (?<id>[0-9]+) to capture digits and ${id} in replacements. Unnamed groups do not count toward capture numbers.",
                         )));
                     }
+                    if flags & regex_bit("IgnorePatternWhitespace") != 0 {
+                        body = body.child(div().text_size(px(11.)).text_color(color(&t.text_muted)).child(tr(
+                            "查找模式中用 # 写行尾注释。要匹配空格或井号，可写 [ ] 或 [#]。",
+                            "Use # for line comments in the pattern. Match a space with [ ] or a number sign with [#].",
+                        )));
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 if draft["data"]["UseRegex"] == true {
@@ -1358,6 +1365,7 @@ mod tests {
             assert_eq!(default_data(kind)["ObjType"], object_type);
         }
         assert_eq!(regex_bit("ExplicitCapture"), 4);
+        assert_eq!(regex_bit("IgnorePatternWhitespace"), 32);
         assert_eq!(default_data("SingleReplace")["Options"], 0);
         assert_eq!(regex_bit("RightToLeft"), 64);
         assert_eq!(default_data("SingleReplace")["EscapeReplaceMent"], true);

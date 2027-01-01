@@ -40,6 +40,7 @@ const REGEX_OPTIONS: &[(&str, &str)] = &[
     ("Singleline", "单行模式"),
     ("RightToLeft", "从右向左"),
     ("ExplicitCapture", "只捕获命名组"),
+    ("IgnorePatternWhitespace", "忽略模式空白和注释"),
 ];
 
 pub fn type_options() -> Vec<Value> {
@@ -577,6 +578,7 @@ mod tests {
         assert!(list["internalTypes"].as_array().unwrap().iter().any(|t| t["id"] == "FormatJson"));
         assert!(list["regexOptions"].as_array().unwrap().iter().any(|t| t["id"] == "IgnoreCase"));
         assert!(list["regexOptions"].as_array().unwrap().iter().any(|t| t["id"] == "ExplicitCapture"));
+        assert!(list["regexOptions"].as_array().unwrap().iter().any(|t| t["id"] == "IgnorePatternWhitespace"));
         assert_eq!(
             upsert(&mut actions, &json!({})).unwrap_err(),
             "Unsupported text action type: "

@@ -188,6 +188,8 @@ function regexOptionBit(optionId: string): number {
       return 0x4;
     case "Singleline":
       return 0x10;
+    case "IgnorePatternWhitespace":
+      return 0x20;
     case "RightToLeft":
       return 0x40;
     default:

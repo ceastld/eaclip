@@ -183,6 +183,48 @@ pub(crate) fn color_size(with_opacity: bool) -> (f32, f32) {
     (236., if with_opacity { 198. } else { 160. })
 }
 
+/// Two-option property menus use the same spacing on both platforms.
+pub(crate) mod choice {
+    pub(crate) const PADDING: f32 = 4.;
+    pub(crate) const ROW_HEIGHT: f32 = 32.;
+    pub(crate) const ROW_GAP: f32 = 1.;
+    pub(crate) const LEFT: f32 = 4.;
+    pub(crate) const RIGHT: f32 = 8.;
+    pub(crate) const ITEM_GAP: f32 = 6.;
+    pub(crate) const SIZE: (f32, f32) = (164., 2. * (ROW_HEIGHT + ROW_GAP + PADDING));
+}
+
+/// Row rectangle in panel coordinates, then the icon, label and check x
+/// offsets relative to the row and the icon size, all in logical points.
+///
+/// # Safety
+/// A non-null output must hold eight floats. Reject stale indices without writing.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_property_choice_row(index: u32, out: *mut f32) -> bool {
+    if index >= 2 || out.is_null() {
+        return false;
+    }
+    // CaptureView::panel has a 1 pt border. The generic GPUI menu row
+    // centers its 16 pt glyph in a 30 pt slot and trails a 16 pt check.
+    let inset = 1. + choice::PADDING;
+    let width = choice::SIZE.0 - 2. * inset;
+    let slot = 30.;
+    let icon = 16.;
+    let values = [
+        inset,
+        inset + index as f32 * (choice::ROW_HEIGHT + choice::ROW_GAP),
+        width,
+        choice::ROW_HEIGHT,
+        choice::LEFT + (slot - icon) / 2.,
+        choice::LEFT + slot + choice::ITEM_GAP,
+        width - choice::RIGHT - icon,
+        icon,
+    ];
+    unsafe { out.cast::<[f32; 8]>().write_unaligned(values) };
+    true
+}
+
 // Shared sRGB palette in popup order, followed by the inline subset.
 // Native saved palette indices have a separate legacy order.
 pub(crate) const COLOR_PRESETS: [u32; 10] = [
@@ -369,6 +411,8 @@ unsafe extern "C" fn rustshot_property_popup(
         0 => (ANGLE_SIZE, Some(118.)),
         1 => (crate::parameter_values::POPUP_SIZE, None),
         2 => (color_size(false), None),
+        3 => (choice::SIZE, None),
+        4 => (color_size(true), None),
         _ => return false,
     };
     if result.is_null()
@@ -677,13 +721,53 @@ mod tests {
     }
 
     #[test]
+    fn shared_toolbar_popup_choice_rows_match_the_two_desktop_options() {
+        let mut row = [-1.; 8];
+        for (index, y) in [(0, 5.), (1, 38.)] {
+            assert!(unsafe { rustshot_property_choice_row(index, row.as_mut_ptr()) });
+            assert_eq!(row, [5., y, 154., 32., 11., 40., 130., 16.]);
+            assert!(row[1] + row[3] <= choice::SIZE.1 - choice::PADDING);
+        }
+        let valid = row;
+        for index in [2, u32::MAX] {
+            assert!(!unsafe { rustshot_property_choice_row(index, row.as_mut_ptr()) });
+            assert_eq!(row, valid);
+        }
+        assert!(!unsafe { rustshot_property_choice_row(0, ptr::null_mut()) });
+    }
+
+    #[test]
+    fn shared_toolbar_popup_choice_and_opacity_respect_the_image_header() {
+        let panel = |kind, overlay| {
+            property(
+                kind,
+                (800., 720.),
+                overlay,
+                [120., 270., 550., 48.],
+                [80., 220., 590., 42.],
+                (620., 244.),
+            )
+        };
+        for overlay in [false, true] {
+            assert_eq!(panel(3, overlay), Some([604., 138., 164., 74.]));
+        }
+        assert_eq!(panel(4, true), Some([552., 14., 236., 198.]));
+        assert_eq!(panel(4, false), Some([552., 326., 236., 198.]));
+    }
+
+    #[test]
     fn shared_toolbar_popup_properties_refuse_overlap_or_invalid_input_without_writes() {
         let bar = [28., 124., 420., 48.];
         let props = [20., 74., 440., 42.];
         let anchor = (80., 92.);
-        // A compact angle panel still works here, but neither full form fits.
+        // Only the compact angle panel fits here.
         assert!(property(0, (480., 260.), true, bar, props, anchor).is_some());
-        for (kind, w, h) in [(1, 300., 232.), (2, 236., 160.)] {
+        for (kind, (w, h)) in [
+            (1, crate::parameter_values::POPUP_SIZE),
+            (2, color_size(false)),
+            (3, choice::SIZE),
+            (4, color_size(true)),
+        ] {
             assert_eq!(property(kind, (480., 260.), true, bar, props, anchor), None);
             assert_eq!(
                 property(kind, (800., 720.), true, bar, props, (80., 120.)),
@@ -696,7 +780,7 @@ mod tests {
                 assert_eq!(property(kind, size, true, narrow, row, anchor), None);
             }
         }
-        assert_eq!(property(3, (800., 720.), true, bar, props, anchor), None);
+        assert_eq!(property(5, (800., 720.), true, bar, props, anchor), None);
     }
 
     #[test]

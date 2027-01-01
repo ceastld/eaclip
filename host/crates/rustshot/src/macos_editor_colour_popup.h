@@ -12,16 +12,19 @@
     if (!popup || button.superview != popup || bar.flyoutOwner.tag != RSEColour ||
         button.target != self || button.action != @selector(pressColourPopupButton:)) return;
     NSArray *info = [button.cell representedObject];
-    BOOL valid = button.enabled && !button.hidden && !popup.hidden && popup.propertyKind == RSEPopupColour &&
+    BOOL compact = popup.propertyKind == RSEPopupColourOpacity;
+    BOOL valid = button.enabled && !button.hidden && !popup.hidden && (compact || popup.propertyKind == RSEPopupColour) &&
         [self currentPropertyPopup:popup] && self.allowsCustomColour &&
         [info isKindOfClass:NSArray.class] && info.count == 2 && [info[0] isEqual:self.colourPopupState];
     BOOL custom = button.tag == RSEColour;
+    BOOL opacity = compact && button.tag == RSEBarOpacity;
     uint32_t rgb = UINT32_MAX;
     if (valid && !custom && button.tag == RSEBarSwatch && [info[1] isKindOfClass:NSNumber.class])
         rgb = rustshot_property_colour([info[1] unsignedIntValue]);
-    if (!custom && (rgb > 0xffffff || !button.swatch || rseColourRGB(button.swatch) != rgb)) valid = NO;
+    if (!custom && !opacity && (rgb > 0xffffff || !button.swatch || rseColourRGB(button.swatch) != rgb)) valid = NO;
     [bar dismiss];
     if (!valid) return;
+    if (opacity) { [self editParameterFor:RSEWheelOpacity]; return; }
     if (custom) { [self editColour]; return; }
 
     // An explicit RGB choice also applies to a mixed selection whose primary
@@ -34,8 +37,9 @@
 }
 
 - (BOOL)fillColourPopup:(RSEStrip *)popup {
+    BOOL compact = popup.propertyKind == RSEPopupColourOpacity;
     if (!self.allowsCustomColour || popup.subviews.count ||
-        !NSEqualSizes(popup.bounds.size,NSMakeSize(236,160))) return NO;
+        !NSEqualSizes(popup.bounds.size,NSMakeSize(236,compact ? 198 : 160))) return NO;
     uint32_t current = rseColourRGB(self.activeInk);
     NSTextField *title = [NSTextField labelWithString:rseBarText(@"颜色",@"Color")];
     title.frame = NSMakeRect(12,16,112,20);
@@ -95,5 +99,22 @@
     custom.target = self;
     custom.action = @selector(pressColourPopupButton:);
     [popup addSubview:custom];
+    if (compact) {
+        NSTextField *opacity = [NSTextField labelWithString:rseBarText(@"不透明度",@"Opacity")];
+        opacity.font = [NSFont systemFontOfSize:12.5];
+        opacity.textColor = rseBarColour(self,RSEForeground);
+        opacity.frame = NSMakeRect(12,163,120,20);
+        [popup addSubview:opacity];
+        RSEValueButton *value = [[RSEValueButton alloc] initWithFrame:NSMakeRect(144,158,80,28)];
+        value.tag = RSEBarOpacity;
+        value.bordered = NO;
+        value.refusesFirstResponder = YES;
+        value.compact = YES;
+        value.target = self;
+        value.action = @selector(pressColourPopupButton:);
+        [value.cell setRepresentedObject:@[state,NSNull.null]];
+        [self configureInkOpacity:value];
+        [popup addSubview:value];
+    }
     return YES;
 }

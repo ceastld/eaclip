@@ -4,7 +4,8 @@ typedef struct { uint32_t kind, index; float x, y, width, height; } RSEBarItem;
 extern size_t rustshot_toolbar_layout(size_t,float,RSEBarItem *,size_t);
 extern uint32_t rustshot_toolbar_color(bool,size_t);
 extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float,float,size_t,float *);
-enum { RSEPopupAngle, RSEPopupNumber, RSEPopupColour };
+enum { RSEPopupAngle, RSEPopupNumber, RSEPopupColour, RSEPopupChoice, RSEPopupColourOpacity };
+extern bool rustshot_property_choice_row(uint32_t,float *);
 extern bool rustshot_property_popup(uint32_t,float,float,bool,const float *,const float *,float,float,float *);
 extern uint32_t rustshot_property_colour(uint32_t);
 extern uint32_t rustshot_property_swatch(uint32_t);
@@ -169,14 +170,14 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 }
 @end
 
-// The angle field and presets follow toolbar_widgets::value_field and
+// Property fields and angle presets follow toolbar_widgets::value_field and
 // capture_property_popups::preset_button, including their 28 pt hit area.
-@interface RSEAngleButton : RSEBarButton
+@interface RSEValueButton : RSEBarButton
 @end
-@implementation RSEAngleButton
-- (void)scrollWheel:(NSEvent *)event {} // Angle has no wheel parameter.
+@implementation RSEValueButton
+- (void)scrollWheel:(NSEvent *)event {}
 - (void)drawRect:(NSRect)dirty {
-    BOOL field = self.tag == RSEBarAngle;
+    BOOL field = self.tag == RSEBarAngle || self.tag == RSEBarOpacity;
     BOOL active = self.selectedTool && !field;
     BOOL hover = self.enabled && (self.hovered || [self.cell isHighlighted]);
     NSRect b = self.bounds;
@@ -204,6 +205,34 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
         x += 10;
     }
     [self.title drawAtPoint:NSMakePoint(floor(x),floor((NSHeight(b)-label.height)/2)) withAttributes:attrs];
+}
+@end
+
+// Use the same row, icon, label and check positions as the GPUI menu.
+@interface RSEChoiceRow : RSEBarButton
+@property CGFloat iconX, labelX, checkX;
+@property BOOL keyboardFocus;
+@end
+@implementation RSEChoiceRow
+- (void)drawRect:(NSRect)dirty {
+    BOOL active = self.selectedTool || self.state == NSControlStateValueMixed;
+    BOOL hover = self.enabled && (self.hovered || self.keyboardFocus || [self.cell isHighlighted]);
+    if (hover || active) {
+        [rseBarColour(self,hover ? RSEHover : RSESelected) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:6 yRadius:6] fill];
+    }
+    NSColor *ink = rseBarColour(self,active ? RSEAccent : RSEForeground);
+    if (!self.enabled) ink = [ink colorWithAlphaComponent:.4];
+    CGFloat y = (NSHeight(self.bounds)-self.glyphSize)/2;
+    rseDrawIcon(self.image,NSMakeRect(self.iconX,y,self.glyphSize,self.glyphSize),ink);
+    NSDictionary *attrs = @{ NSFontAttributeName:[NSFont systemFontOfSize:12.5], NSForegroundColorAttributeName:ink };
+    NSSize label = [self.title sizeWithAttributes:attrs];
+    [self.title drawAtPoint:NSMakePoint(self.labelX,floor((NSHeight(self.bounds)-label.height)/2)) withAttributes:attrs];
+    if (self.selectedTool) rseDrawIcon(rseSharedIcon(@(RSEBarCheck)),NSMakeRect(self.checkX,y,16,16),ink);
+    else if (self.state == NSControlStateValueMixed) {
+        [ink setFill];
+        NSRectFill(NSMakeRect(self.checkX+3,NSMidY(self.bounds)-1,10,2));
+    }
 }
 @end
 
