@@ -226,6 +226,8 @@ unsafe extern "C" {
     fn rustshot_image_tools_fixture(planner: Planner, limits: Limits) -> i32;
     #[cfg(all(test, target_os = "macos"))]
     fn rustshot_image_adjust_fixture(limits: Limits) -> i32;
+    #[cfg(all(test, target_os = "macos"))]
+    fn rustshot_image_adjust_webp_fixture(limits: Limits) -> i32;
 }
 
 /// Present the picker, order controls and export dialog from the main thread.
@@ -403,5 +405,11 @@ mod tests {
     fn adjustment_renders_and_saves_verified_copies_without_ui() {
         assert_eq!(adjust_image(&[]), Err(ImageToolsError::Selection));
         assert_eq!(unsafe { rustshot_image_adjust_fixture(LIMITS) }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webp_adjustment_preview_saves_verified_bytes_without_ui() {
+        assert_eq!(unsafe { rustshot_image_adjust_webp_fixture(LIMITS) }, 0);
     }
 }

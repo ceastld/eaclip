@@ -28,8 +28,10 @@ png = "=0.18.1"
 pulldown-cmark = { version = "=0.13.0", default-features = false }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-# The shared sharpening kernel uses only imageops, with no codec features.
-image = { version = "0.25", default-features = false }
+# The shared sharpening kernel uses imageops. Both hosts write static WebP
+# via image-webp (lossless) and the bounded libwebp backend (lossy).
+image = { version = "0.25", default-features = false, features = ["webp"] }
+libwebp-sys = { version = "=0.14.4", default-features = false }
 # The native editor rasterizes the same embedded SVGs as the GPUI toolbar.
 resvg = { version = "=0.45.1", default-features = false }
 lyon_path = "=1.0.19"
@@ -75,8 +77,6 @@ libloading = "=0.8.9"
 sha2 = "=0.10.9"
 ureq = { version = "=2.12.1", default-features = false, features = ["tls", "native-certs"] }
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
-# 静态 WebP 有损编码使用可取消、限额输出的原生后端。
-libwebp-sys = { version = "=0.14.4", default-features = false }
 # 键盘／鼠标任意组合触发：确定性状态机与低级 Hook 适配，源码随仓库固定，见 THIRD_PARTY_NOTICES.md。
 omnitrigger-core = { path = "vendor/omnitrigger/core", version = "=0.1.0" }
 omnitrigger-windows = { path = "vendor/omnitrigger/windows", version = "=0.1.0" }

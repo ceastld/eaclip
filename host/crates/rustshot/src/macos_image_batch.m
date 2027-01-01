@@ -20,11 +20,12 @@ typedef struct { uint32_t x, y, width, height, row, column; } RSCell;
 typedef size_t (*RSPlanner)(uint32_t, uint32_t, uint32_t, const char *, const char *, RSCell *, size_t);
 typedef struct { const uint8_t *bytes; size_t len; } RSBatchPart;
 typedef struct {
-    BOOL jpeg;
+    RSStillFormat format;
     double quality;
     uint32_t longest;
     uint16_t sharpen;
     RSImageEdits edits;
+    uint64_t splitBytes; // A subimage retains the whole split source.
 } RSBatchOptions;
 
 static BOOL batchHasEdits(RSImageEdits e) {
@@ -85,7 +86,7 @@ typedef struct {
     uint16_t millisecond;
 } RSBatchMoment;
 extern bool rustshot_batch_filename(const uint8_t *, size_t, const uint8_t *, size_t,
-    RSBatchMoment, bool, uint32_t, uint32_t, size_t, uint8_t *, size_t);
+    RSBatchMoment, uint32_t, uint32_t, uint32_t, size_t, uint8_t *, size_t);
 
 static RSBatchMoment batchMoment(void) {
     NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
@@ -112,9 +113,10 @@ static BOOL batchSafeName(NSString *name) {
         strlen(name.fileSystemRepresentation) <= NAME_MAX;
 }
 
-static NSString *batchName(RSBatchNaming *rules, BOOL jpeg, ToolSize size, size_t index, NSString **failure) {
+static NSString *batchName(RSBatchNaming *rules, RSStillFormat format, ToolSize size, size_t index, NSString **failure) {
+    if (format > RSStillWebPLossy) return nil;
     if (rules.mode == BatchNumbers)
-        return [NSString stringWithFormat:@"%03zu.%@",index+1,jpeg ? @"jpg" : @"png"];
+        return [NSString stringWithFormat:@"%03zu.%@",index+1,rsStillExtension(format)];
     if (failure) *failure = batchText(@"请检查命名规则和长度。",@"Check the naming rule and its length.");
     if (rules.rule.length > 1024) return nil;
     NSData *rule = [rules.rule dataUsingEncoding:NSUTF8StringEncoding];
@@ -127,7 +129,7 @@ static NSString *batchName(RSBatchNaming *rules, BOOL jpeg, ToolSize size, size_
     uint8_t output[1024] = {0};
     if (!rule) return nil;
     bool ok = rustshot_batch_filename(rule.bytes,rule.length,source.bytes,source.length,rules.moment,
-        jpeg,size.width,size.height,index+1,output,sizeof output);
+        format,size.width,size.height,index+1,output,sizeof output);
     NSString *result = [NSString stringWithUTF8String:(const char *)output];
     if (!ok) {
         if (failure && result.length) *failure = result;
@@ -160,7 +162,7 @@ static RSBatchNaming *batchNames(NSData *sizes, RSBatchOptions options, NSIntege
         if (!source.width || !source.height) return nil;
         ToolSize output = batchOutputSize(source.width,source.height,options);
         NSString *problem = nil;
-        NSString *name = batchName(rules,options.jpeg,output,i,&problem);
+        NSString *name = batchName(rules,options.format,output,i,&problem);
         if (!name) {
             if (failure && problem) *failure = [NSString stringWithFormat:@"%zu · %@",i+1,problem];
             return nil;
@@ -190,13 +192,17 @@ static void batchDraw(CGContextRef ctx, CGImageRef source, ToolSize size, BOOL j
 
 // A single full-size render path feeds the accessory preview, watermark
 // editor and export. Never sharpen the watermark or a downscaled thumbnail.
-static int batchFrame(CGImageRef source, RSBatchOptions options, RSWatermark *mark,
-                      atomic_int *cancel, CGImageRef *out) {
+static int batchRender(CGImageRef source, RSBatchOptions options, RSWatermark *mark,
+                       atomic_int *cancel, CGImageRef *out, NSMutableData *webp) {
     if (atomic_load(cancel)) return ToolCancel;
-    if (!rsEditsValid(options.edits) || options.sharpen > 200) return ToolSizeError;
+    if (options.format > RSStillWebPLossy || !isfinite(options.quality) ||
+        options.quality < 0 || options.quality > 1 || !rsEditsValid(options.edits) ||
+        options.sharpen > 200 || (!out && !webp)) return ToolSizeError;
     BOOL apply = batchHasEdits(options.edits) || options.sharpen;
+    BOOL jpeg = options.format == RSStillJPEG;
     ToolSize size = batchSize(source,options);
-    if (!options.jpeg && !apply && !mark && CGImageGetWidth(source) == size.width &&
+    if (webp && !rsWebPSizeOK(options.format,size)) return ToolWebP;
+    if (!webp && !jpeg && !apply && !mark && CGImageGetWidth(source) == size.width &&
         CGImageGetHeight(source) == size.height) {
         *out = CGImageRetain(source);
         return ToolOK;
@@ -206,19 +212,28 @@ static int batchFrame(CGImageRef source, RSBatchOptions options, RSWatermark *ma
     @try {
         if (apply) {
             int status = rsRenderAdjusted(context,source,options.edits,options.sharpen,
-                                          options.jpeg,cancel,batchCancelled);
+                                          jpeg,cancel,batchCancelled);
             if (status) return status;
         }
         CGContextTranslateCTM(context,0,size.height);
         CGContextScaleCTM(context,1,-1);
         // Preserve the existing plain split and resize path. The mark lives in
         // final image coordinates and is never mirrored, recolored or sharpened.
-        if (!apply) batchDraw(context,source,size,options.jpeg,nil);
+        if (!apply) batchDraw(context,source,size,jpeg,nil);
         if (atomic_load(cancel)) return ToolCancel;
         rswDraw(context,CGRectMake(0,0,size.width,size.height),mark);
+        // WebP consumes the final bitmap directly. Never borrow a source
+        // provider: a crop may have a different stride or retain other cells.
+        if (webp) return rsEncodeWebP(context,MAX(options.splitBytes,rsImageBytes(source)),options.format,
+                                     (int)MAX(1,lround(options.quality*100)),cancel,batchCancelled,webp);
         *out = CGBitmapContextCreateImage(context);
         return *out ? ToolOK : ToolSizeError;
     } @finally { CGContextRelease(context); }
+}
+
+static int batchFrame(CGImageRef source, RSBatchOptions options, RSWatermark *mark,
+                      atomic_int *cancel, CGImageRef *out) {
+    return batchRender(source,options,mark,cancel,out,nil);
 }
 
 static int batchEncode(CGImageRef source, RSBatchOptions options, RSWatermark *mark,
@@ -226,13 +241,19 @@ static int batchEncode(CGImageRef source, RSBatchOptions options, RSWatermark *m
     CGImageRef converted = NULL;
     CGImageDestinationRef dst = NULL;
     @try {
+        NSMutableData *data = [NSMutableData data];
+        if (rsWebP(options.format)) {
+            int status = batchRender(source,options,mark,cancel,NULL,data);
+            if (status || atomic_load(cancel)) return status ?: ToolCancel;
+            *output = data;
+            return ToolOK;
+        }
         int status = batchFrame(source,options,mark,cancel,&converted);
         if (status || atomic_load(cancel)) return status ?: ToolCancel;
-        NSMutableData *data = [NSMutableData data];
         dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
-            options.jpeg ? CFSTR("public.jpeg") : CFSTR("public.png"),1,NULL);
+            options.format == RSStillJPEG ? CFSTR("public.jpeg") : CFSTR("public.png"),1,NULL);
         if (!dst) return ToolSave;
-        NSDictionary *props = options.jpeg ?
+        NSDictionary *props = options.format == RSStillJPEG ?
             @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(options.quality)} : @{};
         CGImageDestinationAddImage(dst,converted,(__bridge CFDictionaryRef)props);
         if (!CGImageDestinationFinalize(dst) || !data.length) return ToolSave;
@@ -329,10 +350,11 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                          NSURL *__strong *recovery, RSWatermark *mark, const struct stat *expectedParent,
                          RSBatchNaming *rules, void (^didWrite)(size_t)) {
     BOOL slicing = split != NULL;
+    options.splitBytes = slicing ? rsImageBytes(split) : 0;
     size_t count = slicing ? plan.length / sizeof(RSCell) : images.count;
     if (count < 2 || count > RSMaxPieces || (slicing && count*sizeof(RSCell) != plan.length) ||
         !isfinite(options.quality) || options.quality < 0 || options.quality > 1 || options.sharpen > 200 ||
-        !rsEditsValid(options.edits) || (slicing && batchHasEdits(options.edits)) ||
+        options.format > RSStillWebPLossy || !rsEditsValid(options.edits) || (slicing && batchHasEdits(options.edits)) ||
         !destination.isFileURL || !gPathOK(destination.path)) return ToolInput;
     if (atomic_load(cancel)) return ToolCancel;
     if (rules) {
@@ -375,11 +397,11 @@ static int batchExportTo(NSArray<NSData *> *images, CGImageRef split, NSData *pl
                         image = CGImageCreateWithImageInRect(split,CGRectMake(cell.x,cell.y,cell.width,cell.height));
                         if (!image) return ToolInput;
                         name = [NSString stringWithFormat:@"%03zu-r%03u-c%03u.%@",i+1,cell.row,cell.column,
-                            options.jpeg ? @"jpg" : @"png"];
+                            rsStillExtension(options.format)];
                     } else {
                         int result = rustshot_decode_still(images[i],&remaining,&image);
                         if (result) return result;
-                        name = batchName(rules,options.jpeg,batchSize(image,options),i,NULL);
+                        name = batchName(rules,options.format,batchSize(image,options),i,NULL);
                         if (!name || (rules && ![name isEqualToString:rules.preview[i]])) return ToolInput;
                     }
                     if (atomic_load(cancel)) return ToolCancel;
@@ -502,6 +524,8 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
     NSInteger _lastMode, _nameIndex;
     dispatch_queue_t _queue;
     NSSlider *_quality;
+    NSTextField *_qualityValue;
+    RSQualityMemory _qualityMemory;
     NSButton *_includeMark;
     struct stat _watermarkParent;
     NSStatusItem *_progress;
@@ -544,6 +568,7 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
                       @"Some temporary images may remain. Check the selected folder.\n%@"),_recovery.path] :
             result == ToolSizeError ? batchText(@"每张图片最多 3200 万像素，整批最多 2.56 亿像素。",
                 @"Choose images of up to 32 MP each and 256 MP in total.") :
+            result == ToolWebP ? rsWebPError(rsUIIsChinese()) :
             result == ToolOutputLimit ? batchText(@"导出结果合计不能超过 512 MiB。",@"Combined output is limited to 512 MiB.") :
             result == ToolInput ? batchText(@"请选择支持的本地静态图片。",@"Choose supported local still images.") :
             result == ToolExists ? batchText(@"文件或文件夹重名，请更换名称或位置。",@"A file or folder already exists. Choose another name or location.") :
@@ -638,7 +663,11 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 }
 
 - (void)refresh:(id)sender {
-    _quality.enabled = _format.indexOfSelectedItem == 1;
+    RSStillFormat format = (RSStillFormat)_format.indexOfSelectedItem;
+    rsSelectQuality(&_qualityMemory,format,_quality);
+    _quality.enabled = rsHasQuality(format);
+    _qualityValue.stringValue = _quality.enabled ?
+        [NSString stringWithFormat:@"%ld%%",lround(100*_quality.doubleValue)] : @"";
     if (_sample) {
         BOOL gray = _gray.state == NSControlStateValueOn;
         _tones[2].enabled = !gray;
@@ -684,7 +713,7 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
 }
 
 - (RSBatchOptions)options {
-    RSBatchOptions options = {.jpeg=_format.indexOfSelectedItem == 1,.quality=_quality.doubleValue,
+    RSBatchOptions options = {.format=(RSStillFormat)_format.indexOfSelectedItem,.quality=_quality.doubleValue,
                               .sharpen=(uint16_t)_sharpen.selectedItem.tag};
     if (_size) {
         uint32_t sizes[] = {0,640,1280,1920,2560};
@@ -732,7 +761,9 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
                 if (self->_sampleJob != job || !self->_panel || atomic_load(&job->cancel)) return;
                 self->_sampleJob = nil;
                 if (code || !thumb) {
-                    self->_sampleStatus.stringValue = batchText(@"无法生成预览",@"Preview unavailable");
+                    self->_sampleStatus.stringValue = code == ToolWebP ?
+                        batchText(@"请缩小 WebP 尺寸",@"Reduce WebP size") :
+                        batchText(@"无法生成预览",@"Preview unavailable");
                     return;
                 }
                 CGImageRef raster = (__bridge CGImageRef)thumb;
@@ -921,17 +952,21 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         [label setFrameOrigin:NSMakePoint(x,y)];
         [view addSubview:label];
     };
-    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(108,4,112,28) pullsDown:NO];
-    [_format addItemsWithTitles:@[@"PNG",@"JPEG"]];
+    _format = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(76,4,148,28) pullsDown:NO];
+    [_format addItemsWithTitles:rsStillFormats(rsUIIsChinese())];
     _format.action = @selector(refresh:);
     _format.target = self;
     caption(batchText(@"格式",@"Format"),16,10);
     [view addSubview:_format];
-    caption(batchText(@"JPEG 质量",@"JPEG quality"),238,10);
+    caption(batchText(@"质量",@"Quality"),238,10);
     _quality = [NSSlider sliderWithValue:0.9 minValue:0.1 maxValue:1 target:self action:@selector(refresh:)];
     _quality.continuous = NO;
-    _quality.frame = NSMakeRect(329,6,134,24);
+    _quality.frame = NSMakeRect(294,6,122,24);
     [view addSubview:_quality];
+    _qualityValue = [NSTextField labelWithString:@""];
+    _qualityValue.frame = NSMakeRect(419,9,47,18);
+    _qualityValue.alignment = NSTextAlignmentRight;
+    [view addSubview:_qualityValue];
     if (raster) {
         _preview = [[RSGridPreview alloc] initWithFrame:NSMakeRect(10,81,211,164)];
         _preview.raster = raster;
@@ -1005,6 +1040,13 @@ bool rustshot_batch_busy(void) { return atomic_load(&batchBusy); }
         [button selectItemAtIndex:index];
         return [button sendAction:button.action to:button.target];
     };
+    if (!choose(_format,RSStillWebP) || _quality.enabled ||
+        ![_names.itemTitles isEqualToArray:@[@"001.webp",@"002.webp"]]) return 22;
+    if (!choose(_format,RSStillWebPLossy) || !_quality.enabled) return 23;
+    _quality.doubleValue = .48;
+    if (!choose(_format,RSStillJPEG) || fabs(_quality.doubleValue-.9)>.001 ||
+        !choose(_format,RSStillWebPLossy) || fabs(_quality.doubleValue-.48)>.001 ||
+        !choose(_format,RSStillPNG) || _quality.enabled) return 24;
     if (!choose(_nameMode,BatchTemplate) || !_rule.enabled || _rule.delegate != self) return 3;
     NSNotification *changed = [NSNotification notificationWithName:NSControlTextDidChangeNotification
                                                              object:_rule];
@@ -1084,6 +1126,7 @@ int rustshot_batch_naming_controls_smoke(void) {
             int result = [[RSBatchPanel new] checkNaming:NO];
             if (result) return result;
             result = [[RSBatchPanel new] checkNaming:YES];
+            if (!result) puts("WebP batch controls preserved format, quality and output names.");
             return result ? 10+result : 0;
         } @catch (NSException *error) { return 21; }
     }
@@ -1251,7 +1294,7 @@ int rustshot_batch_edits_test(void) {
             const uint8_t *logoPixel = (const uint8_t *)stamped.bytes+(25*3+3)*4;
             if (logoPixel[0]<190 || logoPixel[1]>60 || logoPixel[2]>45 || logoPixel[3]!=255 ||
                 ((const uint8_t *)stamped.bytes)[(25*35+21)*4+3]) return 34;
-            p.jpeg = YES;
+            p.format = RSStillJPEG;
             NSData *white = batchEditedPixels(image,p,size,nil,&state);
             if (!white) return 35;
             const uint8_t *matte = (const uint8_t *)white.bytes+(25*35+21)*4;
@@ -1334,7 +1377,7 @@ int rustshot_batch_sharpen_test(void) {
         NSData *pixels = batchTestPixels((__bridge CGImageRef)held,half);
         if (!batchTestSame(batchTestDecode(saved,half),pixels) ||
             !batchTestSame(batchTestPixels((__bridge CGImageRef)sample,half),pixels)) return 9;
-        options.jpeg = YES;
+        options.format = RSStillJPEG;
         if (batchFrame(input,options,nil,&state,&base)) return 10;
         held = CFBridgingRelease(base);
         pixels = batchTestPixels((__bridge CGImageRef)held,half);
@@ -1394,6 +1437,76 @@ static NSData *batchNamingFixture(ToolSize size, BOOL white) {
     } @finally { CGImageRelease(image); }
 }
 
+int rustshot_batch_webp_test(void) {
+    @autoreleasepool {
+        char root[] = "/private/tmp/eaclip-webp-batch-XXXXXX";
+        if (!mkdtemp(root)) return 1;
+        NSURL *parent = [NSURL fileURLWithFileSystemRepresentation:root isDirectory:YES relativeToURL:nil];
+        NSURL *batch = [parent URLByAppendingPathComponent:@"named" isDirectory:YES];
+        NSURL *pieces = [parent URLByAppendingPathComponent:@"split" isDirectory:YES];
+        NSURL *a = [batch URLByAppendingPathComponent:@"A_0001.webp"];
+        NSURL *b = [batch URLByAppendingPathComponent:@"B_0002.webp"];
+        NSURL *left = [pieces URLByAppendingPathComponent:@"001-r001-c001.webp"];
+        NSURL *right = [pieces URLByAppendingPathComponent:@"002-r001-c002.webp"];
+        CGContextRef canvas = newBitmap((ToolSize){64,32});
+        CGImageRef source = NULL;
+        atomic_int state;
+        atomic_init(&state,BatchWorking);
+        @try {
+            if (!canvas) return 2;
+            CGContextClearRect(canvas,CGRectMake(0,0,64,32));
+            CGContextSetRGBFillColor(canvas,1,0,0,1);
+            CGContextFillRect(canvas,CGRectMake(0,0,32,32));
+            source = CGBitmapContextCreateImage(canvas);
+            NSData *png = nil;
+            if (!source || batchEncode(source,(RSBatchOptions){.quality=.9},nil,&state,&png)) return 3;
+            NSData *red = batchNamingFixture((ToolSize){31,19},NO);
+            if (!red) return 4;
+            NSArray *images = @[png,red];
+            RSBatchOptions options = {.format=RSStillWebPLossy,.quality=.88,
+                .edits={.turns=1,.invert=YES}};
+            NSData *sizes = nil;
+            if (batchDimensions(images,&state,&sizes)) return 5;
+            RSBatchNaming *rules = batchNames(sizes,options,BatchSource,@"",@[@"A.png",@"B.jpg"],
+                (RSBatchMoment){2026,2,3,4,5,6,7},NULL);
+            if (![rules.preview isEqualToArray:@[a.lastPathComponent,b.lastPathComponent]]) return 6;
+            id sample = nil;
+            ToolSize size = {0};
+            if (batchFirstPreview(png,options,&state,&sample,&size) ||
+                size.width != 32 || size.height != 64) return 7;
+            atomic_int *token = &state;
+            int cancelled = batchExportTo(images,NULL,nil,options,batch,token,NULL,NULL,nil,NULL,rules,
+                ^(size_t done) { if (done == 1) batchClaim(token,BatchCancelled); });
+            NSArray *after = [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent.path error:NULL];
+            if (cancelled != ToolCancel || !after || after.count) return 8;
+            atomic_store(&state,BatchWorking);
+            if (batchExportTo(images,NULL,nil,options,batch,&state,NULL,NULL,nil,NULL,rules,nil)) return 9;
+            NSData *first = [NSData dataWithContentsOfURL:a];
+            if (!batchTestSame(batchTestPixels((__bridge CGImageRef)sample,size),batchTestDecode(first,size)) ||
+                !batchSample([NSData dataWithContentsOfURL:b],19,31,BatchCyan)) return 10;
+            atomic_store(&state,BatchWorking);
+            if (batchExportTo(images,NULL,nil,options,batch,&state,NULL,NULL,nil,NULL,rules,nil) != ToolExists ||
+                ![first isEqual:[NSData dataWithContentsOfURL:a]]) return 11;
+            atomic_store(&state,BatchWorking);
+            RSCell cells[] = {{0,0,32,32,1,1},{32,0,32,32,1,2}};
+            NSData *plan = [NSData dataWithBytes:cells length:sizeof cells];
+            RSBatchOptions split = {.format=RSStillWebP,.quality=.9};
+            if (batchExport(nil,source,plan,split,pieces,&state) ||
+                !batchSample([NSData dataWithContentsOfURL:left],32,32,BatchRed) ||
+                !batchSample([NSData dataWithContentsOfURL:right],32,32,BatchClear)) return 12;
+            return 0;
+        } @catch (NSException *error) { return 13; }
+        @finally {
+            if (source) CGImageRelease(source);
+            if (canvas) CGContextRelease(canvas);
+            for (NSURL *file in @[a,b,left,right]) unlink(file.fileSystemRepresentation);
+            rmdir(batch.fileSystemRepresentation);
+            rmdir(pieces.fileSystemRepresentation);
+            rmdir(root);
+        }
+    }
+}
+
 int rustshot_batch_naming_test(void) {
     @autoreleasepool {
         NSData *red = batchNamingFixture((ToolSize){7,3},NO);
@@ -1401,7 +1514,7 @@ int rustshot_batch_naming_test(void) {
         if (!red || !white) return 1;
         NSArray *images = @[red,white];
         RSBatchMoment moment = {2026,2,3,4,5,6,7};
-        RSBatchOptions options = {.jpeg=YES,.quality=1,.longest=4,.edits={.turns=1}};
+        RSBatchOptions options = {.format=RSStillJPEG,.quality=1,.longest=4,.edits={.turns=1}};
         atomic_int state;
         atomic_init(&state,BatchWorking);
         NSData *sizes = nil;
@@ -1508,7 +1621,7 @@ int rustshot_batch_test(RSPlanner planner) {
             RSCell cells[2] = {0};
             if (planner(7,3,0,"2","1",cells,2) != 2 || cells[1].width != 4) return 5;
             NSData *plan = [NSData dataWithBytes:cells length:sizeof(cells)];
-            RSBatchOptions png = {.quality=1}, jpg = {.jpeg=YES,.quality=.88,.longest=3};
+            RSBatchOptions png = {.quality=1}, jpg = {.format=RSStillJPEG,.quality=.88,.longest=3};
             struct stat identity;
             RSBatchOptions invalidSplit = png;
             invalidSplit.edits.mirrorY = YES;

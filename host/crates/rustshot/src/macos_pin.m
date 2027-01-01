@@ -650,7 +650,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
     return history;
 }
 
-@class RSPinInput, RSPinScan;
+@class RSPinInput, RSPinScan, RSPinTitle;
 @interface RSPinPanel : NSPanel
 @property(nonatomic, strong) NSImage *picture;
 @property(nonatomic, copy) NSData *png;
@@ -680,6 +680,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic) NSUInteger embeddedEpoch, embeddedState;
 @property(nonatomic,strong) RSPinInput *input;
 @property(nonatomic,strong) RSPinScan *scan;
+@property(nonatomic,strong) RSPinTitle *titleUI;
 - (void)moveHistory:(RSPinOperation)op;
 - (void)transform:(RSPinOperation)op crop:(CGRect)crop;
 - (void)setPlainText:(NSString *)text;
@@ -803,6 +804,7 @@ static int pinDuplicate(RSPinPanel *pin);
 #import "macos_pin_find.h"
 #import "macos_pin_scan.h"
 #import "macos_pin_loupe.h"
+#import "macos_pin_title.h"
 
 // No reload or reconstruction. The editor attaches a document only for
 // ordinary, fully contained ink on an independent rectangular crop.
@@ -847,6 +849,12 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 
 @implementation RSPinCanvas
+@synthesize tool = _tool;
+- (void)setTool:(RSPinOperation)tool {
+    if (_tool == tool) return;
+    _tool = tool;
+    if ([self.window isKindOfClass:RSPinPanel.class]) [((RSPinPanel *)self.window).titleUI sync];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)acceptsFirstResponder { return self.window.canBecomeKeyWindow; }
 - (BOOL)needsPanelToBecomeKey { return self.acceptsFirstResponder; }
@@ -1156,6 +1164,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)cancelOperation:(id)sender {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.titleUI.field) { [pin.titleUI finish:NO]; return; }
     if (pin.comparison) { [pin endComparison]; return; }
     if (pin.scan) { [pin.scan cancel]; return; }
     if (pin.input) { [pin cancelText:sender]; return; }
@@ -1326,6 +1335,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.titleUI.field) return [pin.titleUI key:event] || [super performKeyEquivalent:event];
     if (pin.input) return [pin inputKey:event] || [super performKeyEquivalent:event];
     NSEventModifierFlags flags = event.modifierFlags & (NSEventModifierFlagCommand |
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
@@ -1388,7 +1398,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)keyDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
-    if (pin.input) { [super keyDown:event]; return; }
+    if (pin.input || pin.titleUI.field) { [super keyDown:event]; return; }
     NSEventModifierFlags keys = event.modifierFlags & (NSEventModifierFlagCommand |
         NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
     if (self.tool == RSPick && pin.keyWindow && !(keys & ~NSEventModifierFlagShift)) {
@@ -1401,6 +1411,10 @@ static NSDictionary *textStyle(CGFloat size) {
         return;
     }
     if (pin.keyWindow && !keys && !pin.finishingPin) {
+        if (!self.tool && event.keyCode == 120) { // F2
+            if (!event.isARepeat) [pinTitles(pin) begin];
+            return;
+        }
         if (event.keyCode == 53) { if (!event.isARepeat) [self cancelOperation:self]; return; }
         if (pin.picture && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"h"]) {
             if (!event.isARepeat) [pin toggleComparison:self];
@@ -1514,6 +1528,7 @@ static NSDictionary *textStyle(CGFloat size) {
     }
     [NSColor.separatorColor setStroke];
     [edge stroke];
+    if (pin.titleUI.field) return;
     if (self.tool || pin.working) {
         NSString *hint = label(@"处理中…", @"Working…");
         if (pin.scan) {
@@ -1592,6 +1607,8 @@ static NSDictionary *textStyle(CGFloat size) {
     }
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
+    RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.titleUI.field) { [pin.titleUI finish:YES]; return nil; }
     if (((RSPinPanel *)self.window).scan) return nil;
     if (self.tool == RSReadText) return self.readingMenu;
     if (self.tool) { [self selectTool:RSNone]; return nil; }
@@ -1634,6 +1651,7 @@ static NSDictionary *textStyle(CGFloat size) {
 }
 - (void)mouseDown:(NSEvent *)event {
     RSPinPanel *pin = (RSPinPanel *)self.window;
+    if (pin.titleUI.field) { [pin.titleUI finish:YES]; return; }
     if (pin.scan) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     [pin makeKeyWindow];
@@ -2252,6 +2270,19 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 
 @implementation RSPinPanel
+@synthesize working = _working, compact = _compact;
+- (void)setWorking:(BOOL)working {
+    _working = working;
+    [self.titleUI sync];
+}
+- (void)setCompact:(BOOL)compact {
+    _compact = compact;
+    [self.titleUI sync];
+}
+- (void)setAlphaValue:(CGFloat)opacity {
+    [super setAlphaValue:opacity];
+    self.titleUI.strip.alphaValue = self.alphaValue;
+}
 - (RSPinPrivacy)privacy {
     return self.history ? self.history.privacy : (RSPinPrivacy){NO,NO};
 }
@@ -2266,6 +2297,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     pinScanSwitch(self);
 }
 - (void)resignKeyWindow {
+    if (self.titleUI.field) [self.titleUI finish:YES];
     if (!self.scan.presenting) [self.scan cancel];
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
     if ([canvas isKindOfClass:RSPinCanvas.class] && canvas.tool == RSPick) [canvas selectTool:RSNone];
@@ -2278,15 +2310,20 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (void)orderFrontRegardless {
     [super orderFrontRegardless];
+    self.titleUI.suspended = NO;
+    [self.titleUI sync];
     if (self.picture && !self.finishingPin && !self.comparison) pinScheduleDirect();
 }
 - (void)concealManagerPreview {
+    [self.titleUI conceal];
     // Clear the live controls immediately. The next renderList is coalesced
     // on the main queue and may run after a snapshot dialog opens.
     self.managerImage.image = nil;
     self.managerTitle.stringValue = @"•••";
 }
 - (void)orderOut:(id)sender {
+    self.titleUI.suspended = YES;
+    [self.titleUI finish:NO];
     [self endComparison];
     ++self.contentEpoch;
     [self.scan cancel];
@@ -2352,6 +2389,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     self.contentView.needsDisplay = YES;
 }
 - (void)recover:(id)sender {
+    if (self.titleUI.field) [self.titleUI finish:NO];
     [self endComparison];
     if (self.input) {
         [self makeKeyAndOrderFront:nil];
@@ -2372,7 +2410,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     [shelf() refresh];
 }
 - (void)toggleLock:(id)sender {
-    if (self.input) return;
+    if (self.input || self.titleUI.field) return;
     [self endComparison];
     [self.scan cancel];
     if (self.picture) {
@@ -2388,7 +2426,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     [self setPinThrough:!self.ignoresMouseEvents revealManager:YES];
 }
 - (void)setPinThrough:(BOOL)through revealManager:(BOOL)reveal {
-    if (self.input) return;
+    if (self.input || self.titleUI.field) return;
     [self endComparison];
     ++self.contentEpoch;
     [(RSPinCanvas *)self.contentView selectTool:RSNone];
@@ -2419,12 +2457,14 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 - (void)finishCloseRemembering:(BOOL)remember {
     RSPinShelf *owner = shelf();
     if (self.finishingPin || ![owner.pins containsObject:self]) return;
+    [self.titleUI finish:NO];
     if (self.input) {
         [self.input updateDirty];
         if (self.input.dirty) { [self resumeText]; return; }
         [self detachInput];
     }
     self.finishingPin = YES;
+    [self.titleUI conceal];
     [self.scan cancel];
     // Snapshot visibility and the privacy state before orderOut exits tools.
     if (remember) [owner.recent remember:self];
@@ -2495,8 +2535,13 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     NSImage *picture = [[NSImage alloc] initWithCGImage:image size:size];
     if (!picture) return label(@"无法处理图片。",@"Could not process this image.");
     if (!pinMakeRoom(owner,self,change.cost)) return tooLarge;
-    if (change.privacy.current || sensitive || op == RSRedact || op == RSCrop)
+    if (change.privacy.current || sensitive || op == RSRedact || op == RSCrop) {
         self.editingAccess.revoked = YES;
+        // A user-authored label could describe content deliberately removed.
+        // Do not resurrect that metadata in a later recovery snapshot.
+        [self.titleUI conceal];
+        self.titleUI = nil;
+    }
     CGFloat scale = self.natural.width/self.picture.size.width;
     if (change.privacy.current) [self concealManagerPreview];
     [self endComparison];
@@ -2546,6 +2591,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (!self.comparison) return;
     self.comparison = nil;
     ++self.contentEpoch;
+    [self.titleUI sync];
     self.contentView.needsDisplay = YES;
 }
 - (void)toggleComparison:(id)sender {
@@ -2554,6 +2600,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     if (self.comparison) { [self endComparison]; return; }
     if (!pinCanCompare(self)) return;
     self.comparison = self.history.document;
+    [self.titleUI conceal];
     ++self.contentEpoch;
     // Retire speculative OCR and pending selection actions before the first
     // comparison paint. H does not edit the document or either undo stack.
@@ -3038,6 +3085,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 }
 - (NSMenu *)pinMenu {
     RSPinCanvas *canvas = (RSPinCanvas *)self.contentView;
+    if (self.titleUI.field) return nil;
     if (canvas.tool == RSReadText) return canvas.readingMenu;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
     menu.autoenablesItems = NO;
@@ -3209,6 +3257,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     }
     group.submenu = groups;
     [menu addItem:NSMenuItem.separatorItem];
+    [pinTitles(self) addTo:menu];
     menuAction(menu, label(@"贴图管理…", @"Manage Pins…"), shelf(), @selector(showManager:));
     menuAction(menu, label(@"隐藏", @"Hide"), self, @selector(toggleVisible:));
     menuAction(menu, label(@"关闭", @"Close"), self, @selector(closePin:));
@@ -3354,6 +3403,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 - (void)languageChanged:(NSNotification *)note {
     for (RSPinPanel *pin in self.pins.copy) {
         [pin.input updateLanguage];
+        [pin.titleUI updateLanguage];
         pin.contentView.needsDisplay = YES;
     }
     // Never order a hidden pin front, discard a draft, or start recognition.
@@ -3472,7 +3522,7 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         pin.managerTitle = caption(doc, NSMakeRect(74, y + 12, 150, 19), title, 13);
         NSMutableArray<NSString *> *status = [NSMutableArray array];
         if (pin.pinGroup) [status addObject:groupTitle(pin.pinGroup)];
-        if (pin.input) [status addObject:label(@"编辑中", @"Editing")];
+        if (pin.input || pin.titleUI.field) [status addObject:label(@"编辑中", @"Editing")];
         else if (pin.working) [status addObject:label(@"处理中", @"Working")];
         if (!pin.visible) [status addObject:label(@"已隐藏", @"Hidden")];
         else if (showImage && !privateReview)
@@ -5222,6 +5272,8 @@ static BOOL pinDuplicateKey(RSPinPanel *pin, NSEventModifierFlags extra, BOOL re
         context:nil characters:@"d" charactersIgnoringModifiers:@"d" isARepeat:repeat keyCode:2]];
 }
 
+#import "macos_pin_title_smoke.h"
+
 static int pinDuplicateSmoke(void) {
     RSPinShelf *previous = pinShelf;
     RSPinDuplicateShelf *owner = [RSPinDuplicateShelf new];
@@ -6667,6 +6719,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (comparison) return comparison;
             int duplicate = pinDuplicateSmoke();
             if (duplicate) return duplicate;
+            int titles = pinTitleSmoke();
+            if (titles) return titles;
             int preview = pinPreviewSmoke();
             if (preview) return preview;
             int embedded = pinEmbeddedSmoke();

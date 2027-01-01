@@ -198,3 +198,33 @@ impl Payload {
         Some(record)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn macos_rich_wrapper_html_only_roundtrip_preserves_visible_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |css: &str, plain: &[u8]| {
+        let html = format!(
+            "<html><head><style>{css}</style></head><body><p class=public>公开\
+             <span class=private>内部</span></p></body></html>"
+        );
+        let mut input = Payload::default();
+        assert!(input.accept(4, html.as_bytes()));
+        if !plain.is_empty() {
+            assert!(input.accept(3, plain));
+        }
+        input.into_record(dir.path(), false, false, "", &|_, _| None)
+    };
+    let item = read(".public{color:red}.private{display:none}", b"").unwrap();
+    assert_eq!(item.body_text.as_deref(), Some("公开"));
+    let html = macos_rich::output_fragment(item.html_data.as_deref().unwrap()).unwrap();
+    assert!(!html.contains("内部"));
+    assert!(html.contains("color:#ff0000"));
+    let rtf = macos_rich::to_rtf(&html).unwrap();
+    assert_eq!(macos_rich::from_rtf(&rtf).unwrap().0, "公开");
+    let unknown = "p .private{visibility:hidden}";
+    assert!(read(unknown, b"").is_none());
+    let fallback = read(unknown, b"plain").unwrap();
+    assert_eq!(fallback.body_text.as_deref(), Some("plain"));
+    assert!(fallback.html_data.as_deref().and_then(macos_rich::output_fragment).is_none());
+}

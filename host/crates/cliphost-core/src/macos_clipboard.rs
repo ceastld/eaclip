@@ -939,6 +939,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_rich_cells_private_pasteboard_imports_empty_columns_from_html_only() {
+        let root = tempfile::tempdir().unwrap();
+        let html = "<table><tr><td></td><td>甲</td><td></td><td>乙</td><td></td></tr></table>";
+        let (status, payload) = fixture(12, html.as_bytes(), None, false, "");
+        assert_eq!(status, 1);
+        let row = payload.into_record(root.path(), false, false, "", &|_, _| None).unwrap();
+        assert_eq!(row.kind, ClipKind::HtmlClipItem);
+        assert_eq!(row.body_text.as_deref(), Some("\t甲\t\t乙\t"));
+        assert_eq!(crate::clipboard::macos_rich::html_text(row.html_data.as_deref().unwrap()), row.body_text);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_private_pasteboard_rich_only_formats_reach_searchable_history() {
         use crate::clipboard::macos_rich;
         let dir = tempfile::tempdir().unwrap();
