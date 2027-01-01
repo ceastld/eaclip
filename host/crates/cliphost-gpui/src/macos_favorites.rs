@@ -46,7 +46,7 @@ pub(crate) fn popup(labels: &[String]) -> impl Future<Output = Option<usize>> + 
     async move { choice.await.map(|(index, _, _)| index) }
 }
 
-fn popup_with_version(
+pub(crate) fn popup_with_version(
     labels: &[String],
     [text, media]: [i32; 2],
 ) -> impl Future<Output = Option<(usize, i64, Instant)>> + 'static {
@@ -297,15 +297,8 @@ pub(crate) fn choices(
             ("delete", tr("移除", "Remove")),
         ]);
     } else if full_page {
+        entries.extend(clipboard_choices());
         entries.extend([
-            (
-                "add-clipboard-text",
-                tr("从剪贴板收藏文字…", "Save Clipboard Text…"),
-            ),
-            (
-                "add-clipboard-media",
-                tr("从剪贴板收藏图片或文件…", "Save Clipboard Images or Files…"),
-            ),
             ("add-text", tr("添加文本…", "Add Text…")),
             (
                 "add-batch-text",
@@ -328,6 +321,13 @@ pub(crate) fn choices(
     entries
 }
 
+pub(crate) fn clipboard_choices() -> [Choice; 2] {
+    [
+        ("add-clipboard-text", tr("从剪贴板收藏文字…", "Save Clipboard Text…")),
+        ("add-clipboard-media", tr("从剪贴板收藏图片或文件…", "Save Clipboard Images or Files…")),
+    ]
+}
+
 fn clipboard_text_requested(key: Option<&str>, id: &str, full_page: bool) -> bool {
     full_page && id.is_empty() && key == Some("add-clipboard-text")
 }
@@ -336,16 +336,19 @@ fn clipboard_indices(items: &[Choice], id: &str, full_page: bool) -> [i32; 2] {
     if !full_page || !id.is_empty() {
         return [-1, -1];
     }
-    ["add-clipboard-text", "add-clipboard-media"].map(|key| {
-        items
-            .iter()
-            .position(|item| item.0 == key)
+    clipboard_slots(items.iter().map(|item| item.0))
+}
+
+pub(crate) fn clipboard_slots<'a>(keys: impl Iterator<Item = &'a str> + Clone) -> [i32; 2] {
+    clipboard_choices().map(|(key, _)| {
+        keys.clone()
+            .position(|item| item == key)
             .and_then(|i| i32::try_from(i).ok())
             .unwrap_or(-1)
     })
 }
 
-fn changed() -> String {
+pub(crate) fn changed() -> String {
     tr(
         "剪贴板或收藏位置已变化，请重新选择。",
         "The clipboard or destination changed. Please choose again.",
@@ -353,7 +356,7 @@ fn changed() -> String {
     .to_owned()
 }
 
-fn same_version(clicked: i64, observed: Option<i64>) -> bool {
+pub(crate) fn same_version(clicked: i64, observed: Option<i64>) -> bool {
     clicked >= 0 && observed == Some(clicked)
 }
 
@@ -415,6 +418,24 @@ fn clipboard_draft(text: Option<String>) -> Result<String, &'static str> {
         ));
     }
     Ok(text)
+}
+
+/// Read AppKit only for an explicit import. Decode rich fallback text on a
+/// worker, keeping both the initial click and the final UI version checks.
+pub(crate) async fn read_clipboard_draft(
+    version: i64,
+    cx: &mut gpui::AsyncApp,
+) -> Result<String, &'static str> {
+    let reader = if same_version(version, HostState::macos_quick_version()) {
+        crate::editor::rich_editor::macos_favorite_text_reader()
+            .filter(|_| same_version(version, HostState::macos_quick_version()))
+    } else {
+        None
+    };
+    match reader {
+        Some(read) => cx.background_executor().spawn(async move { clipboard_draft(read()) }).await,
+        None => clipboard_draft(None),
+    }
 }
 
 pub(crate) enum CaptureTarget {
@@ -573,33 +594,41 @@ impl Scope {
                 .unwrap_or(false)
                 && same_version(version, HostState::macos_quick_version())
         };
-        if !still_current(cx) {
-            return Err(changed());
-        }
-        let (title, detail) = media_prompt(checked.kind(), checked.count(), self.folder.is_none())
-            .ok_or_else(changed)?;
-        let Ok(Some(prompt)) = owner.update(cx, |_, window, cx| {
-            window.is_window_active().then(|| {
-                window.prompt(
-                    gpui::PromptLevel::Info,
-                    &title,
-                    Some(detail),
-                    &[
-                        gpui::PromptButton::Cancel(tr("取消", "Cancel").into()),
-                        gpui::PromptButton::new(tr("收藏", "Save to Favorites")),
-                    ],
-                    cx,
-                )
-            })
-        }) else {
-            return Err(tr(
-                "请回到收藏窗口后重试。",
-                "Return to the Favorites window and try again.",
-            )
-            .into());
-        };
-        approved(checked, prompt.await.ok(), || still_current(cx))
+        confirm_clipboard_media(checked, owner, self.folder.is_none(), still_current, cx).await
     }
+}
+
+pub(crate) async fn confirm_clipboard_media(
+    checked: MacClipboardFavorite,
+    owner: gpui::AnyWindowHandle,
+    root: bool,
+    still_current: impl Fn(&mut gpui::AsyncApp) -> bool,
+    cx: &mut gpui::AsyncApp,
+) -> Result<Option<MacClipboardFavorite>, String> {
+    if !still_current(cx) {
+        return Err(changed());
+    }
+    let (title, detail) = media_prompt(checked.kind(), checked.count(), root).ok_or_else(changed)?;
+    let Ok(Some(prompt)) = owner.update(cx, |_, window, cx| {
+        window.is_window_active().then(|| {
+            window.prompt(
+                gpui::PromptLevel::Info,
+                &title,
+                Some(detail),
+                &[
+                    gpui::PromptButton::Cancel(tr("取消", "Cancel").into()),
+                    gpui::PromptButton::new(tr("收藏", "Save to Favorites")),
+                ],
+                cx,
+            )
+        })
+    }) else {
+        return Err(tr(
+            "请回到收藏窗口后重试。",
+            "Return to the Favorites window and try again.",
+        ).into());
+    };
+    approved(checked, prompt.await.ok(), || still_current(cx))
 }
 
 impl NativeFavoritesView {
@@ -1064,19 +1093,10 @@ impl NativeFavoritesView {
                             )
                     })
                     .unwrap_or(false);
-                let reader = if current && same_version(version, HostState::macos_quick_version()) {
-                    crate::editor::rich_editor::macos_favorite_text_reader()
-                        .filter(|_| same_version(version, HostState::macos_quick_version()))
+                Some(if current {
+                    read_clipboard_draft(version, cx).await
                 } else {
-                    None
-                };
-                Some(match reader {
-                    Some(read) => {
-                        cx.background_executor()
-                            .spawn(async move { clipboard_draft(read()) })
-                            .await
-                    }
-                    None => clipboard_draft(None),
+                    clipboard_draft(None)
                 })
             } else {
                 None

@@ -1,4 +1,4 @@
-//! Explicit one-shot media imports. Only clipboard imports read AppKit
+//! Explicit one-shot favorite imports. Only clipboard imports read AppKit
 //! contents. Checking and committing use workers and never start a monitor.
 use super::macos_local_paths::Stamp;
 use super::*;
@@ -49,11 +49,24 @@ fn failed() -> String {
     .into()
 }
 
+enum Owner {
+    Clipboard {
+        page: NativeClipboardActionRequest,
+        _hold: NativeRevealRequest,
+    },
+    Panel {
+        window: NativePickerWindowRequest,
+        folder: String,
+        input: u64,
+        mask: u64,
+        store: std::sync::Weak<Mutex<AppStore>>,
+    },
+}
+
 struct Selection {
     clipboard: Option<(FavoriteBoard, i64)>,
     capture: Option<capture::Binding>,
-    page: NativeClipboardActionRequest,
-    _hold: NativeRevealRequest,
+    owner: Owner,
     expires: Instant,
     blacklist: String,
     parent: Option<String>,
@@ -61,6 +74,9 @@ struct Selection {
 }
 
 enum Media {
+    // Text is obtained only by the existing protected clipboard reader. Its
+    // edited replacement is supplied separately when the user confirms.
+    PanelDraft,
     Raw(FavoriteMedia),
     Images(Vec<(bool, Vec<u8>)>),
     Files(Vec<String>, Vec<File>),
@@ -77,6 +93,7 @@ pub struct MacClipboardFavorite {
 impl MacClipboardFavorite {
     pub fn kind(&self) -> &'static str {
         match &self.media {
+            Media::PanelDraft => "text",
             Media::Raw(FavoriteMedia::Files(_)) | Media::Files(..) => "file",
             _ => "image",
         }
@@ -85,7 +102,7 @@ impl MacClipboardFavorite {
     /// Only checked media is ready to present for confirmation.
     pub fn count(&self) -> usize {
         match &self.media {
-            Media::Raw(_) => 0,
+            Media::Raw(_) | Media::PanelDraft => 0,
             Media::Images(items) => items.len(),
             Media::Files(paths, _) => paths.len(),
             Media::LocalImage(_) => 1,
@@ -152,7 +169,40 @@ impl HostState {
         if expected < 0 {
             return Err(changed());
         }
-        let mut selection = Selection::capture(self, parent, revision, ticket)?;
+        let selection = Selection::capture(self, parent, revision, ticket)?;
+        self.read_favorite_clipboard(board, expected, selection, false)
+    }
+
+    /// The panel has already reserved its confirmation overlay. A click in
+    /// another surface cannot provide a panel ticket, even for the same folder.
+    pub fn macos_prepare_panel_clipboard(
+        &self,
+        ticket: NativePickerWindowRequest,
+        folder: &str,
+        revision: &str,
+        expected: i64,
+        text: bool,
+    ) -> Result<MacClipboardFavorite, String> {
+        let board = FavoriteBoard::general().ok_or_else(changed)?;
+        let selection = Selection::panel(self, ticket, folder, revision)?;
+        self.read_favorite_clipboard(board, expected, selection, text)
+    }
+
+    fn read_favorite_clipboard(
+        &self,
+        board: FavoriteBoard,
+        expected: i64,
+        mut selection: Selection,
+        text: bool,
+    ) -> Result<MacClipboardFavorite, String> {
+        if expected < 0 || !board.current(expected) {
+            return Err(changed());
+        }
+        if text {
+            selection.clipboard = Some((board, expected));
+            selection.verify(self)?;
+            return Ok(MacClipboardFavorite { selection, media: Media::PanelDraft });
+        }
         let data = board
             .read(expected, &selection.blacklist)
             .map_err(|status| match status {
@@ -225,9 +275,62 @@ impl HostState {
         }
         prepared.save(self, || {})
     }
+
+    pub fn macos_panel_clipboard_current(&self, plan: &MacClipboardFavorite) -> bool {
+        matches!(&plan.selection.owner, Owner::Panel { .. }) && plan.selection.verify(self).is_ok()
+    }
+
+    pub fn macos_commit_panel_clipboard_text(
+        &self,
+        plan: &MacClipboardFavorite,
+        body: String,
+    ) -> Result<Value, String> {
+        if !matches!(plan.media, Media::PanelDraft)
+            || !self.macos_panel_clipboard_current(plan)
+            || body.trim().is_empty()
+            || body.contains('\0')
+            || body.encode_utf16().count() > 100 * 1024
+        {
+            return Err(changed());
+        }
+        // The tree revision is checked inside the same transaction as the
+        // insert. A second submit of a successfully saved draft is stale.
+        plan.save_checked(self, Some(body), || {})
+    }
 }
 
 impl Selection {
+    fn panel(
+        host: &HostState,
+        window: NativePickerWindowRequest,
+        folder: &str,
+        revision: &str,
+    ) -> Result<Self, String> {
+        if host.keyboard_input_qa || revision.is_empty() || folder.trim() != folder
+            || folder.is_empty() || crate::panel::is_root_folder_id(folder)
+        {
+            return Err(changed());
+        }
+        let inner = host.inner.lock();
+        let selection = Self {
+            clipboard: None,
+            capture: None,
+            owner: Owner::Panel {
+                window,
+                folder: folder.to_owned(),
+                input: inner.chrome_input_epochs[1].list,
+                mask: inner.macos_mask_epoch,
+                store: Arc::downgrade(&inner.store),
+            },
+            expires: Instant::now() + Duration::from_secs(120),
+            blacklist: inner.config.black_list.clone(),
+            parent: (!crate::panel::is_orphans_folder_id(folder)).then(|| folder.to_owned()),
+            revision: revision.to_owned(),
+        };
+        selection.verify_page(host, &inner)?;
+        Ok(selection)
+    }
+
     fn capture(
         host: &HostState,
         parent: Option<&str>,
@@ -257,10 +360,12 @@ impl Selection {
         let selection = Self {
             clipboard: None,
             capture,
-            page: ticket.clone(),
-            _hold: host
-                .hold_native_reveal(ticket.clone(), None)
-                .map_err(|_| changed())?,
+            owner: Owner::Clipboard {
+                page: ticket.clone(),
+                _hold: host
+                    .hold_native_reveal(ticket.clone(), None)
+                    .map_err(|_| changed())?,
+            },
             expires: Instant::now() + Duration::from_secs(120),
             blacklist: host.inner.lock().config.black_list.clone(),
             parent: parent.map(str::to_owned),
@@ -277,18 +382,32 @@ impl Selection {
     }
 
     fn verify_page(&self, host: &HostState, inner: &HostInner) -> Result<(), String> {
-        let route = match &self.capture {
-            Some(capture) => capture.verify(inner)?,
-            None => "/favorites",
-        };
-        if Instant::now() >= self.expires
-            || inner.macos_isolated_core
-            || inner.ui.clipboard_route.split(['?', '#']).next() != Some(route)
+        if Instant::now() >= self.expires || inner.macos_isolated_core
             || inner.config.black_list != self.blacklist
         {
             return Err(changed());
         }
-        host.verify_native_clipboard_action_locked(inner, &self.page)
+        let page = match &self.owner {
+            Owner::Clipboard { page, .. } => page,
+            Owner::Panel { window, folder, input, mask, store } => {
+                return (host.panel_picker_current_locked(inner, window)
+                    && inner.ui.panel_spa_overlay_open
+                    && inner.ui.panel_folder_id.as_deref() == Some(folder.as_str())
+                    && inner.chrome_input_epochs[1].list == *input
+                    && inner.macos_mask_epoch == *mask
+                    && store.as_ptr() == Arc::as_ptr(&inner.store))
+                    .then_some(())
+                    .ok_or_else(changed);
+            }
+        };
+        let route = match &self.capture {
+            Some(capture) => capture.verify(inner)?,
+            None => "/favorites",
+        };
+        if inner.ui.clipboard_route.split(['?', '#']).next() != Some(route) {
+            return Err(changed());
+        }
+        host.verify_native_clipboard_action_locked(inner, page)
             .map_err(|_| changed())
     }
 
@@ -332,12 +451,29 @@ pub(super) fn root_order(paths: &AppPaths) -> Result<Vec<String>, String> {
 
 impl MacClipboardFavorite {
     fn save(self, host: &HostState, before_commit: impl FnOnce()) -> Result<Value, String> {
+        self.save_checked(host, None, before_commit)
+    }
+
+    fn save_checked(
+        &self,
+        host: &HostState,
+        text: Option<String>,
+        before_commit: impl FnOnce(),
+    ) -> Result<Value, String> {
         let selection = &self.selection;
         selection.verify(host)?;
         let paths = host.inner.lock().paths.clone();
         let mut images = Vec::new();
         let mut rows = Vec::with_capacity(self.count());
         match &self.media {
+            Media::PanelDraft => {
+                let body = text.ok_or_else(changed)?;
+                let mut clip = ClipRecord::new_text(body, "");
+                clip.title = clip.body_text.as_deref().map(|value| value.chars().take(40).collect());
+                let mut row = FavorRecord::from_clip(&clip, selection.parent.clone());
+                row.source_clip_id = None;
+                rows.push(row);
+            }
             Media::Raw(_) => return Err(changed()),
             Media::LocalImage(source) => {
                 source.verify()?;

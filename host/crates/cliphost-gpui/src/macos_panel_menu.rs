@@ -1,20 +1,46 @@
 //! The detached favorites panel owns the operation and its item IDs. Neither
 //! the GPUI card nor the accessibility fallback sees any favorite content.
 use super::*;
-use crate::favorites::macos_favorites::{interactive, popup};
+use crate::favorites::macos_favorites::{
+    clipboard_choices, clipboard_slots, interactive, popup_with_version,
+};
 use crate::platform::popup::ContextAnchor;
 
-fn shell_entries(undo: bool) -> Vec<MenuEntry> {
+#[path = "macos_panel_clipboard.rs"]
+mod clipboard;
+
+pub(crate) fn versioned_select(
+    reply: impl Fn(u64, &'static str, i64, &mut App) + 'static,
+    version: impl Fn() -> Option<i64> + 'static,
+) -> SelectHandler {
+    let reply = Rc::new(reply);
+    Rc::new(move |active, key, cx| {
+        // The shared card delivers imports before deferring. Bind the click
+        // now, then dismiss outside the popup's GPUI entity update.
+        if clipboard::is_text_import(key).is_some() {
+            let version = version().unwrap_or(-1);
+            let reply = reply.clone();
+            cx.defer(move |cx| reply(active, key, version, cx));
+        } else {
+            reply(active, key, -1, cx);
+        }
+    })
+}
+
+pub(crate) fn shell_entries(undo: bool) -> Vec<MenuEntry> {
     // Unlike the Windows shell there is no implicit clipboard inspection.
     let mut entries = vec![
         MenuAction::row("add-text", tr("添加文本…", "Add Text…")),
         MenuAction::row("new-folder", tr("添加收藏夹…", "Add Folder…")),
         MenuAction::row("add-batch-text", tr("批量添加文本…", "Add Text Lines…")),
+    ];
+    entries.extend(clipboard_choices().map(|(key, label)| MenuAction::row(key, label)));
+    entries.extend([
         MenuAction::row("add-files", tr("添加文件引用…", "Add File References…")),
         MenuAction::row("add-directories", tr("添加文件夹引用…", "Add Folder Reference…")),
         MenuEntry::Separator,
         MenuAction::row("refresh", tr("刷新", "Refresh")),
-    ];
+    ]);
     if undo {
         entries.push(MenuAction::row("undo-drag", tr("撤销上次整理", "Undo reorder")));
     }
@@ -120,7 +146,7 @@ impl PanelWindow {
         let input = input_generation(&self.host.panel_native_snapshot());
         let owner = self.window;
         let view = cx.weak_entity();
-        let select: SelectHandler = Rc::new(move |active, key, cx| {
+        let select = move |active: u64, key: &'static str, version: i64, cx: &mut App| {
             let _ = owner.update(cx, |_, window, cx| {
                 let _ = view.update(cx, |panel, cx| {
                     if active != lease || panel.menu_lease.as_ref().map(|v| v.0) != Some(lease) {
@@ -137,10 +163,16 @@ impl PanelWindow {
                         panel.close_menu(cx);
                         return;
                     }
-                    panel.menu_selected(lease, key, cx);
+                    if let Some(text) = clipboard::is_text_import(key) {
+                        if panel.take_menu_selection(lease, cx).is_some_and(|ids| ids.is_empty()) {
+                            panel.import_panel_clipboard(text, version, window, cx);
+                        }
+                    } else {
+                        panel.menu_selected(lease, key, cx);
+                    }
                 });
             });
-        });
+        };
         // A fallback must sample the pointer during this gesture. An attached
         // popup that later loses its owner is a cancellation, not a retry.
         let Some(anchor) = ContextAnchor::capture(window) else {
@@ -151,14 +183,17 @@ impl PanelWindow {
                     _ => ("", String::new()),
                 })
                 .unzip();
-            let reply = popup(&labels);
+            let reply = popup_with_version(&labels, clipboard_slots(keys.iter().copied()));
             cx.spawn(async move |_, cx| {
-                let key = reply.await.and_then(|i| keys.get(i).copied()).unwrap_or("");
-                let _ = cx.update(|app| select(lease, key, app));
+                let (key, version) = reply.await
+                    .and_then(|(i, version, _)| Some((*keys.get(i)?, version)))
+                    .unwrap_or(("", -1));
+                let _ = cx.update(|app| select(lease, key, version, app));
             })
             .detach();
             return;
         };
+        let select = versioned_select(select, HostState::macos_quick_version);
         let view = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = view.update(cx, |panel, cx| {
@@ -181,6 +216,27 @@ impl PanelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_panel_menu_clipboard_slots_are_explicit_and_keep_fallback_indices() {
+        let slots = |items: &[MenuEntry]| clipboard_slots(items.iter().map(|entry| match entry {
+            MenuEntry::Action(action) => action.key,
+            _ => "",
+        }));
+        assert_eq!(slots(&item_entries(1, false)), [-1, -1]);
+        assert_eq!(slots(&panel_folder_entries(true)), [-1, -1]);
+        for undo in [false, true] {
+            let mut items = shell_entries(undo);
+            assert_eq!(slots(&items), [3, 4]);
+            items.insert(0, MenuEntry::Separator);
+            assert_eq!(slots(&items), [4, 5]);
+        }
+        assert_eq!(clipboard::is_text_import("add-clipboard-text"), Some(true));
+        assert_eq!(clipboard::is_text_import("add-clipboard-media"), Some(false));
+        for key in ["", "add-clipboard", "clipboard-files", "add-text", "add-directories"] {
+            assert_eq!(clipboard::is_text_import(key), None);
+        }
+    }
 
     #[test]
     fn macos_panel_menu_control_click_cannot_activate_on_modifier_release() {
@@ -239,7 +295,8 @@ mod tests {
         assert!(keys(item_entries(0, false)).is_empty());
         assert_eq!(keys(panel_folder_entries(true)), ["new-folder", "new-root-folder"]);
         assert_eq!(keys(panel_folder_entries(false)), ["rename", "new-folder", "new-root-folder", "delete"]);
-        assert_eq!(keys(shell_entries(false)), ["add-text", "new-folder", "add-batch-text", "add-files", "add-directories", "refresh"]);
+        assert_eq!(keys(shell_entries(false)), ["add-text", "new-folder", "add-batch-text",
+            "add-clipboard-text", "add-clipboard-media", "add-files", "add-directories", "refresh"]);
         assert_eq!(keys(shell_entries(true)).last(), Some(&"undo-drag"));
     }
 }

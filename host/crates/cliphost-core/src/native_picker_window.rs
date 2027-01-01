@@ -89,11 +89,27 @@ impl HostState {
     }
 
     pub fn native_picker_window_is_current(&self, request: &NativePickerWindowRequest) -> bool {
+        self.picker_window_current_locked(&self.inner.lock(), request)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn panel_picker_current_locked(
+        &self,
+        inner: &HostInner,
+        request: &NativePickerWindowRequest,
+    ) -> bool {
+        request.surface == PickerSurface::Panel && self.picker_window_current_locked(inner, request)
+    }
+
+    fn picker_window_current_locked(
+        &self,
+        inner: &HostInner,
+        request: &NativePickerWindowRequest,
+    ) -> bool {
         if !Arc::ptr_eq(&self.inner, &request.host.inner) {
             return false;
         }
-        let inner = self.inner.lock();
-        let (hwnd, visible, ready) = request.surface.state(&inner);
+        let (hwnd, visible, ready) = request.surface.state(inner);
         let index = request.surface.index();
         inner.window_runtime_ready
             && ready

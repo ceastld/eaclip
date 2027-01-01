@@ -72,6 +72,8 @@ struct DisplayRow<'a> {
     row_image: bool,
     #[serde(rename = "fileCount", skip_serializing_if = "Option::is_none")]
     file_count: Option<u8>,
+    #[serde(rename = "filePages", skip_serializing_if = "Vec::is_empty")]
+    file_pages: Vec<usize>,
     #[serde(rename = "previewTruncated")]
     preview_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,6 +128,7 @@ fn display_row<'a>(
             row_actions: [0; 2],
             row_image: false,
             file_count: None,
+            file_pages: Vec::new(),
             preview_truncated: false,
             swatch: None,
         }
@@ -141,6 +144,7 @@ fn display_row<'a>(
             row_actions: [0; 2],
             row_image: !mask && kind == "image",
             file_count: None,
+            file_pages: Vec::new(),
             preview_truncated,
             swatch: swatch(kind, preview, truncated),
             // Only the entire visible body can authorize a click. Neither
@@ -195,7 +199,7 @@ fn encode(
         if next == 0 || next > total || total > cliphost_core::fifo::MAX_MAX_QUEUE_LENGTH as u32
             || rows.len() != (total - next + 1) as usize || selected != 0
             || can_arm || can_delete || can_pin
-            || rows.iter().any(|row| row.can_open || row.can_preview_file
+            || rows.iter().any(|row| row.can_open || row.can_preview_file || !row.file_pages.is_empty()
                 || row.can_reveal || row.row_actions != [0; 2])
         {
             return None;
@@ -288,10 +292,12 @@ mod native {
         fn ec_quick_panel_file(
             session: u64,
             index: u32,
+            page: usize,
             width: u32,
             height: u32,
             rgba: *const u8,
             len: usize,
+            request: extern "C" fn(u64, u32, usize) -> bool,
         );
         fn ec_quick_panel_disable_pin(session: u64);
         fn ec_quick_panel_gif(
@@ -487,7 +493,7 @@ mod native {
                     || version != gesture.version
                     || !gesture.preview_current(index)
                     || !data.can_preview_file(index)
-                    || (action == PREVIEW_FILE && !self.host.macos_quick_request_file(data, index))
+                    || (action == PREVIEW_FILE && !self.host.macos_quick_request_file(data, index, 0))
                 {
                     return false;
                 }
@@ -566,6 +572,26 @@ mod native {
 
     // Page navigation is local to the preview. It cannot select a record,
     // publish a clipboard item, arm an action or change the paste target.
+    extern "C" fn request_file_page(id: u64, index: u32, page: usize) -> bool {
+        let index = index as usize;
+        BRIDGE.try_with(|slot| {
+            let slot = slot.try_borrow().ok()?;
+            let bridge = slot.as_ref()?;
+            let gesture = bridge.active.as_ref()?;
+            let data = gesture.data.get()?;
+            // A row can be revisited with a collapsed preview. Only a live
+            // expansion can be paged, and only after an explicit click.
+            if gesture.id != id || !bridge.preview.borrow().as_ref().is_some_and(|r| {
+                r.file && r.index == index && Arc::ptr_eq(&r.gesture, gesture)
+                    && gesture.request_current(index, r.revision)
+            }) || !bridge.host.macos_quick_request_file(data, index, page) {
+                return None;
+            }
+            bridge.request_preview(gesture.clone(), index, page, true);
+            Some(())
+        }).ok().flatten().is_some()
+    }
+
     extern "C" fn request_text_page(id: u64, index: u32, page: usize) -> bool {
         let index = index as usize;
         BRIDGE.try_with(|slot| {
@@ -651,8 +677,10 @@ mod native {
             session.mask_sensitive,
         )?;
         visible.can_open &= session.queue_progress.is_none();
-        visible.can_preview_file = session.queue_progress.is_none()
-            && visible.kind == "file" && session.can_preview_file(index);
+        if visible.kind == "file" && session.queue_progress.is_none() && !session.mask_sensitive {
+            visible.file_pages = session.file_preview_members(index);
+            visible.can_preview_file = !visible.file_pages.is_empty();
+        }
         visible.row_image &= session.can_preview_row(index);
         if visible.kind == "file" && (1..=50).contains(&row.file_count) {
             visible.file_count = Some(row.file_count);
@@ -685,8 +713,10 @@ mod native {
         Animation(GifPreview),
     }
 
-    fn retire_file(session: u64, index: usize) {
-        unsafe { ec_quick_panel_file(session, index as u32, 0, 0, std::ptr::null(), 0) }
+    fn retire_file(session: u64, index: usize, page: usize) {
+        unsafe {
+            ec_quick_panel_file(session, index as u32, page, 0, 0, std::ptr::null(), 0, request_file_page)
+        }
     }
 
     #[repr(C)]
@@ -1052,7 +1082,7 @@ mod native {
                         match visible_kind(data, index)? {
                             "file" if file => {
                                 let (width, height, pixels) =
-                                    owner.macos_quick_file_pixels(data, index, || {
+                                    owner.macos_quick_file_pixels(data, index, page, || {
                                         active.request_current(index, revision)
                                     })?;
                                 Some(Frame::File(width, height, pixels, Instant::now()))
@@ -1133,17 +1163,19 @@ mod native {
                             }
                             if !valid || verified.elapsed() > std::time::Duration::from_millis(150)
                             {
-                                retire_file(g.id, index);
+                                retire_file(g.id, index, page);
                                 continue;
                             }
                             unsafe {
                                 ec_quick_panel_file(
                                     g.id,
                                     index as u32,
+                                    page,
                                     w,
                                     h,
                                     pixels.as_ptr(),
                                     pixels.len(),
+                                    request_file_page,
                                 );
                             }
                             // Revalidate metadata while this one thumbnail is
@@ -1164,13 +1196,13 @@ mod native {
                                         .spawn(async move {
                                             active.request_current(index, revision)
                                                 && active.data.get().is_some_and(|data| {
-                                                    owner.macos_quick_file_unchanged(data, index)
+                                                    owner.macos_quick_file_unchanged(data, index, page)
                                                 })
                                         })
                                         .await;
                                     if !valid {
                                         if g.request_current(index, revision) {
-                                            retire_file(g.id, index);
+                                            retire_file(g.id, index, page);
                                         }
                                         break;
                                     }
@@ -1179,7 +1211,7 @@ mod native {
                             .detach();
                         }
                         Some(Frame::Animation(gif)) => present_gif(g.id, index as u32, gif),
-                        None if file => retire_file(g.id, index),
+                        None if file => retire_file(g.id, index, page),
                         // Only image rows react to a missing thumbnail.
                         None => unsafe {
                             ec_quick_panel_image(g.id, index as u32, std::ptr::null(), 0)
@@ -1226,7 +1258,11 @@ mod native {
         assert!(!current(&request(1, false)));
         let first = request(1, true);
         assert!(current(&first));
-        assert!(!current(&request(1, false)) && !current(&first));
+        let next = PreviewRequest::new(gesture.clone(), 1, 1, true);
+        assert!(current(&next) && !current(&first));
+        let back = request(1, true);
+        assert!(current(&back) && !current(&next) && !current(&first));
+        assert!(!current(&request(1, false)) && !current(&back));
         let reopened = request(1, true);
         assert!(current(&reopened));
         request(2, false);
@@ -1580,6 +1616,21 @@ mod tests {
         assert_eq!(wire["items"][1]["kind"], "masked");
         assert_eq!(wire["items"][1]["rowImage"], false);
         assert!(wire["items"][1].get("fileCount").is_none());
+    }
+
+    #[test]
+    fn macos_quick_file_pages_expose_only_positions_and_never_extend_queue_access() {
+        let mut row = display_row(
+            ["copy", "notes.txt\nx.png\nx.png", "Finder"], "FileClipItem", false, false, false, false,
+        ).unwrap();
+        row.file_count = Some(3);
+        row.can_preview_file = true;
+        row.file_pages = vec![1, 2];
+        let rows = [row];
+        let wire: serde_json::Value = serde_json::from_slice(&encode(&rows, 0, false, false, false).unwrap()).unwrap();
+        assert_eq!(wire["items"][0]["filePages"], serde_json::json!([1, 2]));
+        assert_eq!(wire["items"][0]["canReveal"], false);
+        assert!(super::encode(&rows, 0, false, false, false, [0; 6], Some((1, 1))).is_none());
     }
 
     #[test]

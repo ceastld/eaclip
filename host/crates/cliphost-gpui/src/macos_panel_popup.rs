@@ -134,6 +134,55 @@ impl ContextMenuPopup {
             assert!(host.release_native_context_menu(next));
         }).unwrap();
         println!("Shared GPUI panel menu routed a multi-selection, dismissed safely and rejected retired commands on Metal.");
+        for expected in ["add-clipboard-text", "add-clipboard-media"] {
+            use crate::panel::macos_menu::{shell_entries, versioned_select};
+            let (handle, lease, mut rx) = cx.update(|app| {
+                let lease = crate::menu::next_lease();
+                assert!(host.acquire_native_context_menu(lease, "panel"));
+                let snapshot = popup::Anchor {
+                    work: popup::Rect(0, 0, 990, 660),
+                    trigger: popup::Rect(943, 616, 1, 1),
+                    display: u32::from(app.primary_display().unwrap().id()),
+                };
+                let (tx, rx) = oneshot::channel();
+                let tx = RefCell::new(Some(tx));
+                let version = Rc::new(std::cell::Cell::new(41));
+                let sample = version.clone();
+                let select = versioned_select(
+                    move |id, key, count, _| {
+                        assert_eq!(id, lease);
+                        let _ = tx.borrow_mut().take().unwrap().send((key, count));
+                    },
+                    move || Some(sample.replace(42)),
+                );
+                let handle = Self::show_mac_panel(
+                    host, lease, None, snapshot, shell_entries(false), 0,
+                    tokens.clone(), false, select, app,
+                ).unwrap();
+                gpui::AnyWindowHandle::from(handle).update(app, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                }).unwrap();
+                handle.update(app, |view, window, cx| {
+                    for _ in 0..10 {
+                        if view.history.as_ref().unwrap().active == Some(Target::Action(expected)) {
+                            break;
+                        }
+                        assert!(view.history_key("down", window, cx));
+                    }
+                    assert_eq!(view.history.as_ref().unwrap().active, Some(Target::Action(expected)));
+                    assert_eq!(version.get(), 41);
+                    assert!(view.history_key("enter", window, cx));
+                    assert_eq!(version.replace(99), 42, "bind the click before deferring");
+                }).unwrap();
+                (handle, lease, rx)
+            }).unwrap();
+            Timer::after(Duration::from_millis(30)).await;
+            assert_eq!(rx.try_recv().unwrap(), (expected, 41));
+            assert!(host.release_native_context_menu(lease));
+            cx.update(|app| Self::hide(handle, app)).unwrap();
+        }
+        println!("Shared GPUI panel menu routed both clipboard import commands without reading the system clipboard.");
     }
 }
 

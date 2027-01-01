@@ -39,6 +39,8 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
 typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
+extern uint32_t rustshot_editor_crop_edges(RSEFrame, CGPoint, uint32_t, uint32_t, double);
+extern RSEFrame rustshot_editor_resize_crop(RSEFrame, uint32_t, CGPoint, CGPoint, uint32_t, uint32_t, bool);
 extern RSEFrame rustshot_editor_wheel_crop(RSEFrame, uint32_t, uint32_t, int32_t);
 typedef struct { double value; uint32_t parameter; } RSEWheelValue;
 enum { RSEWheelWidth = 1, RSEWheelFont, RSEWheelRadius, RSEWheelOpacity };
@@ -2104,6 +2106,9 @@ typedef struct {
 @property NSUInteger inkOpacity, highlighterOpacity, editRevision;
 @property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
+@property uint32_t cropEdges;
+@property NSPoint cropPointer;
+- (void)dragRectangleTo:(NSPoint)point shift:(BOOL)shift;
 @property NSRect wheelCrop;
 @property(nonatomic,strong) RSEWheelBurst *parameterWheel;
 @property BOOL parameterMomentum;
@@ -2158,6 +2163,9 @@ typedef struct {
 - (void)configure;
 - (NSRect)full;
 - (NSRect)frameForImage;
+- (NSRect)viewport;
+- (NSRect)screenSelection;
+- (BOOL)canArrangeTools;
 - (CGFloat)scale;
 - (void)refresh;
 - (void)refreshControlsResuming:(BOOL)resume;
@@ -2485,6 +2493,41 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return result;
 }
 
+// Draw the diagonal arrows once at the current backing scale, with a
+// white outline so a light or dark screen doesn't swallow the cursor.
+static NSCursor *rseCropCornerCursor(BOOL reverse) {
+    static NSCursor *diagonal[2];
+    NSUInteger index = reverse ? 1 : 0;
+    if (!diagonal[index]) {
+        NSImage *image = [NSImage imageWithSize:NSMakeSize(18,18) flipped:YES drawingHandler:^BOOL(NSRect rect) {
+            NSBezierPath *line = [NSBezierPath bezierPath];
+            [line moveToPoint:NSMakePoint(8,3)];
+            [line lineToPoint:NSMakePoint(3,3)];
+            [line lineToPoint:NSMakePoint(3,8)];
+            [line moveToPoint:NSMakePoint(3,3)];
+            [line lineToPoint:NSMakePoint(15,15)];
+            [line lineToPoint:NSMakePoint(15,10)];
+            [line moveToPoint:NSMakePoint(15,15)];
+            [line lineToPoint:NSMakePoint(10,15)];
+            if (reverse) {
+                NSAffineTransform *flip = [NSAffineTransform transform];
+                [flip translateXBy:18 yBy:0];
+                [flip scaleXBy:-1 yBy:1];
+                [line transformUsingAffineTransform:flip];
+            }
+            [NSColor.whiteColor setStroke];
+            line.lineWidth = 3.5;
+            [line stroke];
+            [NSColor.blackColor setStroke];
+            line.lineWidth = 1.5;
+            [line stroke];
+            return YES;
+        }];
+        diagonal[index] = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(9,9)];
+    }
+    return diagonal[index];
+}
+
 @implementation RSECanvas
 @synthesize tool = _tool;
 
@@ -2700,8 +2743,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self hideLoupe];
     [self.captureBar dismiss];
     self.finishClick = (RSEFinishClick){0};
-    if (self.regionAction && self.selecting) {
+    if (self.selecting) {
         self.selecting = NO;
+        self.cropEdges = 0;
         self.rectanglePreview = NSZeroRect;
         self.bar.hidden = self.hint.hidden = NO;
         [self refresh];
@@ -2713,8 +2757,27 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.resizeGrip || self.cornerGrab || self.marquee || self.textPress || self.movingVertex)
         [self finishDrag:NO];
 }
+- (BOOL)canAdjustRectangle {
+    return (self.tool == RSESelect || (self.overlay && self.tool == RSEEdit)) &&
+        self.source && !NSIsEmptyRect(self.selection) && !self.shape && !self.shapeDraft &&
+        !self.regionAction && self.canArrangeTools;
+}
 - (void)resetCursorRects {
-    [self addCursorRect:self.bounds cursor:self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
+    NSCursor *base = self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor;
+    if (!self.canAdjustRectangle) { [self addCursorRect:self.bounds cursor:base]; return; }
+    NSRect image = self.frameForImage, crop = self.screenSelection;
+    // Only the dimmed exterior belongs to crop handling in V mode.
+    CGFloat inset = self.tool == RSESelect ? 6 : 0;
+    CGFloat dx = MIN(inset,NSWidth(crop)/2), dy = MIN(inset,NSHeight(crop)/2);
+    CGFloat xs[] = {NSMinX(image), NSMinX(crop)+dx, NSMaxX(crop)-dx, NSMaxX(image)};
+    CGFloat ys[] = {NSMinY(image), NSMinY(crop)+dy, NSMaxY(crop)-dy, NSMaxY(image)};
+    for (int y=0; y<3; ++y) for (int x=0; x<3; ++x) {
+        NSRect box = NSIntersectionRect(self.viewport,NSMakeRect(xs[x],ys[y],xs[x+1]-xs[x],ys[y+1]-ys[y]));
+        if (NSIsEmptyRect(box)) continue;
+        NSCursor *cursor = x == 1 ? (y == 1 ? base : NSCursor.resizeUpDownCursor) :
+            (y == 1 ? NSCursor.resizeLeftRightCursor : rseCropCornerCursor(x != y));
+        [self addCursorRect:box cursor:cursor];
+    }
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
@@ -2799,6 +2862,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.focusFraction = NSMakePoint((point.x-NSMinX(from))/NSWidth(from)+(NSMidX(v)-point.x)/width,
                                      (point.y-NSMinY(from))/NSHeight(from)+(NSMidY(v)-point.y)/height);
     self.zoom = z;
+    [self.window invalidateCursorRectsForView:self];
     if (self.imageControls) self.needsLayout = YES;
     self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f%%    滚动平移    ⌘0 适合窗口    ⌘1 原始像素",
         @"%.0f%%    Scroll to pan    ⌘0 Fit to window    ⌘1 Actual size"),100*z/self.pixelZoom];
@@ -2873,6 +2937,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (NSHeight(from) <= NSHeight(v) && NSWidth(from) > NSWidth(v) && !dx) dx = dy;
     self.focusFraction = NSMakePoint((NSMidX(v)-NSMinX(from)-dx)/NSWidth(from),
                                      (NSMidY(v)-NSMinY(from)-dy)/NSHeight(from));
+    if (self.tool == RSESelect) [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
 - (CGFloat)scale { return NSWidth(self.frameForImage) / NSWidth(self.full); }
@@ -3087,10 +3152,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (NSArray<NSArray<NSString *> *> *)toolbarActions {
     return @[
         @[@"crop", rseBarText(@"选区",@"Select"),
-          self.overlay ? rseBarText(@"拖动选区或四角调整范围，滚轮从中心微调，右键重选，⌘A 全选",
-              @"Drag to adjust or scroll to resize from the center. Right-click to start over. ⌘A selects all.") :
-              rseBarText(@"拖动选区或四角调整范围，右键重选，⌘A 全选",
-              @"Drag the selection or its corners to adjust it. Right-click to start over. ⌘A selects all.")],
+          self.overlay ? rseBarText(@"拖动选区外侧调边，⇧ 拖角等比缩放，滚轮从中心微调，右键重选，⌘A 全选",
+              @"Drag outside to resize. ⇧ drag a corner to keep proportions. Scroll to resize from the center. Right-click to reselect. ⌘A selects all.") :
+              rseBarText(@"拖动选区移动，拖边角调整范围，⇧ 拖角等比缩放，右键重选，⌘A 全选",
+              @"Drag inside to move or use the edges to resize. ⇧ drag a corner to keep proportions. Right-click to reselect. ⌘A selects all.")],
         @[@"point.3.connected.trianglepath.dotted", rseBarText(@"多边",@"Polygon"),
           rseBarText(@"多边形选区 · 单击添加顶点，双击或回车闭合",
               @"Polygon selection · Click to add points. Double-click or press Return to close.")],
@@ -3411,6 +3476,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.hint.frame = NSMakeRect(x, y >= 28 ? y-22 : y+height+2, width, 20);
 }
 - (void)refresh {
+    [self.window invalidateCursorRectsForView:self];
     RSEWindow *owner = (RSEWindow *)self.window;
     BOOL resume = [self matchesStitch:owner.parked.stitchBase];
     if (!self.stitchBase && owner.parked && !resume && !owner.parked.hasResultEdits && !self.shapeDraft)
@@ -3611,6 +3677,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (valid && self.overlay && self.tool == RSESelect && !draft && !self.shape && !self.regionAction)
         self.hint.toolTip = rseBarText(@"画布上滚轮微调选区，点此输入位置与像素尺寸 ⌘K",
             @"Scroll on the canvas to resize from the center, or click to set position and size ⌘K.");
+    if (valid && self.overlay && self.tool == RSEEdit && self.canAdjustRectangle)
+        self.hint.toolTip = rseBarText(@"选区内拖动框选标注，选区外拖动调边，⇧ 拖角等比缩放，⌘K 精确选区",
+            @"Drag inside to select annotations or outside to resize. ⇧ drag a corner to keep proportions. ⌘K sets the exact size.");
     if (draft) {
         if (self.lasso) self.hint.stringValue = ready ?
             [NSString stringWithFormat:rseBarText(@"套索 · %u × %u px    ↩ 应用    拖动重画    ⌘Z 撤销    Esc 取消",
@@ -4012,11 +4081,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (NSIsEmptyRect(s)) return;
     [NSColor.systemTealColor setStroke];
     [NSBezierPath strokeRect:NSInsetRect(s,-.5,-.5)];
-    if (self.tool == RSESelect) {
-        [NSColor.whiteColor setFill];
-        for (int i = 0; i < 4; i++)
-            NSRectFill(NSMakeRect((i&1 ? NSMaxX(s) : NSMinX(s))-3,
-                                  (i&2 ? NSMaxY(s) : NSMinY(s))-3, 6, 6));
+    if (self.tool == RSESelect || (self.overlay && self.tool == RSEEdit && !self.picks.count)) {
+        for (int y=0; y<3; ++y) for (int x=0; x<3; ++x) {
+            if ((x == 1 && y == 1) || (x == 1 && NSWidth(s) < 18) || (y == 1 && NSHeight(s) < 18)) continue;
+            NSRect grip = NSMakeRect(NSMinX(s)+x*NSWidth(s)/2-3,NSMinY(s)+y*NSHeight(s)/2-3,6,6);
+            [NSColor.whiteColor setFill];
+            NSRectFill(grip);
+            [NSBezierPath strokeRect:grip];
+        }
     }
 }
 
@@ -5645,20 +5717,16 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)beginRectangleAt:(NSPoint)p {
     NSRect s = self.selection;
-    self.anchor = p;
-    self.selecting = YES;
-    self.moving = NO;
-    self.rectanglePreview = NSZeroRect;
-    self.bar.hidden = self.hint.hidden = YES;
-    if (self.shape || NSIsEmptyRect(s)) return;
-    for (int i = 0; i < 4; i++) {
-        CGFloat x = i&1 ? NSMaxX(s) : NSMinX(s), y = i&2 ? NSMaxY(s) : NSMinY(s);
-        if (hypot(p.x-x,p.y-y)*self.scale <= 10) {
-            self.anchor = NSMakePoint(i&1 ? NSMinX(s) : NSMaxX(s),i&2 ? NSMinY(s) : NSMaxY(s));
-            return;
-        }
+    self.anchor = self.cropPointer = p;
+    self.cropEdges = 0;
+    if (self.canAdjustRectangle) {
+        RSEFrame frame = {NSMinX(s),NSMinY(s),NSWidth(s),NSHeight(s)};
+        self.cropEdges = rustshot_editor_crop_edges(frame,p,NSWidth(self.full),NSHeight(self.full),6/self.scale);
     }
-    self.moving = NSPointInRect(p,s) && !NSEqualRects(s,self.full);
+    self.selecting = YES;
+    self.moving = !self.shape && !self.cropEdges && NSPointInRect(p,s) && !NSEqualRects(s,self.full);
+    self.rectanglePreview = self.cropEdges || self.moving ? s : NSZeroRect;
+    self.bar.hidden = self.hint.hidden = YES;
 }
 - (void)finishPolyline:(BOOL)commit {
     RSEMark *m = self.draft;
@@ -5924,7 +5992,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [self updateLoupe];
         return;
     }
-    if (self.editingDrag && self.resizeGrip) {
+    if (self.selecting) {
+        [self dragRectangleTo:self.cropPointer shift:shift];
+        self.needsDisplay = YES;
+    } else if (self.editingDrag && self.resizeGrip) {
         [self dragPickTo:self.resizePointer shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     } else if (self.draft && (rseShiftConstraint(self.draft.tool) ||
                (self.draft.tool == RSEHighlight && self.highlighterGesture == RSEStrokeLine))) {
@@ -5983,6 +6054,13 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             self.finishClick = (RSEFinishClick){YES,NO,self.tool,s,self.editRevision,viewPoint,event.timestamp};
     }
     if (self.tool == RSEEdit) {
+        // Keep annotation hits, marquee selection and Shift toggles inside
+        // the crop. Only screenshots own exterior drags in object edit mode.
+        if (self.canAdjustRectangle && NSPointInRect(viewPoint,self.frameForImage) &&
+            !NSPointInRect(p,s)) {
+            [self beginRectangleAt:p];
+            return;
+        }
         if (NSPointInRect(viewPoint,self.frameForImage))
             [self pickAt:p doubleClick:event.clickCount == 2 toggle:(event.modifierFlags & NSEventModifierFlagShift) != 0
                  allowMarquee:event.clickCount == 1];
@@ -5990,6 +6068,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return;
     }
     if (self.tool == RSESelect || NSIsEmptyRect(s)) {
+        if (!NSPointInRect(viewPoint,self.frameForImage)) return;
         [self beginRectangleAt:p];
         return;
     }
@@ -6067,13 +6146,23 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
 }
 - (void)dragRectangleTo:(NSPoint)p {
+    [self dragRectangleTo:p shift:NO];
+}
+- (void)dragRectangleTo:(NSPoint)p shift:(BOOL)shift {
     NSRect f = self.full;
-    if (self.moving) {
+    self.cropPointer = p;
+    if (self.cropEdges) {
+        NSRect s = self.selection;
+        RSEFrame frame = {NSMinX(s),NSMinY(s),NSWidth(s),NSHeight(s)};
+        self.rectanglePreview = rseRect(rustshot_editor_resize_crop(frame,self.cropEdges,self.anchor,p,
+            NSWidth(f),NSHeight(f),shift));
+    } else if (self.moving) {
         NSRect r = self.selection;
         r.origin.x = round(MAX(0,MIN(NSWidth(f)-NSWidth(r),r.origin.x+p.x-self.anchor.x)));
         r.origin.y = round(MAX(0,MIN(NSHeight(f)-NSHeight(r),r.origin.y+p.y-self.anchor.y)));
         self.rectanglePreview = r;
     } else {
+        if (shift) p = rustshot_editor_snap((RSEFrame){0,0,NSWidth(f),NSHeight(f)},self.anchor,p,RSESnapSquare);
         self.rectanglePreview = rseRect(rustshot_editor_crop(self.anchor.x,self.anchor.y,p.x,p.y,NSWidth(f),NSHeight(f)));
     }
 }
@@ -6097,7 +6186,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         return;
     }
     if (self.selecting) {
-        [self dragRectangleTo:p];
+        [self dragRectangleTo:p shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     } else if (self.draft) {
         [self dragMarkTo:p shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     }
@@ -6105,6 +6194,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)finishSelection {
     self.selecting = NO;
+    self.cropEdges = 0;
     self.bar.hidden = NO;
     self.hint.hidden = NO;
     NSRect crop = self.rectanglePreview;
@@ -7001,6 +7091,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         if (self.draft || self.selecting) {
             self.draft = nil;
             self.selecting = NO;
+            self.cropEdges = 0;
             self.rectanglePreview = NSZeroRect;
             self.bar.hidden = self.hint.hidden = NO;
             [self refresh];
@@ -8143,6 +8234,7 @@ static int rseSmokeRectangleChange(id source, RSShape *polygon, BOOL rightClick)
     line.tool = RSELine;
     [canvas commit:line];
     [canvas invoke:RSEUndo];
+    [canvas rightMouseDown:nil]; // Start a new crop instead of resizing the current one.
     [canvas beginRectangleAt:NSMakePoint(180,200)];
     [canvas dragRectangleTo:NSMakePoint(210,250)];
     [canvas finishSelection];
@@ -13824,6 +13916,91 @@ static int rseSmokeParameterWheel(id source) {
     return 0;
 }
 
+static int rseSmokeCropResize(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,320,240)];
+    v.overlay = YES;
+    v.source = source;
+    [v configure];
+    [v layoutSubtreeIfNeeded];
+    if (v.scale != .5) return 3300;
+    NSRect original = NSMakeRect(160,120,160,80);
+    const uint32_t zones[] = {5,4,6,1,2,9,8,10};
+    for (int i=0; i<8; i++) {
+        uint32_t edges = zones[i];
+        [v commitRectangle:original];
+        CGFloat x = edges & 1 ? 60 : edges & 2 ? 540 : 240;
+        CGFloat y = edges & 4 ? 30 : edges & 8 ? 410 : 160;
+        [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,x,y)];
+        if (!v.selecting || v.cropEdges != edges) return 3301+i;
+        // End far from the original zone on single-edge drags. The other
+        // axis must remain fixed from mouse-down to mouse-up.
+        x = edges & 1 ? 128 : 352;
+        y = edges & 4 ? 88 : 232;
+        NSRect expected = NSMakeRect(edges & 1 ? 128 : 160,edges & 4 ? 88 : 120,
+                                     edges & 3 ? 192 : 160,edges & 12 ? 112 : 80);
+        [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,x,y)];
+        if (!NSEqualRects(v.rectanglePreview,expected) || !NSEqualRects(v.selection,original)) return 3310+i;
+        [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,x,y)];
+        if (v.selecting || !NSEqualRects(v.selection,expected) || v.history.count) return 3320+i;
+    }
+    [v commitRectangle:original];
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,500,300)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,400,145)];
+    if (!NSEqualRects(v.rectanglePreview,NSMakeRect(160,120,240,25))) return 3330;
+    [v flagsChanged:rseSmokeDigit(@"",NSEventModifierFlagShift,NO)];
+    NSRect sized = NSMakeRect(160,120,240,120);
+    if (!NSEqualRects(v.rectanglePreview,sized)) return 3331;
+    NSPoint location = rseLassoEvent(v,NSEventTypeLeftMouseUp,400,145).locationInWindow;
+    [v mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:location
+        modifierFlags:NSEventModifierFlagShift timestamp:1 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:0]];
+    if (!NSEqualRects(v.selection,sized)) return 3332;
+    [v flagsChanged:rseSmokeDigit(@"",0,NO)];
+    for (int i=0; i<2; ++i) {
+        [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,169,160)];
+        [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,185,370)];
+        if (!NSEqualRects(v.rectanglePreview,NSMakeRect(176,120,224,120))) return 3333;
+        if (i) [v windowDidResignKey:nil];
+        else [v invoke:RSECancel];
+        [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,185,370)];
+        if (v.selecting || v.cropEdges || !NSEqualRects(v.selection,sized)) return 3334;
+    }
+    [v commitRectangle:NSMakeRect(160,120,160,96)];
+    RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(176,136),NSMakePoint(204,160));
+    [v commit:cover];
+    [v invoke:RSEEdit];
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,550,180)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,288,330)];
+    NSRect cropped = NSMakeRect(160,120,128,96);
+    if (!NSEqualRects(v.selection,cropped) || v.tool != RSEEdit || v.history.count != 1 ||
+        v.marks.firstObject != cover) return 3335;
+    id output = rseFinalPixels((__bridge CGImageRef)source,v.selection,v.marks,nil,nil,(RSFStyle){0},RSESave);
+    NSData *pixels = rseFinishPixels(rseDecode(rseEncode(output)));
+    if (!rseEffectPixel(pixels,24,24,0,0,0) || !rseEffectPixel(pixels,96,70,255,255,255)) return 3336;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,220,190)];
+    if (!v.marquee || !v.editingDrag || v.selecting) return 3337;
+    [v invoke:RSECancel];
+    [v invoke:RSEUndo];
+    if (v.marks.count || !NSEqualRects(v.selection,cropped)) return 3338;
+    [v invoke:RSERedo];
+    if (v.marks.firstObject != cover || !NSEqualRects(v.selection,cropped)) return 3339;
+    [v rightMouseDown:nil];
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,80,90)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,140,170)];
+    [v flagsChanged:rseSmokeDigit(@"",NSEventModifierFlagShift,NO)];
+    if (!NSEqualRects(v.rectanglePreview,NSMakeRect(80,90,80,80))) return 3340;
+    [v invoke:RSECancel];
+    RSECanvas *image = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,680)];
+    image.source = source;
+    [image configure];
+    [image invoke:RSESelect];
+    [image layoutSubtreeIfNeeded];
+    [image mouseDown:rseLassoEvent(image,NSEventTypeLeftMouseDown,2,235)];
+    [image mouseUp:rseLassoEvent(image,NSEventTypeLeftMouseUp,34,260)];
+    if (!NSEqualRects(image.selection,NSMakeRect(32,0,608,480))) return 3341;
+    puts("Shared crop resize passed eight directions, Shift aspect, cancellation and selection safety.");
+    return 0;
+}
+
 static int rseSmokeSelectionWheel(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,320,240)];
     v.overlay = YES;
@@ -13903,6 +14080,8 @@ int rustshot_macos_canvas_smoke(void) {
             id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
             CGContextRelease(ctx);
             if (!rseSmokeApplyPin(source)) return 31;
+            int resize = rseSmokeCropResize(source);
+            if (resize) return resize;
             int wheel = rseSmokeSelectionWheel(source);
             if (wheel) return wheel;
             int parameters = rseSmokeParameterWheel(source);

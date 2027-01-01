@@ -544,6 +544,7 @@ enum { AllPinGroups = -1, MaxClosedPins = 20, MaxClosedBytes = 256 * 1024 * 1024
 @property(nonatomic, strong) NSSegmentedControl *pages;
 @property(nonatomic, strong) NSPopUpButton *closedGroup;
 @property(nonatomic, strong) NSPopUpButton *openGroup;
+@property(nonatomic, strong) NSButton *groupButton;
 @property(nonatomic, strong) NSPanel *locationMarker;
 @property(nonatomic, strong) NSButton *clearGroupButton, *latestButton;
 @property(nonatomic, strong) NSButton *showButton, *hideButton, *restoreButton, *closeButton;
@@ -3419,10 +3420,13 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
     self.showButton.hidden = self.hideButton.hidden = self.restoreButton.hidden = self.closeButton.hidden = closed;
     self.arrangement.hidden = self.openGroup.hidden = closed;
     self.closedGroup.hidden = self.clearGroupButton.hidden = self.latestButton.hidden = !closed;
-    self.message.frame = closed ? NSMakeRect(16,10,548,18) : NSMakeRect(276,10,294,18);
+    pinUpdateGroupButton(self);
+    self.message.frame = closed ? NSMakeRect(16,10,548,18) :
+        self.groupButton ? NSMakeRect(394,10,176,18) : NSMakeRect(276,10,294,18);
     NSString *hint = closed
         ? label(@"仅本次运行保留，最多 20 条、256 MiB。关闭全部或退出时清空。",
                 @"Session only · up to 20 pins / 256 MiB. Cleared on Close All or quit.")
+        : self.groupButton ? label(@"保留位置、缩放和锁定。",@"Keep layout and locks.")
         : label(@"点「⋯」定位、锁定、切换穿透或分组。",
                 @"Use ⋯ to locate, lock, group or click through.");
     if (!self.managerHint || [self.message.stringValue isEqual:self.managerHint]) {
@@ -3446,8 +3450,8 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         [filter selectItemAtIndex:MAX(0, groupIndex)];
     }
     self.openGroup.toolTip = self.openGroup.accessibilityLabel =
-        label(@"筛选当前贴图。上方的全部操作仍作用于所有分组。",
-              @"Filter open pins. The buttons above still apply to all groups.");
+        label(@"选择分组可原位显示或隐藏本组。上方的全部操作仍作用于所有分组。",
+              @"Select a group to show or hide it in place. The buttons above still apply to all groups.");
     self.latestButton.title = label(@"恢复最新一条", @"Reopen Latest");
     NSPopUpButton *arrange = self.arrangement;
     [arrange removeAllItems];
@@ -5236,13 +5240,14 @@ static int pinComparisonSmoke(void) {
 @end
 @interface RSPinDuplicateFixture : RSPinPanel
 @property(nonatomic) BOOL shown;
+@property(nonatomic) BOOL failGroupReveal;
 @end
 @implementation RSPinDuplicateFixture
 - (BOOL)isKeyWindow { return self.shown; }
 - (void)makeKeyWindow {}
 - (BOOL)isVisible { return self.shown; }
 - (NSRect)editorBounds { return NSMakeRect(-1000,-700,1000,700); }
-- (void)orderFrontRegardless { self.shown = !((RSPinDuplicateShelf *)shelf()).failShow; }
+- (void)orderFrontRegardless { self.shown = !self.failGroupReveal && !((RSPinDuplicateShelf *)shelf()).failShow; }
 - (void)orderOut:(id)sender { self.shown = NO; [super orderOut:sender]; }
 - (int)openPinEditor:(CGImageRef)source access:(RSEPinAccess *)access apply:(RSEDocumentApply)apply {
     RSPinDuplicateShelf *owner = (RSPinDuplicateShelf *)shelf();
@@ -5803,6 +5808,118 @@ static int pinLayerSmoke(void) {
         [owner.pins removeAllObjects];
         pin.simulatedVisible = NO;
         [pin close];
+        pinShelf = previous;
+    }
+}
+
+// The two grouped windows and the outsider use the real in-process shelf.
+// Their ordering is simulated even for rollback. No desktop pixels or files.
+static int pinGroupSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinDuplicateShelf *owner = [RSPinDuplicateShelf new];
+    pinShelf = owner;
+    NSUInteger pending = pendingPinEdits;
+    @try {
+        [owner makeManager];
+        owner.managerOpen = YES;
+        owner.hiddenThrough = owner.latestTicket = 37;
+        CGContextRef c = pinBitmap(180,100,NULL);
+        if (!c) return 900;
+        CGContextSetRGBFillColor(c,.2,.6,.8,1);
+        CGContextFillRect(c,CGRectMake(0,0,180,100));
+        id pixels = CFBridgingRelease(CGBitmapContextCreateImage(c));
+        CGContextRelease(c);
+        CGImageRef image = (__bridge CGImageRef)pixels;
+        RSPinPanel *a = nil, *b = nil, *other = nil;
+        if (!image || [owner buildPanel:&a text:nil image:image png:pngData(image) backing:1] ||
+            [owner buildPanel:&b text:@"Group draft" image:NULL png:nil backing:1] ||
+            [owner buildPanel:&other text:@"Other group" image:NULL png:nil backing:1]) return 901;
+        [owner.pins addObjectsFromArray:@[a,b,other]];
+        a.zoom = .75;
+        a.alphaValue = .65;
+        a.locked = a.compact = a.ignoresMouseEvents = YES;
+        b.zoom = 1.3;
+        other.zoom = 1;
+        other.pinGroup = 1;
+        for (RSPinPanel *pin in owner.pins) [pin refit];
+        [a orderFrontRegardless];
+        [other orderFrontRegardless];
+        NSRect first = a.frame, second = b.frame;
+        NSData *png = a.png;
+        [owner.recent remember:b];
+        NSInteger closed = owner.recent.shortcutID;
+        [owner renderList];
+        if (!closed || owner.groupButton || owner.manager.visible) return 902;
+        void (^filter)(NSInteger) = ^(NSInteger index) {
+            [owner.openGroup selectItemAtIndex:index];
+            [owner changePage:owner.openGroup];
+        };
+        BOOL (^toggle)(void) = ^BOOL {
+            NSButton *item = owner.groupButton;
+            return item.enabled && item.target == item && item.action == @selector(toggleGroup:) &&
+                [item sendAction:item.action to:item.target];
+        };
+        filter(1); // ungrouped, mixed visibility
+        RSPinGroupButton *old = (RSPinGroupButton *)owner.groupButton;
+        if (!old.hidePins || !NSContainsRect(owner.manager.contentView.bounds,old.frame) ||
+            NSIntersectsRect(old.frame,owner.openGroup.frame) || NSIntersectsRect(old.frame,owner.message.frame) ||
+            NSIntersectsRect(old.frame,owner.list.frame) || !toggle() || a.visible || b.visible ||
+            !other.visible || ((RSPinGroupButton *)owner.groupButton).hidePins) return 903;
+        [old toggleGroup:old];
+        if (a.visible || b.visible || !toggle() || !a.visible || !b.visible || !other.visible) return 904;
+        if (!a.locked || !a.compact || !a.ignoresMouseEvents || fabs(a.alphaValue-.65) > .01 ||
+            a.zoom != .75 || b.zoom != 1.3 || a.png != png || !NSEqualRects(a.frame,first) ||
+            !NSEqualRects(b.frame,second) || owner.hiddenThrough != 37 || owner.latestTicket != 37 ||
+            owner.recent.shortcutID != closed || owner.recent.count != 1) return 905;
+        [b beginTextAt:nil];
+        RSPinInput *draft = b.input;
+        if (!draft || !toggle() || !a.visible || !b.visible || b.input != draft) return 906;
+        [b cancelText:nil];
+        [owner renderList];
+        if (!toggle() || a.visible || b.visible) return 907;
+        ((RSPinDuplicateFixture *)b).failGroupReveal = YES;
+        if (!toggle() || a.visible || b.visible || !other.visible) return 908;
+        ((RSPinDuplicateFixture *)b).failGroupReveal = NO;
+        b.history = pinProtectHistory(nil);
+        if (!toggle() || a.visible || b.visible) return 909;
+        b.history = nil;
+        ++b.contentEpoch;
+        if (!toggle() || a.visible || b.visible) return 910;
+        b.pinGroup = 2; // the rendered button must not apply to a different batch
+        if (!toggle() || a.visible || b.visible) return 911;
+        b.pinGroup = 0;
+        [owner renderList];
+        old = (RSPinGroupButton *)owner.groupButton;
+        filter(2); // group 1
+        [old toggleGroup:old];
+        if (a.visible || b.visible || !other.visible || !toggle() || other.visible) return 912;
+        old = (RSPinGroupButton *)owner.groupButton;
+        owner.pages.selectedSegment = 1;
+        [owner changePage:nil];
+        [old toggleGroup:old];
+        if (owner.groupButton || other.visible || owner.recent.shortcutID != closed) return 913;
+        owner.pages.selectedSegment = 0;
+        filter(4); // empty group
+        if (!owner.groupButton || owner.groupButton.enabled || toggle()) return 914;
+        filter(2);
+        if (!toggle() || !other.visible || a.visible || b.visible) return 915;
+        filter(1);
+        owner.managerOpen = NO;
+        old = (RSPinGroupButton *)owner.groupButton;
+        [old toggleGroup:old];
+        if (owner.manager.visible || a.visible || b.visible || !other.visible ||
+            pendingPinEdits != pending || owner.errors) return 916;
+        puts("Pin group visibility preserved layout, locks, privacy and other groups.");
+        return 0;
+    } @finally {
+        owner.managerOpen = NO;
+        for (RSPinPanel *pin in owner.pins.copy) {
+            [pin detachInput];
+            [pin orderOut:nil];
+            [pin close];
+        }
+        [owner.pins removeAllObjects];
+        [owner.manager close];
         pinShelf = previous;
     }
 }
@@ -6733,6 +6850,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (resume) return resume;
             int management = pinManagerSmoke();
             if (management) return management;
+            int groups = pinGroupSmoke();
+            if (groups) return groups;
             RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
                 styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];

@@ -1,6 +1,9 @@
 //! 手势状态机：截图范围与对象文档分离，拖动预览不写入撤销历史。
 use crate::{
     annotation::{Annotation, Bounds, HighlighterShape, Point, Style, Tool},
+    crop_resize::{
+        crop_corner_aspect, crop_edges, crop_outside_edges, crop_resize, crop_resize_inside_point,
+    },
     document::{Document, ObjectId},
     geometry::{aspect_point, constrained_line_point, pen_line_point, snap_angle, Rect},
     interaction::{Hover, Parameter},
@@ -1740,17 +1743,9 @@ impl Editor {
                 mode: CropGesture::ResizeFromInside(r, edges),
                 ..
             }) if edges & 3 != 0 && edges & 12 != 0 => {
-                let anchor = Point {
-                    x: if edges & 1 != 0 { r.x + r.width } else { r.x } as f32,
-                    y: if edges & 4 != 0 { r.y + r.height } else { r.y } as f32,
-                };
                 let edge = crop_resize_inside_point(*r, *edges, *start, p.rounded());
-                let constrained = aspect_point(
-                    anchor,
-                    Point::from_tuple(edge),
-                    r.width as f32 / r.height.max(1) as f32,
-                    Some(self.canvas),
-                );
+                let constrained =
+                    crop_corner_aspect(*r, *edges, Point::from_tuple(edge), self.canvas);
                 // 真实边已由 aspect_point 夹紧；代理指针不能再被画布夹紧而丢失偏移。
                 return Point {
                     x: p.x + constrained.x - edge.0 as f32,
@@ -1761,16 +1756,7 @@ impl Editor {
                 mode: CropGesture::Resize(r, edges),
                 ..
             }) if edges & 3 != 0 && edges & 12 != 0 => {
-                let anchor = Point {
-                    x: if edges & 1 != 0 { r.x + r.width } else { r.x } as f32,
-                    y: if edges & 4 != 0 { r.y + r.height } else { r.y } as f32,
-                };
-                aspect_point(
-                    anchor,
-                    p,
-                    r.width as f32 / r.height.max(1) as f32,
-                    Some(self.canvas),
-                )
+                crop_corner_aspect(*r, *edges, p, self.canvas)
             }
             _ => p,
         };
@@ -3565,100 +3551,6 @@ fn nearest_handle(a: &Annotation, p: Point, tolerance: f32) -> Option<usize> {
         .filter(|(_, d)| *d <= tolerance)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
-}
-fn crop_resize(r: Rect, edges: u8, p: (i32, i32), canvas: Rect) -> Rect {
-    // 与原 Resize 分支相同；内部偏移与既有绝对点路线共用规范化和画布夹紧。
-    Rect::drag(
-        (
-            if edges & 1 != 0 { p.0 } else { r.x as i32 },
-            if edges & 4 != 0 { p.1 } else { r.y as i32 },
-        ),
-        (
-            if edges & 2 != 0 {
-                p.0
-            } else {
-                (r.x + r.width) as i32
-            },
-            if edges & 8 != 0 {
-                p.1
-            } else {
-                (r.y + r.height) as i32
-            },
-        ),
-        canvas.width,
-        canvas.height,
-    )
-}
-fn crop_resize_inside_point(r: Rect, edges: u8, start: (i32, i32), p: (i32, i32)) -> (i32, i32) {
-    let x = if edges & 1 != 0 { r.x } else { r.x + r.width };
-    let y = if edges & 4 != 0 { r.y } else { r.y + r.height };
-    let delta = |edge: u32, from: i32, to: i32| {
-        (i64::from(edge) + i64::from(to) - i64::from(from))
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-    };
-    (delta(x, start.0, p.0), delta(y, start.1, p.1))
-}
-fn crop_edges(r: Rect, p: (i32, i32), t: f32) -> u8 {
-    let (x, y, right, bottom) = (
-        r.x as i32,
-        r.y as i32,
-        (r.x + r.width) as i32,
-        (r.y + r.height) as i32,
-    );
-    let t = t.ceil() as i32;
-    if p.0 < x - t || p.0 > right + t || p.1 < y - t || p.1 > bottom + t {
-        return 0;
-    }
-    // 控制点已外置：外侧单边格不应因小选区的容差重叠变成角点。
-    // 精确边界点仍沿用下面的近边命中；外侧采用内容的右/下开区间。
-    if p.0 < x || p.0 > right || p.1 < y || p.1 > bottom {
-        let horizontal = if p.0 < x {
-            1
-        } else if p.0 >= right {
-            2
-        } else {
-            0
-        };
-        let vertical = if p.1 < y {
-            4
-        } else if p.1 >= bottom {
-            8
-        } else {
-            0
-        };
-        return horizontal | vertical;
-    }
-    let mut edges = 0;
-    // 小选区两侧命中容差可能重叠，按最近的边选择，避免右/下控制点被左/上抢走。
-    if (p.0 - x).abs() <= t && (p.0 - x).abs() <= (p.0 - right).abs() {
-        edges |= 1;
-    } else if (p.0 - right).abs() <= t {
-        edges |= 2;
-    }
-    if (p.1 - y).abs() <= t && (p.1 - y).abs() <= (p.1 - bottom).abs() {
-        edges |= 4;
-    } else if (p.1 - bottom).abs() <= t {
-        edges |= 8;
-    }
-    edges
-}
-/// 外部八格固定被拖动的边；随后仍可收缩或穿过原对边。
-fn crop_outside_edges(r: Rect, p: (i32, i32)) -> u8 {
-    let horizontal = if p.0 <= r.x as i32 {
-        1
-    } else if p.0 >= (r.x + r.width) as i32 {
-        2
-    } else {
-        0
-    };
-    let vertical = if p.1 <= r.y as i32 {
-        4
-    } else if p.1 >= (r.y + r.height) as i32 {
-        8
-    } else {
-        0
-    };
-    horizontal | vertical
 }
 
 #[cfg(test)]

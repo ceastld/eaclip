@@ -538,6 +538,8 @@ enum Dialog {
     AddText {
         parent: String,
         batch: bool,
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        clipboard: Option<Arc<cliphost_core::host::MacClipboardFavorite>>,
     },
     Move {
         ids: Vec<String>,
@@ -2696,18 +2698,18 @@ impl PanelWindow {
         .detach();
     }
 
-    fn menu_selected(&mut self, lease: u64, key: &'static str, cx: &mut Context<Self>) {
-        let Some((_, ids)) = self.menu_lease.take_if(|(current, _)| *current == lease) else {
-            return;
-        };
+    fn take_menu_selection(&mut self, lease: u64, cx: &mut Context<Self>) -> Option<Vec<String>> {
+        let (_, ids) = self.menu_lease.take_if(|(current, _)| *current == lease)?;
         #[cfg(windows)]
         if let Some(native) = &self.interactions {
             let _ = native.set_menu_open(false);
         }
         ContextMenuPopup::dismiss(&mut self.menu, cx);
-        if !self.host.release_native_context_menu(lease) || !self.current() {
-            return;
-        }
+        (self.host.release_native_context_menu(lease) && self.current()).then_some(ids)
+    }
+
+    fn menu_selected(&mut self, lease: u64, key: &'static str, cx: &mut Context<Self>) {
+        let Some(ids) = self.take_menu_selection(lease, cx) else { return };
         let leaves: Vec<_> = ids
             .iter()
             .filter(|id| self.tree["items"][*id]["isFolder"].as_bool() != Some(true))
@@ -2718,6 +2720,7 @@ impl PanelWindow {
             "copy-only" => self.copy_selection(leaves, cx),
             "refresh" => self.reload(cx),
             "undo-drag" => self.undo_drag(cx),
+            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
             "clipboard-action" | "clipboard-files" | "clipboard-text" => {
                 let parent = text(&self.page, "currentFavorId");
                 let option = key.trim_start_matches("clipboard-").to_string();
@@ -2735,6 +2738,7 @@ impl PanelWindow {
                     .into(),
                 )
             }
+            #[cfg(not(all(target_os = "macos", feature = "fusion")))]
             "add-clipboard" => {
                 let parent = text(&self.page, "currentFavorId");
                 self.run(true, cx, move |host| {
@@ -2874,6 +2878,8 @@ impl PanelWindow {
                                     Dialog::AddText {
                                         parent: if this.root == ORPHANS { String::new() } else { text(&this.page, "currentFavorId") },
                                         batch: key == "add-batch-text",
+                                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                                        clipboard: None,
                                     },
                                     String::new(),
                                     window,
@@ -2953,6 +2959,10 @@ impl PanelWindow {
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy && self.active {
             return;
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if matches!(self.dialog, Some(Dialog::AddText { clipboard: Some(_), .. })) {
+            self.body.update(cx, |input, cx| input.set_text(String::new(), window, cx));
         }
         self.dialog = None;
         self.name
@@ -3078,7 +3088,11 @@ impl PanelWindow {
                         host.favor_folder_create(&json!({"parentId":parent,"title":title}))
                     })
                 }
-                Some(Dialog::AddText { parent, batch }) if !body.trim().is_empty() => {
+                #[cfg(all(target_os = "macos", feature = "fusion"))]
+                Some(Dialog::AddText { clipboard: Some(plan), .. }) if !body.trim().is_empty() => {
+                    Box::new(move |host| host.macos_commit_panel_clipboard_text(&plan, body))
+                }
+                Some(Dialog::AddText { parent, batch, .. }) if !body.trim().is_empty() => {
                     Box::new(move |host| {
                         host.favor_add_text_items(
                             &json!({"parentId":parent,"text":body,"lineByLine":batch}),
@@ -4090,6 +4104,9 @@ impl PanelWindow {
             Dialog::Rename { .. } => tr("编辑标题", "Edit title"),
             Dialog::AddFolder { .. } => tr("添加收藏夹", "Add folder"),
             Dialog::AddText { batch: true, .. } => tr("批量添加文本", "Add text lines"),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            Dialog::AddText { clipboard: Some(_), .. } =>
+                tr("核对剪贴板文字", "Review Clipboard Text"),
             Dialog::AddText { .. } => tr("添加文本", "Add text"),
             Dialog::Move { .. } => tr("移动到收藏夹", "Move to folder"),
             Dialog::Delete { .. } => tr("移除收藏夹及其内容", "Remove folders and their contents"),
@@ -4110,6 +4127,15 @@ impl PanelWindow {
             }
             Dialog::Rename { .. } | Dialog::AddFolder { .. } => {
                 card = card.child(self.name.clone())
+            }
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            Dialog::AddText { clipboard: Some(_), .. } => {
+                card = card.child(self.body.clone()).child(
+                    div().text_size(px(12.)).child(tr(
+                        "请在两分钟内保存，期间不要再次复制。",
+                        "Save within two minutes without copying anything else.",
+                    )),
+                );
             }
             Dialog::AddText { .. } => card = card.child(self.body.clone()),
             Dialog::Delete { descendants, .. } => {

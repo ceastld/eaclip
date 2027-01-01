@@ -1106,7 +1106,10 @@ fn toggle_group_visibility(workspace: &mut Workspace, live_ids: &HashSet<String>
         })
         .collect();
     let count = targets.len();
-    let hidden = targets.iter().any(|pin| !pin.hidden);
+    let visible = targets.iter().filter(|pin| !pin.hidden).count();
+    let Some(hidden) = crate::pin_group_visibility::target_hidden(count, visible) else {
+        return 0;
+    };
     let updated_ms = now_ms();
     for pin in targets {
         if pin.hidden != hidden {
