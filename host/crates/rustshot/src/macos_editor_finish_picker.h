@@ -1,5 +1,8 @@
 #pragma once
 typedef struct { float x,y,width,height; } RSFRect;
+typedef struct { RSFRect primary,properties; } RSFCaptureBars;
+_Static_assert(sizeof(RSFCaptureBars) == 32, "capture bars ABI");
+extern RSFCaptureBars rustshot_capture_bars(RSFRect,RSFRect,RSFRect,bool,RSFRect,float);
 typedef struct { RSFRect row,panel; float trigger,tipX; uint32_t above; } RSFBarLayout;
 _Static_assert(sizeof(RSFBarLayout) == 44, "selection toolbar ABI");
 extern RSFBarLayout rustshot_selection_bar(float,float,RSFRect,RSFRect,RSFRect,float,float);

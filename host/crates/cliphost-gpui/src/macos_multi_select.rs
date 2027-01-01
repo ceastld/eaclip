@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 enum Batch {
     ByTime(MacHistoryOrder),
-    TimeCopy(MacHistoryOrder, MacHistoryShortcut),
+    CopyText(Option<MacHistoryOrder>, MacHistoryShortcut),
     Text(MacHistoryShortcut),
 }
 
@@ -27,13 +27,15 @@ pub(super) struct Binding {
     primary: String,
     ids: Vec<String>,
     mode: Option<Mode>,
-    time_copy: bool,
+    copy_texts: Option<usize>,
     target: Option<Destination>,
 }
 
 impl Binding {
     pub(super) fn output(&self) -> Output {
-        if self.time_copy && self.mode.is_none() && MacHistoryOrder::text_copy_count(self.ids.len()) {
+        if self.mode.is_none() && MacHistoryOrder::text_copy_count(self.ids.len())
+            && self.copy_texts.is_some_and(|count| (1..=self.ids.len()).contains(&count))
+        {
             return Output::CopyText;
         }
         if !self.mode.is_some_and(|mode| mode.permits(false)) || !(2..=50).contains(&self.ids.len())
@@ -46,7 +48,16 @@ impl Binding {
         }
     }
 
+    pub(super) fn subset_counts(&self) -> Option<(usize, usize)> {
+        let texts = self.copy_texts?;
+        (self.output() == Output::CopyText && texts < self.ids.len())
+            .then_some((texts, self.ids.len()))
+    }
+
     fn allows_text(&self, target: Option<&Destination>) -> bool {
+        if self.subset_counts().is_some() {
+            return target.is_none();
+        }
         (2..=50).contains(&self.ids.len())
             && matches!(self.mode, Some(Mode::Mixed { .. }))
             && target.is_none_or(|requested| self.target.as_ref() == Some(requested))
@@ -116,7 +127,7 @@ impl ClipboardPreview {
                 .then(|| self.macos_return_history(cx))
                 .flatten()
                 .map(|selection| selection.mode),
-            time_copy: idle && self.macos_history_time_copy_available(cx),
+            copy_texts: idle.then(|| self.macos_history_time_copy_texts(cx)).flatten(),
             target: macos_return::destination(&host),
         })
     }
@@ -135,7 +146,7 @@ impl ClipboardPreview {
             let Some(page) = self.mac_text_page(cx) else { return };
             // Keep the target in the binding for freshness checks. This
             // command has no receiver and cannot reactivate an application.
-            self.mac_run_batch(Batch::TimeCopy(order, page), None, shown, window, cx);
+            self.mac_run_batch(Batch::CopyText(Some(order), page), None, shown, window, cx);
         } else {
             self.mac_run_batch(Batch::ByTime(order), shown.target.clone(), shown, window, cx);
         }
@@ -163,7 +174,12 @@ impl ClipboardPreview {
         };
         let Some(page) = self.mac_text_page(cx) else { return };
         self.cancel_native_hover();
-        self.mac_run_batch(Batch::Text(page), target, Rc::new(shown), window, cx);
+        let batch = if shown.subset_counts().is_some() {
+            Batch::CopyText(None, page)
+        } else {
+            Batch::Text(page)
+        };
+        self.mac_run_batch(batch, target, Rc::new(shown), window, cx);
     }
 
     fn mac_text_page(&mut self, cx: &mut Context<Self>) -> Option<MacHistoryShortcut> {
@@ -194,7 +210,8 @@ impl ClipboardPreview {
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.model.host() else { return };
-        if matches!(batch, Batch::TimeCopy(..)) {
+        let subset = shown.subset_counts();
+        if matches!(batch, Batch::CopyText(..)) {
             if target.is_some() || shown.output() != Output::CopyText {
                 return;
             }
@@ -229,8 +246,18 @@ impl ClipboardPreview {
                         Batch::ByTime(order) => {
                             worker.macos_prepare_history_batch(&ids, order, version, &ticket)
                         }
-                        Batch::TimeCopy(order, page) => {
-                            worker.macos_prepare_history_time_copy(&ids, page, order, version, &ticket)
+                        Batch::CopyText(order, page) => {
+                            if let Some((texts, _)) = subset {
+                                worker.macos_prepare_history_subset_copy(
+                                    &ids, page, texts, order, version, &ticket,
+                                )
+                            } else if let Some(order) = order {
+                                worker.macos_prepare_history_time_copy(
+                                    &ids, page, order, version, &ticket,
+                                )
+                            } else {
+                                Err(tr("请选择文字内容。", "Select text items.").into())
+                            }
                         }
                         Batch::Text(page) => {
                             worker.macos_prepare_history_text(&ids, page, version, &ticket)
@@ -307,7 +334,7 @@ mod tests {
             primary: "a".into(),
             ids: vec!["b".into(), "a".into()],
             mode: Some(Mode::WithPlainText),
-            time_copy: false,
+            copy_texts: None,
             target: None,
         }
     }
@@ -332,10 +359,39 @@ mod tests {
     }
 
     #[test]
+    fn macos_history_subset_copy_toolbar_counts_text_without_authorizing_a_return() {
+        let mut shown = sample();
+        shown.mode = None;
+        shown.ids = (0..51).map(|id| id.to_string()).collect();
+        shown.copy_texts = Some(49);
+        let target = Destination::test_destination(14);
+        shown.target = Some(target.clone());
+        assert_eq!(shown.output(), Output::CopyText);
+        assert_eq!(shown.subset_counts(), Some((49, 51)));
+        assert!(shown.allows_text(None));
+        assert!(!shown.allows_text(Some(&target)));
+        assert_eq!(shown.order(MultiAction::OldestFirst), Some(MacHistoryOrder::OldestFirst));
+        assert_eq!(shown.order(MultiAction::NewestFirst), Some(MacHistoryOrder::NewestFirst));
+        for count in [None, Some(0), Some(52)] {
+            shown.copy_texts = count;
+            assert_eq!(shown.output(), Output::ClearOnly);
+            assert!(!shown.allows_text(None));
+        }
+        shown.copy_texts = Some(51);
+        assert_eq!(shown.output(), Output::CopyText);
+        assert_eq!(shown.subset_counts(), None);
+        assert!(!shown.allows_text(None));
+        shown.copy_texts = Some(49);
+        shown.ids.pop();
+        assert_eq!(shown.output(), Output::ClearOnly);
+        assert!(!shown.allows_text(None));
+    }
+
+    #[test]
     fn macos_multi_select_large_text_is_copy_only_even_with_a_return_target() {
         let mut live = sample();
         live.mode = None;
-        live.time_copy = true;
+        live.copy_texts = Some(51);
         live.ids = (0..51).map(|id| id.to_string()).collect();
         assert_eq!(live.output(), Output::CopyText);
         let target = Destination::test_destination(14);
@@ -344,9 +400,9 @@ mod tests {
         assert_eq!(live.order(MultiAction::OldestFirst), Some(MacHistoryOrder::OldestFirst));
         assert_eq!(live.order(MultiAction::NewestFirst), Some(MacHistoryOrder::NewestFirst));
         assert!(!live.allows_text(Some(&target)));
-        live.time_copy = false;
+        live.copy_texts = None;
         assert_eq!(live.output(), Output::ClearOnly);
-        live.time_copy = true;
+        live.copy_texts = Some(501);
         live.ids = (0..501).map(|id| id.to_string()).collect();
         assert_eq!(live.output(), Output::CopyText);
         live.ids.truncate(50);

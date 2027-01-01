@@ -12,9 +12,9 @@ pub enum MacHistoryOrder {
 }
 
 impl MacHistoryOrder {
-    /// Above the 50-item return limit, only complete plain-text copies are
-    /// offered. Loaded rows may span several pages. Keep the same byte and
-    /// time budgets for reading and verifying the full selection.
+    /// Above the 50-item return limit, only explicit text copies can use
+    /// this route. Keep the byte and time budgets and verify every selected
+    /// record, including media omitted by a text-only command.
     pub fn text_copy_count(count: usize) -> bool {
         count > 50
     }
@@ -41,6 +41,10 @@ impl MacHistoryOrder {
 enum HistoryText {
     Mixed,
     TimeCopy(MacHistoryOrder),
+    SubsetCopy {
+        texts: usize,
+        order: Option<MacHistoryOrder>,
+    },
 }
 
 fn retired() -> String {
@@ -347,7 +351,7 @@ enum Origin {
     List {
         _presentation: NativeRevealRequest,
         ticket: NativeClipboardActionRequest,
-        // Both plain-text projections are bound to the exact displayed page.
+        // All plain-text projections are bound to the exact displayed page.
         text_page: Option<(MacHistoryShortcut, HistoryText)>,
     },
     #[cfg(target_os = "macos")]
@@ -417,6 +421,11 @@ impl Origin {
                     && !inner.ole_drag_active
                     && output_idle(inner)
                     && card.paste_current(host, inner)
+            }
+            Self::List { ticket, text_page: Some((_, HistoryText::SubsetCopy { .. })), .. } => {
+                inner.native_reveal_in_flight == 1
+                    && is_clipboard_chrome_route(&inner.ui.clipboard_route)
+                    && host.macos_unmasked_list_copy_current_locked(inner, ticket)
             }
             Self::List { ticket, .. } => host
                 .verify_native_clipboard_action_locked(inner, ticket)
@@ -700,9 +709,14 @@ impl Selection {
     ) -> Result<(Self, String), String> {
         match projection {
             HistoryText::Mixed => validate_batch(ids, false)?,
-            HistoryText::TimeCopy(_) => {
+            HistoryText::TimeCopy(_) | HistoryText::SubsetCopy { .. } => {
                 if !MacHistoryOrder::text_copy_count(ids.len()) || !distinct_ids(ids) {
                     return Err(retired());
+                }
+                if let HistoryText::SubsetCopy { texts, .. } = projection {
+                    if !(1..ids.len()).contains(&texts) {
+                        return Err(retired());
+                    }
                 }
             }
         }
@@ -715,6 +729,13 @@ impl Selection {
         let text = match projection {
             HistoryText::Mixed => join_history_text(&rows, true)?,
             HistoryText::TimeCopy(order) => join_history_text(&order.sorted(rows), false)?,
+            HistoryText::SubsetCopy { texts, order } => {
+                if rows.iter().filter(|row| row.kind.is_text_like()).count() != texts {
+                    return Err(retired());
+                }
+                let rows = if let Some(order) = order { order.sorted(rows) } else { rows };
+                join_history_text(&rows, true)?
+            }
         };
         Ok((selection, text))
     }
@@ -726,8 +747,8 @@ impl Selection {
         }
     }
 
-    fn time_copy(&self) -> bool {
-        matches!(self.text_page(), Some((_, HistoryText::TimeCopy(_))))
+    fn copy_only_text(&self) -> bool {
+        matches!(self.text_page(), Some((_, HistoryText::TimeCopy(_) | HistoryText::SubsetCopy { .. })))
     }
 
     #[cfg(target_os = "macos")]
@@ -922,9 +943,9 @@ impl Selection {
             if item.id != *id {
                 return Err(retired());
             }
-            // Hash even skipped media without resolving paths. Chronological
-            // text copies require every row to be text, including on re-read.
-            let mixed = matches!(self.text_page(), Some((_, HistoryText::Mixed)));
+            // Hash skipped media without resolving paths. A full text copy
+            // still requires every row to be text, including on re-read.
+            let mixed = matches!(self.text_page(), Some((_, HistoryText::Mixed | HistoryText::SubsetCopy { .. })));
             validate_item(&item, self.plain && !mixed)?;
             bytes += [
                 &item.title,
@@ -1197,7 +1218,7 @@ mod native {
         pub(super) fn copy_history(self, host: &HostState) -> Result<(), String> {
             if !self.matches_history(&self.selection.ids, self.version)
                 && !self.matches_history_text(&self.selection.ids, self.version)
-                && !self.selection.time_copy()
+                && !self.selection.copy_only_text()
             {
                 return Err(retired());
             }
@@ -1259,7 +1280,7 @@ mod native {
             if matches!(self.selection.origin, Origin::SuperMenu { .. }) {
                 return Err(retired());
             }
-            if self.selection.origin.favorite_snapshot().is_some() || self.selection.time_copy() {
+            if self.selection.origin.favorite_snapshot().is_some() || self.selection.copy_only_text() {
                 return Err(retired());
             }
             let Self {
@@ -1626,6 +1647,20 @@ mod native {
             ticket: &NativeClipboardActionRequest,
         ) -> Result<MacListPaste, String> {
             self.prepare_history_text_output(ids, shown, HistoryText::TimeCopy(order), version, ticket)
+        }
+
+        pub fn macos_prepare_history_subset_copy(
+            &self,
+            ids: &[String],
+            shown: MacHistoryShortcut,
+            texts: usize,
+            order: Option<MacHistoryOrder>,
+            version: i64,
+            ticket: &NativeClipboardActionRequest,
+        ) -> Result<MacListPaste, String> {
+            self.prepare_history_text_output(
+                ids, shown, HistoryText::SubsetCopy { texts, order }, version, ticket,
+            )
         }
 
         fn prepare_history_text_output(

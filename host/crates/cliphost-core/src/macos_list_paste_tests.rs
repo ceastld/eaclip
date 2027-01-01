@@ -1444,6 +1444,140 @@ fn macos_history_text_private_copy_and_paste_recheck_skipped_media_and_board() {
     assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
 }
 
+fn large_mixed_fixture(host: &HostState, count: usize) -> (Vec<String>, Vec<String>) {
+    host.inner.lock().config.mask_sensitive_text = false;
+    let time = Utc::now();
+    let text: Vec<_> = (0..count - 2).map(|n| match n {
+        0 | 12 => " 甲\n🦀 ".to_owned(),
+        _ => format!("row {n}"),
+    }).collect();
+    let mut rows: Vec<_> = text.iter().enumerate().map(|(n, body)| {
+        let mut row = ClipRecord::new_text(body, "fixture");
+        row.create_time = time;
+        row.sub_index = n as i32;
+        row
+    }).collect();
+    // No media path exists. Neither the note nor the path may be copied.
+    let mut image = ClipRecord::new_text("image note", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = Some("/nonexistent/subset.png".into());
+    let mut file = ClipRecord::new_text("file note", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = vec!["/nonexistent/subset.txt".into()];
+    rows.rotate_left(17);
+    rows.insert(1, image);
+    rows.push(file);
+    host.store().lock().insert_clips(&rows).unwrap();
+    (rows.into_iter().map(|row| row.id).collect(), text)
+}
+
+#[test]
+fn macos_history_subset_copy_orders_text_and_rechecks_omitted_media() {
+    let (_root, host) = fixture();
+    let (ids, text) = large_mixed_fixture(&host, 501);
+    let page = host.macos_history_page(|| ()).1.unwrap();
+    let read = |order| Selection::capture_history_text(
+        &host, &ids, page.clone(), HistoryText::SubsetCopy { texts: text.len(), order },
+        &host.capture_native_clipboard_action(None)?, Instant::now() + Duration::from_secs(10),
+    );
+    for order in [None, Some(MacHistoryOrder::OldestFirst), Some(MacHistoryOrder::NewestFirst)] {
+        let (selection, body) = read(order).unwrap();
+        let mut expected = text.clone();
+        match order {
+            None => expected.rotate_left(17),
+            Some(MacHistoryOrder::OldestFirst) => {}
+            Some(MacHistoryOrder::NewestFirst) => expected.reverse(),
+        }
+        assert_eq!(body, expected.join("\r\n"));
+        assert_eq!(selection.ids, ids);
+        assert!(selection.copy_only_text() && selection.plain && !selection.favorite);
+        assert!(!page.matches_enter(&selection, &ids));
+        selection.verify(&host).unwrap();
+    }
+    let (live, _) = read(None).unwrap();
+    let last = ids.last().unwrap();
+    let mut file = host.store().lock().get_clip(last).unwrap();
+    file.file_paths = vec!["/nonexistent/replaced.txt".into()];
+    host.store().lock().save_clip(&file).unwrap();
+    assert!(live.verify(&host).is_err());
+    drop(live);
+    assert!(read(None).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_history_subset_copy_requires_explicit_unmasked_complete_selection() {
+    let (_root, host) = fixture();
+    let (ids, text) = large_mixed_fixture(&host, 51);
+    let page = host.macos_history_page(|| ()).1.unwrap();
+    let ticket = host.capture_native_clipboard_action(None).unwrap();
+    let read = |ids: &[String], projection| Selection::capture_history_text(
+        &host, ids, page.clone(), projection, &ticket, Instant::now() + Duration::from_secs(10),
+    );
+    let subset = |texts| HistoryText::SubsetCopy { texts, order: None };
+    let projection = subset(text.len());
+    assert!(capture(&host, &ids, false, false).is_err());
+    assert!(read(&ids, HistoryText::Mixed).is_err());
+    assert!(read(&ids, HistoryText::TimeCopy(MacHistoryOrder::NewestFirst)).is_err());
+    assert!(read(&ids[..50], projection).is_err());
+    for count in [0, text.len() - 1, text.len() + 1, ids.len()] {
+        assert!(read(&ids, subset(count)).is_err());
+    }
+    for bad in ["", "missing", ids[1].as_str()] {
+        let mut invalid = ids.clone();
+        invalid[50] = bad.to_owned();
+        assert!(read(&invalid, projection).is_err());
+    }
+    let (live, _) = read(&ids, projection).unwrap();
+    host.inner.lock().deferred_hidden.lock().insert(ids[1].clone());
+    assert!(!live.current(&host));
+    host.inner.lock().deferred_hidden.lock().remove(&ids[1]);
+    host.inner.lock().config.mask_sensitive_text = true;
+    assert!(live.verify(&host).is_err());
+    drop(live);
+    assert!(read(&ids, projection).is_err());
+    {
+        let mut inner = host.inner.lock();
+        inner.config.mask_sensitive_text = false;
+        inner.macos_mask_epoch += 2;
+    }
+    assert!(read(&ids, projection).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_history_subset_copy_private_board_never_activates_or_pastes() {
+    let (_root, host) = fixture();
+    let (ids, text) = large_mixed_fixture(&host, 51);
+    let plan = || {
+        let page = host.macos_history_page(|| ()).1.unwrap();
+        MacListPaste::prepare_history_text(
+            &host, &ids, page,
+            HistoryText::SubsetCopy { texts: text.len(), order: Some(MacHistoryOrder::NewestFirst) },
+            &host.capture_native_clipboard_action(None).unwrap(),
+        ).unwrap()
+    };
+    let copy = plan();
+    assert!(host.macos_list_action_ready(Some(&copy)));
+    assert!(!copy.matches_history_text(&ids, copy.version));
+    assert!(!copy.matches_history(&ids, copy.version));
+    copy.copy_history(&host).unwrap();
+    assert_eq!(host.store().lock().get_clip(&ids[0]).unwrap().usage_count, 0);
+    assert!(plan().deliver(
+        &host, &AtomicBool::new(false),
+        || panic!("copy cannot activate a destination"),
+        |_, _, _| panic!("copy cannot paste"),
+    ).is_err());
+    let mut stale = plan();
+    stale.version += 1i64 << 32;
+    assert!(stale.copy_history(&host).is_err());
+    let masked = plan();
+    host.inner.lock().macos_mask_epoch += 2;
+    assert!(masked.copy_history(&host).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
 fn time_copy_fixture(host: &HostState) -> (Vec<String>, Vec<String>) {
     let start = Utc::now() - chrono::Duration::minutes(1);
     let rows: Vec<_> = (0..51)
@@ -1486,7 +1620,7 @@ fn macos_history_time_copy_orders_complete_text_without_expanding_paste() {
         let (selection, body) = read(&ids, order).unwrap();
         assert_eq!(body, expected.join("\r\n"));
         assert_eq!(selection.ids, ids);
-        assert!(selection.time_copy() && selection.plain && !selection.favorite);
+        assert!(selection.copy_only_text() && selection.plain && !selection.favorite);
         assert!(!shown.matches_enter(&selection, &ids));
         selection.verify(&host).unwrap();
         expected.reverse();

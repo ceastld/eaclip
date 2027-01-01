@@ -14,15 +14,15 @@ pub struct NativeClipboardActionRequest {
     route: String,
     task: Option<ChromeTask>,
     #[cfg(any(target_os = "macos", test))]
-    favorite_copy: FavoriteCopyStamp,
+    list_copy: ListCopyStamp,
 }
 
-// Only an explicit copy from the favorites list uses this additional stamp.
+// Explicit unmasked list copies use this additional stamp.
 // A masked interval or a library replacement retires a queued click even
 // when the visible route has not changed.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
-struct FavoriteCopyStamp {
+struct ListCopyStamp {
     store: std::sync::Weak<Mutex<AppStore>>,
     mask_epoch: u64,
     clicked: Instant,
@@ -43,7 +43,7 @@ impl HostState {
             route: inner.ui.clipboard_route.clone(),
             task,
             #[cfg(any(target_os = "macos", test))]
-            favorite_copy: FavoriteCopyStamp {
+            list_copy: ListCopyStamp {
                 store: Arc::downgrade(&inner.store),
                 mask_epoch: inner.macos_mask_epoch,
                 clicked: Instant::now(),
@@ -87,12 +87,12 @@ impl HostState {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(super) fn macos_list_favorites_current_locked(
+    pub(super) fn macos_unmasked_list_copy_current_locked(
         &self,
         inner: &HostInner,
         request: &NativeClipboardActionRequest,
     ) -> bool {
-        let stamp = &request.favorite_copy;
+        let stamp = &request.list_copy;
         // Only an explicit Copy command can publish an entire selection.
         // A queued Enter may still use the ordinary single-item path.
         request.task.is_none()
@@ -100,8 +100,6 @@ impl HostState {
             && !inner.config.mask_sensitive_text
             && inner.macos_mask_epoch == stamp.mask_epoch
             && stamp.store.ptr_eq(&Arc::downgrade(&inner.store))
-            && request.route.strip_prefix("/favorites")
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
             && !inner.spa_overlay_open
             && !inner.has_open_host_overlay
             && !inner.super_menu.visible
@@ -109,6 +107,17 @@ impl HostState {
             && inner.native_incoming_drag.is_none()
             && inner.native_context_menu.is_none()
             && self.verify_native_clipboard_action_locked(inner, request).is_ok()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn macos_list_favorites_current_locked(
+        &self,
+        inner: &HostInner,
+        request: &NativeClipboardActionRequest,
+    ) -> bool {
+        request.route.strip_prefix("/favorites")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+            && self.macos_unmasked_list_copy_current_locked(inner, request)
     }
 
     fn verify_native_clipboard_action(

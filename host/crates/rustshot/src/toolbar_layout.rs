@@ -302,62 +302,18 @@ impl ToolbarLayout {
         // 始终为最高的属性栏（含对象段）保留空间；选工具、悬停、打开面板不会挪动主栏。
         let reserve_height =
             reserved_property_height(budget).min((monitor.height - main_height - 32.).max(28.));
-        let group_height = main_height + 8. + reserve_height;
-        let below_fits = part.bottom() + 10. + group_height <= monitor.bottom() - 12.;
-        let preferred_y = if below_fits {
-            part.bottom() + 10.
-        } else {
-            part.y - main_height - 10.
-        };
-        let (px, py) = position.unwrap_or((part.right() - width, preferred_y));
-        let properties_above = position.map_or(!below_fits, |(_, y)| {
-            y + main_height / 2. < part.y + part.height / 2.
-        });
-        let x = px.clamp(
-            monitor.x + 12.,
-            (monitor.right() - width - 12.).max(monitor.x + 12.),
+        let (primary, properties_above) = toolbar_primary::capture::place(
+            monitor, part, position, (width, main_height), reserve_height,
         );
-        let min_y = monitor.y
-            + 12.
-            + if properties_above {
-                reserve_height + 8.
-            } else {
-                0.
-            };
-        let max_y = monitor.bottom()
-            - main_height
-            - 12.
-            - if properties_above {
-                0.
-            } else {
-                reserve_height + 8.
-            };
-        let y = py.clamp(min_y, max_y.max(min_y));
         // 先换行、后收起：控件按真实尺寸估算，两行放不下才逐级收起。
         let (prop_width, prop_height, property_level) = property_size(tool, 0, budget);
         let prop_width = prop_width.min(available);
         let prop_height = prop_height.min((monitor.height - main_height - 32.).max(28.));
-        let prop_x = (x + width - prop_width).clamp(
-            monitor.x + 12.,
-            (monitor.right() - prop_width - 12.).max(monitor.x + 12.),
-        );
         Self {
-            primary: PanelRect {
-                x,
-                y,
-                width,
-                height: main_height,
-            },
-            properties: PanelRect {
-                x: prop_x,
-                y: if properties_above {
-                    y - prop_height - 8.
-                } else {
-                    y + main_height + 8.
-                },
-                width: prop_width,
-                height: prop_height,
-            },
+            primary,
+            properties: toolbar_primary::capture::properties(
+                monitor, primary, properties_above, prop_width, prop_height,
+            ),
             properties_above,
             monitor,
             tool,

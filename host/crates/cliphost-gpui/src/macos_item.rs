@@ -8,7 +8,7 @@ use crate::favorites::SidebarImage;
 use crate::macos_file_preview::Candidate;
 use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
-use cliphost_core::host::NativeClipboardActionRequest;
+use cliphost_core::host::{MacHistoryOrder, NativeClipboardActionRequest};
 use gpui::prelude::*;
 use rustshot::{
     macos_editor,
@@ -67,6 +67,27 @@ fn displayed_summary(summary: HistoryMenuSummary, masked: bool) -> HistoryMenuSu
     } else {
         summary
     }
+}
+
+fn large_text_subset(summary: HistoryMenuSummary) -> bool {
+    MacHistoryOrder::text_copy_count(summary.count)
+        && (1..summary.count).contains(&summary.texts)
+        && summary.texts + summary.images + summary.files == summary.count
+}
+
+// This command requires a displayed page, unlike the ordinary full-record
+// copy. The menu and toolbar must agree on the exact text count shown.
+fn history_menu_actions(
+    rows: &[(&str, bool)],
+    has_page: bool,
+    masked: bool,
+) -> (HistoryMenuSummary, Vec<ItemAction>) {
+    let summary = menu_summary(rows);
+    let mut actions = menu_actions(rows, false);
+    if has_page && !masked && large_text_subset(summary) && actions.first() == Some(&ItemAction::Copy) {
+        actions.insert(1, ItemAction::CopyPlain);
+    }
+    (summary, actions)
 }
 
 fn add_return_actions(actions: &mut Vec<ItemAction>, mode: Option<Mode>) {
@@ -756,7 +777,7 @@ impl ClipboardPreview {
                 return None;
             }
             let ids = self.selection();
-            let selected: HashSet<_> = ids.iter().collect();
+            let mut selected: HashSet<_> = ids.iter().collect();
             if !selected.contains(&self.selected_id)
                 || selected.len() != ids.len()
                 || ids
@@ -770,7 +791,7 @@ impl ClipboardPreview {
                 .page
                 .rows
                 .iter()
-                .filter(|row| selected.contains(&row.item.id))
+                .filter(|row| selected.remove(&row.item.id))
                 .map(|row| &row.item);
             let mut return_rows = Vec::with_capacity(ids.len().min(50));
             let mut first = None;
@@ -795,7 +816,9 @@ impl ClipboardPreview {
             // visible row or the row that was right-clicked.
             rows.swap(0, first?);
             return_mode = Mode::for_items(false, return_rows);
-            let mut actions = menu_actions(&rows, false);
+            let (summary, mut actions) = history_menu_actions(
+                &rows, self.history_shortcut_stamp.is_some(), macos_menu_url::masked(cx),
+            );
             if ids.len() == 1 {
                 let row = &self.page.rows.iter().find(|r| r.item.id == ids[0])?.item;
                 file_preview = Candidate::new(&row.kind, row.file_count, &row.file_paths);
@@ -812,7 +835,7 @@ impl ClipboardPreview {
             (
                 &self.selected_id,
                 ids,
-                menu_summary(&rows),
+                summary,
                 actions,
                 self.generation,
                 String::new(),
@@ -835,17 +858,15 @@ impl ClipboardPreview {
         })
     }
 
-    /// Reuse the item menu's authorization. Above the mixed-selection
-    /// limit, CopyPlain requires text in every row. The worker checks again.
-    pub(super) fn macos_history_time_copy_available(&self, cx: &gpui::App) -> bool {
-        self.history_active()
-            && self.history_shortcut_stamp.is_some()
-            && cliphost_core::host::MacHistoryOrder::text_copy_count(self.selected_ids.len())
-            && self.macos_selection(cx).is_some_and(|item| {
-                !item.favorite
-                    && item.ids == self.selected_ids
-                    && item.actions.contains(&ItemAction::CopyPlain)
-            })
+    pub(super) fn macos_history_time_copy_texts(&self, cx: &gpui::App) -> Option<usize> {
+        if !self.history_active() || self.history_shortcut_stamp.is_none()
+            || !MacHistoryOrder::text_copy_count(self.selected_ids.len())
+        {
+            return None;
+        }
+        let item = self.macos_selection(cx)?;
+        (!item.favorite && item.ids == self.selected_ids
+            && item.actions.contains(&ItemAction::CopyPlain)).then_some(item.summary.texts)
     }
 
     pub(super) fn macos_return_history(&self, cx: &gpui::App) -> Option<Selection> {
@@ -1351,11 +1372,9 @@ impl ClipboardPreview {
                 });
                 return;
             }
-            if matches!(item.return_mode, Some(Mode::Mixed { .. }))
-                && matches!(
-                    choice,
-                    Some(ItemAction::CopyPlain | ItemAction::PastePlainTo)
-                )
+            if (matches!(item.return_mode, Some(Mode::Mixed { .. }))
+                && matches!(choice, Some(ItemAction::CopyPlain | ItemAction::PastePlainTo)))
+                || (choice == Some(ItemAction::CopyPlain) && large_text_subset(item.summary))
             {
                 let destination = if choice == Some(ItemAction::PastePlainTo) {
                     let Some(target) = target else { return };
@@ -2051,6 +2070,36 @@ mod tests {
         for kind in ["FileClipItem", "Directory", "QuickerAction", "Unknown"] {
             assert!(!allowed(&[text, (kind, true), image]));
         }
+    }
+
+    #[test]
+    fn macos_history_subset_copy_menu_requires_a_complete_unmasked_page() {
+        use ItemAction::*;
+        let text = ("HtmlClipItem", false);
+        let image = ("ImageClipItem", false);
+        let file = ("FileClipItem", true);
+        let mut rows = vec![text; 49];
+        rows.extend([image, file]);
+        let (summary, actions) = history_menu_actions(&rows, true, false);
+        assert_eq!((summary.texts, summary.images, summary.files), (49, 1, 1));
+        assert!(large_text_subset(summary));
+        assert!(actions.starts_with(&[Copy, CopyPlain, CopyReversed]));
+        assert!(!actions.iter().any(|action| matches!(action,
+            PasteTo | PastePlainTo | PasteReversedTo | PasteQueue | TextTools
+        )));
+        for (has_page, masked) in [(false, false), (true, true)] {
+            let (_, hidden) = history_menu_actions(&rows, has_page, masked);
+            assert!(!hidden.contains(&CopyPlain));
+            assert!(hidden.contains(&Copy) && hidden.contains(&CopyReversed));
+        }
+        rows[50] = ("ActionClipItem", false);
+        assert!(!history_menu_actions(&rows, true, false).1.contains(&CopyPlain));
+        rows.fill(image);
+        assert!(!history_menu_actions(&rows, true, false).1.contains(&CopyPlain));
+        rows.fill(text);
+        let (all, actions) = history_menu_actions(&rows, true, true);
+        assert!(!large_text_subset(all));
+        assert_eq!(actions.iter().filter(|action| **action == CopyPlain).count(), 1);
     }
 
     #[test]

@@ -178,6 +178,16 @@ impl ClipboardPreview {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Some((texts, total)) = shown.binding.subset_counts() {
+            bar = bar.child(
+                div().px(px(7.)).py(px(3.)).text_size(px(11.))
+                    .text_color(color(&t.text_muted))
+                    .child(cliphost_core::trf!(
+                        "仅复制文字（{} / {} 项）", "Text only ({} of {})", texts, total,
+                    )),
+            );
+        }
         for (action, key, icon, label, hint) in [
             (
                 MultiAction::OldestFirst,
