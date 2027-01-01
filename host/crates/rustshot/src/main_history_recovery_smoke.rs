@@ -760,17 +760,14 @@ async fn cleanup(owner: &Owner, cx: &mut AsyncApp) -> Result<Value> {
         ensure(removed.is_ok(), "没有关闭专项自有主窗口")?;
         ensure(returned, "取消后后台未在清理预算内退出")?;
     }
-    if let Some(host) = owner.host.get() {
-        host.update(cx, |_, window, _| window.remove_window())?;
-    }
+    // Closing the last HWND can post WM_QUIT before the next tick. Keep the
+    // hidden host alive until the caller records the outcome, then verify its
+    // release after the application has returned from the message loop.
     let started = Instant::now();
     while started.elapsed() < WAIT {
-        if native_gone(&owner.entity, owner.native.get())
-            && native_gone(&owner.host_entity, owner.host_native.get())
-            && jobs_released(owner)
-        {
+        if native_gone(&owner.entity, owner.native.get()) && jobs_released(owner) {
             return Ok(
-                json!({"main_window_and_entity_released":true,"host_released":true,
+                json!({"main_window_and_entity_released":true,
                 "background":jobs_value(owner),"source_cleanup_attempted":false}),
             );
         }
@@ -900,8 +897,12 @@ fn run() -> Result<()> {
     if application.is_err() {
         report.borrow_mut()["application_error"] = "Application 捕获 panic".into();
     }
+    let host_released = native_gone(&owner.host_entity, owner.host_native.get());
+    if let Some(teardown) = report.borrow_mut().get_mut("teardown") {
+        teardown["host_released"] = host_released.into();
+    }
     let resources = native_gone(&owner.entity, owner.native.get())
-        && native_gone(&owner.host_entity, owner.host_native.get())
+        && host_released
         && jobs_released(&owner);
     let final_source = fixture.preserved();
     let source_ok = final_source.is_ok();
