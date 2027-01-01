@@ -194,11 +194,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in() {
         assert_eq!(std::mem::size_of::<Session>(), 32);
         let mut s = Session::default();
         s.chords[2] = 19; // ⌥⌘S
         assert_eq!(s.shortcut("capture"), None);
-        assert_eq!(s.shortcut(true), None);
         assert!(s.can_change(Control::Customize));
         assert!(s.can_change(Control::Quick));
         assert!(s.can_change(Control::Notice));

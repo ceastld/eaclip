@@ -134,7 +134,7 @@ jobs:
       - name: Check history and favorites shortcuts without registering system hotkeys
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_STATUS_SMOKE \
-            crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/status"
+            crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -framework CoreGraphics -o "$RUNNER_TEMP/status"
           mkdir "$RUNNER_TEMP/mac-shortcuts"
           EACLIP_SHORTCUT_DEMO="$RUNNER_TEMP/mac-shortcuts" "$RUNNER_TEMP/status" | tee "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Copy notice paste stayed independent of list shortcuts and rejected stale toggles.' "$RUNNER_TEMP/workspace-commands.txt"

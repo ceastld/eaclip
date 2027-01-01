@@ -1352,19 +1352,45 @@ static BOOL ecShortcutPreview(ECShortcutForm *form, NSInteger page) {
     NSString *folder = NSProcessInfo.processInfo.environment[@"EACLIP_SHORTCUT_DEMO"];
     if (!folder.length) return YES;
     NSView *view = form.view;
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:view.bounds
+    NSRect bounds = NSMakeRect(0,0,NSWidth(view.bounds)+32,NSHeight(view.bounds)+28);
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-    [window.contentView addSubview:view];
-    [view layoutSubtreeIfNeeded];
-    NSBitmapImageRep *bitmap = [window.contentView bitmapImageRepForCachingDisplayInRect:view.bounds];
-    if (!bitmap || window.visible) return NO;
-    [window.contentView cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
-    [view removeFromSuperview];
-    [window close];
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return NO;
+    CGContextRef cg = CGBitmapContextCreate(NULL,NSWidth(bounds)*2,NSHeight(bounds)*2,8,0,space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!cg) return NO;
+    NSData *png = nil;
+    [NSGraphicsContext saveGraphicsState];
+    @try {
+        // The accessory inherits its background from the live NSAlert.
+        // Give the hidden fixture the same opaque surface at Retina scale.
+        [window.contentView addSubview:view];
+        [view setFrameOrigin:NSMakePoint(16,14)];
+        [view layoutSubtreeIfNeeded];
+        if (window.visible) return NO;
+        CGContextScaleCTM(cg,2,2);
+        NSGraphicsContext *graphics = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:NO];
+        [NSGraphicsContext setCurrentContext:graphics];
+        [[NSColor colorWithWhite:0.95 alpha:1] setFill];
+        NSRectFill(bounds);
+        [window.contentView displayRectIgnoringOpacity:bounds inContext:graphics];
+        CGImageRef raster = CGBitmapContextCreateImage(cg);
+        if (!raster) return NO;
+        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:raster];
+        CGImageRelease(raster);
+        png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    } @finally {
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(cg);
+        [view removeFromSuperview];
+        [view setFrameOrigin:NSZeroPoint];
+        [window close];
+    }
     NSString *file = [NSString stringWithFormat:@"shortcuts-%04ld.png", (long)page];
-    NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     return png.length && [png writeToFile:[folder stringByAppendingPathComponent:file] atomically:YES];
 }
 
