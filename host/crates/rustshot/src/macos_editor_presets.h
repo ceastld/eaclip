@@ -252,7 +252,10 @@ static RSEToolPresets *rsepLoad(NSString *root, int dir) {
 }
 
 void rustshot_editor_presets_install(NSString *root, int dir) {
-    if (!rsepProfile && NSThread.isMainThread) rsepProfile = rsepLoad(root,dir);
+    if (!rsepProfile && NSThread.isMainThread) {
+        rsepProfile = rsepLoad(root,dir);
+        rsfInstall(root,dir);
+    }
 }
 
 static void rsepApplyText(RSEMark *m, NSDictionary *style) {

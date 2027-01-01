@@ -6,12 +6,21 @@ enum { RSEToolbarMore = 48000 };
 enum { RSEBarDeleteVertex = 48100, RSEBarEditText, RSEBarClearMarks };
 enum { RSEBarLineSolid = 48104, RSEBarLineDash };
 enum { RSEBarFillChoice = 48160, RSEBarOutlineShape, RSEBarSolidShape, RSEBarCheck, RSEBarOpacity };
+enum {
+    RSEBarArrowPreset = 48170, RSEBarStraighten,
+    RSEBarEndNone, RSEBarEndSingle, RSEBarEndBoth, RSEBarHeadOpen, RSEBarHeadSolid, RSEBarHeadDart,
+    RSEBarSolidLine, RSEBarDashedLine
+};
+static BOOL rseArrowButton(NSInteger tag) {
+    return tag >= RSEBarArrowPreset && tag <= RSEBarDashedLine;
+}
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
 enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp };
 enum { RSEBarAngle = 48140, RSEBarAngleCaret, RSEBarAngleFirst = 48150 };
 static BOOL rseChoiceOwner(NSInteger tag) {
-    return tag == RSEArrowStyle || tag == RSEBarFillChoice || tag == RSEBarBlend || tag == RSEBarStroke;
+    return tag == RSEArrowStyle || tag == RSEBarArrowPreset ||
+        tag == RSEBarFillChoice || tag == RSEBarBlend || tag == RSEBarStroke;
 }
 static BOOL rseHighlighterCommand(NSInteger tag) {
     return (tag >= RSEBarMultiply && tag <= RSEBarBlend) ||
@@ -83,6 +92,7 @@ static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
 extern const char *rustshot_toolbar_default(size_t index);
 extern bool rustshot_toolbar_grouped(void);
 extern bool rustshot_toolbar_rgba(const uint8_t *name, size_t count, uint8_t *out, size_t size);
+extern bool rustshot_arrow_preview(uint32_t,uint8_t *,size_t);
 extern bool rustshot_text_glyph(size_t, bool, bool, uint8_t *, size_t);
 
 static NSString *rseGlyphName(NSInteger tag, BOOL label) {
@@ -143,6 +153,9 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
             @(RSEBarLineSolid):@"line-solid", @(RSEBarLineDash):@"line-dash",
+            @(RSEBarEndNone):@"end-none", @(RSEBarEndSingle):@"end-single", @(RSEBarEndBoth):@"end-both",
+            @(RSEBarHeadOpen):@"head-open", @(RSEBarHeadSolid):@"head-triangle", @(RSEBarHeadDart):@"head-dart",
+            @(RSEBarStraighten):@"line", @(RSEBarSolidLine):@"line-solid", @(RSEBarDashedLine):@"line-dash",
             @(RSEBarOutlineShape):@"fill-stroke", @(RSEBarSolidShape):@"fill-solid",
             @(RSEBarCheck):@"check", @(RSEBarOpacity):@"opacity",
             @(RSEBarAngle):@"rotate-right", @(RSEBarAngleCaret):@"chevron",
@@ -167,6 +180,38 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
     image.template = YES;
     templates[name] = image;
     return image;
+}
+
+// The legacy Mac head retains its original outline. All six GPUI
+// previews come from the same Rust path as the Windows menu.
+static NSImage *rseArrowPreview(RSEArrowKind kind) {
+    static NSImage *masks[RSEADart+1];
+    if (kind < RSEAClassic || kind > RSEADart) return nil;
+    if (masks[kind]) return masks[kind];
+    NSSize size = NSMakeSize(30,16);
+    NSImage *mask;
+    if (kind == RSEAClassic) {
+        mask = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+            CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
+            [NSColor.blackColor set];
+            CGContextSetLineWidth(ctx,1.6);
+            RSEArrowPaths paths = rseaPaths((RSEAxis){{3,8},{27,8},{0,0}},RSEAClassic,2);
+            rseaDraw(ctx,paths,2,NO);
+            rseaRelease(paths);
+            return YES;
+        }];
+    } else {
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+            pixelsWide:60 pixelsHigh:32 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+            colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:240 bitsPerPixel:32];
+        if (!rep || !rustshot_arrow_preview((uint32_t)kind,rep.bitmapData,rep.bytesPerPlane)) return nil;
+        rep.size = size;
+        mask = [[NSImage alloc] initWithSize:size];
+        [mask addRepresentation:rep];
+    }
+    mask.template = YES;
+    masks[kind] = mask;
+    return mask;
 }
 
 static NSString *rseToolLabel(NSNumber *tool) {

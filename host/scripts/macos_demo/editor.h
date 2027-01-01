@@ -757,6 +757,29 @@ int rustshot_editor_demo(void) {
             ecDemoFrame(compact,@"choice",i,tip,NO);
             [compact.captureBar dismiss];
         }
+        RSEMark *arrow = rseEffectFixture(RSEArrow,NSMakePoint(138,334),NSMakePoint(515,163));
+        arrow.weight = 6;
+        arrow.bend = CGPointMake(0,-62);
+        arrow.colour = ecPosterInk(0xff4b5c);
+        arrow.arrowKind = RSEAFilledDouble;
+        compact.tool = RSEEdit;
+        compact.marks = compact.picks = @[arrow];
+        [compact refresh];
+        [compact layoutSubtreeIfNeeded];
+        [compact pressStripButton:(RSEBarButton *)[compact visibleCommand:RSEBarArrowPreset]];
+        RSEStrip *arrows = compact.captureBar.flyout;
+        if (![compact currentPropertyPopup:arrows] || arrows.propertyKind != RSEPopupArrow ||
+            arrows.subviews.count != 6) return 78;
+        NSView *current = arrows.subviews[4];
+        ecDemoFrame(compact,@"choice",4,[current convertPoint:NSMakePoint(22,16) toView:compact],NO);
+        [compact.captureBar dismiss];
+        [window setContentSize:NSMakeSize(1100,760)];
+        [compact setFrameSize:window.contentView.bounds.size];
+        [compact refresh];
+        [compact layoutSubtreeIfNeeded];
+        RSEBarButton *solid = (RSEBarButton *)[compact visibleCommand:RSEBarHeadSolid];
+        if (!solid.selectedTool || ![compact visibleCommand:RSEBarStraighten] || window.visible) return 79;
+        ecDemoFrame(compact,@"choice",5,[solid convertPoint:NSMakePoint(14,14) toView:compact],NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

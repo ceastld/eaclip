@@ -190,6 +190,58 @@
 #import "macos_editor_choice_popup.h"
 #import "macos_editor_angle.h"
 
+// Mixed selections keep the preset popup so changing a head never
+// implicitly normalizes the other end of every selected arrow.
+- (RSEArrowKind)barArrowKind {
+    if (!self.picks.count) return self.tool == RSELine ? RSEALine : self.arrowKind;
+    for (RSEMark *mark in self.picks) if (rseArrowTool(mark.tool)) return rseKind(mark);
+    return RSEAClassic;
+}
+- (NSInteger)arrowCommand:(NSInteger)tag {
+    if (tag == RSEBarStraighten) return RSEAStraighten;
+    if (tag == RSEBarSolidLine) return RSEASolid;
+    if (tag == RSEBarDashedLine) return RSEADashed;
+    if (self.picks.count > 1 || tag < RSEBarEndNone || tag > RSEBarHeadDart) return -1;
+    return rustshot_arrow_segment((uint32_t)self.barArrowKind,(uint32_t)(tag-RSEBarEndNone));
+}
+- (void)configureArrowButton:(RSEBarButton *)item {
+    NSInteger tag = item.tag;
+    RSEArrowKind kind = self.barArrowKind;
+    item.enabled = self.canStyleArrows;
+    item.glyphSize = 16;
+    NSString *title;
+    if (tag == RSEBarArrowPreset) {
+        item.image = rseArrowPreview(kind);
+        title = [self.arrowMenu itemWithTag:kind].title;
+        if (self.picks.count > 1) title = rseBarText(@"箭头样式",@"Arrow style");
+    } else {
+        NSInteger action = [self arrowCommand:tag];
+        item.enabled &= action >= 0;
+        if (tag >= RSEBarEndNone && tag <= RSEBarHeadDart) {
+            title = @[
+                rseBarText(@"无箭头",@"No arrow"),rseBarText(@"单箭头",@"Single"),rseBarText(@"双箭头",@"Double"),
+                rseBarText(@"开口",@"Open"),rseBarText(@"实心",@"Solid"),rseBarText(@"尖尾",@"Dart")
+            ][tag-RSEBarEndNone];
+            if (action < 0) title = kind == RSEADart ?
+                rseBarText(@"尖尾箭头只能单向",@"Dart arrows are one-way") :
+                rseBarText(@"先选单箭头或双箭头",@"Choose single or double first");
+            item.selectedTool = action == kind;
+        } else if (tag == RSEBarStraighten) {
+            title = rseBarText(@"拉直",@"Straighten");
+            item.enabled &= [self.arrowMenu itemWithTag:action].enabled;
+        } else {
+            title = tag == RSEBarSolidLine ? rseBarText(@"实线",@"Solid") : rseBarText(@"虚线",@"Dashed");
+            BOOL dashed = self.picked ? self.picked.dashed : self.dashed;
+            item.selectedTool = (tag == RSEBarDashedLine) == dashed;
+            if (tag == RSEBarDashedLine && kind == RSEADart) {
+                item.enabled = NO;
+                title = rseBarText(@"尖尾箭头不支持虚线",@"Dart arrows are solid");
+            }
+        }
+    }
+    item.toolTip = item.accessibilityLabel = title;
+}
+
 - (void)pressStripButton:(RSEBarButton *)item {
     RSEStrip *bar = self.captureBar;
     if (!item.enabled || bar.hidden || self.window.attachedSheet || !item.superview ||
@@ -204,11 +256,15 @@
         return;
     }
     if (item.tag == RSEBarOpacity || item.tag == RSEBarSolidShape || item.tag == RSEBarOutlineShape ||
-        (rseChoiceOwner(item.tag) && (item.tag != RSEArrowStyle || (!self.canStyleArrows && !self.draft)))) {
+        rseArrowButton(item.tag) || (rseChoiceOwner(item.tag) && (item.tag != RSEArrowStyle || !self.draft))) {
         if (item.superview != bar.properties || bar.properties.hidden ||
             ![[item.cell representedObject] isEqual:self.annotationContext]) return;
         if (item.tag == RSEBarOpacity) [self editParameterFor:RSEWheelOpacity];
-        else if (item.tag == RSEBarSolidShape || item.tag == RSEBarOutlineShape) {
+        else if (rseArrowButton(item.tag) && item.tag != RSEBarArrowPreset) {
+            NSInteger command = [self arrowCommand:item.tag];
+            if (self.canStyleArrows && command >= 0)
+                [self chooseArrow:[self.arrowMenu itemWithTag:command]];
+        } else if (item.tag == RSEBarSolidShape || item.tag == RSEBarOutlineShape) {
             NSInteger mode = item.tag == RSEBarSolidShape ? RSEFilled : RSEOutline;
             [self chooseFigure:[self.figureMenu itemWithTag:mode]];
         } else [self showPropertyChoices:item];
@@ -281,7 +337,7 @@
     item.toolTip = source.toolTip;
     item.accessibilityLabel = source.accessibilityLabel;
     item.image = rseSharedIcon(@(tag)) ?: source.image;
-    if (rseChoiceOwner(tag) || tag == RSEBarOpacity || tag == RSEBarOutlineShape || tag == RSEBarSolidShape)
+    if (rseChoiceOwner(tag) || rseArrowButton(tag) || tag == RSEBarOpacity || tag == RSEBarOutlineShape || tag == RSEBarSolidShape)
         [item.cell setRepresentedObject:self.annotationContext];
     if (tag == RSEBarOpacity) {
         [self configureInkOpacity:item];
@@ -341,9 +397,9 @@
         }
         item.accessibilityLabel = item.toolTip = state == NSControlStateValueMixed ?
             [label stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : label;
+    } else if (rseArrowButton(tag)) {
+        [self configureArrowButton:item];
     } else if (tag == RSEArrowStyle) {
-        // Match the collapsed Windows property. The menu still exposes
-        // arrow ends, mixed state and straightening for curved arrows.
         RSEMark *target = self.draft ?: self.picked;
         if (self.picks.count && !rseDashTool(target.tool)) {
             for (RSEMark *mark in self.picks) if (rseDashTool(mark.tool)) { target = mark; break; }
@@ -453,6 +509,8 @@
         if (tag == RSEBarDeleteVertex || tag == RSEBarSmooth) return 30;
         if (tag == RSEObjects) return 32;
     }
+    if (tag == RSEBarArrowPreset) return 57;
+    if (tag == RSEBarStraighten) return 28;
     if (tag == RSEArrowStyle || (tag == RSEFigures && NSWidth(self.bounds) < 480)) return height-6;
     if (tag == RSEBarOpacity) return 80;
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
@@ -470,6 +528,8 @@
     // Reuse buttons during a press. Rebuilding the hierarchy on every
     // tracking/layout pass would discard hover and mouse-up events.
     CGFloat x = 5, side = height-6;
+    RSESegmentMetrics segment = rustshot_segment_metrics();
+    NSMutableArray *tracks = nil;
     BOOL knownColour = NO;
     RSEInkMetrics ink = rustshot_ink_metrics();
     NSUInteger index = 0;
@@ -477,7 +537,20 @@
         NSInteger tag = entry.integerValue;
         RSEBarButton *item = [self stripButton:tag size:16];
         CGFloat width = [self stripItemWidth:tag height:height];
-        if (tag == RSEBarSwatch) {
+        CGFloat gap = tag == RSEBarSwatch ? 0 : 2;
+        if (rseArrowSegment(tag)) {
+            if (tag == RSEBarEndNone || tag == RSEBarHeadOpen || tag == RSEBarSolidLine) {
+                if (!tracks) tracks = [NSMutableArray array];
+                CGFloat w = tag == RSEBarSolidLine ? segment.pair : segment.triple;
+                CGFloat h = segment.height + 2*segment.padding;
+                [tracks addObject:[NSValue valueWithRect:NSMakeRect(x,(height-h)/2,w,h)]];
+                x += segment.padding;
+            }
+            width = segment.width;
+            BOOL last = tag == RSEBarEndBoth || tag == RSEBarHeadDart || tag == RSEBarDashedLine;
+            gap = last ? segment.padding + segment.outer : segment.gap;
+            item.frame = NSMakeRect(x,(height-segment.height)/2,width,segment.height);
+        } else if (tag == RSEBarSwatch) {
             NSUInteger i = index;
             [item.cell setRepresentedObject:self.annotationContext];
             item.swatch = rseRGBColour(rustshot_property_swatch((uint32_t)i));
@@ -505,7 +578,7 @@
             }
             item.frame = NSMakeRect(x,(height-28)/2,width,28);
         } else {
-            item.frame = [item isKindOfClass:RSEValueButton.class] ?
+            item.frame = [item isKindOfClass:RSEValueButton.class] || rseArrowButton(tag) ?
                 NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         }
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
@@ -528,9 +601,13 @@
         } else if (old) [panel replaceSubview:old with:item];
         else [panel addSubview:item];
         index++;
-        x += width + (tag == RSEBarSwatch ? 0 : 2);
+        x += width + gap;
     }
     while (panel.subviews.count > index) [panel.subviews.lastObject removeFromSuperview];
+    if (tracks || panel.segmentTracks) {
+        panel.segmentTracks = tracks;
+        panel.needsDisplay = YES;
+    }
     [panel setFrameSize:index ? NSMakeSize(x+3,height) : NSZeroSize];
     panel.hidden = !index || self.bar.hidden;
 }
@@ -802,6 +879,37 @@
     }
     CGFloat colourWidth = 36;
     const CGFloat fullPaletteExtra = ink.row - colourWidth;
+    NSUInteger arrow = [properties indexOfObject:@(RSEArrowStyle)];
+    if (arrow != NSNotFound && self.canStyleArrows) {
+        BOOL bent = self.picks.count == 1 && !CGPointEqualToPoint(self.picked.bend,CGPointZero);
+        CGFloat room = width - 24 - required;
+        // Keep the property row's color and opacity fields intact when
+        // expanding the two triplets and the pair of stroke buttons.
+        NSArray *segments = @[@(RSEBarEndNone),@(RSEBarEndSingle),@(RSEBarEndBoth),
+                              @(RSEBarHeadOpen),@(RSEBarHeadSolid),@(RSEBarHeadDart),
+                              @(RSEBarSolidLine),@(RSEBarDashedLine)];
+        RSESegmentMetrics metrics = rustshot_segment_metrics();
+        CGFloat straighten = [self stripItemWidth:RSEBarStraighten height:42]+2;
+        CGFloat extra = 2*metrics.triple + metrics.pair + 3*metrics.outer -
+            ([self stripItemWidth:RSEArrowStyle height:42]+2);
+        CGFloat compact = [self stripItemWidth:RSEBarArrowPreset height:42]+2;
+        if (self.picks.count <= 1 && room >= extra + (bent ? straighten : 0) + fullPaletteExtra + 82) {
+            [properties replaceObjectsInRange:NSMakeRange(arrow,1) withObjectsFromArray:segments];
+            required += extra;
+            arrow += segments.count;
+        } else if (room >= compact) {
+            [properties insertObject:@(RSEBarArrowPreset) atIndex:arrow];
+            required += compact;
+            arrow += 2;
+        } else {
+            // All styles remain accessible through More on very narrow displays.
+            bent = NO;
+        }
+        if (bent && required+straighten <= width-24) {
+            [properties insertObject:@(RSEBarStraighten) atIndex:arrow];
+            required += straighten;
+        }
+    }
     if ([properties.firstObject integerValue] == RSEColour) {
         // Keep object actions reachable at the minimum width. The shape
         // menu always retains both fill commands and independent corners.

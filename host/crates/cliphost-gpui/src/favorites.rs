@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 
 #[path = "phrase_snapshot.rs"]
 pub(crate) mod phrase_snapshot;
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_favorite_link.rs"]
+pub(crate) mod macos_favorite_link;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 #[path = "macos_favorites.rs"]
 pub(crate) mod macos_favorites;
@@ -804,6 +807,8 @@ pub(crate) fn step_counts(body: &str) -> Option<String> {
 
 enum Dialog {
     CreateFolder,
+    #[cfg(target_os = "macos")]
+    AddLink { parent: Option<String> },
     #[cfg(windows)]
     OpenPages(open_pages::OpenPages),
     Rename {
@@ -1331,6 +1336,9 @@ impl NativeFavoritesView {
         let body_subscription =
             cx.subscribe_in(&body, window, |this, _, event, window, cx| match event {
                 MultilineEvent::Save => this.submit_dialog(window, cx),
+                #[cfg(target_os = "macos")]
+                MultilineEvent::Submit if matches!(this.dialog, Some(Dialog::AddLink { .. })) =>
+                    this.submit_dialog(window, cx),
                 MultilineEvent::Escape => this.close_dialog(window, cx),
                 MultilineEvent::Changed(_)
                 | MultilineEvent::Submit
@@ -2822,6 +2830,9 @@ impl NativeFavoritesView {
         self.close_menu(cx);
         self.dialog_generation += 1;
         self.set_dialog_read_only(false, cx);
+        #[cfg(target_os = "macos")]
+        macos_favorite_link::configure(&self.name, &self.body, matches!(dialog, Dialog::AddLink { .. }),
+            self.tokens.typography.font_size, cx);
         #[cfg(windows)]
         self.name.update(cx, |input, cx| {
             let placeholder = if matches!(dialog, Dialog::OpenPages(_)) {
@@ -2848,10 +2859,10 @@ impl NativeFavoritesView {
             }
             match NativeWindow::request_search_focus(window, &this.host) {
                 Ok(()) => {
-                    if matches!(
-                        this.dialog,
-                        Some(Dialog::AddText { .. } | Dialog::Collect { .. })
-                    ) {
+                    let focus_body = matches!(this.dialog, Some(Dialog::AddText { .. } | Dialog::Collect { .. }));
+                    #[cfg(target_os = "macos")]
+                    let focus_body = focus_body || matches!(this.dialog, Some(Dialog::AddLink { .. }));
+                    if focus_body {
                         this.body.read(cx).focus_handle().focus(window);
                     } else {
                         this.name.read(cx).focus_handle().focus(window);
@@ -3074,6 +3085,11 @@ impl NativeFavoritesView {
                 Box::new(move |host| {
                     host.favor_update(&json!({"id":id,"title":name,"expectedRevision":revision}))
                 })
+            }
+            #[cfg(target_os = "macos")]
+            Some(Dialog::AddLink { parent }) => {
+                let parent = parent.clone();
+                Box::new(move |host| macos_favorite_link::save(&host, parent.as_deref(), &name, &body))
             }
             Some(Dialog::AddText { line_by_line }) => {
                 if body.is_empty() {
@@ -3357,6 +3373,7 @@ impl NativeFavoritesView {
                 MenuAction::row(
                     "add-link",
                     if cfg!(windows) { tr("从打开的页面添加…", "Add from open pages…") }
+                    else if cfg!(target_os = "macos") { tr("添加网址…", "Add URL…") }
                     else { tr("添加当前打开网址", "Add current URL") },
                 ),
                 MenuEntry::Separator,
@@ -3459,7 +3476,11 @@ impl NativeFavoritesView {
                             match key {
                                 #[cfg(windows)]
                                 "add-link" => this.pick_open_page(window, cx),
-                                #[cfg(not(windows))]
+                                #[cfg(target_os = "macos")]
+                                "add-link" => this.open_dialog(
+                                    Dialog::AddLink { parent: this.folder.clone() }, String::new(), window, cx,
+                                ),
+                                #[cfg(not(any(windows, target_os = "macos")))]
                                 "add-link" => {
                                     let parent = this.folder.clone();
                                     this.run(true, cx, move |host| host.favor_add_link(&json!({"parentId":parent})));
@@ -4751,6 +4772,8 @@ impl NativeFavoritesView {
         let heading = match dialog {
             #[cfg(windows)]
             Dialog::OpenPages(_) => tr("从打开的页面添加", "Add from open pages").to_string(),
+            #[cfg(target_os = "macos")]
+            Dialog::AddLink { .. } => tr("添加网址", "Add URL").to_string(),
             Dialog::CreateFolder => tr("新建收藏夹", "New folder").to_string(),
             Dialog::Rename { .. } => tr("重命名", "Rename").to_string(),
             Dialog::AddText { .. } => tr("添加文本", "Add text").to_string(),
@@ -4776,6 +4799,10 @@ impl NativeFavoritesView {
                     .child(picker.list(&t, cx, Self::save_open_page));
             }
             Dialog::CreateFolder | Dialog::Rename { .. } => card = card.child(self.name.clone()),
+            #[cfg(target_os = "macos")]
+            Dialog::AddLink { .. } => {
+                card = macos_favorite_link::fields(card, &self.name, &self.body, self.busy);
+            }
             Dialog::AddText { line_by_line } => {
                 let on = *line_by_line;
                 let hover = color(&t.hover);

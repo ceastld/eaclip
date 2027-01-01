@@ -148,6 +148,60 @@ static int rseSmokeChoicePanels(id source) {
             rseMarkOpacity(v.picks[1]) || !v.picks[1].dashed || v.picks[1].colour != pen.colour) return 4392;
         [v invoke:RSEUndo];
         if (v.marks[0] != box || v.marks[1] != pen || v.history.count) return 4393;
+        RSEMark *arrow = rseEffectFixture(RSEArrow,NSMakePoint(70,84),NSMakePoint(258,152));
+        arrow.arrowKind = RSEASingle;
+        arrow.bend = CGPointMake(0,40);
+        arrow.dashed = YES;
+        v.marks = v.picks = @[arrow];
+        if (!field(RSEBarEndSingle).selectedTool || !field(RSEBarHeadOpen).selectedTool ||
+            !field(RSEBarDashedLine).selectedTool || field(RSEBarArrowPreset)) return 4450;
+        NSArray<NSValue *> *tracks = bar.properties.segmentTracks;
+        if (tracks.count != 3 || NSWidth(tracks[0].rectValue) != 86 || NSWidth(tracks[1].rectValue) != 86 ||
+            NSWidth(tracks[2].rectValue) != 58 || NSIntersectsRect(tracks[0].rectValue,tracks[1].rectValue) ||
+            NSIntersectsRect(tracks[1].rectValue,tracks[2].rectValue)) return 4463;
+        for (NSInteger tag=RSEBarEndNone;tag<=RSEBarDashedLine;tag++) {
+            RSEBarButton *button = field(tag);
+            if (!button.enabled || !button.image || !NSContainsRect(bar.properties.bounds,button.frame)) return 4451;
+        }
+        if (!send(field(RSEBarEndBoth)) || rseKind(v.picked) != RSEADouble ||
+            !send(field(RSEBarHeadSolid)) || rseKind(v.picked) != RSEAFilledDouble ||
+            !send(field(RSEBarHeadDart)) || rseKind(v.picked) != RSEADart || v.picked.dashed ||
+            field(RSEBarEndBoth).enabled || field(RSEBarDashedLine).enabled || v.history.count != 3) return 4452;
+        if (!send(field(RSEBarStraighten)) || !CGPointEqualToPoint(v.picked.bend,CGPointZero) ||
+            field(RSEBarStraighten) || v.history.count != 4) return 4453;
+        for (int i=0;i<4;i++) [v invoke:RSEUndo];
+        if (v.picked != arrow || !v.picked.dashed || v.history.count) return 4454;
+        [v setFrameSize:NSMakeSize(v.overlay ? 400 : 480,760)];
+        RSEStrip *arrows = open(RSEBarArrowPreset);
+        if (bar.properties.segmentTracks.count || arrows.propertyKind != RSEPopupArrow || arrows.subviews.count != 6 ||
+            !NSEqualSizes(arrows.bounds.size,NSMakeSize(196,206)) ||
+            !NSContainsRect(v.bounds,arrows.frame) || NSIntersectsRect(bar.frame,arrows.frame) ||
+            NSIntersectsRect(bar.properties.frame,arrows.frame)) return 4455;
+        for (int i=0;i<6;i++) {
+            RSEChoiceRow *row = (RSEChoiceRow *)arrows.subviews[i];
+            if (row.tag != i+1 || row.selectedTool != (i == 1) || !row.title.length ||
+                !NSEqualSizes(row.image.size,NSMakeSize(30,16)) || row.iconWidth != 30 ||
+                !NSContainsRect(arrows.bounds,row.frame)) return 4456;
+        }
+        old = (RSEChoiceRow *)arrows.subviews[5];
+        [v keyDown:rseSmokeReturn(126,0,NO)];
+        [v keyDown:rseSmokeReturn(126,0,NO)];
+        if (!old.keyboardFocus) return 4457;
+        [v keyDown:rseSmokeReturn(36,0,NO)];
+        if (bar.flyout || rseKind(v.picked) != RSEADart || v.picked.dashed || v.history.count != 1 ||
+            !open(RSEArrowStyle) || option(1).enabled) return 4458;
+        [bar dismiss];
+        [v invoke:RSEUndo];
+        if (v.picked != arrow || !open(RSEBarArrowPreset) || !send(old) || !bar.flyout ||
+            v.picked != arrow || v.history.count) return 4459;
+        [v setFrameSize:NSMakeSize(1200,750)];
+        if (!field(RSEBarHeadOpen).selectedTool || bar.flyout) return 4460;
+        v.marks = v.picks = @[arrow,pen];
+        arrows = open(RSEBarArrowPreset);
+        if (arrows.subviews.count != 6 || !send((NSButton *)arrows.subviews[4]) ||
+            v.marks[1] != pen || rseKind(v.marks[0]) != RSEAFilledDouble || v.history.count != 1) return 4461;
+        [v invoke:RSEUndo];
+        if (v.marks[0] != arrow || v.marks[1] != pen || v.history.count) return 4462;
         RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(70,60),NSMakePoint(90,90));
         v.marks = @[box,cover];
         v.picks = @[box];
@@ -156,6 +210,7 @@ static int rseSmokeChoicePanels(id source) {
         v.tool = RSECover;
         if (field(RSEBarOpacity) || [v parameterFormFor:RSEWheelOpacity] || v.currentOpacity != 100) return 4395;
     }
+    puts("Arrow presets used shared previews, segments, keyboard selection and undo on both canvases.");
     puts("Toolbar choices kept shared row geometry, mixed styles, keyboard actions and stale clicks on both canvases.");
     puts("Ink opacity moved between toolbar and palette without changing colors, size or redaction coverage.");
     puts("The shared ink and watermark control kept eight complete swatches or one compact color field on both canvases.");

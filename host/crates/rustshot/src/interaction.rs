@@ -4,6 +4,47 @@ use crate::annotation::Style;
 use crate::annotation_tool::Tool;
 use std::time::{Duration, Instant};
 
+/// Ordinary rectangular capture, after the host has handled active gestures.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureRightClick {
+    Keep,
+    Reselect,
+    Cancel,
+    ToolbarMenu,
+}
+
+#[cfg_attr(target_os = "macos", no_mangle)]
+pub(crate) extern "C" fn rustshot_capture_right_click(
+    has_crop: bool,
+    inside: bool,
+    move_tool: bool,
+    toolbar_hidden: bool,
+) -> CaptureRightClick {
+    use CaptureRightClick::*;
+    match (has_crop, inside, move_tool, toolbar_hidden) {
+        (false, ..) => Cancel,
+        (true, true, false, _) => Keep,
+        (true, true, true, true) => ToolbarMenu,
+        _ => Reselect,
+    }
+}
+
+#[test]
+fn shared_capture_right_click_protects_drawing_and_recovers_hidden_toolbar() {
+    use rustshot_capture_right_click as click;
+    use CaptureRightClick::*;
+    for hidden in [false, true] {
+        for moving in [false, true] {
+            assert_eq!(click(false, false, moving, hidden), Cancel);
+            assert_eq!(click(true, false, moving, hidden), Reselect);
+        }
+        assert_eq!(click(true, true, false, hidden), Keep);
+    }
+    assert_eq!(click(true, true, true, true), ToolbarMenu);
+    assert_eq!(click(true, true, true, false), Reselect);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parameter {
     Width,

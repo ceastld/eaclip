@@ -4,6 +4,7 @@ use crate::{
     capture_toolbar::Palette,
     property_items::{CARET, FAMILY_MAX, ICON_BUTTON, SEGMENT, SWATCH},
     toolbar_icons::{self, Icon},
+    toolbar_popup::{SEGMENT_GAP, SEGMENT_HEIGHT, TRACK_INSET},
 };
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba, AnyView, App, Div, ElementId, PathBuilder,
@@ -139,8 +140,8 @@ pub(crate) fn segments() -> Div {
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap(px(2.))
-        .p(px(2.))
+        .gap(px(SEGMENT_GAP))
+        .p(px(TRACK_INSET))
         .rounded(px(8.))
 }
 /// 设置槽底色；与 `segments` 分开以便调用方先加子项。
@@ -155,7 +156,7 @@ pub(crate) fn segment(id: &'static str, glyph: Icon, state: State, p: Palette) -
         .id(id)
         .group(id)
         .relative()
-        .h(px(24.))
+        .h(px(SEGMENT_HEIGHT))
         .min_w(px(SEGMENT))
         .px(px(5.))
         .flex_shrink_0()

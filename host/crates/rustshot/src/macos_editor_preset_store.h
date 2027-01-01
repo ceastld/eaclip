@@ -105,4 +105,13 @@ BOOL rseWriteToolFile(id token, NSData *bytes) {
     return rsqWritePrivateFile(token,rsepLeaf,bytes);
 }
 
+// Appearance presets have their own token and cannot replace the tool file.
+static const char rsfLeaf[] = "RustShotFinishLooks.json";
+NSData *rsfReadFile(NSString *root, int dir, id *token) {
+    return rsqReadPrivateFile(root,dir,rsfLeaf,4096,token);
+}
+BOOL rsfWriteFile(id token, NSData *bytes) {
+    return rsqWritePrivateFile(token,rsfLeaf,bytes);
+}
+
 extern void rustshot_editor_presets_install(NSString *, int);

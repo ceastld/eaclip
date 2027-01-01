@@ -44,6 +44,8 @@ extern uint32_t rustshot_editor_annotation_shortcut(uint16_t, bool, bool, bool, 
 extern uint32_t rustshot_editor_crop_edges(RSEFrame, CGPoint, uint32_t, uint32_t, double);
 extern RSEFrame rustshot_editor_resize_crop(RSEFrame, uint32_t, CGPoint, CGPoint, uint32_t, uint32_t, bool);
 extern RSEFrame rustshot_editor_wheel_crop(RSEFrame, uint32_t, uint32_t, int32_t);
+enum { RSEKeepCrop, RSEReselectCrop, RSECancelCrop, RSERecoverBar };
+extern uint32_t rustshot_capture_right_click(bool,bool,bool,bool);
 typedef struct { double value; uint32_t parameter; } RSEWheelValue;
 enum { RSEWheelWidth = 1, RSEWheelFont, RSEWheelRadius, RSEWheelOpacity };
 extern RSEWheelValue rustshot_editor_wheel_value(const char *, bool, bool, double, int32_t);
@@ -2228,6 +2230,7 @@ typedef struct {
 @property CGFloat zoom;
 @property NSPoint focusFraction;
 @property BOOL moving, selecting, working, overlay, saving, scrolling;
+@property BOOL toolbarHiddenBeforeDrag;
 @property BOOL captureDocument;
 @property RSQFinish onFinish;
 @property RSEFinishClick finishClick;
@@ -2264,6 +2267,8 @@ typedef struct {
 - (NSRect)frameForImage;
 - (NSRect)viewport;
 - (NSRect)screenSelection;
+- (BOOL)canUseViewCommands;
+- (NSArray *)annotationContext;
 - (BOOL)canArrangeTools;
 - (CGFloat)scale;
 - (void)refresh;
@@ -2812,7 +2817,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.cropEdges = 0;
     self.cropPointer = NSZeroPoint;
     self.rectanglePreview = NSZeroRect;
-    self.bar.hidden = self.hint.hidden = NO;
+    self.bar.hidden = self.hint.hidden = self.toolbarHiddenBeforeDrag;
+    self.toolbarHiddenBeforeDrag = NO;
 }
 - (void)windowDidResignKey:(NSNotification *)note {
     [self.watermarkRow finish];
@@ -3279,7 +3285,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         @[@"line.diagonal", rseBarText(@"直线",@"Line"),
           rseBarText(@"直线 · 在线型中切换虚实，⇧ 吸附到 45° 的倍数",@"Line · Set dashes in Line Style. Hold ⇧ to snap to 45° steps")],
         @[@"arrow.up.right", rseBarText(@"箭头",@"Arrow"),
-          rseBarText(@"箭头 · 在线型中切换箭头，⇧ 吸附到 45° 的倍数",@"Arrow · Set arrowheads in Line Style. Hold ⇧ to snap to 45° steps")],
+          rseBarText(@"箭头 · 在属性栏选择箭头样式，⇧ 吸附到 45° 的倍数",@"Arrow · Choose arrowheads in the property bar. Hold ⇧ to snap to 45° steps")],
         @[@"rectangle", rseBarText(@"方框",@"Rectangle"),
           rseBarText(@"矩形 · ⇧ 画正方形",@"Rectangle · Hold ⇧ to draw a square")],
         @[@"circle", rseBarText(@"圆形",@"Ellipse"),
@@ -3864,11 +3870,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             rseBarText(@"手绘    按住 ⇧ 起笔画吸附直线    选择拉直可连续画直线",
                 @"Freehand    Start with ⇧ for one snapped line    Choose Straight for consecutive lines");
     if (valid && !draft && rseArrowTool(self.tool))
-        self.hint.stringValue = rseBarText(@"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲",
-            @"Line Style sets arrows and dashes. Hold ⇧ to snap. Press V and drag the midpoint to bend.");
+        self.hint.stringValue = rseBarText(@"在属性栏选择箭头和线型    ⇧ 吸附角度    V 选中后拖动中点弯曲",
+            @"Choose arrowheads and dashes in the property bar. Hold ⇧ to snap. Press V and drag the midpoint to bend.");
     if (valid && !draft && self.picks.count == 1 && rseArrowTool(self.picked.tool))
-        self.hint.stringValue = rseBarText(@"拖方形端点调整长短    ⇧ 吸附方向    拖圆点弯曲    拖线身移动    线型切换箭头或拉直",
-            @"Drag a square to resize, the dot to bend, or the line to move. Hold ⇧ to snap. Line Style sets arrows or straightens.");
+        self.hint.stringValue = rseBarText(@"拖端点调长度    ⇧ 吸附方向    拖圆点弯曲    拖线身移动",
+            @"Drag either end to resize, the dot to bend, or the line to move. Hold ⇧ to snap.");
     if (valid && !draft && self.effectTool == RSESpotlight)
         self.hint.stringValue = self.overlay ?
             rseBarText(@"聚光灯 S    滚轮调暗度    ⌃ 边框    ⇧ 圆角    V 移动或删除",
@@ -4313,6 +4319,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             self.shape != shape || !CGRectEqualToRect(crop,self.selection) ||
             !rsfEqual(previous,self.finishStyle)) return;
         [self commitFinish:panel.style];
+        [panel rememberLooks];
     }];
     [panel requestPreview];
 }
@@ -6127,6 +6134,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         RSEFrame frame = {NSMinX(s),NSMinY(s),NSWidth(s),NSHeight(s)};
         self.cropEdges = rustshot_editor_crop_edges(frame,p,NSWidth(self.full),NSHeight(self.full),6/self.scale);
     }
+    self.toolbarHiddenBeforeDrag = self.overlay && self.bar.hidden && !self.regionAction && !self.shape;
     self.selecting = YES;
     self.moving = !self.shape && !self.cropEdges && NSPointInRect(p,s) && !NSEqualRects(s,self.full);
     self.rectanglePreview = self.cropEdges || self.moving ? s : NSZeroRect;
@@ -6630,7 +6638,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)finishSelection {
     NSRect crop = self.rectanglePreview;
+    BOOL newCrop = !self.moving && !self.cropEdges && !NSIsEmptyRect(crop);
     [self resetRectangleDrag];
+    if (newCrop) self.bar.hidden = self.hint.hidden = NO;
     if (NSIsEmptyRect(crop)) return;
     if (self.regionAction && (self.working || self.saving || self.scrolling || self.window.attachedSheet ||
         (self.source && !NSContainsRect(self.full,crop)))) return;
@@ -6699,10 +6709,51 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
     [self refresh];
 }
+- (BOOL)ordinaryCrop {
+    return self.overlay && !self.shape && !self.shapeDraft && !self.regionAction &&
+        !self.flowOutput && !self.privateFlow && !self.stitchBase && !self.derivedDisplay;
+}
+- (void)reselectCrop {
+    self.picks = nil;
+    self.groupScope = nil;
+    self.tool = RSESelect;
+    [self.window invalidateCursorRectsForView:self];
+    if (!self.shape) { self.copiedOutput = nil; self.selection = NSZeroRect; }
+    if (self.ordinaryCrop) self.bar.hidden = self.hint.hidden = NO;
+    [self refresh];
+}
+- (void)chooseHiddenToolbarCommand:(NSMenuItem *)item {
+    if (!item.enabled || !self.ordinaryCrop || !self.canUseViewCommands || !self.bar.hidden ||
+        (self.window && (!self.window.isKeyWindow || self.window.contentView != self)) ||
+        ![item.representedObject isEqual:self.annotationContext]) return;
+    if (item.tag == RSERecoverBar) {
+        self.bar.hidden = self.hint.hidden = NO;
+        [self refresh];
+    } else if (item.tag == RSEReselectCrop) [self reselectCrop];
+    else if (item.tag == RSECancelCrop) [self invoke:RSECancel];
+}
+- (NSMenu *)hiddenToolbarMenu {
+    if (!self.ordinaryCrop || !self.canUseViewCommands || !self.bar.hidden ||
+        (self.tool != RSEEdit && self.tool != RSESelect) || NSIsEmptyRect(self.selection)) return nil;
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    NSArray *titles = @[rseBarText(@"显示工具栏",@"Show toolbar"),rseBarText(@"重新选择",@"Reselect"),
+                        rseBarText(@"取消截图",@"Cancel capture")];
+    NSInteger actions[] = {RSERecoverBar,RSEReselectCrop,RSECancelCrop};
+    NSArray *snapshot = self.annotationContext;
+    for (NSInteger i=0;i<3;++i) {
+        NSMenuItem *item = [menu addItemWithTitle:titles[i] action:@selector(chooseHiddenToolbarCommand:) keyEquivalent:@""];
+        item.tag = actions[i];
+        item.target = self;
+        item.representedObject = snapshot;
+    }
+    return menu;
+}
 - (void)rightMouseDown:(NSEvent *)event {
     [self cancelGuideGesture];
     if (self.shortcutHelp) return;
     self.finishClick = (RSEFinishClick){0};
+    if (self.captureBar.flyout) { [self.captureBar dismiss]; return; }
     if (self.eraseJob) { [self finishErase:NO]; return; }
     if (rseFigure(self.draft.tool) || self.draft.tool == RSEHighlight || self.draft.tool == RSESpotlight) { [self invoke:RSECancel]; return; }
     if (self.fillJob || rseFillTool(self.draft.tool) || rseFilter(self.draft.tool)) { [self invoke:RSECancel]; return; }
@@ -6715,12 +6766,22 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     if (self.editingDrag) { [self finishDrag:NO]; return; }
-    self.picks = nil;
-    self.groupScope = nil;
-    self.tool = RSESelect;
-    [self.window invalidateCursorRectsForView:self];
-    if (!self.shape) { self.copiedOutput = nil; self.selection = NSZeroRect; }
-    [self refresh];
+    if (event && self.ordinaryCrop) {
+        if (!self.canUseViewCommands) return;
+        NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+        BOOL inside = NSContainsRect(self.full,self.selection) && NSPointInRect(point,self.screenSelection);
+        switch (rustshot_capture_right_click(!NSIsEmptyRect(self.selection),inside,
+                self.tool == RSEEdit || self.tool == RSESelect,self.bar.hidden)) {
+            case RSEKeepCrop: return;
+            case RSECancelCrop: [self invoke:RSECancel]; return;
+            case RSERecoverBar:
+                if (self.window) [NSMenu popUpContextMenu:self.hiddenToolbarMenu withEvent:event forView:self];
+                return;
+            case RSEReselectCrop: break;
+            default: return;
+        }
+    }
+    [self reselectCrop];
 }
 - (RSESmartPass *)prepareSmart {
     if (self.working || self.smartPass || self.saving || self.scrolling || self.editingDrag ||
@@ -8510,7 +8571,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             case 36: case 76: [self finishShape]; return;
             case 51: case 117: [self invoke:RSEUndo]; return;
             case 49:
-                if (!self.regionDragging) self.bar.hidden = self.hint.hidden = !self.bar.hidden;
+                if (!flags && !event.isARepeat && !self.regionDragging) self.bar.hidden = self.hint.hidden = !self.bar.hidden;
                 return;
             default: [super keyDown:event]; return;
         }
@@ -8538,7 +8599,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             break;
         case 51: if (self.tool != RSEEdit) [self invoke:RSEUndo]; break;
         case 49:
-            if (!self.selecting && !self.editingDrag && !self.draft) {
+            if (!flags && !event.isARepeat && !self.selecting && !self.editingDrag && !self.draft) {
                 self.bar.hidden = !self.bar.hidden;
                 self.hint.hidden = self.bar.hidden;
                 self.needsLayout = YES;
@@ -10970,6 +11031,43 @@ static NSEvent *rseSmokeReturn(unsigned short key, NSEventModifierFlags flags, B
         timestamp:0 windowNumber:0 context:nil characters:@"\r" charactersIgnoringModifiers:@"\r"
         isARepeat:repeat keyCode:key];
 }
+static int rseSmokeHiddenToolbar(id source) {
+    RSEShortcutProbe *v = [[RSEShortcutProbe alloc] initWithFrame:NSMakeRect(0,0,640,480)];
+    v.source = source;
+    v.overlay = YES;
+    [v configure];
+    NSRect crop = NSMakeRect(50,70,250,160);
+    [v commitRectangle:crop];
+    v.tool = RSEPen;
+    NSEvent *inside = rseLassoEvent(v,NSEventTypeRightMouseDown,120,120);
+    [v rightMouseDown:inside];
+    if (!NSEqualRects(v.selection,crop) || v.tool != RSEPen || v.history.count) return 4470;
+    v.tool = RSESelect;
+    [v keyDown:rseSmokeReturn(49,0,NO)];
+    [v keyDown:rseSmokeReturn(49,0,YES)];
+    if (!v.bar.hidden || v.hiddenToolbarMenu.numberOfItems != 3) return 4471;
+    NSMenuItem *old = [v.hiddenToolbarMenu itemWithTag:RSERecoverBar];
+    [v beginRectangleAt:NSMakePoint(120,120)];
+    [v dragRectangleTo:NSMakePoint(140,120)];
+    [v finishSelection];
+    [v chooseHiddenToolbarCommand:old];
+    if (!v.bar.hidden || NSEqualRects(v.selection,crop)) return 4472;
+    NSRect moved = v.selection;
+    [v chooseHiddenToolbarCommand:[v.hiddenToolbarMenu itemWithTag:RSERecoverBar]];
+    if (v.bar.hidden || !NSEqualRects(v.selection,moved)) return 4473;
+    [v keyDown:rseSmokeReturn(49,0,NO)];
+    [v chooseHiddenToolbarCommand:[v.hiddenToolbarMenu itemWithTag:RSECancelCrop]];
+    if (v.command != RSECancel || !NSEqualRects(v.selection,moved)) return 4474;
+    [v chooseHiddenToolbarCommand:[v.hiddenToolbarMenu itemWithTag:RSEReselectCrop]];
+    if (v.bar.hidden || !NSIsEmptyRect(v.selection) || v.tool != RSESelect) return 4475;
+    [v commitRectangle:crop];
+    v.tool = RSEPen;
+    [v rightMouseDown:rseLassoEvent(v,NSEventTypeRightMouseDown,310,120)];
+    if (!NSIsEmptyRect(v.selection) || v.tool != RSESelect) return 4476;
+    puts("Right-click kept drawings intact and restored the hidden capture toolbar without resetting the crop.");
+    return 0;
+}
+
 static void rseSmokeFinishClick(RSECanvas *view, NSInteger count, NSEventModifierFlags flags) {
     NSPoint location = rseLassoEvent(view,NSEventTypeLeftMouseDown,180,110).locationInWindow;
     [view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:location
@@ -12243,6 +12341,8 @@ static int rseSmokePresets(id source) {
 }
 
 static int rseSmokeFinish(id source) {
+    int looks = rsfSmokeLooks();
+    if (looks) return looks;
     RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
     view.source = source;
     [view configure];
@@ -15362,6 +15462,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (propertyPanel) return propertyPanel;
             int choicePanels = rseSmokeChoicePanels(source);
             if (choicePanels) return choicePanels;
+            int recovery = rseSmokeHiddenToolbar(source);
+            if (recovery) return recovery;
             int colourPanel = rseSmokeColourPopup(source);
             if (colourPanel) return colourPanel;
             int typography = rseSmokeTypography(source);
