@@ -7,6 +7,7 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 const CAPACITY: usize = 6;
 const LIFETIME: Duration = Duration::from_secs(60);
+const OPEN_LIFETIME: Duration = Duration::from_secs(5);
 const TEXT_LIMIT: usize = 256 * 1024;
 const SUMMARY_CHARS: usize = 120;
 
@@ -136,6 +137,7 @@ pub struct MacCopyNotice {
     pub image: bool,
     pub pinnable: bool,
     pub masked: bool,
+    folder: bool,
     address: Option<String>,
     color: Option<String>,
     owner: Weak<host_lock::HostLock<HostInner>>,
@@ -239,6 +241,16 @@ fn notice_color(item: &ClipRecord, summary: &str) -> Option<String> {
 }
 
 impl MacCopyNotice {
+    /// A capability only. There is no path in the card or its event.
+    pub fn can_reveal_folder(&self) -> bool {
+        self.folder
+            && !self.masked
+            && !self.policy.masked
+            && !self.live.cancelled.load(Ordering::Acquire)
+            && !self.live.opened.load(Ordering::Acquire)
+            && Instant::now() < self.expires
+    }
+
     pub fn color_candidate(&self) -> Option<&str> {
         let text = self.color.as_deref()?;
         (!self.masked
@@ -289,10 +301,25 @@ impl MacCopyNotice {
         open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(), String> {
         let address = self.link_address().ok_or_else(stale)?;
-        let fresh = || received.elapsed() < Duration::from_secs(5);
+        self.dispatch_external(
+            host,
+            received,
+            |item| notice_address(item, &self.summary).as_deref() == Some(address),
+            || open(address),
+        )
+    }
+
+    fn dispatch_external(
+        &self,
+        host: &HostState,
+        received: Instant,
+        matches: impl FnOnce(&ClipRecord) -> bool,
+        open: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let fresh = || received.elapsed() < OPEN_LIFETIME;
         // The event queue may have waited behind an edit or clipboard job.
         // Recheck the original row at dispatch. A newer copy with another ID
-        // does not invalidate the address on this particular card.
+        // does not invalidate the target on this particular card.
         {
             let store = {
                 let inner = host.inner.try_lock().ok_or_else(stale)?;
@@ -314,7 +341,7 @@ impl MacCopyNotice {
             })?;
             if item.id != self.live.id
                 || !supported(&item)
-                || notice_address(&item, &self.summary).as_deref() != Some(address)
+                || !matches(&item)
                 || revision(&item) != Some(self.revision)
             {
                 self.cancel();
@@ -330,7 +357,7 @@ impl MacCopyNotice {
             }
         }
         // Never hold the host, store or stack lock across AppKit callbacks.
-        let result = open(address);
+        let result = open();
         if result.is_err() {
             self.live.opened.store(false, Ordering::Release);
         }
@@ -490,6 +517,7 @@ impl HostState {
         let image = item.kind == ClipKind::ImageClipItem;
         let notice = MacCopyNotice {
             title: title.into(),
+            folder: !initial.masked && (image || item.kind == ClipKind::FileClipItem),
             address: if initial.masked {
                 None
             } else {
@@ -562,6 +590,98 @@ impl HostState {
 
 #[cfg(target_os = "macos")]
 impl HostState {
+    /// Worker only. The card has its own lease, even when the clipboard
+    /// window is hidden. Never synthesize a new clipboard page or menu.
+    pub fn macos_notice_reveal_folder(
+        &self,
+        notice: &MacCopyNotice,
+        received: Instant,
+    ) -> Result<(), String> {
+        self.allow_finder()?;
+        self.reveal_notice_folder_with(notice, received, || {}, Self::run_finder)
+    }
+
+    fn reveal_notice_folder_with(
+        &self,
+        notice: &MacCopyNotice,
+        received: Instant,
+        after_pin: impl FnOnce(),
+        run: impl FnOnce(std::process::Command) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let current = || {
+            if !notice.can_reveal_folder() || received.elapsed() >= OPEN_LIFETIME {
+                return Err(stale());
+            }
+            notice.check(self)
+        };
+        current()?;
+        let item = notice.visible_item(self)?;
+        current()?;
+        let mut pins = pin_paths(&item)?;
+        let first = match item.kind {
+            ClipKind::FileClipItem => item
+                .file_paths
+                .first()
+                .map(String::as_str)
+                .ok_or_else(stale)?,
+            ClipKind::ImageClipItem => {
+                let raw = item.image_path.as_deref().ok_or_else(stale)?;
+                let path = Path::new(raw);
+                let paths = self.inner.lock().paths.clone();
+                if !path.starts_with(&paths.image_library)
+                    || !paths.is_allowed_image_content_file(path)
+                {
+                    return Err(stale());
+                }
+                pins.push(macos_local_paths::open_for_reveal(path, true).ok_or_else(failed)?);
+                raw
+            }
+            _ => return Err(stale()),
+        };
+        let stamps = pins
+            .iter()
+            .map(macos_local_paths::Stamp::read)
+            .collect::<Result<Vec<_>, _>>()?;
+        let parent = Self::pin_finder_folder(first)?;
+        // Finder file records only need metadata. A managed image also has
+        // a digest, which can reject a replacement from before the click.
+        if item.kind == ClipKind::ImageClipItem {
+            current()?;
+            self.read_macos_managed_image(&item, Some(&item.content_hash))
+                .map_err(|_| failed())?;
+        }
+        after_pin();
+        current()?;
+        notice.dispatch_external(
+            self,
+            received,
+            |row| {
+                row.kind == item.kind
+                    && row.file_paths == item.file_paths
+                    && row.image_path == item.image_path
+            },
+            || {
+                // Recheck descriptors after the final row lookup. Do not
+                // hold a host or database lock while checking paths or running Finder.
+                verify_files(&item, &pins)?;
+                if item.kind == ClipKind::ImageClipItem {
+                    macos_local_paths::verify_pin(first, &pins[0]).map_err(|_| stale())?;
+                }
+                for (pin, stamp) in pins.iter().zip(&stamps) {
+                    if &macos_local_paths::Stamp::read(pin)? != stamp {
+                        return Err(stale());
+                    }
+                }
+                let command = Self::finder_folder_command(&parent)?;
+                notice.check(self)?;
+                if received.elapsed() >= OPEN_LIFETIME {
+                    return Err(stale());
+                }
+                run(command)
+            },
+        )
+    }
+
     pub fn macos_notice_preview(&self, notice: &MacCopyNotice) -> Result<Vec<u8>, String> {
         let item = notice.visible_item(self)?;
         let bytes = self

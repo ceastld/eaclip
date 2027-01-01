@@ -201,6 +201,23 @@ pub(super) fn available(
     choices
 }
 
+/// Picking more images is a separate command. Inspect on one image must
+/// still open the measurement tool immediately.
+pub(super) fn pick_options(
+    entries: &[Row],
+    visible: &[usize],
+    selection: &Selection,
+    masked: bool,
+) -> Vec<Batch> {
+    if selection.sole().is_some()
+        && available(entries, visible, selection, masked).contains(&Batch::Inspect)
+    {
+        vec![Batch::Inspect, Batch::Stitch, Batch::Gif]
+    } else {
+        vec![]
+    }
+}
+
 impl Panel {
     pub(super) fn choices(&self) -> Vec<Batch> {
         if self.category.pins() {
@@ -210,6 +227,9 @@ impl Panel {
     }
 
     pub(super) fn select(&mut self, next: Selection, cx: &mut Context<Self>) {
+        if !self.accept_pick(&next, cx) {
+            return;
+        }
         if next != self.selection {
             self.menu = None;
             self.cancel();
@@ -248,7 +268,7 @@ impl Panel {
         } else {
             self.selection
                 .clone()
-                .choose(&self.visible, index, command, shift)
+                .choose(&self.visible, index, command || self.pick.is_some(), shift)
         };
         self.select(next, cx);
     }
@@ -274,6 +294,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         if generation != self.view_generation
+            || self.pick.is_some()
             || !self.current(cx)
             || self.pending.is_some()
             || self.menu.is_some()

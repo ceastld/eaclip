@@ -20,6 +20,7 @@ struct Display {
     masked: bool,
     link: bool,
     paste: bool,
+    folder: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     swatch: Option<[u8; 4]>,
 }
@@ -81,6 +82,7 @@ impl Display {
             masked: false,
             link: false,
             paste: false,
+            folder: false,
             swatch: None,
         })
     }
@@ -116,12 +118,18 @@ impl Display {
             masked,
             link: false,
             paste: false,
+            folder: false,
             swatch: None,
         }
     }
 
     fn with_paste(mut self, enabled: bool) -> Self {
         self.paste = enabled && self.copy && !self.masked;
+        self
+    }
+
+    fn with_folder(mut self, offered: bool) -> Self {
+        self.folder = offered && self.copy && !self.masked && !self.link && self.swatch.is_none();
         self
     }
 
@@ -169,6 +177,7 @@ enum Action {
     Edit,
     OpenLink,
     Paste,
+    OpenFolder,
 }
 
 impl Action {
@@ -186,6 +195,7 @@ impl Action {
             Self::History => tr("已打开历史", "Opened history"),
             Self::Edit => tr("已打开记录编辑器", "Opened item editor"),
             Self::OpenLink => tr("已打开网址", "Opened web address"),
+            Self::OpenFolder => tr("已打开所在文件夹", "Opened containing folder"),
         }
     }
 }
@@ -201,6 +211,7 @@ struct Controls {
     state: State,
     edit: bool,
     paste: bool,
+    folder: bool,
     link: bool,
     image: bool,
     annotate: bool,
@@ -213,6 +224,7 @@ impl Controls {
             state: State::Ready,
             edit: !display.masked,
             paste: display.paste && !display.masked,
+            folder: display.folder && !display.masked && !display.link && display.swatch.is_none(),
             link: display.link && !display.masked && !display.image,
             image: display.image,
             annotate: display.annotate,
@@ -234,6 +246,7 @@ impl Controls {
             6 if self.edit => Action::Edit,
             7 if self.link => Action::OpenLink,
             8 if self.paste => Action::Paste,
+            9 if self.folder => Action::OpenFolder,
             _ => return None,
         };
         self.state = State::Busy(action);
@@ -540,6 +553,7 @@ mod native {
         )
         .with_address(notice.link_address())
         .with_color(notice.color_candidate())
+        .with_folder(notice.can_reveal_folder())
         .with_paste(paste_current(paste_epoch));
         let Some(controls) = Controls::for_display(&display) else {
             return;
@@ -579,6 +593,7 @@ mod native {
         notice: &MacCopyNotice,
         action: Action,
         version: Option<i64>,
+        received: Instant,
     ) -> Result<Output, String> {
         match action {
             Action::Copy => {
@@ -592,6 +607,7 @@ mod native {
                 host.macos_notice_copy(notice, version)?;
             }
             Action::Favorite => host.macos_notice_favorite(notice)?,
+            Action::OpenFolder => host.macos_notice_reveal_folder(notice, received)?,
             Action::Edit => return NoticeEdit::prepare(host, notice).map(Output::Edit),
             #[cfg(feature = "fusion")]
             Action::PinText => return host.macos_notice_text(notice).map(Output::Text),
@@ -704,7 +720,7 @@ mod native {
                     )?;
                     return Ok(Output::Done);
                 }
-                execute(&worker, &notice, action, version)
+                execute(&worker, &notice, action, version, received)
             })
             .await;
         // The card can disappear while the other app handles the menu
@@ -826,6 +842,47 @@ mod native {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn macos_notice_folder_requires_an_explicit_unmasked_offer_without_capture_tools() {
+        assert!(!Action::OpenFolder.needs_capture());
+        for image in [true, false] {
+            for tools in [true, false] {
+                let display = Display::saved(
+                    "Copied", "2 items", "top-right", image, image, false, tools,
+                )
+                .with_folder(true);
+                let payload = serde_json::to_value(&display).unwrap();
+                assert_eq!(payload["folder"], true);
+                for field in ["id", "path", "filePaths", "imagePath"] {
+                    assert!(payload.get(field).is_none());
+                }
+                let mut controls = Controls::for_display(&display).unwrap();
+                assert_eq!(controls.begin(9), Some(Action::OpenFolder));
+                assert_eq!(controls.begin(9), None);
+                assert!(!controls.finish(Action::History, true));
+                assert!(controls.finish(Action::OpenFolder, false));
+                assert_eq!(controls.begin(9), Some(Action::OpenFolder));
+                assert!(controls.finish(Action::OpenFolder, true));
+                assert_eq!(controls.begin(9), None);
+            }
+        }
+        for display in [
+            Display::saved("Copied", "text", "", false, true, false, true),
+            Display::saved("Copied", "", "", true, true, true, true).with_folder(true),
+            Display::saved("Copied", "#abc", "", false, true, false, true)
+                .with_color(Some("#abc"))
+                .with_folder(true),
+            Display::saved("Copied", "https://example.org/", "", false, true, false, true)
+                .with_address(Some("https://example.org/"))
+                .with_folder(true),
+        ] {
+            assert!(!display.folder);
+            assert_eq!(Controls::for_display(&display).unwrap().begin(9), None);
+        }
+        let status = Display::status(&json!({"message":"ok","folder":true})).unwrap();
+        assert!(!status.folder && Controls::for_display(&status).is_none());
+    }
 
     #[test]
     fn macos_capture_feature_notice_keeps_thumbnail_without_pin_or_annotate() {

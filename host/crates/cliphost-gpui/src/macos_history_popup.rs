@@ -8,6 +8,8 @@ use tokio::sync::oneshot;
 
 #[path = "macos_favorites_menu.rs"]
 mod favorites;
+#[path = "macos_gallery_popup.rs"]
+mod gallery;
 
 pub(crate) fn image_menu_key(action: ItemAction) -> Option<&'static str> {
     use ItemAction::*;
@@ -356,7 +358,7 @@ impl ContextMenuPopup {
             count: 0,
         };
         Self::present_mac_cards(
-            host, lease, display, anchor, snapshot, command_groups(), context, Vec::new(), tokens,
+            host, lease, None, display, anchor, snapshot, command_groups(), context, Vec::new(), tokens,
             dark, handler, cx,
         )
     }
@@ -430,7 +432,7 @@ impl ContextMenuPopup {
             }
         });
         Self::present_mac_cards(
-            host, lease, display, anchor, snapshot, groups, context, peers, tokens, dark, selected, cx,
+            host, lease, None, display, anchor, snapshot, groups, context, peers, tokens, dark, selected, cx,
         )
     }
 
@@ -438,6 +440,7 @@ impl ContextMenuPopup {
     fn present_mac_cards(
         host: &HostState,
         lease: u64,
+        window_owner: Option<std::sync::Weak<()>>,
         display: DisplayId,
         anchor: Option<popup::ContextAnchor>,
         snapshot: popup::Anchor,
@@ -449,7 +452,8 @@ impl ContextMenuPopup {
         selected: HistorySelectHandler,
         cx: &mut App,
     ) -> Option<WindowHandle<Self>> {
-        if !host.native_context_menu_is_current(lease) {
+        let scope = MenuScope { window: window_owner.map(|owner| (lease, owner)) };
+        if !scope.current(host, lease) {
             return None;
         }
         let layout = Layout::place(
@@ -463,7 +467,7 @@ impl ContextMenuPopup {
         if Self::show_history_layout(
             &mut handle,
             host,
-            HistoryOwner::Attached(display, anchor),
+            HistoryOwner::Attached(display, anchor, scope),
             lease,
             groups,
             context,
@@ -670,6 +674,7 @@ impl ContextMenuPopup {
         println!("Shared GPUI history devices chose an offline receiver on Metal without sending.");
         Self::exercise_mac_favorites(host, tokens, cx).await;
         Self::exercise_mac_commands(host, tokens, cx).await;
+        Self::exercise_mac_gallery(host, tokens, cx).await;
     }
 
     async fn exercise_mac_commands(

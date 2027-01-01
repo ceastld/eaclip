@@ -125,8 +125,11 @@ def plan(args):
 
 def command(*args):
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=MINIMUM)
+    # The install probe can distinguish a transient disk-image lock from
+    # a failed checksum. Leave the live output of every other tool alone.
+    errors = subprocess.PIPE if args[:2] == ("/usr/bin/hdiutil", "verify") else None
     return subprocess.run(args, cwd=HOST, env=env, check=True, text=True,
-                          stdout=subprocess.PIPE).stdout.strip()
+                          stdout=subprocess.PIPE, stderr=errors).stdout.strip()
 
 
 def assemble(stage, target, info, run):

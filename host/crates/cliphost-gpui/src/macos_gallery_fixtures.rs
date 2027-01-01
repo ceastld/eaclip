@@ -218,6 +218,29 @@ mod tests {
     }
 
     #[test]
+    fn macos_embedded_gallery_pick_keeps_single_image_tools_distinct_and_refuses_ineligible_rows() {
+        let mut rows = sample_rows();
+        let visible = [0, 1, 2, 3, 6, 7, 9, 93];
+        let single = Selection::single(Some(3));
+        let choices = selection::pick_options(&rows, &visible, &single, false);
+        assert_eq!(choices, [Batch::Inspect, Batch::Stitch, Batch::Gif]);
+        let menu = menu::Menu::new(&rows, &visible, single.clone(), false, 1).unwrap();
+        assert!(menu.commands.contains(&Some(Action::Batch(Batch::Inspect))));
+        for op in choices {
+            assert!(menu.commands.contains(&Some(Action::Pick(op))));
+        }
+        for i in [1, 2, 8, 93] {
+            let other = Selection::single(Some(i));
+            assert!(selection::pick_options(&rows, &visible, &other, false).is_empty());
+        }
+        assert!(selection::pick_options(&rows, &visible, &single, true).is_empty());
+        let pair = single.clone().choose(&visible, 6, true, false);
+        assert!(selection::pick_options(&rows, &visible, &pair, false).is_empty());
+        rows[3].size = 64 * 1024 * 1024 + 1;
+        assert!(selection::pick_options(&rows, &visible, &single, false).is_empty());
+    }
+
+    #[test]
     fn macos_embedded_gallery_selection_tracks_anchor_order_and_exact_keys() {
         let visible = [0, 3, 6, 7, 9];
         let start = Selection::single(Some(6));
@@ -370,7 +393,12 @@ impl ClipboardPreview {
             };
             p.finish_menu(lease, Some(index), window, cx);
             assert!(p.menu.is_none());
-            assert_eq!(p.message.take(), Some(expected));
+            if let Action::Pick(tool) = action {
+                assert_eq!(p.pick.as_ref().map(|mode| mode.tool), Some(tool));
+                assert!(p.message.is_none());
+            } else {
+                assert_eq!(p.message.take(), Some(expected));
+            }
             p.finish_menu(lease, Some(index), window, cx);
             assert!(p.message.is_none(), "a menu can dispatch only once");
             assert_eq!(p.selection.order, order);
@@ -388,6 +416,36 @@ impl ClipboardPreview {
             p.escape_search(window, cx);
             p.navigate("down", false, window, cx);
             assert_eq!(p.selection.sole(), Some(1));
+            p.choose(4, false, false, cx);
+            let first = p.selection.clone();
+            let initial = p.view_generation;
+            p.start_pick(Batch::Inspect, initial, window, cx);
+            assert!(p.pick.is_some());
+            p.navigate("enter", false, window, cx);
+            assert!(p.pick.is_some(), "one image must not open the measuring tool");
+            p.choose(2, false, false, cx);
+            assert_eq!(p.selection, first);
+            p.choose(6, false, false, cx);
+            p.choose(3, false, false, cx);
+            assert_eq!(p.selection.order, [4, 6]);
+            p.navigate("escape", false, window, cx);
+            assert!(p.pick.is_none() && p.selection == first);
+            p.start_pick(Batch::Gif, initial, window, cx);
+            assert!(p.pick.is_none());
+            p.start_pick(Batch::Gif, p.view_generation, window, cx);
+            let stale_apply = p.view_generation;
+            p.navigate("right", false, window, cx);
+            p.navigate("space", false, window, cx);
+            p.choose(3, false, false, cx);
+            p.finish_pick(true, stale_apply, window, cx);
+            assert!(p.pick.is_some() && p.message.is_none());
+            p.navigate("enter", false, window, cx);
+            assert_eq!(p.message.as_deref(), Some("Gif [4, 5, 3]"));
+            p.choose(4, false, false, cx);
+            p.start_pick(Batch::Stitch, p.view_generation, window, cx);
+            p.filter(None, cx);
+            assert!(p.pick.is_none() && p.message.is_none());
+            println!("GPUI gallery picking added images in order, rejected extra comparison targets and restored selection on Escape.");
             p.choose(4, false, false, cx);
             p.choose(3, true, false, cx);
             let current = p.view_generation;

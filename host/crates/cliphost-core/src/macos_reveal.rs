@@ -585,6 +585,37 @@ impl HostState {
         }
     }
 
+    // Menu and notice callers must pin all source paths first. The first
+    // stored path alone determines the folder, never UI text or a URL.
+    pub(in crate::host) fn pin_finder_folder(first: &str) -> Result<(&str, File), String> {
+        let folder = Path::new(first)
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(unavailable)?;
+        // A directory named *.app is launchable, even if the source was a
+        // plain file. Never ask Launch Services to open that directory.
+        if folder.to_ascii_lowercase().ends_with(".app") {
+            return Err(unavailable());
+        }
+        let handle = macos_local_paths::pin_paths(&[folder.to_owned()], Some(true))?
+            .pop()
+            .ok_or_else(unavailable)?;
+        Ok((folder, handle))
+    }
+
+    pub(in crate::host) fn finder_folder_command(
+        (folder, pin): &(&str, File),
+    ) -> Result<Command, String> {
+        macos_local_paths::verify_pin(folder, pin).map_err(|_| unavailable())?;
+        let mut command = Command::new("/usr/bin/open");
+        command
+            .args(["-b", "com.apple.finder", *folder])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+
     /// Called only by the current multi-file card after an explicit click.
     /// A location is never accepted from the UI, even as a hint.
     pub fn macos_hover_reveal_member(&self, group: &FileGroup, index: usize) -> Result<(), String> {
@@ -699,21 +730,9 @@ impl HostState {
         // Match the desktop history command: use the first path in the
         // first selected record. Never accept a parent supplied by the UI.
         let parent = if matches!(&source, Source::ContainingFolder(_)) {
-            let folder = selected
-                .files
-                .first()
-                .and_then(|s| Path::new(s).parent())
-                .and_then(Path::to_str)
-                .ok_or_else(unavailable)?;
-            // A directory named *.app is launchable. Never ask Launch
-            // Services to open it, even when a file inside was selected.
-            if folder.to_ascii_lowercase().ends_with(".app") {
-                return Err(unavailable());
-            }
-            let handle = macos_local_paths::pin_paths(&[folder.to_owned()], Some(true))?
-                .pop()
-                .ok_or_else(unavailable)?;
-            Some((folder, handle))
+            Some(Self::pin_finder_folder(
+                selected.files.first().ok_or_else(unavailable)?,
+            )?)
         } else {
             None
         };
@@ -734,14 +753,8 @@ impl HostState {
         }
         // Every argument is a validated absolute path, never a URL, option
         // or shell expression. -R asks Finder to select, even for .app files.
-        let command = if let Some((folder, pin)) = &parent {
-            macos_local_paths::verify_pin(folder, pin).map_err(|_| unavailable())?;
-            let mut command = Command::new("/usr/bin/open");
-            command.args(["-b", "com.apple.finder", *folder])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            command
+        let command = if let Some(parent) = &parent {
+            Self::finder_folder_command(parent)?
         } else {
             Self::finder_selection(files)
         };

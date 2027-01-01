@@ -129,6 +129,7 @@ jobs:
           "$RUNNER_TEMP/notice" | tee "$RUNNER_TEMP/notice.txt"
           grep -F 'Nonactivating notices gated paste on a fresh click and drew validated color swatches.' "$RUNNER_TEMP/notice.txt"
           grep -F 'Copy notices opened only a complete painted web address after an explicit click.' "$RUNNER_TEMP/notice.txt"
+          grep -F 'Copy notices kept folder actions nonactivating, explicit and hidden under masking.' "$RUNNER_TEMP/notice.txt"
           grep -F 'Copy notices kept edit distinct from annotation and withheld edit for masked items.' "$RUNNER_TEMP/notice.txt"
 
       - name: Check history and favorites shortcuts without registering system hotkeys
@@ -600,6 +601,8 @@ jobs:
           grep -F 'Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history commands rendered and ignored a retired command on Metal.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'GPUI gallery picking added images in order, rejected extra comparison targets and restored selection on Escape.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI gallery menu routed an ordered tool, preserved its independent settings scope and rejected stale clicks on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history devices chose an offline receiver on Metal without sending.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
@@ -797,6 +800,10 @@ jobs:
           grep -F 'macos_text_action_paste_rechecks_rule_input_output_and_settings ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_paste_private_board_keeps_exact_plain_result ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_reviews_order_and_persists_only_confirmed_snapshots ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_folder_is_a_private_unmasked_file_or_image_capability ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_folder_uses_the_original_first_parent_once_without_a_list_window ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_folder_rejects_dismissal_mask_changes_replacements_and_partial_sets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_notice_folder_rechecks_managed_image_digest_and_file_identity ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_menu_binds_pairings_order_selection_and_mask ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_menu_limits_group_and_uses_detailed_chooser_for_ambiguous_names ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_share_rechecks_device_set_pairing_mask_and_lease ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -1039,7 +1046,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -1095,6 +1102,11 @@ jobs:
           grep -F 'macos_list_search_appends_after_selection_and_backspaces_whole_graphemes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_search_marked_text_replaces_only_the_composition ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_embedded_gallery_pick_keeps_single_image_tools_distinct_and_refuses_ineligible_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_notice_folder_requires_an_explicit_unmasked_offer_without_capture_tools ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_gallery_popup_maps_tools_picks_and_pin_commands_without_media_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_gallery_popup_preserves_batch_order_and_masked_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_gallery_popup_preserves_indices_across_tiles_separators_and_submenus ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_recording_preserves_inactive_choices_and_rejects_stale_edits ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_device_menu_preserves_review_and_chooser_fallback ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_device_menu_keyboard_and_pointer_share_the_same_group_limit ... ok' "$RUNNER_TEMP/mac-actions.txt"
