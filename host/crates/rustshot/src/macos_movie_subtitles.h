@@ -87,6 +87,8 @@ static BOOL rsgSubtitleWorking;
 @property(nonatomic) BOOL recheck;
 - (instancetype)initWithOwner:(RSGMovieSession *)owner video:(NSRect)frame;
 - (void)controls;
+- (void)hide;
+- (void)refresh;
 - (void)languageChanged;
 - (void)suspend;
 - (void)resume;
@@ -103,7 +105,7 @@ static BOOL rsgSubtitleWorking;
     button.frame = NSMakeRect(x,155,width,32);
     button.keyEquivalent = key;
     button.keyEquivalentModifierMask = 0;
-    [_owner.window.contentView addSubview:button];
+    [_owner.controlsView addSubview:button];
     return button;
 }
 - (instancetype)initWithOwner:(RSGMovieSession *)owner video:(NSRect)frame {
@@ -118,7 +120,7 @@ static BOOL rsgSubtitleWorking;
     _delay.frame = NSMakeRect(266,161,148,21);
     _delay.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     _delay.alignment = NSTextAlignmentCenter;
-    [owner.window.contentView addSubview:_delay];
+    [owner.controlsView addSubview:_delay];
     _overlay = [NSTextField wrappingLabelWithString:@""];
     _overlay.frame = NSMakeRect(frame.origin.x+16,frame.origin.y+10,frame.size.width-32,24);
     _overlay.hidden = YES;

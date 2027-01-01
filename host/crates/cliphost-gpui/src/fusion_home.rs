@@ -202,9 +202,9 @@ impl HomeSettingsPage {
         let clipboard_keys = (shortcut(&statuses, "HotkeyClipToggle")
             .or_else(|| shortcut(&statuses, "UseWinVShortcut")), "trigger");
         #[cfg(target_os = "macos")]
-        let capture_entry = ("capture", "capture", (self.session.and_then(|s| s.shortcut(true)), "mac-keys"));
+        let capture_entry = ("capture", "capture", (self.session.and_then(|s| s.shortcut("capture")), "mac-keys"));
         #[cfg(target_os = "macos")]
-        let clipboard_keys = (self.session.and_then(|s| s.shortcut(false)), "mac-keys");
+        let clipboard_keys = (self.session.and_then(|s| s.shortcut("clipboard")), "mac-keys");
         let fg = color(&t.text);
         let secondary = color(&t.text_secondary);
         let primary = color(&t.accent);
@@ -353,7 +353,7 @@ impl HomeSettingsPage {
                 .py(px(7.))
                 .children(tools.map(|(action, icon, zh, en)| {
                     #[cfg(target_os = "macos")]
-                    let tooltip = tr(zh, en).to_owned();
+                    let tooltip = self.session.unwrap_or_default().label(action, tr(zh, en));
                     #[cfg(windows)]
                     let tooltip = TOOLS.iter().find(|tool| tool.action == action).map_or_else(
                         || tr(zh, en).to_string(),
@@ -436,7 +436,7 @@ impl HomeSettingsPage {
                         .flex()
                         .gap(px(9.))
                         .children(row.iter().map(|&(id, icon, zh, en)| {
-                            div()
+                            let button = div()
                                 .id(SharedString::from(format!("home-open-{id}")))
                                 .flex_1()
                                 .min_w_0()
@@ -470,7 +470,12 @@ impl HomeSettingsPage {
                                 .child(tr(zh, en))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.invoke_workspace_action(id, window, cx)
-                                }))
+                                }));
+                            #[cfg(target_os = "macos")]
+                            let button = button.when_some(self.session.and_then(|s| s.shortcut(id)), |d, keys| {
+                                d.tooltip(settings_help(format!("{}    {keys}", tr(zh, en)), t.clone()))
+                            });
+                            button
                         }))
                 }))
         };
@@ -499,7 +504,7 @@ impl HomeSettingsPage {
                     .into_iter()
                     .filter(|(id, ..)| capture_enabled || *id != "shot-capture")
                     .map(|(id, icon, zh, en)| {
-                        div()
+                        let button = div()
                             .id(SharedString::from(format!("home-link-{id}")))
                             .h(px(28.))
                             .flex()
@@ -518,7 +523,12 @@ impl HomeSettingsPage {
                             .child(tr(zh, en))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.invoke_workspace_action(id, window, cx)
-                            }))
+                            }));
+                        #[cfg(target_os = "macos")]
+                        let button = button.when_some(self.session.and_then(|s| s.shortcut(id)), |d, keys| {
+                            d.tooltip(settings_help(format!("{}    {keys}", tr(zh, en)), t.clone()))
+                        });
+                        button
                     }),
                 ),
             );

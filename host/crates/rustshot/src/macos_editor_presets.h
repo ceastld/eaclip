@@ -94,7 +94,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"radius"]) return n <= RSEBackgroundRadiusMax;
     if ([key isEqual:@"alpha"]) return n <= 100;
     if ([key isEqual:@"strokeRGB"] || [key isEqual:@"backRGB"]) return YES;
-    return n <= 1 && ([@[@"regular",@"italic",@"outline",@"background"] containsObject:key]);
+    return n <= 1 && ([@[@"regular",@"italic",@"underline",@"strike",@"outline",@"background"] containsObject:key]);
 }
 
 static BOOL rsepValid(RSETool tool, NSDictionary *style) {
@@ -102,6 +102,10 @@ static BOOL rsepValid(RSETool tool, NSDictionary *style) {
         (style[@"rgb"] && style[@"palette"]) || (style[@"fontE5"] && style[@"font"]) ||
         (style[@"widthE5"] && style[@"widthPx"])) return NO;
     for (NSString *field in style) {
+        if ([field isEqual:@"family"]) {
+            if (tool != RSEText || !rseFontNameValid(style[field])) return NO;
+            continue;
+        }
         NSNumber *value = style[field];
         if (!rsepInteger(value) || !rsepValidField(tool,field,value.unsignedIntegerValue)) return NO;
     }
@@ -161,6 +165,9 @@ static dispatch_queue_t rsepQueue(void) {
 - (void)remember:(RSETool)tool changes:(NSDictionary *)changes {
     NSString *name = rsepKeys()[@(tool)];
     if (!name || !changes.count) return;
+    if (changes[@"family"] && ![changes[@"family"] isEqual:@""] &&
+        (!rseFontNameValid(changes[@"family"]) || !NSThread.isMainThread ||
+         ![NSFontManager.sharedFontManager.availableFontFamilies containsObject:changes[@"family"]])) return;
     NSMutableDictionary *style = [_styles[name] mutableCopy] ?: [NSMutableDictionary dictionary];
     if (changes[@"rgb"]) [style removeObjectForKey:@"palette"];
     if (changes[@"palette"]) [style removeObjectForKey:@"rgb"];
@@ -174,6 +181,15 @@ static dispatch_queue_t rsepQueue(void) {
     if (changes[@"widthPx"]) [style removeObjectForKey:@"widthE5"];
     if (changes[@"widthE5"]) [style removeObjectForKey:@"widthPx"];
     [style addEntriesFromDictionary:changes];
+    // An explicit reset removes the optional family field, so old profiles
+    // without a family still mean the system font. No label or file is saved.
+    if (tool == RSEText && [changes[@"family"] isEqual:@""]) {
+        [style removeObjectForKey:@"family"];
+        if (!style.count) {
+            if (_styles[name]) { [_styles removeObjectForKey:name]; _dirty = YES; }
+            return;
+        }
+    }
     if (!rsepValid(tool,style) || [style isEqual:_styles[name]]) return;
     _styles[name] = style.copy;
     _dirty = YES;
@@ -216,6 +232,9 @@ static void rsepApplyText(RSEMark *m, NSDictionary *style) {
     m.fontSize = rsepSize(style,YES);
     m.regular = [style[@"regular"] boolValue];
     m.italic = [style[@"italic"] boolValue];
+    m.underline = [style[@"underline"] boolValue];
+    m.strike = [style[@"strike"] boolValue];
+    if (!rseSetFamily(m,style[@"family"])) rseSetFamily(m,nil);
     m.alignment = [style[@"alignment"] integerValue];
     RSETextDecoration d = rseDecoration(m);
     d.outline = [style[@"outline"] boolValue];
@@ -230,8 +249,11 @@ static void rsepApplyText(RSEMark *m, NSDictionary *style) {
 
 static NSDictionary *rsepTextFields(RSEMark *m) {
     RSETextDecoration d = rseDecoration(m);
-    return @{@"font":@((NSUInteger)rseFontSize(m)),@"regular":@((int)m.regular),@"italic":@((int)m.italic),
+    NSMutableDictionary *fields = [@{@"regular":@((int)m.regular),@"italic":@((int)m.italic),
+        @"underline":@((int)m.underline),@"strike":@((int)m.strike),@"family":m.fontFamily ?: @"",
         @"alignment":@(m.alignment),@"opacity":@(rseMarkOpacity(m)),@"outline":@((int)d.outline),
         @"background":@((int)d.background),@"strokeWidth":@(d.width),@"alpha":@(d.alpha),
-        @"radius":@(d.radius),@"strokeRGB":@(d.outlineRGB),@"backRGB":@(d.backgroundRGB)};
+        @"radius":@(d.radius),@"strokeRGB":@(d.outlineRGB),@"backRGB":@(d.backgroundRGB)} mutableCopy];
+    [fields addEntriesFromDictionary:rsepSizeFields(YES,rseFontSize(m))];
+    return fields;
 }

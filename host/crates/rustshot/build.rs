@@ -7,12 +7,15 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_scroll_trim.h");
         println!("cargo:rerun-if-changed=src/macos_editor_wheel.h");
         println!("cargo:rerun-if-changed=src/macos_editor_parameter.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_typography.h");
         println!("cargo:rerun-if-changed=src/macos_language.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_record_sync_test.h");
         println!("cargo:rerun-if-changed=src/macos_local_file.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_gif.h");
         println!("cargo:rerun-if-changed=src/macos_movie_subtitles.h");
+        println!("cargo:rerun-if-changed=src/macos_movie_controls.h");
+        println!("cargo:rerun-if-changed=src/macos_movie_preview_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_search.h");
         println!("cargo:rerun-if-changed=src/macos_gallery_embedded.h");
         println!("cargo:rerun-if-changed=src/macos_quick_save.h");

@@ -1341,12 +1341,7 @@ impl VideoView {
             }
             return;
         };
-        if event.is_held
-            && !matches!(
-                command,
-                VideoShortcut::SeekSeconds(_) | VideoShortcut::AdjustVolume(_)
-            )
-        {
+        if event.is_held && !command.accepts_repeat() {
             cx.stop_propagation();
             return;
         }

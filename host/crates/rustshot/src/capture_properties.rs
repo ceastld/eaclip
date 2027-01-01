@@ -1137,34 +1137,26 @@ impl CaptureView {
             }
             Item::Glyphs | Item::BoldOnly => {
                 let t = style.text;
-                let mut segments: Vec<(&'static str, Icon, &'static str, bool, fn(&mut Style))> =
-                    vec![("bold", Icon::Bold, tr!("粗体", "Bold"), style.bold, |s| {
-                        s.bold = !s.bold
-                    })];
-                if item == Item::Glyphs {
-                    segments.extend([
-                        (
-                            "italic",
-                            Icon::Italic,
-                            tr!("斜体", "Italic"),
-                            t.italic,
-                            (|s: &mut Style| s.text.italic = !s.text.italic) as fn(&mut Style),
-                        ),
-                        (
-                            "underline",
-                            Icon::Underline,
-                            tr!("下划线", "Underline"),
-                            t.underline,
-                            |s| s.text.underline = !s.text.underline,
-                        ),
-                        (
-                            "strike",
-                            Icon::Strike,
-                            tr!("删除线", "Strikethrough"),
-                            t.strike,
-                            |s| s.text.strike = !s.text.strike,
-                        ),
-                    ]);
+                use crate::text_typography::{Glyph, GLYPHS};
+                let mut segments = Vec::new();
+                for glyph in GLYPHS {
+                    if item == Item::BoldOnly && glyph != Glyph::Bold {
+                        break;
+                    }
+                    let (icon, on, update): (Icon, bool, fn(&mut Style)) = match glyph {
+                        Glyph::Bold => (Icon::Bold, style.bold, |s| s.bold = !s.bold),
+                        Glyph::Italic => {
+                            (Icon::Italic, t.italic, |s| s.text.italic = !s.text.italic)
+                        }
+                        Glyph::Underline => (Icon::Underline, t.underline, |s| {
+                            s.text.underline = !s.text.underline
+                        }),
+                        Glyph::Strike => {
+                            (Icon::Strike, t.strike, |s| s.text.strike = !s.text.strike)
+                        }
+                    };
+                    let title = glyph.label(!crate::i18n::is_english());
+                    segments.push((glyph.id(), icon, title, on, update));
                 }
                 self.style_segments(segments, cx)
             }

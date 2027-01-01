@@ -4017,20 +4017,16 @@ impl ClipboardPreview {
         }
     }
 
-    fn open_history_commands(&mut self, cx: &mut Context<Self>) {
+    fn open_history_commands(&mut self, _window: &Window, cx: &mut Context<Self>) {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         {
-            self.open_macos_history_commands(cx);
+            self.open_macos_history_commands(_window, cx);
             return;
         }
         #[cfg(not(all(target_os = "macos", feature = "fusion")))]
-        self.open_menu(ClipboardMenu::Commands(vec![
-            MenuAction::row("scroll-top", tr("回到开头", "Top")),
-            MenuAction::row("add-text", tr("添加文本", "Add text")),
-            MenuEntry::Separator,
-            MenuAction::row("distinct", tr("全部历史去重", "Deduplicate all history")),
-            MenuAction::row("clear-history", tr("清空", "Clear history")),
-        ]), cx);
+        self.open_menu(ClipboardMenu::Commands(crate::menu::history_commands().into_iter()
+            .map(|(key, label)| if key.is_empty() { MenuEntry::Separator } else { MenuAction::row(key, label) })
+            .collect()), cx);
     }
 
     fn open_row_menu(&mut self, index: usize, _window: &Window, cx: &mut Context<Self>) {
@@ -8087,8 +8083,8 @@ impl Render for ClipboardPreview {
                     <div flex_1 min_w_0 flex items_center gap={px(l.chrome_button_gap)}
                         overflow_hidden whitespace_nowrap />
                 }
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                        this.open_history_commands(cx);
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                        this.open_history_commands(window, cx);
                     }))
                     .when(paused, |element| element.child(
                         rsx! {
@@ -8634,7 +8630,7 @@ impl Render for ClipboardPreview {
                                 .pb(px(l.list_padding_bottom))
                                 .on_mouse_down(
                                     MouseButton::Right,
-                                    cx.listener(|this, _, _, cx| this.open_history_commands(cx)),
+                                    cx.listener(|this, _, window, cx| this.open_history_commands(window, cx)),
                                 )
                                 .when(self.page.rows.is_empty(), |element| {
                                     #[cfg(target_os = "macos")]

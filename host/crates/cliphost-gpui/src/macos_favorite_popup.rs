@@ -1,5 +1,5 @@
-//! The Mac hover path uses the same GPUI popup as Windows. It returns a
-//! folder, not a write request. Only the original history task can commit
+//! Both the star hover and the explicit command use the same GPUI popup.
+//! It returns the chosen folder. Only the original history task can commit
 //! after checking its session, selection, source revision and menu lease.
 use super::super::{
     model::{Choices, Folder, Layout},
@@ -28,6 +28,7 @@ unsafe extern "C" {
 pub(crate) struct Placement {
     layout: Layout,
     display: DisplayId,
+    explicit: bool,
 }
 
 pub(crate) enum Loaded {
@@ -55,7 +56,11 @@ impl Pending {
 }
 
 impl Picker {
-    pub(crate) fn placement(lease: u64, cx: &App) -> Option<Placement> {
+    fn supports_cascade(folders: usize, truncated: bool) -> bool {
+        !truncated && folders <= 1024
+    }
+
+    pub(crate) fn placement(lease: u64, explicit: bool, cx: &App) -> Option<Placement> {
         let mut anchor = popup::Anchor::default();
         if !unsafe { eaclip_destination_anchor(lease, &mut anchor) } {
             return None;
@@ -66,19 +71,23 @@ impl Picker {
             .find(|screen| u32::from(screen.id()) == anchor.display)?
             .id();
         let layout = Layout::for_popup(anchor.work.tuple(), anchor.trigger.tuple())?;
-        Some(Placement { display, layout })
+        Some(Placement { display, layout, explicit })
     }
 
     pub(crate) fn load(host: &HostState, placement: Option<Placement>) -> Result<Loaded, String> {
         let choices = Choices::parse(&host.favorite_save_choices()?)?;
-        Ok(match placement {
+        Ok(Self::from_tree(choices, placement))
+    }
+
+    fn from_tree(choices: Choices, placement: Option<Placement>) -> Loaded {
+        match placement {
             // Search can match every path. The native table virtualizes
             // unusually large trees and reports a truncated traversal.
-            Some(placement) if !choices.truncated && choices.folders.len() <= 1024 => {
+            Some(placement) if Self::supports_cascade(choices.folders.len(), choices.truncated) => {
                 Loaded::Cascade(Cascade { placement, choices })
             }
             _ => Loaded::Native(Self::from_choices(choices)),
-        })
+        }
     }
 }
 
@@ -95,7 +104,7 @@ impl Cascade {
         if ids.is_empty() || !host.native_context_menu_is_current(lease) {
             return Err(unavailable());
         }
-        let Placement { layout, display } = self.placement;
+        let Placement { layout, display, explicit } = self.placement;
         let handle = FavoriteSavePopup::create(
             host,
             tokens,
@@ -120,7 +129,7 @@ impl Cascade {
                 if platform::overlay_set_regions(window, layout.initial_regions()).is_err() {
                     return false;
                 }
-                view.watch(window, cx);
+                view.watch(explicit, window, cx);
                 cx.notify();
                 true
             })
@@ -319,6 +328,29 @@ impl FavoriteSavePopup {
         assert_eq!(answer.folder.unwrap().path, ["a", "notes"]);
         assert!(host.release_native_context_menu(lease));
 
+        // The explicit command holds a regular context lease and can navigate
+        // the very same tree before the user gives focus to search.
+        let explicit = crate::menu::next_lease();
+        assert!(host.acquire_native_context_menu(explicit, "clipboard"));
+        let click = Placement {
+            layout: Layout::for_popup((0, 0, 1160, 720), (70, 50, 1, 1)).unwrap(),
+            display,
+            explicit: true,
+        };
+        let Loaded::Cascade(cascade) = Picker::from_tree(Choices::parse(&data).unwrap(), Some(click))
+        else { panic!("click should use the shared cascade") };
+        assert!(cascade.placement.explicit);
+        let (tx, mut rx) = oneshot::channel();
+        handle.update(app, |view, window, cx| {
+            view.begin_pick(explicit, &["entry".into()], cascade.choices, tx, window, cx);
+            assert!(view.navigate_key("down", false, window, cx));
+            assert!(!view.navigate_key("enter", true, window, cx));
+            assert!(rx.try_recv().is_err());
+            assert!(view.navigate_key("enter", false, window, cx));
+        }).unwrap();
+        assert_eq!(rx.try_recv().unwrap().unwrap().folder.unwrap().path, ["b", "notes"]);
+        assert!(host.release_native_context_menu(explicit));
+
         let original = crate::menu::next_lease();
         assert!(host.try_acquire_history_star(original));
         let (tx, mut rx) = oneshot::channel();
@@ -341,5 +373,36 @@ impl FavoriteSavePopup {
         assert!(rx.try_recv().unwrap().is_none());
         Self::hide(handle, app);
         println!("Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_favorite_destination_click_and_hover_share_cascade_with_sheet_limits() {
+        let work = (0, 24, 960, 600);
+        for trigger in [(24, 50, 1, 1), (913, 590, 22, 22)] {
+            assert!(Layout::for_popup(work, trigger).is_some());
+        }
+        assert!(Layout::for_popup((0, 0, 272, 600), (70, 50, 1, 1)).is_none());
+        assert!(Picker::supports_cascade(1024, false));
+        assert!(!Picker::supports_cascade(1025, false));
+        assert!(!Picker::supports_cascade(1, true));
+        // VoiceOver and compact screens have no placement. Keep both
+        // occurrences of a shared folder in the native sheet.
+        let choices = Choices::parse(&serde_json::json!({
+            "dragRevision": "folders-v1", "orderedRootItems": ["a", "b"],
+            "items": {
+                "a": {"title":"A","isFolder":true}, "b": {"title":"B","isFolder":true},
+                "n": {"title":"Notes","isFolder":true}
+            },
+            "childrenById": {"a":["n"], "b":["n"]}
+        })).unwrap();
+        let Loaded::Native(picker) = Picker::from_tree(choices, None)
+            else { panic!("no placement must use the sheet") };
+        assert!(picker.targets.iter().any(|f| f.path == ["a", "n"]));
+        assert!(picker.targets.iter().any(|f| f.path == ["b", "n"]));
     }
 }

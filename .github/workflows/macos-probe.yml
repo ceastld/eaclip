@@ -119,6 +119,7 @@ jobs:
           "$RUNNER_TEMP/star-panel" | tee "$RUNNER_TEMP/star-panel.txt"
           grep -F 'Mac GPUI popup tracked only painted cards and ignored stale input on a secondary screen.' "$RUNNER_TEMP/star-panel.txt"
           grep -F 'Mac context popup preserved owner focus, scoped navigation and retired stale bindings offscreen.' "$RUNNER_TEMP/star-panel.txt"
+          grep -F 'Mac favorites destination separated explicit clicks from hover and retained the sheet fallback.' "$RUNNER_TEMP/star-panel.txt"
 
       - name: Check notification privacy, layout, actions and dismissal offscreen
         run: |
@@ -133,10 +134,12 @@ jobs:
       - name: Check history and favorites shortcuts without registering system hotkeys
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_STATUS_SMOKE \
-            crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -o "$RUNNER_TEMP/status"
-          "$RUNNER_TEMP/status" | tee "$RUNNER_TEMP/workspace-commands.txt"
+            crates/cliphost-gpui/src/macos_status.m -framework AppKit -framework Carbon -framework CoreGraphics -o "$RUNNER_TEMP/status"
+          mkdir "$RUNNER_TEMP/mac-shortcuts"
+          EACLIP_SHORTCUT_DEMO="$RUNNER_TEMP/mac-shortcuts" "$RUNNER_TEMP/status" | tee "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Copy notice paste stayed independent of list shortcuts and rejected stale toggles.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Workspace mirrors the active Mac session and rejects stale shortcut changes.' "$RUNNER_TEMP/workspace-commands.txt"
+          grep -F 'Global shortcuts migrated five saved bindings and exercised 16 optional commands across all three pages.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Capture toggle preserved clipboard shortcuts and rejected stale Mac actions.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Copy and Quick Save dispatched from the status menu and respected the capture switch.' "$RUNNER_TEMP/workspace-commands.txt"
           grep -F 'Single-click and Return paste back required explicit session choices and rejected stale changes.' "$RUNNER_TEMP/workspace-commands.txt"
@@ -196,6 +199,10 @@ jobs:
           grep -F 'shared_image_toolbar_fit_area_matches_physical_rounding_and_small_windows ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_keeps_groups_labels_and_zoom_in_bounds ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'capture_loupe_tile_tracks_the_actual_pixel_at_all_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'font_family_names_are_bounded_utf8_and_not_paths ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'glyph_commands_use_the_same_order_and_labels_on_both_hosts ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_movie_controls_share_transport_keys_without_claiming_other_actions ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_movie_controls_preserve_subseconds_and_bound_long_recording_seeks ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'numeric_panels_share_bounds_presets_and_slider_precision ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'numeric_panels_reject_nonfinite_fractional_diameters_and_partial_input ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_routes_resize_text_strokes_corners_and_highlight_opacity ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -364,6 +371,7 @@ jobs:
         if: ${{ !cancelled() && steps.features.outcome == 'success' }}
         run: |
           export RUSTSHOT_LONG_FIXTURE="$RUNNER_TEMP/synthetic-list.png"
+          export EACLIP_MOVIE_PREVIEW_PNG="$(cd "$RUNNER_TEMP" && pwd -P)/movie-0000.png"
           cargo run --locked -p rustshot --example macos_workspace --features embedded-host,smoke-tests \
             -- "$RUSTSHOT_LONG_FIXTURE" 2>&1 | tee "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Per-tool annotation presets, safe storage and isolated edits passed.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -377,6 +385,7 @@ jobs:
           grep -F 'Layered pin comparison, output isolation and OCR guards passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Batch output names followed format, dimensions and naming controls.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Movie playback speed, volume, mute and loop checks passed.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Movie preview PNG captured from the offscreen controls and decoded synthetic frame.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Offscreen recording F9/F10 focus, countdown, pause and stale shortcuts passed' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'History menus kept selection counts, mixed text labels and first-item commands separate from actions.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Hover preview pins kept the image frame and isolated annotation, undo and failed launches.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -402,6 +411,8 @@ jobs:
           grep -F 'Table preview edited cells and copied selected rows and the full table on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Gallery tools opened GIF controls directly and kept the original combine layout.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Numeric annotation panels validated presets, draft values, protected selections and undo.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Annotation typography shared font controls, preserved styles in layered pins and protected hidden text.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Movie controls checked timeline scrubbing, shortcuts, full-screen layout and real frame timestamps.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation wheel shared tool steps, coalesced object edits and protected masked content.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Movie subtitles checked local SRT and WebVTT, timing, seeking, masking and stale loads.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Scrolling capture trimmed both axes, restored cuts and checked output pixels without screen access.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -463,6 +474,10 @@ jobs:
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
           preview = folder.parent / "mac-feature-previews"
           preview.mkdir()
+          shutil.copyfile(folder.parent / "movie-0000.png", preview / "movie-0000.png")
+          for page in range(3):
+              name = f"shortcuts-{page:04}.png"
+              shutil.copyfile(folder.parent / "mac-shortcuts" / name, preview / name)
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
           shutil.copyfile(folder / "editor-0114.png", preview / "editor-0114.png")
           for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action", "parameter"):
@@ -576,6 +591,7 @@ jobs:
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI history commands rendered and ignored a retired command on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'AppKit list hit testing folded on leave, respected manual folding and restored on hover.' "$RUNNER_TEMP/list-search.txt"
@@ -1011,7 +1027,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- image_menu_icons_are_embedded macos_history_popup_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- image_menu_icons_are_embedded macos_history_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
@@ -1067,6 +1083,9 @@ jobs:
           grep -F 'macos_list_search_appends_after_selection_and_backspaces_whole_graphemes ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_list_search_marked_text_replaces_only_the_composition ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_workspace_shortcuts_tooltips_use_only_live_action_chords ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorite_destination_click_and_hover_share_cascade_with_sheet_limits ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_commands_match_footer_and_reject_item_commands ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_indexes_only_supported_entry_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_workspace_allows_two_cards_and_fits_small_screens ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'hover_image_side_scales_the_thresholds_and_respects_split_columns ... ok' "$RUNNER_TEMP/mac-actions.txt"

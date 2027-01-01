@@ -107,6 +107,9 @@ static __weak ECAttachedPopup *ecContextPopup;
 @property(nonatomic) NSRect ownerFrame, anchor, work, frame;
 @property(nonatomic) BOOL invalid, presented;
 @property(nonatomic) BOOL context, bound;
+// A folder picker is opened by a context command. It remains a no-activate
+// panel until the user explicitly clicks its GPUI search field.
+@property(nonatomic) BOOL folderPicker, searchRequested;
 @property(nonatomic) uint32_t display;
 @property(nonatomic) NSRect screenFrame;
 @property(nonatomic,strong) NSMutableArray<NSNumber *> *keys;
@@ -134,7 +137,11 @@ static __weak ECAttachedPopup *ecContextPopup;
     if (_monitor) [NSEvent removeMonitor:_monitor];
 }
 - (BOOL)contextCurrent {
-    if (self.invalid || self != ecContextPopup || !ecPopupOwnerReady(self.owner) ||
+    BOOL searching = self.folderPicker && self.searchRequested && self.presented &&
+        self.panel && self.panel == NSApp.keyWindow && self.owner && NSApp.active &&
+        self.owner.visible && !self.owner.miniaturized && !self.owner.ignoresMouseEvents &&
+        !self.owner.attachedSheet && !NSApp.modalWindow;
+    if (self.invalid || self != ecContextPopup || (!searching && !ecPopupOwnerReady(self.owner)) ||
         self.triggerView.window != self.owner || self.triggerView.isHiddenOrHasHiddenAncestor ||
         !NSEqualRects(self.ownerFrame,self.owner.frame)) return NO;
     return ecPopupDisplayMatches(self.screenFrame,self.work,self.display,ecPopupDisplay(self.anchor));
@@ -210,7 +217,8 @@ static __weak ECAttachedPopup *ecContextPopup;
 - (void)enqueue:(uint8_t)key repeat:(BOOL)repeat {
     // Only movement repeats. Preserve direction/Enter ordering and never
     // execute an action if preceding movement had to be discarded.
-    if (!key || self.invalid || (repeat && key > ECPopupUp)) return;
+    if (!key || self.invalid || (repeat && key > ECPopupUp) ||
+        (self.folderPicker && key > ECPopupTab)) return;
     if (self.keys.count >= 16) { [self dismiss]; return; }
     if (!self.keys.count) self.queuedAt = NSProcessInfo.processInfo.systemUptime;
     [self.keys addObject:@(key)];
@@ -239,6 +247,8 @@ static __weak ECAttachedPopup *ecContextPopup;
             NSWindow *owner = popup.owner;
             if (![popup contextCurrent]) { [popup dismiss]; return event; }
             if (event.type == NSEventTypeKeyDown) {
+                if (popup.folderPicker && popup.searchRequested && event.window == popup.panel)
+                    return event; // text input, shortcuts and IME now belong to the search panel
                 uint8_t key = ecPopupKey(event.keyCode,event.modifierFlags,event.charactersIgnoringModifiers);
                 if (!key || event.window != owner || ecPopupMarked(owner.firstResponder)) {
                     [popup dismiss];
@@ -336,7 +346,7 @@ static ECAttachedPopup *ecPopupFor(void *raw) {
     return popup.view == view ? popup : nil;
 }
 
-void *eaclip_context_capture(void *raw, ECPopupAnchor *out) {
+static void *ecCaptureContext(void *raw, ECPopupAnchor *out, BOOL folderPicker) {
     if (!NSThread.isMainThread || !raw || !out) return NULL;
     @autoreleasepool {
         ECAttachedPopup *popup = [ECAttachedPopup new];
@@ -345,15 +355,20 @@ void *eaclip_context_capture(void *raw, ECPopupAnchor *out) {
             if (![view isKindOfClass:NSView.class] || !ecPopupOwnerReady(view.window) ||
                 NSWorkspace.sharedWorkspace.isVoiceOverEnabled) return NULL;
             NSPoint point = NSEvent.mouseLocation;
-            if (!ecPopupHit(view,point)) return NULL;
+            // A command can be chosen in the outgoing menu outside the list.
+            // Require its original active owner on the same display. Normal
+            // context clicks must always hit the owner's own view.
+            if (view.isHiddenOrHasHiddenAncestor || (!folderPicker && !ecPopupHit(view,point))) return NULL;
             NSScreen *screen = nil;
             for (NSScreen *s in NSScreen.screens) {
                 if (NSPointInRect(point,s.frame)) { screen = s; break; }
             }
-            if (!screen || !ecPopupClick(screen.frame,screen.visibleFrame,point,
+            if (!screen || (folderPicker && !NSIntersectsRect(screen.frame,view.window.frame)) ||
+                !ecPopupClick(screen.frame,screen.visibleFrame,point,
                     [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue],out)) return NULL;
             [ecContextPopup dismiss];
             popup.context = YES;
+            popup.folderPicker = folderPicker;
             popup.owner = view.window;
             popup.triggerView = view;
             popup.ownerFrame = view.window.frame;
@@ -369,6 +384,10 @@ void *eaclip_context_capture(void *raw, ECPopupAnchor *out) {
             return NULL;
         }
     }
+}
+
+void *eaclip_context_capture(void *raw, ECPopupAnchor *out) {
+    return ecCaptureContext(raw,out,NO);
 }
 
 void eaclip_context_release(void *context) {
@@ -460,9 +479,18 @@ int32_t eaclip_popup_pointer(void *raw) {
 }
 bool eaclip_popup_focus(void *raw) {
     ECAttachedPopup *popup = ecPopupFor(raw);
-    if (popup.context || ![popup valid] || !popup.presented) return false;
+    if ((popup.context && !popup.folderPicker) || ![popup valid] || !popup.presented) return false;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if ([popup valid]) [popup.panel makeKeyWindow];
+        if (![popup valid]) return;
+        if (popup.folderPicker) {
+            // Only an explicit search may transfer key status from the owner.
+            // Other key changes are still checked by valid and the tracker.
+            [popup.keys removeAllObjects];
+            popup.searchRequested = YES;
+            [NSNotificationCenter.defaultCenter removeObserver:popup
+                name:NSWindowDidResignKeyNotification object:popup.owner];
+        }
+        [popup.panel makeKeyWindow];
     });
     return true;
 }

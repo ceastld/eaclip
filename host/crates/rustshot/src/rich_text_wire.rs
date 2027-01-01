@@ -140,9 +140,7 @@ fn align_model(name: &str) -> Result<Alignment> {
         _ => return Err("文字段落对齐方式无效".into()),
     })
 }
-fn font_name_valid(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
-}
+use crate::text_typography::font_name_valid;
 
 impl From<&Paragraph> for WireParagraph {
     fn from(p: &Paragraph) -> Self {

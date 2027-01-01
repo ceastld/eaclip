@@ -278,9 +278,7 @@ impl WireTextObject {
             || !in_range(s.outline_width, 0., 4096.)
             || !in_range(s.background_radius, 0., 65535.)
             || !in_range(s.background_opacity, 0., 1.)
-            || s.font_name.is_empty()
-            || s.font_name.len() > 256
-            || s.font_name.chars().any(char::is_control)
+            || !crate::text_typography::font_name_valid(&s.font_name)
             || !matches!(s.alignment.as_str(), "left" | "center" | "right")
         {
             return Err("纯文字贴图的坐标、字体或样式无效".into());

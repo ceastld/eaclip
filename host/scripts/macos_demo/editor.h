@@ -291,6 +291,8 @@ int rustshot_editor_demo(void) {
         [style.background controlTextDidChange:nil];
         style.background.slider.integerValue = 92;
         style.radius.integerValue = 9;
+        if ([style.family itemWithTitle:@"Menlo"]) [style.family selectItemWithTitle:@"Menlo"];
+        style.underline.state = NSControlStateValueOn;
         [style refreshDraft:style.radius];
         [form removeFromSuperview];
         host.frame = NSMakeRect(128,95,NSWidth(style.frame)+4,NSHeight(style.frame)+4);
@@ -301,7 +303,8 @@ int rustshot_editor_demo(void) {
         ecDemoFrame(host,@"style",0,pointer,NO);
         [host removeFromSuperview];
         [v applyText:[style result:NSModalResponseOK] replacing:nil];
-        if (v.marks.count != 4 || v.marks.lastObject.tool != RSEText) return 21;
+        if (v.marks.count != 4 || v.marks.lastObject.tool != RSEText || !v.marks.lastObject.underline)
+            return 21;
         v.tool = RSEEdit;
         v.picks = @[v.marks[0],v.marks[1]];
         rseEditGroup(v,RSEObjectGroup);

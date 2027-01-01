@@ -85,6 +85,15 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         layer.fontSize = m.fontSize;
         layer.italic = m.italic;
         layer.regular = m.regular;
+        layer.underline = m.underline;
+        layer.strike = m.strike;
+        if (m.fontFamily) {
+            if (!rseFontNameValid(m.fontFamily) || !rseFontNameValid(m.plainFace) ||
+                !rseFontNameValid(m.boldFace)) return nil;
+            layer.fontFamily = m.fontFamily;
+            layer.plainFace = m.plainFace;
+            layer.boldFace = m.boldFace;
+        }
         layer.alignment = m.alignment;
         layer.decoration = m.decoration;
     } else {
@@ -113,7 +122,8 @@ static RSEPinDocument *rseBuildPinDocument(CGImageRef source, CGRect crop, NSArr
     for (RSEMark *m in marks) {
         RSEMark *layer = rsePinInk(m,crop);
         if (!layer) return nil;
-        metadata += layer.label.length*2;
+        metadata += (layer.label.length + layer.fontFamily.length +
+                     layer.plainFace.length + layer.boldFace.length)*2;
         if (layer.groupPath.count) metadata += 64 + 32*layer.groupPath.count;
         [layers addObject:layer];
     }
