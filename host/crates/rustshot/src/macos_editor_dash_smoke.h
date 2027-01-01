@@ -56,6 +56,7 @@ static int rseSmokeDashEditor(id source) {
     poly.start = NSMakePoint(72,90);
     poly.path = [@[[NSValue valueWithPoint:NSMakePoint(104,90)]] mutableCopy];
     poly.end = NSMakePoint(104,180);
+    [poly.path addObject:[NSValue valueWithPoint:poly.end]];
     poly.dashed = YES;
     NSData *turn = rseWatermarkPixels(source,v.selection,@[poly],nil);
     if (!rseArrowSample(turn,104,100,NO) || !rseArrowSample(turn,104,110,YES) ||
@@ -97,6 +98,16 @@ static int rseSmokeDashEditor(id source) {
     RSEMark *filled = [v.marks[1] copy];
     filled.filled = YES;
     if (rsePinInk(filled,v.selection)) return 4114;
+    [v setFrameSize:NSMakeSize(360,240)];
+    for (RSEMark *only in @[shape,poly]) {
+        v.marks = v.picks = @[only];
+        [v refresh];
+        [v layoutSubtreeIfNeeded];
+        NSButton *control = [v visibleCommand:RSEArrowStyle];
+        NSImage *icon = rseSharedIcon(@(only.dashed ? RSEBarLineDash : RSEBarLineSolid));
+        if (!control.enabled || !icon || control.image != icon || ![v visibleCommand:RSEBarAngle] ||
+            !NSContainsRect(v.bounds,v.captureBar.properties.frame)) return 4116;
+    }
     v.pinAccess = [RSEPinAccess new];
     v.pinAccess.revoked = YES;
     if (v.canStyleLines || [v.arrowMenu itemWithTag:RSEASolid].enabled) return 4115;
