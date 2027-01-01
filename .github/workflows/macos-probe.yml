@@ -591,7 +591,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2), ("radius", 2), ("palette", 1)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2), ("radius", 2), ("palette", 1), ("property", 144)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
