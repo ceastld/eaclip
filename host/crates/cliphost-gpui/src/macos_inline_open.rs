@@ -5,7 +5,16 @@ use super::links::InlineLink;
 use cliphost_core::macos_link::MacListAddress;
 
 pub(super) fn display_address(text: &str, link: &InlineLink) -> Option<MacListAddress> {
-    MacListAddress::from_display(text, link, crate::sensitive_text::contains_sensitive_text)
+    MacListAddress::from_display(text, link, |value| {
+        // Only the shared URL parser reaches this predicate. Supply the
+        // implicit scheme for bare domains so the random-text heuristic sees
+        // a URL. Labeled credentials and embedded tokens are still checked.
+        if value.contains("://") {
+            crate::sensitive_text::contains_sensitive_text(value)
+        } else {
+            crate::sensitive_text::contains_sensitive_text(&format!("https://{value}"))
+        }
+    })
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
@@ -159,8 +168,15 @@ mod tests {
             .map(|addr| addr.address().to_owned())
             .collect();
         assert_eq!(links, ["https://one.invalid/", "https://example.com/docs"]);
-        let text = "https://example.invalid/?access_token=hidden";
-        assert!(display_address(text, &collect_inline_links(text)[0]).is_none());
+        for text in [
+            "https://example.invalid/?access_token=hidden",
+            "example.com/docs?access_token=hidden",
+            "example.com/docs?client_secret=hidden",
+            "example.com/docs/secret=hidden",
+            "example.com/docs...",
+        ] {
+            assert!(display_address(text, &collect_inline_links(text)[0]).is_none(), "{text}");
+        }
     }
 
     #[test]
