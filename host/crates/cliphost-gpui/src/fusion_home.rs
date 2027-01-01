@@ -33,7 +33,10 @@ struct Launch {
     title: &'static str,
     hint: &'static str,
     tint: gpui::Hsla,
+    #[cfg(windows)]
     keys: (Option<String>, &'static str),
+    #[cfg(target_os = "macos")]
+    keys: (Option<String>, Option<u32>),
 }
 
 const LINKS: [Command; 3] = [
@@ -193,7 +196,6 @@ impl HomeSettingsPage {
                     .show_web_route(if id == "favor" { "/favorites" } else { "/clipboard" });
                 cx.activate(true);
             }
-            "mac-keys" => self.change_session(mac_controls::Control::Customize, cx),
             _ => {
                 if let Err(error) = crate::macos_workspace::invoke(id, cx) {
                     self.message = Some((true, error.to_owned()));
@@ -251,9 +253,12 @@ impl HomeSettingsPage {
                     .text_color(tint),
             )
             .child(div().min_w_0().truncate().child(key))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, _window, cx| {
                 cx.stop_propagation();
-                this.invoke_workspace_action(route, window, cx)
+                #[cfg(windows)]
+                this.invoke_workspace_action(route, _window, cx);
+                #[cfg(target_os = "macos")]
+                this.customize_shortcut(route, cx);
             }));
         div()
             .id(SharedString::from(format!("home-open-{id}")))
@@ -327,7 +332,7 @@ impl HomeSettingsPage {
             }
         };
         #[cfg(target_os = "macos")]
-        let keys = |action: &str| (self.session.and_then(|s| s.shortcut(action)), "mac-keys");
+        let keys = |action: &str| self.session.unwrap_or_default().tile_shortcut(action);
         let fg = color(&t.text);
         let secondary = color(&t.text_secondary);
         let primary = color(&t.accent);

@@ -243,9 +243,12 @@ static void ecAcquireBinding(ECShortcut *key, const ECShortcut *profile, ECReser
     if (!key->registration) key->eventID = 0;
 }
 
-// Main-thread transaction. Keep old registrations until every changed
-// chord and the preferences write have succeeded. No Carbon probe while off.
-static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
+// A new session needs reservations even for unchanged default bindings.
+typedef NS_ENUM(NSInteger, ECShortcutMode) { ECStoreOnly, ECEditLive, ECStartLive };
+
+// Keep old registrations until every changed chord and the preferences
+// write have succeeded. No Carbon probe for Save Only.
+static NSString *ecApplyShortcuts(const ECShortcut *draft, ECShortcutMode mode, BOOL zh,
                                   ECReserveKey reserve, ECReleaseKey releaseKey, ECStoreKeys save) {
     NSString *error = ecShortcutProblem(draft, zh, ecCaptureEnabled);
     if (error) return error;
@@ -255,7 +258,7 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     for (int i = 0; i < ECKeyCount; ++i) {
         next[i].registration = NULL;
         next[i].eventID = 0;
-        if (!active || !ecShortcutWanted(next[i])) continue;
+        if (mode == ECStoreOnly || !ecShortcutWanted(next[i])) continue;
         for (int j = 0; j < ECKeyCount; ++j) {
             if (ecKeys[j].registration && ecChordID(ecKeys[j]) == ecChordID(next[i])) {
                 next[i].registration = ecKeys[j].registration;
@@ -267,10 +270,10 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
         if (next[i].registration) continue;
         // An unrelated, unchanged shortcut that was unavailable at session
         // start should not block fixing other rows.
-        if (!ecKeys[i].disabled && ecChordID(ecKeys[i]) == ecChordID(next[i]) &&
-            !ecClipboardConflict(ecKeys, ecKeys[i])) continue;
         ecAcquireBinding(&next[i], next, reserve);
         if (!next[i].registration) {
+            if (mode == ECEditLive && !ecKeys[i].disabled && ecChordID(ecKeys[i]) == ecChordID(next[i]) &&
+                !ecClipboardConflict(ecKeys, ecKeys[i])) continue;
             error = [NSString stringWithFormat:zh ? @"%@（%@）可能已被占用。未保存，原快捷键仍有效。" :
                 @"%@ (%@) may be in use. Not saved. Previous shortcuts are unchanged.",
                 ecChord(next[i]), ecShortcutName(next[i].action, zh)];
@@ -297,15 +300,21 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
 @property(strong) NSView *view;
 @property(strong) NSSegmentedControl *pages;
 @property(strong) NSMutableArray<NSButton *> *boxes;
+@property(strong) NSMutableArray<NSButton *> *recorders;
+@property(weak) NSButton *recording;
+@property(strong) id keyMonitor;
 @property(strong) NSMutableArray<NSPopUpButton *> *masks, *codes;
 @property(strong) NSTextField *feedback;
-@property(weak) NSButton *save;
+@property(weak) NSButton *save, *saveOnly;
 - (instancetype)initWithChinese:(BOOL)chinese save:(NSButton *)save;
 - (void)read:(ECShortcut *)draft;
 - (void)load:(const ECShortcut *)keys;
 - (void)changed:(id)sender;
 - (void)refreshCapture;
 - (void)reset:(id)sender;
+- (void)recordAction:(UInt32)action;
+- (void)recordKey:(UInt32)code modifiers:(UInt32)modifiers;
+- (void)stopRecording;
 @end
 
 @implementation ECShortcutForm
@@ -313,15 +322,16 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     if (!(self = [super init])) return nil;
     _chinese = chinese;
     _save = save;
-    _view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 500, 350)];
+    _view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 572, 350)];
     _pages = [NSSegmentedControl segmentedControlWithLabels:chinese ?
         @[@"常用", @"截图与标注", @"工具与工作台"] : @[@"General", @"Capture", @"Tools & workspace"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changePage:)];
-    _pages.frame = NSMakeRect(0, 315, 500, 30);
+    _pages.frame = NSMakeRect(0, 315, 572, 30);
     _pages.selectedSegment = 0;
     _pages.accessibilityLabel = chinese ? @"快捷键分组" : @"Shortcut group";
     [_view addSubview:_pages];
     _boxes = [NSMutableArray array];
+    _recorders = [NSMutableArray array];
     _masks = [NSMutableArray array];
     _codes = [NSMutableArray array];
     for (int i = 0; i < ECKeyCount; ++i) {
@@ -329,8 +339,13 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
         CGFloat y = 281 - (i % ECKeyPageRows) * 33;
         NSButton *box = [NSButton checkboxWithTitle:name target:self action:@selector(changed:)];
         box.frame = NSMakeRect(0, y, 270, 24);
-        NSPopUpButton *mask = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(275,y-2,134,28) pullsDown:NO];
-        NSPopUpButton *code = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(414,y-2,84,28) pullsDown:NO];
+        NSPopUpButton *mask = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(275,y-2,114,28) pullsDown:NO];
+        NSPopUpButton *code = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(394,y-2,68,28) pullsDown:NO];
+        NSButton *record = [NSButton buttonWithTitle:chinese ? @"录入" : @"Record"
+                                               target:self action:@selector(toggleRecording:)];
+        record.tag = i;
+        record.frame = NSMakeRect(465,y-3,107,30);
+        record.accessibilityLabel = [name stringByAppendingString:chinese ? @"，录入快捷键" : @", record shortcut"];
         for (int j = 0; j < ECMaskCount; ++j) {
             [mask addItemWithTitle:ecMaskLabel(ecMasks[j])];
             mask.lastItem.tag = ecMasks[j];
@@ -344,14 +359,16 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
         mask.accessibilityLabel = [name stringByAppendingString:chinese ? @"，修饰键" : @", modifiers"];
         code.accessibilityLabel = [name stringByAppendingString:chinese ? @"，主键" : @", key"];
         [_boxes addObject:box];
+        [_recorders addObject:record];
         [_masks addObject:mask];
         [_codes addObject:code];
         [_view addSubview:box];
         [_view addSubview:mask];
         [_view addSubview:code];
+        [_view addSubview:record];
     }
     _feedback = [NSTextField wrappingLabelWithString:@""];
-    _feedback.frame = NSMakeRect(1, 36, 498, 43);
+    _feedback.frame = NSMakeRect(1, 36, 570, 43);
     _feedback.font = [NSFont systemFontOfSize:12];
     [_view addSubview:_feedback];
     NSButton *reset = [NSButton buttonWithTitle:chinese ? @"恢复默认" : @"Restore Defaults"
@@ -360,7 +377,83 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     [_view addSubview:reset];
     [self refreshCapture];
     [self load:ecKeys];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(lostFocus:)
+        name:NSWindowDidResignKeyNotification object:nil];
     return self;
+}
+- (void)dealloc {
+    if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
+}
+- (void)lostFocus:(NSNotification *)notification {
+    if (self.recording && notification.object == self.view.window) [self changed:nil];
+}
+- (void)stopRecording {
+    if (!self.recording) return;
+    if (self.keyMonitor) [NSEvent removeMonitor:self.keyMonitor];
+    self.keyMonitor = nil;
+    self.recording.title = self.chinese ? @"录入" : @"Record";
+    self.recording = nil;
+}
+- (void)recordKey:(UInt32)code modifiers:(UInt32)modifiers {
+    if (!self.recording) return;
+    NSInteger i = self.recording.tag;
+    if (code == kVK_Escape) {
+        [self changed:nil];
+        return;
+    }
+    if (!modifiers && (code == kVK_Delete || code == kVK_ForwardDelete)) {
+        self.boxes[i].state = NSControlStateValueOff;
+    } else if (ecMainKey(code) && ecMaskLabel(modifiers)) {
+        [self.codes[i] selectItemWithTag:code];
+        [self.masks[i] selectItemWithTag:modifiers];
+        self.boxes[i].state = NSControlStateValueOn;
+    } else {
+        self.feedback.textColor = NSColor.systemRedColor;
+        self.feedback.stringValue = self.chinese ?
+            @"请同时按 ⌘ 和 ⌥ 或 ⌃，再按字母或数字。可加 ⇧。按 Esc 取消。" :
+            @"Hold ⌘ with ⌥ or ⌃, then press a letter or digit. Shift is optional. Esc cancels.";
+        return;
+    }
+    [self changed:nil];
+}
+- (void)recordEvent:(NSEvent *)event {
+    if (event.isARepeat) return;
+    NSEventModifierFlags flags = event.modifierFlags;
+    UInt32 modifiers = (flags & NSEventModifierFlagCommand ? cmdKey : 0) |
+        (flags & NSEventModifierFlagOption ? optionKey : 0) |
+        (flags & NSEventModifierFlagControl ? controlKey : 0) |
+        (flags & NSEventModifierFlagShift ? shiftKey : 0);
+    [self recordKey:event.keyCode modifiers:modifiers];
+}
+- (void)toggleRecording:(NSButton *)sender {
+    BOOL cancel = self.recording == sender;
+    [self changed:nil];
+    if (cancel || sender.hidden) return;
+    self.recording = sender;
+    sender.title = self.chinese ? @"请按键…" : @"Press keys…";
+    self.save.enabled = self.saveOnly.enabled = NO;
+    self.feedback.textColor = NSColor.controlAccentColor;
+    self.feedback.stringValue = self.chinese ?
+        @"按下组合键，例如 ⌃⌘K 或 ⌥⌘8。Esc 取消录入，Delete 关闭此项。" :
+        @"Press a shortcut such as ⌃⌘K or ⌥⌘8. Esc cancels. Delete disables this action.";
+    // Local to the dialog. No global key monitor or Accessibility permission.
+    __weak ECShortcutForm *weakForm = self;
+    self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+        handler:^NSEvent *(NSEvent *event) {
+            ECShortcutForm *form = weakForm;
+            if (!form.recording || !event.window.isKeyWindow || event.window != form.view.window) return event;
+            [form recordEvent:event];
+            return nil;
+        }];
+}
+- (void)recordAction:(UInt32)action {
+    for (int i = 0; i < ECKeyCount; ++i) {
+        if (ecDefaults[i].action != action) continue;
+        self.pages.selectedSegment = ecKeyPage(i);
+        [self refreshCapture];
+        [self toggleRecording:self.recorders[i]];
+        return;
+    }
 }
 - (void)read:(ECShortcut *)draft {
     memcpy(draft, ecDefaults, sizeof(ecDefaults));
@@ -386,30 +479,32 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     for (int i = 0; i < ECKeyCount; ++i) {
         BOOL hidden = ecKeyPage(i) != self.pages.selectedSegment ||
             (!ecCaptureEnabled && ecCaptureAction(ecDefaults[i].action));
-        self.boxes[i].hidden = self.masks[i].hidden = self.codes[i].hidden = hidden;
+        self.boxes[i].hidden = self.masks[i].hidden = self.codes[i].hidden = self.recorders[i].hidden = hidden;
         if (hidden) continue;
         CGFloat y = self.pages.selectedSegment == 0 && ecCaptureEnabled ?
             286 - 29 * row : 281 - 33 * row;
         ++row;
         [self.boxes[i] setFrameOrigin:NSMakePoint(0, y)];
         [self.masks[i] setFrameOrigin:NSMakePoint(275, y-2)];
-        [self.codes[i] setFrameOrigin:NSMakePoint(414, y-2)];
+        [self.codes[i] setFrameOrigin:NSMakePoint(394, y-2)];
+        [self.recorders[i] setFrameOrigin:NSMakePoint(465, y-3)];
     }
     [self changed:nil];
 }
 - (void)changed:(id)sender {
     (void)sender;
+    [self stopRecording];
     ECShortcut draft[ECKeyCount];
     [self read:draft];
     for (int i = 0; i < ECKeyCount; ++i) {
         self.masks[i].enabled = self.codes[i].enabled = !draft[i].disabled;
     }
     NSString *error = ecShortcutProblem(draft, self.chinese, ecCaptureEnabled);
-    self.save.enabled = !error;
+    self.save.enabled = self.saveOnly.enabled = !error;
     self.feedback.textColor = error ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
     self.feedback.stringValue = error ?: (self.chinese ?
-        @"主键对应美式键盘位置。取消勾选可单独关闭。⌥⌘N 供连续粘贴使用。" :
-        @"Keys use US positions. Uncheck an action to disable it. ⌥⌘N is reserved for the paste queue.");
+        @"点“录入”后按组合键，或用下拉框选择。主键按美式键盘位置识别。取消勾选可关闭该项。" :
+        @"Click Record and press a shortcut, or use the menus. Keys use US positions. Uncheck to disable.");
 }
 - (void)load:(const ECShortcut *)keys {
     for (int i = 0; i < ECKeyCount; ++i) {

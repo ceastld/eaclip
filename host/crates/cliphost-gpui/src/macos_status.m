@@ -40,6 +40,7 @@ static BOOL ecCaptureAction(UInt32 action) {
 }
 #import "macos_shortcuts.h"
 static BOOL ecEditingKeys;
+static void ecRecordRegisteredKey(UInt32 identifier);
 static EventHandlerRef ecHandler;
 static EventHotKeyRef ecNext;
 static uint64_t ecToken, ecDown;
@@ -119,7 +120,10 @@ static OSStatus ecPressed(EventHandlerCallRef next, EventRef event, void *unused
     if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
                           sizeof(key), NULL, &key) != noErr || key.signature != ecSignature || !ecSend)
         return eventNotHandledErr;
-    if (ecEditingKeys) return noErr;
+    if (ecEditingKeys) {
+        if (GetEventKind(event) == kEventHotKeyPressed) ecRecordRegisteredKey(key.id);
+        return noErr;
+    }
     if (key.id == ECQueuePaste && ecNext) {
         if (GetEventKind(event) == kEventHotKeyPressed) {
             if (!ecDown && !ecWorking) {
@@ -172,15 +176,6 @@ static void ecReleaseBinding(ECShortcut *key) {
 
 #import "macos_capture_flows.h"
 
-// A clipboard command may have taken a saved flow's chord while capture
-// was off. Wait until the preference write succeeds and Carbon releases
-// the previous binding before trying to reclaim the chord for the flow.
-static NSString *ecCommitShortcutForm(const ECShortcut *draft, BOOL zh, ECStoreKeys save) {
-    NSString *error = ecApplyShortcuts(draft,ecHandler != NULL,zh,ecReserveShortcut,ecReleaseShortcut,save);
-    if (!error && ecHandler && ecCaptureEnabled) ecFlowRegister(YES);
-    return error;
-}
-
 static void ecDisable(void) {
     ecFlowRegister(NO);
     for (int i = 0; i < ECKeyCount; i++) ecReleaseBinding(&ecKeys[i]);
@@ -206,12 +201,16 @@ static BOOL ecRequestsShortcuts(const ECShortcut *keys) {
     return ecFlowWanted();
 }
 
-static BOOL ecEnable(void) {
-    if (!ecRequestsShortcuts(ecKeys)) return NO;
+static BOOL ecInstallHandler(void) {
     EventTypeSpec types[] = {{kEventClassKeyboard,kEventHotKeyPressed},{kEventClassKeyboard,kEventHotKeyReleased}};
     EventHandlerRef handler = NULL;
     if (InstallApplicationEventHandler(ecPressed, 2, types, NULL, &handler) != noErr) return NO;
     ecHandler = handler;
+    return YES;
+}
+
+static BOOL ecEnable(void) {
+    if (!ecRequestsShortcuts(ecKeys) || !ecInstallHandler()) return NO;
     BOOL any = ecRegisterKeys(ecReserveShortcut);
     if (ecFlowRegister(YES)) any = YES;
     if (!any) {
@@ -220,6 +219,28 @@ static BOOL ecEnable(void) {
     }
     ecQueueShortcut();
     return YES;
+}
+
+static NSString *ecCommitShortcutForm(const ECShortcut *draft, BOOL enable, BOOL zh, ECStoreKeys save) {
+    ECShortcutMode mode = ecHandler ? ECEditLive : ECStoreOnly;
+    if (!ecHandler && enable && ecRequestsShortcuts(draft)) {
+        if (!ecInstallHandler()) return zh ? @"无法启用全局快捷键，未保存。" :
+            @"Could not enable global shortcuts. Changes were not saved.";
+        mode = ECStartLive;
+    }
+    NSString *error = ecApplyShortcuts(draft,mode,zh,ecReserveShortcut,ecReleaseShortcut,save);
+    if (error) {
+        if (mode == ECStartLive) ecDisable();
+        return error;
+    }
+    // Reclaim released chords for capture actions only after persistence succeeds.
+    if (ecHandler) {
+        BOOL any = ecFlowRegister(YES);
+        for (int i = 0; i < ECKeyCount; ++i) if (ecKeys[i].registration) any = YES;
+        if (any) ecQueueShortcut();
+        else ecDisable();
+    }
+    return nil;
 }
 
 @interface EaClipStatus : NSObject
@@ -358,6 +379,9 @@ static BOOL ecEnable(void) {
 }
 - (void)customizeKeys:(NSMenuItem *)sender {
     (void)sender;
+    [self customizeAction:0];
+}
+- (void)customizeAction:(UInt32)action {
     if (!ecSend || ecEditingKeys) return;
     ecEditingKeys = YES;
     @try {
@@ -367,36 +391,41 @@ static BOOL ecEnable(void) {
         BOOL zh = self.chinese;
         NSAlert *alert = [NSAlert new];
         alert.messageText = zh ? @"自定义全局快捷键" : @"Customize Global Shortcuts";
-        alert.informativeText = !ecCaptureEnabled && ecHandler ?
-            (zh ? @"保存后立即生效。只更改剪贴板快捷键，截图和贴图键位会保留。" :
-                  @"Changes take effect when saved. Capture and pin shortcuts are preserved.") : ecHandler ?
-            (zh ? @"保存后立即生效。下次启动仍需手动启用。全部取消勾选会关闭本次全局快捷键。" :
-                  @"Changes take effect when saved. Enable again after relaunch. Unchecking all turns off global shortcuts for this session.") :
-            (zh ? @"仅保存键位。勾选菜单栏的“本次启用全局快捷键”后才会检查系统占用并生效。" :
-                  @"Saving keeps shortcuts off. Choose Enable Global Shortcuts for This Session to check availability and activate them.");
-        NSButton *save = [alert addButtonWithTitle:zh ? @"保存" : @"Save"];
+        alert.informativeText = zh ?
+            @"启用后，勾选的快捷键立即生效。退出后保留键位，下次启动需重新开启全局快捷键。" :
+            @"Checked shortcuts work as soon as enabled. Your choices are kept. Enable global shortcuts again after relaunch.";
+        NSButton *save = [alert addButtonWithTitle:ecHandler ? (zh ? @"保存" : @"Save") :
+            (zh ? @"保存并启用" : @"Save and Enable")];
         [alert addButtonWithTitle:zh ? @"取消" : @"Cancel"].keyEquivalent = @"\033";
         ECShortcutForm *form = [[ECShortcutForm alloc] initWithChinese:zh save:save];
+        if (!ecHandler) form.saveOnly = [alert addButtonWithTitle:zh ? @"仅保存" : @"Save Only"];
         self.shortcutForm = form;
         alert.accessoryView = form.view;
         if (@available(macOS 14.0, *)) [NSApp activate];
         else [NSApp activateIgnoringOtherApps:YES];
-        while ([alert runModal] == NSAlertFirstButtonReturn) {
+        if (action) [form recordAction:action];
+        else [form changed:nil];
+        while (YES) {
+            NSModalResponse response = [alert runModal];
+            BOOL enable = response == NSAlertFirstButtonReturn;
+            if (!enable && !(form.saveOnly && response == NSAlertThirdButtonReturn)) break;
             ECShortcut draft[ECKeyCount];
             [form read:draft];
-            NSString *error = ecCommitShortcutForm(draft,zh,
+            NSString *error = ecCommitShortcutForm(draft,enable,zh,
                 ^BOOL(NSArray *rows) { return ecWriteShortcuts(rows); });
             if (error) {
                 form.feedback.textColor = NSColor.systemRedColor;
                 form.feedback.stringValue = error;
                 continue;
             }
-            if (ecHandler && !ecRequestsShortcuts(ecKeys)) ecDisable();
             [self renderShortcuts];
             [self renderQueue];
+            if (enable && ecRequestsShortcuts(ecKeys))
+                [self showShortcutMessage:[self shortcutFailuresForCaptureOnly:NO]];
             break;
         }
     } @finally {
+        [self.shortcutForm stopRecording];
         self.shortcutForm = nil;
         ecEditingKeys = NO;
     }
@@ -566,6 +595,31 @@ static BOOL ecEnable(void) {
 
 static EaClipStatus *ecStatus;
 
+// Carbon delivers our own reserved chords instead of a local keyDown.
+// Feed the editor without invoking commands or dropping live reservations.
+static void ecRecordRegisteredKey(UInt32 identifier) {
+    ECShortcutForm *form = ecStatus.shortcutForm;
+    if (!form.recording || !form.view.window.isKeyWindow) return;
+    if (identifier == ECQueuePaste && ecNext) {
+        [form recordKey:kVK_ANSI_N modifiers:cmdKey | optionKey];
+        return;
+    }
+    for (int i = 0; i < ECKeyCount; ++i) {
+        ECShortcut key = ecKeys[i];
+        if (key.registration && key.eventID == identifier) {
+            [form recordKey:key.key modifiers:key.modifiers];
+            return;
+        }
+    }
+    for (NSUInteger i = 0; i < ecFlowRows.count; ++i) {
+        ECShortcut key = ecFlowKeys[i];
+        if (key.registration && key.eventID == identifier) {
+            [form recordKey:key.key modifiers:key.modifiers];
+            return;
+        }
+    }
+}
+
 static void ecFlowRenderCurrent(void) {
     if (ecStatus.menu) ecFlowMenu(ecStatus.menu,ecStatus.chinese);
 }
@@ -628,6 +682,21 @@ static bool ecWorkspaceMatches(uint32_t action, uint32_t expected) {
             return (state.flags & ECWorkspaceReturn) != 0;
         default: return false;
     }
+}
+
+bool eaclip_workspace_customize(uint32_t action, uint32_t expected) {
+    if (!NSThread.isMainThread || !ecWorkspaceMatches(ECWorkspaceCustomize, expected)) return false;
+    switch (action) {
+        case ECResume: case ECShow: case ECPanel: break;
+        case ECRegion: case ECRecord: if (!ecCaptureEnabled) return false; break;
+        default: return false;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!ecWorkspaceMatches(ECWorkspaceCustomize, expected) ||
+            (!ecCaptureEnabled && ecCaptureAction(action))) return;
+        [ecStatus customizeAction:action];
+    });
+    return true;
 }
 
 bool eaclip_workspace_action(uint32_t action, uint32_t expected) {
@@ -839,20 +908,20 @@ static int ecShortcutSmoke(void) {
         stored = rows;
         return YES;
     };
-    if (ecApplyShortcuts(draft, NO, NO, reserve, releaseKey, persist) ||
+    if (ecApplyShortcuts(draft, ECStoreOnly, NO, reserve, releaseKey, persist) ||
         requests || releases || saves != 1 || ![stored isEqual:profile]) return 30;
     if (!ecRegisterKeys(reserve) || requests != ECLegacyKeyCount - 1 || ecKeys[2].registration) return 31;
     // Reset is a draft until Save. Duplicate/reserved bindings cannot become active.
     [form reset:nil];
     [form read:draft];
     if (![ecEncodeShortcuts(ecKeys) isEqual:profile]) return 32;
-    if (ecApplyShortcuts(draft, YES, YES, reserve, releaseKey, persist) ||
+    if (ecApplyShortcuts(draft, ECEditLive, YES, reserve, releaseKey, persist) ||
         requests != ECLegacyKeyCount + 1 || releases != 1 || saves != 2) return 33;
     EventHotKeyRef first = ecKeys[0].registration;
     UInt32 firstID = ecKeys[0].eventID;
     draft[0].modifiers = ecDefaults[1].modifiers;
     draft[1].modifiers = ecDefaults[0].modifiers;
-    if (ecApplyShortcuts(draft, YES, YES, reserve, releaseKey, persist) ||
+    if (ecApplyShortcuts(draft, ECEditLive, YES, reserve, releaseKey, persist) ||
         ecKeys[1].registration != first || requests != ECLegacyKeyCount + 1 ||
         releases != 1 || saves != 3) return 34;
     if (ecDispatchChord(firstID, YES) != noErr || sent != ECFavorites) return 35;
@@ -862,17 +931,17 @@ static int ecShortcutSmoke(void) {
     draft[2].key = kVK_ANSI_K;
     draft[3].key = kVK_ANSI_G;
     blocked = YES;
-    NSString *error = ecApplyShortcuts(draft, YES, NO, reserve, releaseKey, persist);
+    NSString *error = ecApplyShortcuts(draft, ECEditLive, NO, reserve, releaseKey, persist);
     if (![error containsString:@"⌥⌘G"] || saves != 3 || releases != 2 ||
         ecKeys[2].registration != oldRegion || ecKeys[3].registration != oldPin ||
         ![ecEncodeShortcuts(ecKeys) isEqual:unchanged]) return 36;
     blocked = NO;
     writeFailure = YES;
-    if (!ecApplyShortcuts(draft, YES, NO, reserve, releaseKey, persist) || releases != 4 ||
+    if (!ecApplyShortcuts(draft, ECEditLive, NO, reserve, releaseKey, persist) || releases != 4 ||
         saves != 3 || ![ecEncodeShortcuts(ecKeys) isEqual:unchanged]) return 37;
     writeFailure = NO;
     draft[2].disabled = YES;
-    if (ecApplyShortcuts(draft, YES, NO, reserve, releaseKey, persist) || releases != 6 ||
+    if (ecApplyShortcuts(draft, ECEditLive, NO, reserve, releaseKey, persist) || releases != 6 ||
         saves != 4 || ecKeys[2].registration || !ecKeys[3].registration ||
         ecDispatchChord(oldPinID, YES) != eventNotHandledErr ||
         ecDispatchChord(ecKeys[3].eventID, YES) != noErr || sent != ECPin) return 38;
@@ -1104,7 +1173,7 @@ static int ecCaptureToggleSmoke(void) {
     [form.codes[4] selectItemWithTag:kVK_ANSI_C];
     [form changed:nil];
     [form read:draft];
-    if (!saveButton.enabled || ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+    if (!saveButton.enabled || ecApplyShortcuts(draft, ECEditLive, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
         requests != 6 || releases != 3 || ![profile isEqual:ecEncodeShortcuts(ecKeys)] ||
         ecKeys[2].registration || ecKeys[3].registration || ecKeys[4].key != kVK_ANSI_C) return 71;
     EventHotKeyRef search = ecKeys[4].registration;
@@ -1138,7 +1207,7 @@ static int ecCaptureToggleSmoke(void) {
     }
     form.boxes[3].state = NSControlStateValueOff;
     [form read:draft];
-    if (ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save)) return 75;
+    if (ecApplyShortcuts(draft, ECEditLive, NO, ecReserveShortcut, ecReleaseShortcut, save)) return 75;
     eaclip_macos_status_capture(false);
     eaclip_macos_status_capture(true);
     if (requests != 11 || releases != 6 || pinAttempts != 3 || ecKeys[3].registration ||
@@ -1181,7 +1250,7 @@ static int ecCaptureConflictSmoke(void) {
     [form changed:nil];
     ECShortcut draft[ECKeyCount], decoded[ECKeyCount];
     [form read:draft];
-    if (!saveButton.enabled || ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+    if (!saveButton.enabled || ecApplyShortcuts(draft, ECEditLive, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
         requests != 5 || releases != 2 || captureRequests || !ecDecodeShortcuts(profile, decoded) ||
         decoded[0].key != kVK_ANSI_P || decoded[3].key != kVK_ANSI_P ||
         decoded[4].key != kVK_ANSI_S || decoded[2].key != kVK_ANSI_S) return 78;
@@ -1192,7 +1261,7 @@ static int ecCaptureConflictSmoke(void) {
     if (ecDecodeShortcuts(ecEncodeShortcuts(decoded), decoded)) return 80;
     eaclip_macos_status_capture(true);
     if (saveButton.enabled || form.boxes[2].hidden || ![form.feedback.stringValue containsString:@"⌥⌘P"] ||
-        !ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+        !ecApplyShortcuts(draft, ECEditLive, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
         ![ecSmokeAlert containsString:@"Search"] || ![ecSmokeAlert containsString:@"Clipboard (last tab)"] ||
         ![status.shortcutHints[2].title containsString:@"unavailable"] ||
         ![status.shortcutHints[3].title containsString:@"unavailable"] ||
@@ -1216,7 +1285,7 @@ static int ecCaptureConflictSmoke(void) {
     // Resolve one collision by editing capture, the other by moving Resume.
     draft[2].key = kVK_ANSI_K;
     draft[0].key = kVK_ANSI_V;
-    if (ecApplyShortcuts(draft, YES, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
+    if (ecApplyShortcuts(draft, ECEditLive, NO, ecReserveShortcut, ecReleaseShortcut, save) ||
         requests != 10 || captureRequests != 1 || releases != 5 || [status shortcutFailuresForCaptureOnly:NO] ||
         ecDispatchChord(ecKeys[2].eventID, YES) != noErr || sent != ECRegion ||
         ecDispatchChord(ecKeys[3].eventID, YES) != noErr || sent != ECPin) return 85;
@@ -1310,7 +1379,7 @@ static int ecFlowSmoke(void) {
     memcpy(draft,ecKeys,sizeof(draft));
     draft[0].key = kVK_ANSI_A;
     ECStoreKeys store = ^BOOL(NSArray *rows) { return rows.count == ECKeyCount; };
-    if (ecCommitShortcutForm(draft,NO,store) || !ecKeys[0].registration ||
+    if (ecCommitShortcutForm(draft,YES,NO,store) || !ecKeys[0].registration ||
         ecFlowKeys[0].registration || ecFlowKeys[1].registration) return 106;
     UInt32 clipboard = ecKeys[0].eventID;
     eaclip_macos_status_capture(true);
@@ -1319,9 +1388,9 @@ static int ecFlowSmoke(void) {
         ![[root.submenu itemAtIndex:1].title containsString:@"Shortcut unavailable"]) return 107;
     memcpy(draft,ecKeys,sizeof(draft));
     draft[0].key = kVK_ANSI_V;
-    if (!ecCommitShortcutForm(draft,NO,^BOOL(NSArray *rows) { return NO; }) ||
+    if (!ecCommitShortcutForm(draft,YES,NO,^BOOL(NSArray *rows) { return NO; }) ||
         ecKeys[0].eventID != clipboard || ecFlowKeys[1].registration) return 108;
-    if (ecCommitShortcutForm(draft,NO,store)) return 109;
+    if (ecCommitShortcutForm(draft,YES,NO,store)) return 109;
     [ecStatus renderShortcuts];
     UInt32 restored = ecFlowKeys[1].eventID;
     if (!restored || restored == former || restored == clipboard || ecFlowKeys[0].eventID != unaffected ||
@@ -1339,7 +1408,7 @@ static int ecFlowSmoke(void) {
     memcpy(draft,ecKeys,sizeof(draft));
     draft[0].key = kVK_ANSI_A;
     draft[4].key = kVK_ANSI_C;
-    if (ecCommitShortcutForm(draft,NO,store)) return 112;
+    if (ecCommitShortcutForm(draft,YES,NO,store)) return 112;
     eaclip_macos_status_capture(true);
     if (ecFlowKeys[0].registration || ecFlowKeys[1].registration) return 113;
     NSArray *partial = @[@[@"新",@"New",@YES,@0],first[0]];
@@ -1444,9 +1513,11 @@ static int ecOptionalShortcutSmoke(void) {
         for (int i=0; i<ECKeyCount; ++i) {
             BOOL hidden = (i == ECV2KeyCount ? 0 : i / ECKeyPageRows) != page;
             if (form.boxes[i].hidden != hidden || form.masks[i].hidden != hidden ||
-                form.codes[i].hidden != hidden) return 143;
+                form.codes[i].hidden != hidden || form.recorders[i].hidden != hidden) return 143;
             if (hidden) continue;
             if (!NSContainsRect(form.view.bounds,form.boxes[i].frame) ||
+                !NSContainsRect(form.view.bounds,form.recorders[i].frame) ||
+                NSIntersectsRect(form.codes[i].frame,form.recorders[i].frame) ||
                 NSIntersectsRect(form.feedback.frame,form.codes[i].frame) ||
                 NSIntersectsRect(form.pages.frame,form.masks[i].frame)) return 144;
         }
@@ -1486,12 +1557,12 @@ static int ecOptionalShortcutSmoke(void) {
     if (!ecRegisterKeys(ecReserveShortcut) || requested != ECLegacyKeyCount) return 149;
     __block int saves = 0;
     ECStoreKeys persist = ^BOOL(NSArray *rows) { ++saves; return [rows isEqual:profile]; };
-    NSString *failure = ecApplyShortcuts(draft, YES, NO, ^EventHotKeyRef(ECShortcut key) {
+    NSString *failure = ecApplyShortcuts(draft, ECEditLive, NO, ^EventHotKeyRef(ECShortcut key) {
         return key.action == ECRecord ? NULL : ecReserveShortcut(key);
     },ecReleaseShortcut,persist);
     if (!failure || saves || released != requested-ECLegacyKeyCount ||
         ![ecEncodeShortcuts(ecKeys) isEqual:ecEncodeShortcuts(ecDefaults)]) return 150;
-    if (ecCommitShortcutForm(draft,NO,persist) || saves != 1) return 151;
+    if (ecCommitShortcutForm(draft,YES,NO,persist) || saves != 1) return 151;
     [ecStatus renderShortcuts];
     ECWorkspaceState state;
     if (!eaclip_workspace_state(&state) || state.chords[ECRegion] != 19 ||
@@ -1542,6 +1613,72 @@ static int ecOptionalShortcutSmoke(void) {
     return 0;
 }
 
+static int ecRecorderSmoke(void) {
+    memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
+    NSButton *save = [NSButton new], *only = [NSButton new];
+    ECShortcutForm *form = [[ECShortcutForm alloc] initWithChinese:YES save:save];
+    form.saveOnly = only;
+    void (^press)(unsigned short, NSEventModifierFlags) = ^(unsigned short key, NSEventModifierFlags flags) {
+        [form recordEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:flags timestamp:0 windowNumber:0 context:nil characters:@""
+            charactersIgnoringModifiers:@"" isARepeat:NO keyCode:key]];
+    };
+    NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    ECShortcut draft[ECKeyCount];
+    [form recordAction:ECRecord];
+    if (form.pages.selectedSegment != 2 || form.recording != form.recorders[16] ||
+        !form.keyMonitor || save.enabled || only.enabled) return 170;
+    press(kVK_ANSI_A,NSEventModifierFlagCommand);
+    if (!form.recording || form.boxes[16].state || save.enabled) return 171;
+    press(kVK_Escape,0);
+    if (form.keyMonitor || form.recording || !save.enabled || !only.enabled || form.boxes[16].state) return 172;
+    [form recordAction:ECPanel];
+    press(kVK_ANSI_4,chord | NSEventModifierFlagShift | NSEventModifierFlagOption);
+    [form read:draft];
+    if (form.pages.selectedSegment || draft[ECV2KeyCount].disabled ||
+        ![ecChord(draft[ECV2KeyCount]) isEqual:@"⌃⌥⇧⌘4"] || !save.enabled) return 173;
+    [form recordAction:ECPanel];
+    press(kVK_Delete,0);
+    if (form.boxes[ECV2KeyCount].state || !save.enabled) return 174;
+    [form recordAction:ECRegion];
+    press(kVK_ANSI_V,NSEventModifierFlagOption | NSEventModifierFlagCommand);
+    if (save.enabled || only.enabled || ![form.feedback.stringValue containsString:@"⌥⌘V"]) return 175;
+    [form recordAction:ECRegion];
+    form.pages.selectedSegment = 1;
+    [form changePage:nil];
+    if (form.recording || form.keyMonitor || save.enabled) return 176;
+    [form reset:nil];
+    [form recordAction:ECResume];
+    press(kVK_ANSI_A,chord);
+    [form read:draft];
+    if (!save.enabled || ![ecChord(draft[0]) isEqual:@"⌃⌘A"] || ecKeys[0].key != kVK_ANSI_V) return 177;
+
+    static int refs[ECKeyCount];
+    __block int held = 0, saved = 0;
+    __block BOOL busy = YES;
+    ecReserveShortcut = ^EventHotKeyRef(ECShortcut key) {
+        if (busy && key.action == ECFavorites) return NULL;
+        return (EventHotKeyRef)&refs[held++];
+    };
+    ecReleaseShortcut = ^(EventHotKeyRef ref) { --held; };
+    ECStoreKeys persist = ^BOOL(NSArray *rows) { ++saved; return YES; };
+    if (!ecCommitShortcutForm(draft,YES,YES,persist) || held || saved || ecHandler ||
+        ecKeys[0].key != kVK_ANSI_V) return 178;
+    busy = NO;
+    if (!ecCommitShortcutForm(draft,YES,NO,^BOOL(NSArray *rows) { return NO; }) ||
+        held || ecHandler || ecKeys[0].key != kVK_ANSI_V) return 179;
+    if (ecCommitShortcutForm(draft,NO,NO,persist) || held || ecHandler || saved != 1) return 180;
+    if (ecCommitShortcutForm(draft,YES,NO,persist) || held != ECLegacyKeyCount || !ecHandler ||
+        saved != 2 || ![ecChord(ecKeys[0]) isEqual:@"⌃⌘A"] ||
+        ecDispatchChord(ecKeys[0].eventID,YES) != noErr || sent != ECResume) return 181;
+    for (int i = 0; i < ECKeyCount; ++i) draft[i].disabled = YES;
+    if (ecCommitShortcutForm(draft,YES,NO,persist) || ecHandler || held || saved != 3) return 182;
+    ecReserveShortcut = nil;
+    ecReleaseShortcut = nil;
+    puts("Recorded Mac shortcuts, cancelled edits, rolled back activation and dispatched the newly enabled binding.");
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
@@ -1581,6 +1718,8 @@ int main(void) {
         result = ecFlowSmoke();
         if (result) return result;
         result = ecOptionalShortcutSmoke();
+        if (result) return result;
+        result = ecRecorderSmoke();
         if (result) return result;
         puts("History and Favorites passed independent shortcut and target checks.");
         puts("Shortcut editor, preferences, conflict rollback and dispatch passed.");

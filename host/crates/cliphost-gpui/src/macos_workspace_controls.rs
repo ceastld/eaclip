@@ -29,6 +29,7 @@ pub(super) struct Session {
 unsafe extern "C" {
     fn eaclip_workspace_state(out: *mut Session) -> bool;
     fn eaclip_workspace_action(action: u32, expected: u32) -> bool;
+    fn eaclip_workspace_customize(action: u32, expected: u32) -> bool;
 }
 
 impl Session {
@@ -82,6 +83,21 @@ impl Session {
         crate::macos_flows::chord(u16::from(self.chords[index]))
     }
 
+    // Resolve the editor target together with the badge. The clipboard tile
+    // defaults to Last Tab unless it actually displays the History shortcut.
+    pub(super) fn tile_shortcut(self, action: &str) -> (Option<String>, Option<u32>) {
+        let badge = self.shortcut(action);
+        let command = match action {
+            "clipboard" if self.chords[19] == 0 && badge.is_some() => 1,
+            "clipboard" => 19,
+            "capture" => 2,
+            "record" => 6,
+            "panel" => 92, // ECPanel uses chord slot 25 but menu command 92.
+            _ => return (badge, None),
+        };
+        (badge, Some(command))
+    }
+
     pub(super) fn label(self, action: &str, title: &str) -> String {
         match self.shortcut(action) {
             Some(keys) => format!("{title}    {keys}"),
@@ -101,13 +117,23 @@ impl HomeSettingsPage {
     }
 
     pub(super) fn change_session(&mut self, control: Control, cx: &mut Context<Self>) {
-        if self.leave_locked || !self.active {
-            return;
-        }
-        let requested = self.session.is_some_and(|session| {
+        self.request_session_change(cx, |session| {
             session.can_change(control)
                 && unsafe { eaclip_workspace_action(control as u32, session.flags) }
         });
+    }
+
+    pub(super) fn customize_shortcut(&mut self, action: Option<u32>, cx: &mut Context<Self>) {
+        self.request_session_change(cx, |session| {
+            action.is_some_and(|tag| unsafe { eaclip_workspace_customize(tag, session.flags) })
+        });
+    }
+
+    fn request_session_change(&mut self, cx: &mut Context<Self>, request: impl FnOnce(Session) -> bool) {
+        if self.leave_locked || !self.active {
+            return;
+        }
+        let requested = self.session.is_some_and(request);
         self.message = (!requested).then(|| (true, tr(
             "菜单栏状态已改变或不可用，请检查本次快捷键设置。",
             "The menu bar changed or is unavailable. Check your session shortcuts.",
@@ -224,6 +250,30 @@ mod tests {
         assert_eq!(s.shortcut("clipboard").as_deref(), Some("⌥⌘V"));
         s.chords[19] = 217;
         assert_eq!(s.shortcut("clipboard"), None);
+    }
+
+    #[test]
+    fn macos_workspace_shortcuts_edit_the_displayed_menu_action() {
+        let mut session = Session::default();
+        for (id, slot, command) in [
+            ("clipboard", 19, 19), ("capture", 2, 2), ("record", 6, 6), ("panel", 25, 92),
+        ] {
+            assert_eq!(session.tile_shortcut(id), (None, Some(command)));
+            session.chords[slot] = 22;
+            session.flags = Control::Keys as u32;
+            assert_eq!(session.tile_shortcut(id), (Some("⌥⌘V".into()), Some(command)));
+            session = Session::default();
+        }
+        session.chords[1] = 12;
+        assert_eq!(session.tile_shortcut("clipboard"), (None, Some(19)));
+        session.flags = Control::Keys as u32;
+        assert_eq!(session.tile_shortcut("clipboard"), (Some("⌥⌘L".into()), Some(1)));
+        session.chords[1] = 217;
+        assert_eq!(session.tile_shortcut("clipboard"), (None, Some(19)));
+        session.chords[1] = 12;
+        session.chords[19] = 22;
+        assert_eq!(session.tile_shortcut("clipboard"), (Some("⌥⌘V".into()), Some(19)));
+        assert_eq!(session.tile_shortcut("unknown"), (None, None));
     }
 
     #[test]
