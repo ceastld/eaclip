@@ -1364,7 +1364,27 @@ impl SettingsView {
                 }
             }
             SettingsTab::Hotkeys => column.child(self.hotkey_settings(cx)),
-            SettingsTab::Save => column.child(self.save_settings.clone()),
+            SettingsTab::Save => {
+                let hint = widgets::note(
+                    tr!(
+                        "截图、贴图和图片编辑共用保存位置。选择文件夹后立即生效，手动修改路径或文件名模板后请点「应用」。",
+                        "Captures, pins and edited images share this folder. Choosing a folder takes effect immediately. Click Apply after editing the path or file name template."
+                    ),
+                    palette,
+                );
+                let intro = div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(hint.flex_1().min_w(px(0.)))
+                    .when(self.is_panel(), |row| {
+                        row.child(self.save_reset_button(Self::save_reset_width(window), cx))
+                    });
+                column
+                    .gap_6()
+                    .child(intro)
+                    .child(self.save_settings.clone())
+            }
             SettingsTab::Toolbar => column.child(self.toolbar_settings(width, window, cx)),
         }
     }
@@ -1531,7 +1551,15 @@ impl Render for SettingsView {
                     body
                 })
                 .px(px(inset))
-                .pt_1()
+                .pt(px(
+                    if embedded
+                        && !(self.page == MainPage::Settings && self.tab == SettingsTab::Hotkeys)
+                    {
+                        18.
+                    } else {
+                        4.
+                    },
+                ))
                 .pb_8()
                 .flex()
                 .flex_col()
@@ -1541,58 +1569,84 @@ impl Render for SettingsView {
         };
         let toast = self.status_toast(cx);
         let apply_bar = self.save_apply_bar(cx);
-        let (page_title, page_description) = if self.panel_route("quick-actions") {
-            (tr!("动作与触发", "Actions & triggers"), "")
-        } else if self.panel_route("hotkeys") {
-            (tr!("更多组合", "Extra triggers"), "")
-        } else if self.panel_route("tools") {
-            (
-                tr!("图片工具", "Image tools"),
-                tr!(
-                    "选择工具后，从图库选取素材，也可直接拖入图片。",
-                    "Choose a tool and pick files from the library or drag images here."
-                ),
-            )
-        } else if self.panel_route("general") {
-            (
-                tr!("截图偏好", "Capture preferences"),
-                tr!(
-                    "调整截图与贴图窗口的外观、语言和本机历史。",
-                    "Appearance, language and local history for capture and pin windows."
-                ),
-            )
-        } else if self.page == MainPage::Settings {
-            (self.tab.title(), self.tab.description())
-        } else {
-            (self.page.title(), self.page.description())
-        };
-        // 页面级操作放在标题右侧，不必滚到底部寻找。
-        // 标题行整体是原生拖动区，操作按钮所在宽度要从拖动层里让出，否则点击会变成拖窗口。
-        let (header_action, header_action_width) = match (self.page, self.tab) {
-            (MainPage::Settings, SettingsTab::Toolbar) => {
-                let width = Self::toolbar_reset_width(window);
-                (Some(self.toolbar_reset_button(width, cx)), width)
-            }
-            (MainPage::Settings, SettingsTab::Save) => {
-                let width = Self::save_reset_width(window);
-                (Some(self.save_reset_button(width, cx)), width)
-            }
-            _ => (None, 0.),
-        };
-        let update_button = (!cfg!(feature = "embedded-host"))
-            .then(|| self.update_title_button(cx))
-            .flatten();
-        let header_action_width = match (&header_action, &update_button) {
-            (_, None) => header_action_width,
-            (None, Some(_)) => 32.,
-            (Some(_), Some(_)) => header_action_width + 12. + 32.,
-        };
-        let header_right = if embedded {
-            inset
-        } else {
-            inset.max(titlebar::CAPTION_WIDTH + 16.)
-        };
         let band = titlebar::resize_band(window);
+        // EaClip 已在侧栏和标签栏标明当前页，正文从第一个设置分组开始。
+        // 独立窗口仍需原生拖动区和窗口按钮。
+        let window_header = (!embedded).then(|| {
+            let (page_title, page_description) = if self.page == MainPage::Settings {
+                (self.tab.title(), self.tab.description())
+            } else {
+                (self.page.title(), self.page.description())
+            };
+            // 页面级操作放在标题右侧，不必滚到底部寻找。
+            // 标题行整体是原生拖动区，操作按钮所在宽度要从拖动层里让出，否则点击会变成拖窗口。
+            let (header_action, header_action_width) = match (self.page, self.tab) {
+                (MainPage::Settings, SettingsTab::Toolbar) => {
+                    let width = Self::toolbar_reset_width(window);
+                    (Some(self.toolbar_reset_button(width, cx)), width)
+                }
+                (MainPage::Settings, SettingsTab::Save) => {
+                    let width = Self::save_reset_width(window);
+                    (Some(self.save_reset_button(width, cx)), width)
+                }
+                _ => (None, 0.),
+            };
+            let update_button = (!cfg!(feature = "embedded-host"))
+                .then(|| self.update_title_button(cx))
+                .flatten();
+            let header_action_width = match (&header_action, &update_button) {
+                (_, None) => header_action_width,
+                (None, Some(_)) => 32.,
+                (Some(_), Some(_)) => header_action_width + 12. + 32.,
+            };
+            let header_right = inset.max(titlebar::CAPTION_WIDTH + 16.);
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .pl(px(inset))
+                        .pr(px(header_right))
+                        .pt(px((titlebar::BRAND_HEIGHT - 32.) / 2.))
+                        .pb_4()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(crate::ui_palette::metrics().title))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_ellipsis()
+                                        .child(page_title),
+                                )
+                                .children(header_action)
+                                .children(update_button),
+                        )
+                        .child(
+                            div()
+                                .mt_1()
+                                .text_size(px(13.))
+                                .text_color(rgb(palette.muted))
+                                .child(page_description),
+                        ),
+                )
+                .child(titlebar::drag_layer(
+                    if header_action_width > 0. {
+                        header_right + header_action_width + 8.
+                    } else {
+                        titlebar::CAPTION_WIDTH
+                    },
+                    band,
+                ))
+                .child(titlebar::caption_buttons(band, window, cx))
+        });
         // 表单 IME/快捷键录制守卫挂在正文上；标题行的拖动与窗口按钮走原生
         // 非客户区命中，不产生客户区按下，因此始终可用。
         let body = div()
@@ -1649,72 +1703,7 @@ impl Render for SettingsView {
                     .h_full()
                     .flex()
                     .flex_col()
-                    // 图库与已带宿主导航的触发页直接从操作区开始。
-                    .when(
-                        !(embedded
-                            && (self.page == MainPage::History
-                                || self.panel_route("hotkeys")
-                                || self.panel_route("quick-actions"))),
-                        |body| {
-                            body.child(
-                                div()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .pl(px(inset))
-                                            .pr(px(header_right))
-                                            .pt(px(if embedded {
-                                                14.
-                                            } else {
-                                                (titlebar::BRAND_HEIGHT - 32.) / 2.
-                                            }))
-                                            .pb_4()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .h(px(32.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .text_size(px(
-                                                                crate::ui_palette::metrics().title,
-                                                            ))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_ellipsis()
-                                                            .child(page_title),
-                                                    )
-                                                    .children(header_action)
-                                                    .children(update_button),
-                                            )
-                                            .child(
-                                                div()
-                                                    .mt_1()
-                                                    .text_size(px(13.))
-                                                    .text_color(rgb(palette.muted))
-                                                    .child(page_description),
-                                            ),
-                                    )
-                                    .when(!embedded, |header| {
-                                        header
-                                            .child(titlebar::drag_layer(
-                                                if header_action_width > 0. {
-                                                    header_right + header_action_width + 8.
-                                                } else {
-                                                    titlebar::CAPTION_WIDTH
-                                                },
-                                                band,
-                                            ))
-                                            .child(titlebar::caption_buttons(band, window, cx))
-                                    }),
-                            )
-                        },
-                    )
+                    .children(window_header)
                     .child(
                         div()
                             .relative()

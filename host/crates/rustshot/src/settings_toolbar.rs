@@ -143,6 +143,15 @@ impl SettingsView {
             widgets::card(surface, shown)
         };
 
+        let preview = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(widgets::section(tr!("预览", "Preview"), palette))
+            .when(self.is_panel(), |row| {
+                row.child(self.toolbar_reset_button(Self::toolbar_reset_width(window), cx))
+            });
         let mut page = div()
             .w_full()
             .flex()
@@ -150,7 +159,7 @@ impl SettingsView {
             .flex_shrink_0()
             .gap_6()
             .child(
-                widgets::section(tr!("预览", "Preview"), palette).child(widgets::card(
+                div().flex().flex_col().flex_shrink_0().gap_2().child(preview).child(widgets::card(
                     surface,
                     [
                         self.toolbar_preview(&slots, width, cx),

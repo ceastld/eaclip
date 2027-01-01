@@ -883,6 +883,7 @@ impl SettingsView {
         let root = div()
             .id("pins-page")
             .size_full()
+            .when(self.is_panel(), |page| page.pt_2())
             .px(px(inset))
             .pb_6()
             .flex()
