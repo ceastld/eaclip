@@ -689,6 +689,7 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 @property(nonatomic, copy) NSString *preview;
 @property(nonatomic, weak) NSImageView *managerImage;
 @property(nonatomic, weak) NSTextField *managerTitle;
+@property(nonatomic, weak) NSButton *managerCopy;
 @property(nonatomic) NSUInteger cost;
 @property(nonatomic) NSSize natural;
 @property(nonatomic) CGFloat zoom;
@@ -2431,6 +2432,7 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     // on the main queue and may run after a snapshot dialog opens.
     self.managerImage.image = nil;
     self.managerTitle.stringValue = @"•••";
+    self.managerCopy.enabled = NO;
 }
 - (void)orderOut:(id)sender {
     self.titleUI.suspended = YES;
@@ -3468,6 +3470,35 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
 
 #import "macos_pin_manager.h"
 
+// A manager command belongs to the displayed row, not to whatever the pin
+// contains when AppKit eventually delivers the click. Do not retain a raster
+// or text through a button whose row has already been removed.
+@interface RSPinManagerCopyButton : NSButton
+@property(nonatomic,weak) RSPinRowButton *row;
+@property(nonatomic,weak) id source;
+@property(nonatomic) NSUInteger generation;
+- (void)copyDisplayedPin:(id)sender;
+@end
+@implementation RSPinManagerCopyButton
+- (void)copyDisplayedPin:(id)sender {
+    RSPinRowButton *row = self.row;
+    RSPinShelf *owner = row.owner;
+    RSPinPanel *pin = row.pin;
+    if (sender != self || !self.enabled || self.hidden || !owner || owner != pinShelf ||
+        owner.generation != self.generation || !pin || pin.managerCopy != self ||
+        self.superview != owner.list.documentView || self.window != owner.manager ||
+        ![row canChange] || !pinCanLocate(pin)) return;
+#ifdef RUSTSHOT_SMOKE
+    if (!pinDirectFixture && !owner.manager.visible) return;
+#else
+    if (!owner.manager.visible) return;
+#endif
+    id content = (id)pin.picture ?: pin.text;
+    if (!content || content != self.source || (pin.picture && !pin.managerImage.image)) return;
+    [pin copyContent:self];
+}
+@end
+
 @implementation RSPinShelf
 - (BOOL)canReplace:(RSPinPanel *)pin cost:(NSUInteger)cost {
     return cost <= pinAvailable(self,pin);
@@ -3707,10 +3738,23 @@ static NSString *managerPreview(BOOL visible, BOOL privateReview, BOOL picture, 
         button(doc, NSMakeRect(228, y + 16, 62, 30), pin.visible ? label(@"隐藏", @"Hide") : label(@"显示", @"Show"),
                pin, @selector(toggleVisible:));
         button(doc, NSMakeRect(290, y + 16, 76, 30), label(@"恢复", @"Restore"), pin, @selector(recover:));
-        button(doc, NSMakeRect(366, y + 16, 64, 30), label(@"复制", @"Copy"), pin, @selector(copyContent:));
         RSPinRowButton *more = [[RSPinRowButton alloc] initWithFrame:NSMakeRect(430, y + 16, 52, 30)];
         more.owner = self;
         more.pin = pin;
+        RSPinManagerCopyButton *copyButton = [[RSPinManagerCopyButton alloc]
+            initWithFrame:NSMakeRect(366, y + 16, 64, 30)];
+        copyButton.row = more;
+        copyButton.generation = self.generation;
+        copyButton.bezelStyle = NSBezelStyleRounded;
+        copyButton.title = label(@"复制", @"Copy");
+        copyButton.target = copyButton;
+        copyButton.action = @selector(copyDisplayedPin:);
+        copyButton.enabled = pinCanLocate(pin);
+        if (copyButton.enabled) copyButton.source = (id)pin.picture ?: pin.text;
+        else copyButton.toolTip = label(@"请先显示贴图并完成隐私打码。",
+                                         @"Show the pin and finish privacy redaction before copying.");
+        pin.managerCopy = copyButton;
+        [doc addSubview:copyButton];
         more.bezelStyle = NSBezelStyleRounded;
         more.title = @"⋯";
         more.toolTip = more.accessibilityLabel = label(@"定位、锁定、穿透与分组", @"Locate, lock, click through and group");
@@ -6394,6 +6438,11 @@ static int pinManagerSmoke(void) {
         if (!row || row.pin != pin || owner.openGroup.hidden || !owner.closedGroup.hidden ||
             owner.manager.visible || !NSContainsRect(owner.manager.contentView.bounds,owner.openGroup.frame) ||
             NSIntersectsRect(owner.openGroup.frame,owner.message.frame)) return 501;
+        // RSPinKeyFixture records delivery instead of writing to a pasteboard.
+        RSPinManagerCopyButton *textCopy = (RSPinManagerCopyButton *)pin.managerCopy;
+        if (!textCopy.enabled || ![textCopy sendAction:textCopy.action to:textCopy.target] || pin.result != 1)
+            return 980;
+        pin.result = 0;
         NSMenu *menu = row.commands;
         NSMenuItem *through = [menu itemWithTag:RSPinRowThrough];
         if (!through.enabled || through.state != NSControlStateValueOn ||
@@ -6426,8 +6475,12 @@ static int pinManagerSmoke(void) {
         pin.history = pinProtectHistory(nil);
         [row applyPinCommand:stale];
         if (owner.locationMarker || [row.commands itemWithTag:RSPinRowLocate].enabled) return 509;
+        [textCopy copyDisplayedPin:textCopy];
+        if (pin.result) return 981;
         pin.history = nil;
         pin.simulatedVisible = NO;
+        [textCopy copyDisplayedPin:textCopy];
+        if (pin.result) return 982;
         if ([row.commands itemWithTag:RSPinRowLocate].enabled) return 510;
         [row applyPinCommand:[row.commands itemWithTag:RSPinRowGroup+2]];
         if (pin.pinGroup != 2 || pin.visible || !pin.compact || pin.zoom != .7) return 511;
@@ -6437,6 +6490,7 @@ static int pinManagerSmoke(void) {
         [owner changePage:nil];
         row = pinFixtureRow(owner);
         if (!row || [pin.managerTitle.stringValue containsString:@"Synthetic"]) return 513;
+        if (!pin.managerCopy || pin.managerCopy.enabled) return 983;
         stale = [row.commands itemWithTag:RSPinRowThrough];
         owner.pages.selectedSegment = 1;
         [owner changePage:nil];
@@ -6462,6 +6516,28 @@ static int pinManagerSmoke(void) {
         pin.png = pngData((__bridge CGImageRef)pixels);
         pin.cost = pinReplacementCost((__bridge CGImageRef)pixels,pin.png.length);
         if (!pin.png) return 518;
+        [owner renderList];
+        RSPinManagerCopyButton *pictureCopy = (RSPinManagerCopyButton *)pin.managerCopy;
+        [textCopy copyDisplayedPin:textCopy];
+        if (pin.result || !pictureCopy.enabled ||
+            ![pictureCopy sendAction:pictureCopy.action to:pictureCopy.target] || pin.result != 1) return 984;
+        pin.result = 0;
+        pin.history = pinProtectHistory(nil);
+        [pictureCopy copyDisplayedPin:pictureCopy]; // Click before the coalesced redraw.
+        if (pin.result) return 985;
+        [pin concealManagerPreview];
+        if (pictureCopy.enabled || pin.managerImage.image) return 986;
+        [owner renderList];
+        RSPinManagerCopyButton *protectedCopy = (RSPinManagerCopyButton *)pin.managerCopy;
+        if (!protectedCopy || protectedCopy.enabled || protectedCopy.source) return 987;
+        pin.history = nil;
+        [owner renderList];
+        [pictureCopy copyDisplayedPin:pictureCopy];
+        [protectedCopy copyDisplayedPin:protectedCopy];
+        NSButton *current = pin.managerCopy;
+        if (pin.result || !current.enabled || ![current sendAction:current.action to:current.target] ||
+            pin.result != 1) return 988;
+        pin.result = 0;
         void (^digit)(NSUInteger,BOOL) = ^(NSUInteger n,BOOL repeated) {
             NSString *text = @(n).stringValue;
             [view keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
@@ -6483,6 +6559,10 @@ static int pinManagerSmoke(void) {
                 pin.picture.size.width != (i == 0 ? 100 : 200)) return 520+(int)i;
         }
         if (owner.manager.visible || !pin.history.past.count || owner.pending) return 528;
+        // Even a visible replacement cannot be copied through the old row.
+        [current sendAction:current.action to:current.target];
+        if (pin.result) return 989;
+        puts("Pin manager copied visible rows and refused hidden, protected and replaced content.");
         puts("Open pin controls, group filters, location and image shortcuts passed.");
         return 0;
     } @finally {

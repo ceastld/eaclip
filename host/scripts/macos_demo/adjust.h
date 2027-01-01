@@ -36,7 +36,8 @@
         [owner showOutputStatus];
         [owner controls];
         NSMenuItem *item = [[owner outputMenu] itemWithTag:RSOutputMeasure];
-        if (!owner->_next.enabled || item.representedObject != output) return 93;
+        if (!owner->_next.enabled || !item || !output.menuToken ||
+            item.representedObject != output.menuToken) return 93;
         NSRect button = owner->_next.frame;
         ecDemoFrame(owner->_window.contentView,@"adjust",0,
                     NSMakePoint(NSMaxX(button)-28,NSMidY(button)),NO);
