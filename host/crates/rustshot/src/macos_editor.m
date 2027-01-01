@@ -8008,7 +8008,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSArray *slots = self.toolLayout.slots;
     if (index >= slots.count || !self.canArrangeTools || NSIsEmptyRect(self.selection)) return;
     NSNumber *slot = slots[index];
-    NSArray *options = [self enabledSlotMembers:slot];
+    NSArray<NSNumber *> *options = [self enabledSlotMembers:slot];
     if (!options.count) return;
     NSUInteger active = [options indexOfObject:@(self.tool)];
     NSNumber *next;
