@@ -1,5 +1,122 @@
 #pragma once
 
+// Run on the capture, image and pin rows left by the ordinary editing smoke.
+// The fixture starts with legacy #808080, not one of the shared presets.
+static int rseSmokeWatermarkColours(RSECanvas *v) {
+    RSWatermark *initial = v.watermark;
+    NSUInteger history = v.history.count;
+    NSDictionary *styles = v.toolPresets.styles.copy;
+    NSColor *ink = v.activeInk;
+    NSUInteger index = v.colourIndex;
+    [v invoke:RSEWatermark];
+    RSEWatermarkRow *row = v.watermarkRow;
+    RSEWatermarkColourButton *colour = nil;
+    NSMutableArray<RSEBarButton *> *buttons = [NSMutableArray array];
+    for (NSView *child in row.subviews) {
+        if ([child isKindOfClass:RSEWatermarkColourButton.class]) colour = (id)child;
+        else if ([child isKindOfClass:RSEBarButton.class] && [(RSEBarButton *)child action] == @selector(pick:))
+            [buttons addObject:(RSEBarButton *)child];
+    }
+    if (!row.ready || initial.rgb != 0x808080 || !colour.selectedTool || colour.collapsed ||
+        rseColourRGB(colour.swatch) != initial.rgb || buttons.count != 8) return 4350;
+    for (uint32_t i=0;i<8;i++) {
+        RSEBarButton *b = buttons[i];
+        if (b.hidden || b.selectedTool || rseColourRGB(b.swatch) != rustshot_property_swatch(i)) return 4351;
+    }
+    for (NSNumber *width in @[@604,@603,@415,@414,@367,@366,@336]) {
+        [row arrange:width.doubleValue];
+        if (NSWidth(row.bounds) > width.doubleValue || colour.hidden ||
+            colour.collapsed != buttons.firstObject.hidden) return 4352;
+        for (NSView *child in row.subviews) {
+            if (child.hidden) continue;
+            if (!NSContainsRect(row.bounds,child.frame)) return 4353;
+            for (NSView *other in row.subviews)
+                if (other != child && !other.hidden && NSIntersectsRect(child.frame,other.frame)) return 4354;
+        }
+    }
+    NSMenu *menu = [row choices:colour];
+    if (!colour.collapsed || menu.numberOfItems != 13 || [menu itemWithTitle:@"#808080"].state != NSControlStateValueOn ||
+        ![menu itemWithTitle:rseBarText(@"自定义颜色…",@"Custom color…")]) return 4355;
+    for (uint32_t i=0;i<10;i++) {
+        NSMenuItem *item = [menu itemAtIndex:i];
+        if (!item.image || ![item.title isEqual:[NSString stringWithFormat:@"#%06X",rustshot_property_colour(i)]])
+            return 4356;
+    }
+    [row pick:buttons[0]]; // Collapsed swatches cannot deliver a delayed click.
+    [row choose:[menu itemWithTitle:@"#808080"]];
+    if (v.watermark != initial || v.history.count != history) return 4357;
+    [row choose:[menu itemAtIndex:4]];
+    RSWatermark *cyan = v.watermark;
+    [row choose:[menu itemAtIndex:8]];
+    if (v.watermark != cyan || cyan.rgb != rustshot_property_colour(4) || cyan.opacity != initial.opacity ||
+        cyan.angle != initial.angle || v.history.count != history+1) return 4358;
+
+    [row arrange:NSWidth(v.bounds)-24];
+    RSEBarButton *red = buttons[0];
+    if (!colour.selectedTool || colour.collapsed || red.hidden) return 4359;
+    [row input:@"候选" marked:YES at:NSProcessInfo.processInfo.systemUptime];
+    [row pick:red];
+    if (row.colourForm || v.watermark != cyan) return 4360;
+    [row finish];
+    v.captureBar.moving = YES;
+    [row pick:red];
+    v.captureBar.moving = NO;
+    if (v.watermark != cyan || ![red sendAction:red.action to:red.target]) return 4361;
+    [v layoutSubtreeIfNeeded];
+    RSWatermark *chosen = v.watermark;
+    [row pick:red];
+    if (chosen.rgb != rustshot_property_swatch(0) || v.watermark != chosen || !red.selectedTool ||
+        colour.selectedTool || v.history.count != history+2) return 4362;
+
+    RSEColourForm *form = row.colourForm;
+    void (^complete)(NSModalResponse) = [row colourCompletion:form];
+    form.hex.stringValue = @"#12ABEF";
+    [form controlTextDidChange:nil];
+    form.dragging = YES;
+    complete(NSModalResponseCancel);
+    complete(NSModalResponseOK);
+    if (form.dragging || v.watermark != chosen || v.history.count != history+2) return 4363;
+    RSEPinAccess *access = v.pinAccess;
+    complete = [row colourCompletion:form];
+    v.pinAccess = [RSEPinAccess new];
+    v.pinAccess.revoked = YES;
+    complete(NSModalResponseOK);
+    v.pinAccess = access;
+    if (v.watermark != chosen) return 4364;
+    [row finish];
+    complete = [row colourCompletion:form];
+    complete(NSModalResponseOK);
+    RSWatermark *custom = v.watermark;
+    if (custom.rgb != 0x12abef || custom.opacity != initial.opacity || custom.size != initial.size ||
+        ![custom.text isEqual:initial.text] || v.history.count != history+3) return 4365;
+    [v invoke:RSEUndo];
+    [v layoutSubtreeIfNeeded];
+    [row pick:buttons[1]];
+    if (v.watermark != chosen || v.watermarkRow == row) return 4366;
+    [v invoke:RSERedo];
+    [v layoutSubtreeIfNeeded];
+    if (v.watermark != custom || ![ink isEqual:v.activeInk] || v.colourIndex != index ||
+        ![styles isEqual:v.toolPresets.styles] || v.marks.count) return 4367;
+
+    // Styling an empty field prepares the next stamp, without creating ink.
+    row = v.watermarkRow;
+    [row clearText:nil];
+    [row finish];
+    history = v.history.count;
+    form = row.colourForm;
+    form.hex.stringValue = @"#3176A9";
+    [form controlTextDidChange:nil];
+    form.opacity.integerValue = 57;
+    [form slide:form.opacity];
+    complete = [row colourCompletion:form];
+    complete(NSModalResponseOK);
+    if (v.watermark || v.history.count != history || form.opacity.minValue != 1) return 4368;
+    [row input:@"新水印" marked:NO at:NSProcessInfo.processInfo.systemUptime];
+    if (v.watermark.rgb != 0x3176a9 || v.watermark.opacity != 57 ||
+        v.history.count != history+1 || v.colourIndex != index || ![ink isEqual:v.activeInk]) return 4369;
+    return 0;
+}
+
 static int rseSmokeWatermarkRow(id source) {
     for (NSUInteger scenario=0; scenario<3; ++scenario) @autoreleasepool {
         RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
@@ -90,6 +207,8 @@ static int rseSmokeWatermarkRow(id source) {
         if (v.watermarkRow || row.superview || v.watermark != turned || v.marks.count) return 4022;
         if (![v visibleCommand:RSENumber] || [v visibleCommand:RSEWatermark] ||
             ![v.toolLayout.profile isEqual:profile]) return 4026;
+        int colours = rseSmokeWatermarkColours(v);
+        if (colours) return colours;
     }
     // The Finish button refuses first responder. It can reclaim the canvas
     // from its own field editor only, and must never publish marked text.
@@ -118,5 +237,6 @@ static int rseSmokeWatermarkRow(id source) {
     puts("Watermark fields shared capture, image and pin controls, kept composition out of export and rejected stale edits.");
     puts("Watermark dialogs retained bilingual drafts, validated ranges and ignored composition keys.");
     puts("The active watermark used the text slot without changing its saved tool.");
+    puts("Watermark colors shared the toolbar palette and protected custom drafts, cancellation and pin edits.");
     return 0;
 }

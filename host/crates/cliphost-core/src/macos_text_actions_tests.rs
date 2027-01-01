@@ -41,7 +41,10 @@ fn macos_text_action_builtin_catalog_is_local_and_read_only() {
         .iter()
         .any(|t| t["id"] == "ZExpression"));
     let options = list["regexOptions"].as_array().unwrap();
-    assert_eq!(options.len(), 5);
+    assert_eq!(options.len(), 6);
+    assert!(options.iter().all(|option| option["id"] != "Compiled"));
+    assert!(options.iter().any(|option| option["id"] == "IgnorePatternWhitespace"
+        && option["label"] == tr("忽略模式空白和注释", "Ignore pattern whitespace and comments")));
     assert!(options.iter().any(|option| option["id"] == "ExplicitCapture"
         && option["label"] == tr("只捕获命名组", "Capture named groups only")));
     assert!(options.iter().any(|option| option["id"] == "RightToLeft"
@@ -204,6 +207,63 @@ fn macos_text_action_explicit_capture_import_edit_rechecks_history_preview() {
 }
 
 #[test]
+fn macos_text_action_pattern_whitespace_matches_windows_and_preserves_literals() {
+    for (pattern, replacement, flags, input, expected) in [
+        ("A B", "X", 0, "A B AB", "X AB"),
+        ("A B", "X", 8, "A B AB", "X AB"),
+        ("A B", "X", 32, "A B AB", "A B X"),
+        ("订单 -   # 固定前缀\n(?<id>[0-9]+)  # 订单号", "编号 ${id}", 32, "订单-123", "编号 123"),
+        ("[ ] [#] [0-9]+", " # $&", 32 | 8, "甲 #12乙", "甲 #  #12乙"),
+        ("(ab) # group\r\n - (?<id>[0-9]+)", "$1:${id}", 1 | 4 | 8 | 32, "AB-12", "12:12"),
+        ("[0-9] [0-9] # pair", "<$&>", 8 | 32 | 64, "🧭123", "🧭1<23>"),
+        ("^ a . b $ # line", "X", 1 | 2 | 16 | 32, "A\nb\nacB", "X\nX"),
+    ] {
+        let rule = regex_rule(pattern, replacement, flags);
+        assert_eq!(run(&rule, input).unwrap(), expected, "{pattern}");
+        assert_eq!(actions::apply(&rule, input).unwrap(), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn macos_text_action_pattern_whitespace_legacy_flags_survive_editing() {
+    let (_dir, host) = fixture();
+    let path = host.inner.lock().paths.configs.join("TextActionData.json");
+    let legacy = regex_rule("a # prefix\n b", "A # B", 1 | 8 | 32);
+    actions::save(&path, &[legacy]).unwrap();
+    host.inner.lock().text_actions = crate::config_compat::load_actions(&path).unwrap();
+    let list = host.macos_text_action_list();
+    let row = &list["actions"][0];
+    assert_eq!(row["supported"], true);
+    let sample = host.macos_text_action_sample(&json!({"action":row,"input":"Ab"})).unwrap();
+    assert_eq!(sample["output"], "A # B");
+    let mut token = row["ruleToken"].clone();
+    for (flags, expected) in [(1 | 8, "Ab"), (1 | 8 | 32, "A # B")] {
+        let mut data = row["data"].clone();
+        data["Options"] = json!(flags);
+        let edited = host.macos_text_action_upsert(&json!({
+            "id": row["id"], "expectedRuleToken":token, "type":"SingleReplace", "data":data,
+        })).unwrap();
+        token = edited["ruleToken"].clone();
+        let saved = crate::config_compat::load_actions(&path).unwrap();
+        assert_eq!(saved[0]["Data"]["Options"], flags);
+        assert_eq!(run(&saved[0], "Ab").unwrap(), expected);
+        assert_eq!(actions::apply(&saved[0], "Ab").unwrap(), expected);
+    }
+}
+
+#[test]
+fn macos_text_action_pattern_whitespace_keeps_bounded_engine_limits() {
+    let flags = 8 | 32;
+    for pattern in [r"(?=x) x", r"(x) \1", "(x{200}) {200}"] {
+        assert!(run(&regex_rule(pattern, "y", flags), "xx").is_err());
+    }
+    let long_comment = format!("x #{}", " ".repeat(510));
+    assert!(run(&regex_rule(&long_comment, "y", flags), "x").is_err());
+    assert!(run(&regex_rule("x", "$_", flags), &"x".repeat(600)).is_err());
+    assert!(run(&regex_rule("x", "y", flags | 256), "x").is_err());
+}
+
+#[test]
 fn macos_text_action_rtl_matches_windows_captures_anchors_and_unicode() {
     assert_eq!(run(&regex_rule("[0-9]{2}", "X", 0), "123").unwrap(), "X3");
     for (pattern, replacement, flags, input, expected) in [
@@ -223,7 +283,7 @@ fn macos_text_action_rtl_matches_windows_captures_anchors_and_unicode() {
 
 #[test]
 fn macos_text_action_rtl_rejects_unsupported_options_and_retains_work_limits() {
-    for options in [-1, 64 | 8, 64 | 256, 64 | 1024, 64 | (1i64 << 40)] {
+    for options in [-1, 64 | 512, 64 | 256, 64 | 1024, 64 | (1i64 << 40)] {
         assert!(run(&regex_rule("a", "b", options), "a").is_err());
     }
     for pattern in [r"(?=private)", r"(private)\1", "(x{200}){200}"] {

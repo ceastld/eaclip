@@ -58,6 +58,7 @@ fn label(id: &str) -> &'static str {
         "Singleline" => tr("单行模式", "Singleline"),
         "RightToLeft" => tr("从右向左", "Right to left"),
         "ExplicitCapture" => tr("只捕获命名组", "Capture named groups only"),
+        "IgnorePatternWhitespace" => tr("忽略模式空白和注释", "Ignore pattern whitespace and comments"),
         _ => tr("不支持", "Unsupported"),
     }
 }
@@ -252,7 +253,10 @@ impl<'a> Operation<'a> {
                     Some(v) => v.as_i64().ok_or_else(regex_error)?,
                     None => 0,
                 };
-                if options & !(1 | 2 | 4 | 16 | 0x40) != 0
+                // Preserve .NET's Compiled preference in saved rules. It has
+                // no effect on the bounded engine or its resource limits.
+                let options = options & !0x08;
+                if options & !(1 | 2 | 4 | 16 | 32 | 0x40) != 0
                     || pattern.len() > 512
                     || replacement.matches('$').count() > 128
                 {

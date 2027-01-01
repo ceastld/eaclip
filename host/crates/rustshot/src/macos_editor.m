@@ -2283,6 +2283,7 @@ typedef struct {
 - (BOOL)presentParameter:(RSEParameterForm *)form kind:(uint32_t)kind;
 - (BOOL)currentPropertyPopup:(RSEStrip *)popup;
 - (BOOL)fillColourPopup:(RSEStrip *)popup;
+- (BOOL)configureInkOpacity:(RSEBarButton *)item;
 - (void)editParameter;
 - (void)editParameterFor:(uint32_t)kind;
 - (void)editCorners;
@@ -5217,13 +5218,38 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return [self wheelValue:tool == RSEText || tool == RSENumber ? RSEWheelFont :
         tool == RSEHighlightBox ? RSEWheelOpacity : RSEWheelWidth mark:m];
 }
+// The regular ink control also accepts a mixed selection. Spotlight
+// dimming and opaque redactions never use the ink opacity transaction.
+- (BOOL)weightShowsOpacity {
+    if (!self.picks.count) return self.tool == RSEHighlightBox;
+    for (RSEMark *mark in self.picks) if (mark.tool != RSEHighlightBox) return NO;
+    return YES;
+}
+- (BOOL)hasInkOpacity {
+    BOOL (^supports)(RSETool) = ^BOOL(RSETool t) {
+        return rseDashTool(t) || rseHighlighter(t) || t == RSEText || t == RSENumber;
+    };
+    if (!self.picks.count) return supports(self.tool);
+    for (RSEMark *m in self.picks) if (!supports(m.tool)) return NO;
+    return self.tool == RSEEdit;
+}
 - (BOOL)parameterSpec:(RSEParameterSpec *)spec value:(float *)seed mixed:(BOOL *)mixed kind:(uint32_t)kind {
     if (self.effectTool == RSESpotlight) return [self spotSpec:kind spec:spec value:seed mixed:mixed];
     BOOL radius = kind == RSEWheelRadius && self.hasHighlightRadius;
-    if (kind != RSEWheelWidth && !radius) return NO;
+    BOOL opacity = kind == RSEWheelOpacity && self.hasInkOpacity;
+    if (kind != RSEWheelWidth && !radius && !opacity) return NO;
     if (!self.source || NSIsEmptyRect(self.selection) || !self.canArrangeTools || self.rendering ||
         self.pinAccess.revoked || self.regionAction || self.automatic || self.marquee || self.stitchJob ||
         (self.picks.count && (self.tool != RSEEdit || !rseGroupSafe(self,self.picks)))) return NO;
+    if (opacity) {
+        *seed = self.currentOpacity;
+        *mixed = NO;
+        for (RSEMark *m in self.picks) {
+            if (m.cut || rseProtected(m) || [self.marks indexOfObjectIdenticalTo:m] == NSNotFound) return NO;
+            *mixed |= rseMarkOpacity(m) != *seed;
+        }
+        return rustshot_editor_parameter_spec("opacity",*seed,spec) && spec->kind == RSEWheelOpacity;
+    }
     if (radius) {
         if (!self.canEditCorners) return NO;
         RSEBoxCorners first = [self drawingCornersFor:RSEHighlightBox];
@@ -5333,7 +5359,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                     next[i] = copy;
                     continue;
                 }
-                if ((float)[self parameterValueFor:m.tool mark:m] == value) continue;
+                float before = spec.kind == RSEWheelOpacity ? rseMarkOpacity(m) :
+                    (float)[self parameterValueFor:m.tool mark:m];
+                if (before == value) continue;
                 RSEMark *copy = [m copy];
                 if (spec.kind == RSEWheelFont) copy.fontSize = value;
                 else if (spec.kind == RSEWheelWidth) copy.weight = value/(m.tool == RSEHighlight ? 5. : 1.);
@@ -5350,7 +5378,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         } else if (spec.kind == RSEWheelWidth || spec.kind == RSEWheelFont) {
             [self rememberParameters:rsepSizeFields(spec.kind == RSEWheelFont,value)];
         } else if (spec.kind == RSEWheelOpacity) {
-            self.highlighterOpacity = (NSUInteger)value;
+            if (rseHighlighter(tool)) self.highlighterOpacity = (NSUInteger)value;
+            else self.inkOpacity = (NSUInteger)value;
             [self rememberParameters:@{@"opacity":@((NSUInteger)value)}];
         } else if (rseFilter(tool)) {
             [self rememberParameters:@{@"filterPx":@((NSUInteger)value)}];
@@ -8401,6 +8430,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)keyDown:(NSEvent *)event {
     [self cancelGuideGesture];
     if ([self routeHelp:event]) return;
+    if ([self routePropertyChoiceKey:event]) return;
     BOOL dismissOnly = self.captureBar.flyout && event.keyCode == 53;
     BOOL hadFlyout = self.captureBar.flyout != nil;
     [self.captureBar dismiss];
@@ -14450,6 +14480,7 @@ static BOOL rseSmokeApplyPin(id source) {
 #import "macos_editor_stroke_smoke.h"
 #import "macos_editor_colour_popup_smoke.h"
 #import "macos_editor_property_popup_smoke.h"
+#import "macos_editor_choice_smoke.h"
 
 static int rseSmokeBlend(id white) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
@@ -15329,6 +15360,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (numeric) return numeric;
             int propertyPanel = rseSmokePropertyPopup(source);
             if (propertyPanel) return propertyPanel;
+            int choicePanels = rseSmokeChoicePanels(source);
+            if (choicePanels) return choicePanels;
             int colourPanel = rseSmokeColourPopup(source);
             if (colourPanel) return colourPanel;
             int typography = rseSmokeTypography(source);

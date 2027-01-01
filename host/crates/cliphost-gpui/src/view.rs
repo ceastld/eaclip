@@ -268,6 +268,42 @@ fn macos_history_pin_key(key: &str, modifiers: &gpui::Modifiers, repeat: bool) -
     key == "p" && *modifiers == gpui::Modifiers::command() && !repeat
 }
 
+// A tab switch, fold or edge tuck can conceal history while the clipboard
+// window remains open. Track that window even while another tab is active.
+fn should_clear_filters_on_hide(
+    was_visible: &mut bool,
+    presence: crate::history_idle::HistoryPresence,
+    enabled: bool,
+) -> bool {
+    let hidden = presence == crate::history_idle::HistoryPresence::Hidden;
+    let previously_visible = std::mem::replace(was_visible, !hidden);
+    enabled && previously_visible && hidden
+}
+
+fn reset_hidden_history_filters(
+    query: &mut String,
+    advanced: &mut AdvancedFilter,
+    process: &mut ProcessSelection,
+    category: &mut String,
+    tabs: &[CategoryTab],
+) -> bool {
+    // Only an explicit Reset in the filter panel also resets the saved
+    // sort preference. Hiding discards transient constraints only.
+    let cleared = AdvancedFilter { sort_type: advanced.sort_type, ..Default::default() };
+    let default_tab = tabs.iter().find(|tab| !tab.is_pinned())
+        .map_or("all", |tab| tab.key.as_str());
+    if query.is_empty() && *advanced == cleared && process.active_id.is_none()
+        && category.as_str() == default_tab
+    {
+        return false;
+    }
+    query.clear();
+    *advanced = cleared;
+    process.clear();
+    *category = default_tab.to_owned();
+    true
+}
+
 fn normalize_main_settings_route(route: String) -> String {
     if let Some(route) = data_settings_route(&route) { return route.into(); }
     match route.split(['?', '#']).next().unwrap_or(&route).trim_end_matches('/') {
@@ -2835,6 +2871,7 @@ impl ClipboardPreview {
             }
         }));
         let chrome = service.host().chrome_command_notifier();
+        let mut clipboard_visible = service.host().hide_snapshot().visible;
         let local = Arc::new(tokio::sync::Notify::new());
         let local_observer = local.clone();
         // Background result application and local UI transitions notify their
@@ -3179,10 +3216,9 @@ impl ClipboardPreview {
                         this.fill_source_icons(window, cx);
                         this.fill_content_resources(cx);
                         let state = host.window_state_dto();
-                        let favorites_visible =
-                            this.favorites_active() && host.hide_snapshot().visible;
-                        let history_visible =
-                            this.history_active() && host.hide_snapshot().visible;
+                        let visible = host.hide_snapshot().visible;
+                        let favorites_visible = this.favorites_active() && visible;
+                        let history_visible = this.history_active() && visible;
                         if let Some(actions) = &this.history_actions {
                             actions.update(cx, |actions, cx| {
                                 if history_visible != this.history_visible {
@@ -3195,24 +3231,31 @@ impl ClipboardPreview {
                                 actions.maintain(cx);
                             });
                         }
-                        if this.history_visible
-                            && !history_visible
-                            && this.configuration["clearFilterWhileHide"].as_bool() == Some(true)
-                        {
-                            this.query.clear();
+                        let presence = if !visible {
+                            crate::history_idle::HistoryPresence::Hidden
+                        } else if history_visible && host.native_clipboard_list_presented() {
+                            crate::history_idle::HistoryPresence::Presented
+                        } else {
+                            crate::history_idle::HistoryPresence::Concealed
+                        };
+                        if should_clear_filters_on_hide(
+                            &mut clipboard_visible, presence,
+                            this.configuration["clearFilterWhileHide"].as_bool() == Some(true),
+                        ) {
+                            if reset_hidden_history_filters(
+                                &mut this.query, &mut this.advanced, &mut this.process_selection,
+                                &mut this.category, &this.tabs,
+                            ) {
+                                // A changed query needs a fresh page even if the
+                                // only simultaneous data event was a deletion.
+                                changed = true;
+                                history_removals = None;
+                            }
                             host.set_clipboard_search_active(false);
-                            this.search
-                                .update(cx, |input, cx| input.set_text(String::new(), window, cx));
-                            this.advanced = AdvancedFilter::default();
-                            this.process_selection.clear();
-                            this.category = this
-                                .tabs
-                                .iter()
-                                .find(|tab| !tab.is_pinned())
-                                .map(|tab| tab.key.clone())
-                                .unwrap_or_else(|| "all".into());
+                            this.search.update(cx, |input, cx| {
+                                input.set_text(String::new(), window, cx);
+                            });
                             if this.history_active() { this.filter_panel = None; }
-                            changed = true;
                         }
                         this.history_visible = history_visible;
                         let now = Instant::now();
@@ -3221,13 +3264,6 @@ impl ClipboardPreview {
                             this.configuration["autoScrollToTopIdleSeconds"].as_u64().unwrap_or(60).clamp(1, 86_400),
                             now,
                         );
-                        let presence = if !snapshot.visible {
-                            crate::history_idle::HistoryPresence::Hidden
-                        } else if this.history_active() && host.native_clipboard_list_presented() {
-                            crate::history_idle::HistoryPresence::Presented
-                        } else {
-                            crate::history_idle::HistoryPresence::Concealed
-                        };
                         #[cfg(all(windows, feature = "fusion"))]
                         if check_capture_intro && presence == crate::history_idle::HistoryPresence::Presented
                             && this.native.as_ref().is_some_and(NativeWindow::explicitly_presented)
@@ -8837,6 +8873,64 @@ mod tests {
         {
             assert_eq!(SETTINGS_ROUTE, "/main/home");
             assert_eq!(SETTINGS_SECONDARY_ROUTE, "/main/settings/clip");
+        }
+    }
+
+    #[test]
+    fn macos_history_filter_clear_only_on_a_real_window_hide() {
+        use crate::history_idle::HistoryPresence::*;
+        let mut visible = false;
+        for (presence, enabled, clear) in [
+            (Hidden, true, false),
+            (Presented, true, false),
+            (Concealed, true, false), // Switch to Favorites or the gallery.
+            (Presented, true, false),
+            (Concealed, true, false), // Fold, tuck, or leave history again.
+            (Hidden, true, true),     // Hide from a different tab.
+            (Hidden, true, false),
+            (Presented, false, false),
+            (Hidden, false, false),
+            (Hidden, true, false),    // Enabling while hidden is not another hide.
+            (Presented, true, false),
+            (Hidden, true, true),
+        ] {
+            assert_eq!(should_clear_filters_on_hide(&mut visible, presence, enabled), clear);
+        }
+    }
+
+    #[test]
+    fn macos_history_filter_hide_resets_transient_filters_and_keeps_saved_sort() {
+        let mut tabs = build_tabs(&Value::Null, true);
+        let default = tabs[0].key.clone();
+        tabs.swap(0, 1);
+        assert!(tabs[0].is_pinned());
+        for sort_type in [0, 1] {
+            let mut query = "订单".to_owned();
+            let mut category = tabs[0].key.clone();
+            let mut process = ProcessSelection { active_id: Some("browser".into()) };
+            let mut advanced = AdvancedFilter {
+                sort_type,
+                usage_filter: 2,
+                create_time_filter: -1,
+                start: "2026-01-01".into(),
+                end: "2026-01-02".into(),
+                date: "2026-01-01".into(),
+            };
+            assert!(reset_hidden_history_filters(
+                &mut query, &mut advanced, &mut process, &mut category, &tabs,
+            ));
+            assert!(query.is_empty());
+            assert_eq!(process, ProcessSelection::default());
+            assert_eq!(category, default);
+            assert_eq!(advanced, AdvancedFilter { sort_type, ..Default::default() });
+            assert!(!reset_hidden_history_filters(
+                &mut query, &mut advanced, &mut process, &mut category, &tabs,
+            ));
+            // Even with no search text a filter-only change needs a fresh page.
+            advanced.usage_filter = 1;
+            assert!(reset_hidden_history_filters(
+                &mut query, &mut advanced, &mut process, &mut category, &tabs,
+            ));
         }
     }
 

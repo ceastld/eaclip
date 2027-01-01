@@ -187,6 +187,7 @@
 }
 
 #import "macos_editor_property_popup.h"
+#import "macos_editor_choice_popup.h"
 #import "macos_editor_angle.h"
 
 - (void)pressStripButton:(RSEBarButton *)item {
@@ -202,6 +203,17 @@
         if ([[item.cell representedObject] isEqual:self.annotationContext]) [self showColourPopup:item];
         return;
     }
+    if (item.tag == RSEBarOpacity || item.tag == RSEBarSolidShape || item.tag == RSEBarOutlineShape ||
+        (rseChoiceOwner(item.tag) && (item.tag != RSEArrowStyle || (!self.canStyleArrows && !self.draft)))) {
+        if (item.superview != bar.properties || bar.properties.hidden ||
+            ![[item.cell representedObject] isEqual:self.annotationContext]) return;
+        if (item.tag == RSEBarOpacity) [self editParameterFor:RSEWheelOpacity];
+        else if (item.tag == RSEBarSolidShape || item.tag == RSEBarOutlineShape) {
+            NSInteger mode = item.tag == RSEBarSolidShape ? RSEFilled : RSEOutline;
+            [self chooseFigure:[self.figureMenu itemWithTag:mode]];
+        } else [self showPropertyChoices:item];
+        return;
+    }
     if (item.tag >= RSEBarFamily && item.tag <= RSEBarTypography) {
         if (item.superview != bar.properties || !self.canStyleText) return;
         if (item.tag == RSEBarFamily || item.tag == RSEBarTypography)
@@ -212,9 +224,7 @@
         if (item.superview == bar.properties && !bar.properties.hidden) [self toggleSmooth];
     } else if (rseHighlighterCommand(item.tag)) {
         if (item.superview != bar.properties || bar.properties.hidden || !self.canBlend) return;
-        if (item.tag == RSEBarBlend || item.tag == RSEBarStroke)
-            [[self highlighterMenu:item.tag == RSEBarStroke] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
-        else self.blendCommit(item.tag);
+        self.blendCommit(item.tag);
     } else if (item.tag == RSEBarEditText) {
         if (item.superview == bar.properties && !bar.properties.hidden &&
             [[item.cell representedObject] isEqual:self.annotationContext])
@@ -254,7 +264,7 @@
 }
 - (RSEBarButton *)stripButton:(NSInteger)tag size:(CGFloat)size {
     RSEBarButton *item = tag == RSEBarDeleteVertex ? [[RSEVertexButton alloc] initWithFrame:NSZeroRect] :
-        tag == RSEBarAngle ? [[RSEAngleButton alloc] initWithFrame:NSZeroRect] :
+        (tag == RSEBarAngle || tag == RSEBarOpacity) ? [[RSEValueButton alloc] initWithFrame:NSZeroRect] :
         [[RSEBarButton alloc] initWithFrame:NSZeroRect];
     item.target = self;
     item.action = @selector(pressStripButton:);
@@ -269,7 +279,19 @@
     item.toolTip = source.toolTip;
     item.accessibilityLabel = source.accessibilityLabel;
     item.image = rseSharedIcon(@(tag)) ?: source.image;
-    if (tag >= RSEBarFamily && tag <= RSEBarTypography) {
+    if (rseChoiceOwner(tag) || tag == RSEBarOpacity || tag == RSEBarOutlineShape || tag == RSEBarSolidShape)
+        [item.cell setRepresentedObject:self.annotationContext];
+    if (tag == RSEBarOpacity) {
+        [self configureInkOpacity:item];
+    } else if (tag == RSEBarFillChoice || tag == RSEBarOutlineShape || tag == RSEBarSolidShape) {
+        BOOL filled = self.picked ? self.picked.filled : self.figureFilled;
+        BOOL compact = tag == RSEBarFillChoice;
+        BOOL solid = compact ? filled : tag == RSEBarSolidShape;
+        item.image = rseSharedIcon(@(solid ? RSEBarSolidShape : RSEBarOutlineShape));
+        item.enabled = self.canChooseFigure && self.canChangeAnnotations;
+        item.selectedTool = !compact && filled == solid;
+        item.accessibilityLabel = item.toolTip = solid ? rseBarText(@"填充",@"Fill") : rseBarText(@"描边",@"Outline");
+    } else if (tag >= RSEBarFamily && tag <= RSEBarTypography) {
         item.enabled = self.canStyleText;
         if (tag == RSEBarFamily) {
             NSString *name = self.currentTextFamily;
@@ -429,6 +451,7 @@
         if (tag == RSEObjects) return 32;
     }
     if (tag == RSEArrowStyle || (tag == RSEFigures && NSWidth(self.bounds) < 480)) return height-6;
+    if (tag == RSEBarOpacity) return 80;
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
     if (tag == RSEUniformRadius) return self.hasHighlightRadius && NSWidth(self.bounds)<420 ? 46 : 76;
     return tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
@@ -457,11 +480,11 @@
             item.accessibilityLabel = item.toolTip;
             width = side-4;
         }
-        item.frame = tag == RSEBarAngle ? NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
+        item.frame = [item isKindOfClass:RSEValueButton.class] ?
+            NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle && tag != RSEUniformRadius && tag != RSEEffect &&
-            tag != RSEColour && tag != RSEWeight) ||
-            [[old.cell representedObject] isEqual:[item.cell representedObject]]) && (tag != RSEBarDeleteVertex ||
+        id previous = [old.cell representedObject], current = [item.cell representedObject];
+        if (old && old.tag == tag && (previous == current || [previous isEqual:current]) && (tag != RSEBarDeleteVertex ||
             ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
             old.title = item.title;
@@ -739,6 +762,28 @@
         required -= [self stripItemWidth:RSEBarAngle height:42]+2;
     }
     if ([properties.firstObject integerValue] == RSEColour) {
+        // Keep object actions reachable at the minimum width. The shape
+        // menu always retains both fill commands and independent corners.
+        NSUInteger line = [properties indexOfObject:@(RSEArrowStyle)];
+        RSETool tool = self.picked ? self.picked.tool : self.tool;
+        if (line != NSNotFound && !self.draft && self.picks.count <= 1 && rseFigure(tool) &&
+            tool != RSEHighlightBox && tool != RSEPolyline && required+38 <= width-24) {
+            if (required+76+82+8*34 <= width-24) {
+                [properties insertObject:@(RSEBarSolidShape) atIndex:line];
+                [properties insertObject:@(RSEBarOutlineShape) atIndex:line];
+                required += 76;
+            } else {
+                [properties insertObject:@(RSEBarFillChoice) atIndex:line];
+                required += 38;
+            }
+        }
+        // Prefer one complete percentage field over a partial strip of
+        // colors. The compact color menu owns the field if it cannot fit.
+        if (self.hasInkOpacity && !self.weightShowsOpacity && !self.draft && required+82 <= width-24) {
+            NSUInteger weight = [properties indexOfObject:@(RSEWeight)];
+            [properties insertObject:@(RSEBarOpacity) atIndex:weight == NSNotFound ? 1 : weight+1];
+            required += 82;
+        }
         for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
             [properties insertObject:@(RSEBarSwatch) atIndex:1];
             required += 34;

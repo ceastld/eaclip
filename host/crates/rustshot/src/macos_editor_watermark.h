@@ -10,11 +10,58 @@ enum { RSWBind, RSWPreviewText, RSWFinish, RSWCommitText, RSWCommitStyle };
 enum { RSWInvalid, RSWUnchanged, RSWRecord, RSWMerge };
 typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkStyle;
 
+// In a full strip this is the ninth, custom swatch. In a compact strip
+// it shows the active RGB with a disclosure arrow, including legacy colours.
+@interface RSEWatermarkColourButton : RSEBarButton
+@property BOOL collapsed;
+@end
+
+@implementation RSEWatermarkColourButton
+- (void)drawRect:(NSRect)dirty {
+    NSRect bounds = self.bounds;
+    BOOL hot = self.hovered || [self.cell isHighlighted];
+    if (self.collapsed || hot) {
+        [rseBarColour(self,self.collapsed ? (hot ? RSETrackHover : RSETrack) : RSEHover) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:6 yRadius:6] fill];
+    }
+    if (self.collapsed) {
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(6,5,18,18)];
+        [self.swatch setFill]; [dot fill];
+        [rseBarColour(self,RSEBorder) setStroke]; [dot stroke];
+        rseDrawIcon(rseSharedIcon(@(RSEBarAngleCaret)),NSMakeRect(NSWidth(bounds)-15,9,9,9),
+            rseBarColour(self,RSEMuted));
+        return;
+    }
+    NSPoint center = NSMakePoint(NSMidX(bounds),NSMidY(bounds));
+    const uint32_t stops[] = {0,2,3,4,5,6,0};
+    for (int i=0;i<6;i++) {
+        NSColor *a = rseRGBColour(rustshot_property_colour(stops[i]));
+        NSColor *b = rseRGBColour(rustshot_property_colour(stops[i+1]));
+        for (int j=0;j<7;j++) {
+            CGFloat angle = (7*i+j)*360./42-90;
+            NSBezierPath *slice = [NSBezierPath bezierPath];
+            [slice moveToPoint:center];
+            [slice appendBezierPathWithArcWithCenter:center radius:9 startAngle:angle-.72 endAngle:angle+360./42+.72];
+            [[a blendedColorWithFraction:j/7. ofColor:b] setFill];
+            [slice fill];
+        }
+    }
+    [rseBarColour(self,RSEBackground) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,self.selectedTool ? 15 : 10)] fill];
+    if (self.selectedTool) {
+        [self.swatch setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,12)] fill];
+        [rseBarColour(self,RSEAccent) setStroke];
+        [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,24)] stroke];
+    }
+}
+@end
+
 @interface RSEWatermarkRow : NSView <NSTextFieldDelegate> {
     void *_session;
     const void *_source;
     NSRect _crop;
-    NSUInteger _revision;
+    NSUInteger _revision, _choiceEpoch;
     __weak NSArray *_marks;
     __weak RSShape *_shape;
     __weak RSWatermark *_stamp;
@@ -25,7 +72,8 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     RSWPlacement _placement;
     BOOL _updating, _composing;
     RSWatermark *_preview;
-    RSEBarButton *_clear, *_color, *_size, *_opacity, *_angle, *_more;
+    RSEBarButton *_clear, *_size, *_opacity, *_angle, *_more;
+    RSEWatermarkColourButton *_color;
     NSArray<RSEBarButton *> *_swatches;
 }
 @property(weak) RSECanvas *canvas;
@@ -42,7 +90,7 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     return rustshot_watermark_event(_session,event,buffer,line.length,time);
 }
 - (RSEBarButton *)button:(SEL)action {
-    RSEBarButton *b = [RSEBarButton new];
+    RSEBarButton *b = action == @selector(showColour:) ? [RSEWatermarkColourButton new] : [RSEBarButton new];
     b.compact = YES;
     b.bordered = NO;
     b.refusesFirstResponder = YES;
@@ -79,12 +127,13 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     _clear = [self button:@selector(clearText:)];
     _clear.image = rseSharedIcon(@(RSECancel));
     _clear.glyphSize = 14;
-    _color = [self button:@selector(popup:)];
+    _color = (RSEWatermarkColourButton *)[self button:@selector(showColour:)];
     NSMutableArray *swatches = [NSMutableArray array];
-    for (NSColor *color in canvas.palette) {
+    for (uint32_t i=0;i<8;i++) {
+        uint32_t rgb = rustshot_property_swatch(i);
         RSEBarButton *b = [self button:@selector(pick:)];
-        b.swatch = color;
-        b.toolTip = b.accessibilityLabel = [NSString stringWithFormat:@"#%06X",rseColourRGB(color)];
+        b.swatch = rseRGBColour(rgb);
+        b.toolTip = b.accessibilityLabel = [NSString stringWithFormat:@"#%06X",rgb];
         [swatches addObject:b];
     }
     _swatches = swatches.copy;
@@ -106,13 +155,12 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
 - (BOOL)ready {
     RSECanvas *v = _canvas;
     return !_updating && self.bound && v.canArrangeTools && !v.pinAccess.revoked && !v.rendering &&
-        !v.bar.hidden && !v.captureBar.legacy && !self.isHiddenOrHasHiddenAncestor &&
+        !v.bar.hidden && !v.captureBar.legacy && !v.captureBar.moving && !self.isHiddenOrHasHiddenAncestor &&
         self.superview == v.captureBar.properties && (!v.window || v.window.contentView == v);
 }
 - (void)arrange:(CGFloat)width {
     _field.placeholderString = _field.accessibilityLabel = rseBarText(@"水印文字",@"Watermark text");
     _clear.toolTip = _clear.accessibilityLabel = rseBarText(@"清空水印",@"Clear watermark");
-    _color.toolTip = _color.accessibilityLabel = rseBarText(@"颜色",@"Color");
     _size.toolTip = _size.accessibilityLabel = rseBarText(@"字号",@"Font size");
     _opacity.toolTip = _opacity.accessibilityLabel = rseBarText(@"不透明度",@"Opacity");
     _angle.toolTip = _angle.accessibilityLabel = rseBarText(@"水印角度",@"Watermark angle");
@@ -121,32 +169,35 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     _size.title = [NSString stringWithFormat:@"%ld",(long)_style.size];
     _opacity.title = [NSString stringWithFormat:@"%ld%%",(long)_style.opacity];
     _angle.title = [NSString stringWithFormat:@"%ld°",(long)_style.angle];
-    // Leave 12 points at either window edge. Collapse swatches before
-    // shrinking the field, and keep every control reachable at 360 pt.
-    CGFloat input = rustshot_watermark_field_width(width >= 398);
+    // A 360 pt editor leaves 336 pt after edge insets. Keep opacity directly
+    // accessible even there, without overlapping the watermark text or angle.
+    BOOL narrow = width < 367;
+    CGFloat input = rustshot_watermark_field_width(width >= 415);
     _field.frame = NSMakeRect(6,8,input,26);
     _clear.frame = NSMakeRect(8+input,7,28,28);
     CGFloat x = input+38;
-    BOOL full = _swatches.count && x + _swatches.count*30 + 178 <= width;
-    _color.hidden = full;
-    if (!full) {
-        _color.frame = NSMakeRect(x,7,28,28);
-        x += 30;
-    }
+    BOOL full = x + (_swatches.count+1)*26 + 2 + 162 <= width;
+    BOOL known = NO;
     for (RSEBarButton *b in _swatches) {
         b.hidden = !full;
+        b.selectedTool = rseColourRGB(b.swatch) == _style.rgb;
+        known |= b.selectedTool;
         if (full) {
-            b.frame = NSMakeRect(x,7,28,28);
-            b.selectedTool = rseColourRGB(b.swatch) == _style.rgb;
-            x += 30;
+            b.frame = NSMakeRect(x,8,26,26);
+            x += 26;
         }
     }
-    if (width < 350) x -= 2;
-    _size.frame = NSMakeRect(x,5,32,32);
-    _opacity.frame = NSMakeRect(x+34,5,44,32);
-    _angle.frame = NSMakeRect(x+80,5,46,32);
-    _more.frame = NSMakeRect(x+128,7,width < 350 ? 18 : 28,28);
-    self.frame = NSMakeRect(0,0,x+(width < 350 ? 150 : 162),42);
+    _color.collapsed = !full;
+    _color.selectedTool = full && !known;
+    NSString *label = full ? rseBarText(@"自定义颜色",@"Custom color") : rseBarText(@"颜色",@"Color");
+    _color.toolTip = _color.accessibilityLabel = [NSString stringWithFormat:@"%@  #%06X",label,_style.rgb];
+    _color.frame = NSMakeRect(x,7,full ? 26 : narrow ? 40 : 45,28);
+    x = NSMaxX(_color.frame)+2;
+    _size.frame = NSMakeRect(x,5,narrow ? 30 : 32,32);
+    _opacity.frame = NSMakeRect(x+(narrow ? 31 : 34),5,narrow ? 39 : 44,32);
+    _angle.frame = NSMakeRect(x+(narrow ? 71 : 80),5,narrow ? 40 : 46,32);
+    _more.frame = NSMakeRect(x+(narrow ? 112 : 128),7,narrow ? 20 : 28,28);
+    self.frame = NSMakeRect(0,0,x+(narrow ? 136 : 162),42);
     [self.superview setFrameSize:self.frame.size];
     for (NSView *b in self.subviews) if (b != _field) b.needsDisplay = YES;
 }
@@ -208,6 +259,7 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     RSECanvas *v = _canvas;
     uint32_t op = [self send:command line:line at:time];
     if (op == RSWInvalid) { [self reject]; return; }
+    ++_choiceEpoch; // A style-only draft can change without an undo record.
     _composing = command == RSWPreviewText;
     _preview = _composing ? next : nil;
     v.needsDisplay = YES;
@@ -267,26 +319,81 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     [self finish];
     [_canvas editWatermark];
 }
+- (BOOL)canPickColour {
+    return self.ready && !_composing && ![(NSTextView *)_field.currentEditor hasMarkedText];
+}
+- (void)commitStyle:(RSEWatermarkStyle)style {
+    if (style.size == _style.size && style.opacity == _style.opacity && style.angle == _style.angle &&
+        style.rgb == _style.rgb) return;
+    [self update:_confirmed command:RSWCommitStyle style:style at:NSProcessInfo.processInfo.systemUptime];
+}
 - (void)pick:(RSEBarButton *)sender {
-    if (!self.ready || _composing || sender.hidden || ![_swatches containsObject:sender]) return;
+    if (!self.canPickColour || sender.hidden || !sender.enabled || sender.superview != self ||
+        ![_swatches containsObject:sender]) return;
     RSEWatermarkStyle style = _style;
     style.rgb = rseColourRGB(sender.swatch);
-    if (style.rgb != _style.rgb)
-        [self update:_confirmed command:RSWCommitStyle style:style at:NSProcessInfo.processInfo.systemUptime];
+    [self commitStyle:style];
+}
+// The shared colour form edits an isolated draft. Its confirmation belongs
+// to this row, never to the active pen, selected ink or toolbar palette.
+- (RSEColourForm *)colourForm {
+    if (!self.canPickColour) return nil;
+    RSEColourForm *form = [[RSEColourForm alloc] initWithColour:rseRGBColour(_style.rgb)
+        opacity:_style.opacity cover:NO];
+    form.opacity.minValue = 1;
+    return form;
+}
+- (void (^)(NSModalResponse))colourCompletion:(RSEColourForm *)form {
+    __weak RSEWatermarkRow *weak = self;
+    __weak NSWindow *owner = self.window;
+    NSUInteger epoch = ++_choiceEpoch;
+    return ^(NSModalResponse result) {
+        form.dragging = NO;
+        RSEWatermarkRow *row = weak;
+        NSWindow *window = owner;
+        if (!row || row->_choiceEpoch != epoch) return;
+        ++row->_choiceEpoch;
+        if (row.window != window || !row.canPickColour || (window && !window.visible)) return;
+        [window makeFirstResponder:row.canvas];
+        uint32_t rgb;
+        if (result != NSModalResponseOK || !form.applyButton.enabled ||
+            [(NSTextView *)form.hex.currentEditor hasMarkedText] ||
+            !rseParseColour(form.hex.stringValue,&rgb) || rgb != form.rgb ||
+            form.opacity.integerValue < 1 || form.opacity.integerValue > 100) return;
+        RSEWatermarkStyle style = row->_style;
+        if (form.colourEdited) style.rgb = rgb;
+        if (form.opacityEdited) style.opacity = form.opacity.integerValue;
+        [row commitStyle:style];
+    };
+}
+- (void)customColour {
+    NSWindow *owner = self.window;
+    if (!owner || owner.attachedSheet || !self.canPickColour) return;
+    [self finishCommand];
+    RSEColourForm *form = self.colourForm;
+    if (!form) return;
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.title = rseBarText(@"水印颜色与不透明度",@"Watermark Color and Opacity");
+    sheet.contentView = form;
+    [owner beginSheet:sheet completionHandler:[self colourCompletion:form]];
+    [sheet makeFirstResponder:form.hex];
+    [form.hex selectText:nil];
 }
 - (void)choose:(NSMenuItem *)item {
     NSArray *info = item.representedObject;
-    if (!self.ready || _composing || [info[0] unsignedIntegerValue] != _revision) return;
+    if (!self.canPickColour || item.target != self || !item.enabled || ![info isKindOfClass:NSArray.class] ||
+        info.count != 2 || [info[0] unsignedIntegerValue] != _choiceEpoch) return;
     RSEWatermarkStyle style = _style;
     NSInteger value = [info[1] integerValue];
     if (item.tag == 1) style.size = value;
     else if (item.tag == 2) style.opacity = value;
     else if (item.tag == 3) style.angle = value;
-    else if (item.tag == 4) style.rgb = (uint32_t)value;
+    else if (item.tag == 4 && _color.collapsed && value >= 0 && value <= 0xffffff) style.rgb = (uint32_t)value;
+    else if (item.tag == 5 && _color.collapsed) { [self customColour]; return; }
     else return;
-    if (style.size == _style.size && style.opacity == _style.opacity && style.angle == _style.angle &&
-        style.rgb == _style.rgb) return;
-    [self update:_confirmed command:RSWCommitStyle style:style at:NSProcessInfo.processInfo.systemUptime];
+    [self commitStyle:style];
 }
 - (NSMenu *)choices:(RSEBarButton *)sender {
     NSArray *values;
@@ -301,12 +408,12 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     } else if (sender == _angle) {
         values = @[@-90,@-60,@-45,@-30,@-15,@0,@15,@30,@45,@60,@90];
         tag = 3; current = _style.angle; suffix = @"°";
-    } else {
-        NSMutableArray *colors = [NSMutableArray array];
-        for (RSEBarButton *b in _swatches) [colors addObject:@(rseColourRGB(b.swatch))];
+    } else if (sender == _color && _color.collapsed) {
+        NSMutableArray *colors = [NSMutableArray arrayWithCapacity:10];
+        for (uint32_t i=0;i<10;i++) [colors addObject:@(rustshot_property_colour(i))];
         values = colors;
         tag = 4; current = _style.rgb; suffix = @"";
-    }
+    } else return nil;
     NSMenu *menu = [NSMenu new];
     if (![values containsObject:@(current)]) values = [values arrayByAddingObject:@(current)];
     for (NSNumber *number in values) {
@@ -315,14 +422,38 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
         NSMenuItem *item = [menu addItemWithTitle:label action:@selector(choose:) keyEquivalent:@""];
         item.target = self;
         item.tag = tag;
-        item.representedObject = @[@(_revision),number];
+        item.representedObject = @[@(_choiceEpoch),number];
+        if (tag == 4) {
+            NSColor *color = rseRGBColour(number.unsignedIntValue);
+            item.image = [NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect,1,1)];
+                [color setFill]; [circle fill];
+                [NSColor.separatorColor setStroke]; [circle stroke];
+                return YES;
+            }];
+        }
         item.state = current == number.integerValue ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (tag == 4) {
+        [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *custom = [menu addItemWithTitle:rseBarText(@"自定义颜色…",@"Custom color…")
+            action:@selector(choose:) keyEquivalent:@""];
+        custom.target = self;
+        custom.tag = 5;
+        custom.representedObject = @[@(_choiceEpoch),@0];
     }
     return menu;
 }
 - (void)popup:(RSEBarButton *)sender {
-    if (self.ready && !_composing)
-        [[self choices:sender] popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(sender.frame),NSMaxY(sender.frame)+3)
-            inView:self];
+    if (!self.canPickColour || sender.superview != self || sender.hidden || !sender.enabled) return;
+    NSUInteger epoch = _choiceEpoch;
+    [[self choices:sender] popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(sender.frame),NSMaxY(sender.frame)+3)
+        inView:self];
+    if (_choiceEpoch == epoch) ++_choiceEpoch;
+}
+- (void)showColour:(RSEBarButton *)sender {
+    if (sender != _color || sender.hidden || !sender.enabled || !self.canPickColour) return;
+    if (_color.collapsed) [self popup:sender];
+    else [self customColour];
 }
 @end

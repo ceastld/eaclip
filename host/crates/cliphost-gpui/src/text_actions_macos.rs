@@ -4,8 +4,9 @@
 use super::*;
 
 pub(super) const KINDS: [&str; 5] = ["Internal", "SingleReplace", "Pair", "Send", "ZExpression"];
-const REGEX_OPTIONS: [&str; 5] = [
+const REGEX_OPTIONS: [&str; 6] = [
     "IgnoreCase", "Multiline", "Singleline", "RightToLeft", "ExplicitCapture",
+    "IgnorePatternWhitespace",
 ];
 const INTERNAL: [&str; 5] = [
     "RemoveEmptyLine",
@@ -53,7 +54,10 @@ pub(super) fn local_draft(action: &Value) -> bool {
     match action["type"].as_str() {
         Some("Internal") => data["Type"].as_str().is_some_and(|id| INTERNAL.contains(&id)),
         Some("SingleReplace") => {
-            let allowed = REGEX_OPTIONS.iter().fold(0, |bits, id| bits | regex_bit(id));
+            // Imported .NET rules may request compiled execution. Preserve
+            // that bit on edits without offering an ineffective switch.
+            const COMPILED: u64 = 8;
+            let allowed = REGEX_OPTIONS.iter().fold(COMPILED, |bits, id| bits | regex_bit(id));
             data["Options"].is_null()
                 || data["Options"].as_u64().is_some_and(|bits| bits & !allowed == 0)
         }
@@ -152,7 +156,7 @@ mod tests {
         let catalog = project(json!({"actions":[rule],
             "regexOptions":cliphost_core::text_actions::regex_options()}));
         let options = catalog["regexOptions"].as_array().unwrap();
-        assert_eq!(options.len(), 5);
+        assert_eq!(options.len(), 6);
         let rtl = options.iter().find(|option| option["id"] == "RightToLeft").unwrap();
         let bit = regex_bit(rtl["id"].as_str().unwrap());
         assert_eq!(bit, 64);
@@ -191,6 +195,33 @@ mod tests {
         }
         draft["data"]["Options"] = json!(saved | 256);
         assert!(sample(&draft, "ABC-123").is_err());
+    }
+
+    #[test]
+    fn macos_text_action_pattern_whitespace_editor_retains_compiled_preference() {
+        let mut options = cliphost_core::text_actions::regex_options();
+        options.push(json!({"id":"Compiled"}));
+        let rule = json!({"id":"9","ruleToken":"current","type":"SingleReplace",
+            "builtin":false,"supported":true,"data":{"ObjType":2,"Options":41,
+                "UseRegex":true,"Pattern":"a  # prefix\nb","ReplaceMent":"A # B"}});
+        let catalog = project(json!({"actions":[rule],"regexOptions":options}));
+        let choices = catalog["regexOptions"].as_array().unwrap();
+        assert!(choices.iter().all(|choice| choice["id"] != "Compiled"));
+        let option = choices.iter().find(|choice| choice["id"] == "IgnorePatternWhitespace").unwrap();
+        let bit = regex_bit(option["id"].as_str().unwrap());
+        assert_eq!(bit, 32);
+        let mut draft = editor_draft(catalog["actions"].as_array().unwrap().first(), "");
+        let original = draft["data"]["Options"].as_u64().unwrap();
+        assert_eq!(original, 1 | 8 | 32);
+        for flags in [original & !bit, original] {
+            draft["data"]["Options"] = json!(flags);
+            let preview = sample(&draft, "Ab").unwrap();
+            assert_eq!(preview["action"]["data"]["Options"], flags);
+            assert_eq!(preview["action"]["data"]["Pattern"], "a  # prefix\nb");
+            assert_eq!(draft["expectedRuleToken"], "current");
+        }
+        draft["data"]["Options"] = json!(original | 256);
+        assert!(sample(&draft, "Ab").is_err());
     }
 
     #[test]

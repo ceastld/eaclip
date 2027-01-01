@@ -5,10 +5,14 @@
 enum { RSEToolbarMore = 48000 };
 enum { RSEBarDeleteVertex = 48100, RSEBarEditText, RSEBarClearMarks };
 enum { RSEBarLineSolid = 48104, RSEBarLineDash };
+enum { RSEBarFillChoice = 48160, RSEBarOutlineShape, RSEBarSolidShape, RSEBarCheck, RSEBarOpacity };
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
 enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp };
 enum { RSEBarAngle = 48140, RSEBarAngleCaret, RSEBarAngleFirst = 48150 };
+static BOOL rseChoiceOwner(NSInteger tag) {
+    return tag == RSEArrowStyle || tag == RSEBarFillChoice || tag == RSEBarBlend || tag == RSEBarStroke;
+}
 static BOOL rseHighlighterCommand(NSInteger tag) {
     return (tag >= RSEBarMultiply && tag <= RSEBarBlend) ||
         (tag >= RSEBarFreehand && tag <= RSEBarStroke);
@@ -139,6 +143,8 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
             @(RSEBarLineSolid):@"line-solid", @(RSEBarLineDash):@"line-dash",
+            @(RSEBarOutlineShape):@"fill-stroke", @(RSEBarSolidShape):@"fill-solid",
+            @(RSEBarCheck):@"check", @(RSEBarOpacity):@"opacity",
             @(RSEBarAngle):@"rotate-right", @(RSEBarAngleCaret):@"chevron",
             @(RSEBarAngleFirst+5):@"rotate-left", @(RSEBarAngleFirst+6):@"rotate-right",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),

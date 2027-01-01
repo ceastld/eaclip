@@ -723,6 +723,40 @@ int rustshot_editor_demo(void) {
         ecDemoFrame(dash,@"dash",1,NSMakePoint(468,389),NO);
         int rotation = ecRotationDemo(window,v.source);
         if (rotation) return rotation;
+        // At a narrow width the same editor keeps the fill and ink
+        // controls accessible through a choice panel and the palette.
+        [window setContentSize:NSMakeSize(400,760)];
+        RSECanvas *compact = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        compact.source = v.source;
+        compact.toolPresets = [RSEToolPresets new];
+        window.contentView = compact;
+        [compact configure];
+        compact.selection = compact.full;
+        compact.tool = RSEEdit;
+        RSEMark *sample = rseEffectFixture(RSEBox,NSMakePoint(98,135),NSMakePoint(590,314));
+        sample.weight = 10;
+        sample.opacity = @65;
+        sample.colour = ecPosterInk(0xff4b5c);
+        compact.marks = compact.picks = @[sample];
+        for (int i=0;i<4;i++) {
+            if (i == 3) {
+                compact.picks = nil;
+                compact.tool = RSEHighlight;
+            }
+            [compact refresh];
+            [compact layoutSubtreeIfNeeded];
+            NSInteger tag = i==0 ? RSEArrowStyle : i==1 ? RSEBarFillChoice : i==2 ? RSEColour : RSEBarBlend;
+            RSEBarButton *entry = (RSEBarButton *)[compact visibleCommand:tag];
+            [compact pressStripButton:entry];
+            RSEStrip *card = compact.captureBar.flyout;
+            if (![compact currentPropertyPopup:card] || card.propertyKind !=
+                (i==2 ? RSEPopupColourOpacity : RSEPopupChoice)) return 70+i;
+            NSView *row = i==2 ? [card viewWithTag:RSEBarOpacity] : card.subviews.lastObject;
+            if (!row || window.visible || window.attachedSheet) return 74+i;
+            NSPoint tip = [row convertPoint:NSMakePoint(NSMidX(row.bounds),NSMidY(row.bounds)) toView:compact];
+            ecDemoFrame(compact,@"choice",i,tip,NO);
+            [compact.captureBar dismiss];
+        }
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

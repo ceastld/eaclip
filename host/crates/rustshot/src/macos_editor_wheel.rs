@@ -116,9 +116,15 @@ fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
         b"spotlightWidth" => (Spotlight, Parameter::Width),
         b"spotlightRadius" => (Spotlight, Parameter::Radius),
         b"highlighterRectRadius" => (HighlighterRect, Parameter::Radius),
+        // A property of the current selection, separate from tool wheel routing.
+        b"opacity" => (Edit, Parameter::Opacity),
         _ => route(name, false, false)?,
     };
     let (mut min, mut max) = parameter.limits(tool)?;
+    // Geometry can exceed its drawing range after scaling. Opacity cannot.
+    if name == b"opacity" && !(min..=max).contains(&current) {
+        return None;
+    }
     // Keep the existing AppKit brush and privacy minima. A committed filter
     // never enters this interface, only the tool used for the next stroke.
     let kind = match (tool, parameter) {
@@ -289,6 +295,28 @@ mod numeric_tests {
         assert_eq!(spec.max, 72.25);
         let opacity = numeric_spec(b"highlighterRect", 38.).unwrap();
         assert_eq!((opacity.kind, opacity.integer), (4, 1));
+    }
+
+    #[test]
+    fn macos_parameter_opacity_uses_shared_presets_and_whole_percentages() {
+        let mut spec = NumericSpec::default();
+        let key = c"opacity".as_ptr();
+        assert!(unsafe { rustshot_editor_parameter_spec(key, 38., &mut spec) });
+        assert_eq!((spec.kind, spec.integer), (4, 1));
+        assert_eq!((spec.min, spec.max), (0., 100.));
+        assert_eq!(&spec.presets[..spec.count as usize], &[35., 65., 100.]);
+        let parse =
+            |t: &[u8]| unsafe { rustshot_editor_parameter_value(&spec, t.as_ptr(), t.len(), 0.) };
+        assert_eq!(parse(b"0"), 0.);
+        assert_eq!(parse(b"100"), 100.);
+        for invalid in ["-1", "101", "37.5", "NaN"] {
+            assert!(parse(invalid.as_bytes()).is_nan());
+        }
+        let slide = |v| unsafe { rustshot_editor_parameter_value(&spec, std::ptr::null(), 0, v) };
+        assert_eq!((slide(-1.), slide(0.386), slide(2.)), (0., 39., 100.));
+        assert!(numeric_spec(b"opacity", 101.).is_none());
+        assert!(numeric_spec(b"opacity", -1.).is_none());
+        assert!(route(b"opacity", false, false).is_none());
     }
 
     #[test]

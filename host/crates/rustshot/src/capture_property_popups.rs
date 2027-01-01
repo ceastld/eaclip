@@ -8,6 +8,7 @@ use crate::{
     property_items::{self as items, PropertyContext},
     toolbar_icons::Icon,
     toolbar_layout::{ChoiceKind, ToolbarLayout, ToolbarPanel},
+    toolbar_popup::choice,
     toolbar_widgets::{self as w, Lead, State},
 };
 use gpui::{div, prelude::*, px, rgb, AnyElement, Context, SharedString};
@@ -57,7 +58,7 @@ impl CaptureView {
     pub(crate) fn property_popup_size(&self, panel: ToolbarPanel) -> Option<(f32, f32)> {
         Some(match panel {
             ToolbarPanel::Colors => crate::toolbar_popup::color_size(self.colors_with_opacity()),
-            ToolbarPanel::Choice(_) => (164., 2. * 33. + 8.),
+            ToolbarPanel::Choice(_) => choice::SIZE,
             ToolbarPanel::ToolStyle => {
                 let rows = items::style_rows(&self.property_context(self.popup_tool())).len();
                 (316., rows.max(1) as f32 * 38. - 10. + 24.)
@@ -248,7 +249,11 @@ impl CaptureView {
                 ]
             }
         };
-        let mut menu = div().flex().flex_col().gap(px(1.)).text_size(px(12.5));
+        let mut menu = div()
+            .flex()
+            .flex_col()
+            .gap(px(choice::ROW_GAP))
+            .text_size(px(12.5));
         for (id, icon, label, on, update) in options {
             let color = if on { p.accent } else { p.foreground };
             menu = menu.child(
@@ -260,6 +265,10 @@ impl CaptureView {
                     State::on(on),
                     p,
                 )
+                .h(px(choice::ROW_HEIGHT))
+                .pl(px(choice::LEFT))
+                .pr(px(choice::RIGHT))
+                .gap(px(choice::ITEM_GAP))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     update(v);
                     v.toolbar_panel = ToolbarPanel::None;
@@ -269,7 +278,7 @@ impl CaptureView {
             );
         }
         self.popup_panel(ToolbarPanel::Choice(kind), layout, anchor)
-            .p(px(4.))
+            .p(px(choice::PADDING))
             .child(menu)
             .child(self.probe("toolbar-popup"))
             .into_any_element()
