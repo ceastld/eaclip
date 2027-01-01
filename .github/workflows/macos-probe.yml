@@ -196,6 +196,8 @@ jobs:
           grep -F 'shared_image_toolbar_fit_area_matches_physical_rounding_and_small_windows ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_image_header_keeps_groups_labels_and_zoom_in_bounds ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'capture_loupe_tile_tracks_the_actual_pixel_at_all_edges ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'numeric_panels_share_bounds_presets_and_slider_precision ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'numeric_panels_reject_nonfinite_fractional_diameters_and_partial_input ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_routes_resize_text_strokes_corners_and_highlight_opacity ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'gesture_steps_respect_direction_limits_and_ineligible_tools ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_subtitles_follow_media_time_overlap_seek_and_offset ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -399,6 +401,7 @@ jobs:
           grep -F 'Offscreen Copy and Quick Save preserved redaction, newer copies and existing files on retry' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Table preview edited cells and copied selected rows and the full table on a private pasteboard' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Gallery tools opened GIF controls directly and kept the original combine layout.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Numeric annotation panels validated presets, draft values, protected selections and undo.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Annotation wheel shared tool steps, coalesced object edits and protected masked content.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Movie subtitles checked local SRT and WebVTT, timing, seeking, masking and stale loads.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Scrolling capture trimmed both axes, restored cuts and checked output pixels without screen access.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -454,7 +457,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -462,7 +465,7 @@ jobs:
           preview.mkdir()
           shutil.copyfile(folder / "pins-0000.png", preview / "pins-0000.png")
           shutil.copyfile(folder / "editor-0114.png", preview / "editor-0114.png")
-          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action"):
+          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action", "parameter"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
           PY
@@ -573,6 +576,7 @@ jobs:
           grep -F 'GPUI list search filtered history and favorites and ignored menu input.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorite popup selected the right nested path and rejected a retired menu on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'AppKit list hit testing folded on leave, respected manual folding and restored on hover.' "$RUNNER_TEMP/list-search.txt"
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
@@ -1008,7 +1012,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- image_menu_icons_are_embedded macos_history_popup_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
-            macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_image_ \
+            macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -1080,6 +1084,9 @@ jobs:
           grep -F 'macos_sidebar_image_source_rejects_moved_replaced_or_retired_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_sidebar_image_commands_share_full_page_and_respect_capture_policy ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_limit_work_to_visible_unmasked_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_menu_preserves_authorized_actions_and_original_indices ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_menu_clipboard_version_requires_exact_add_slot ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_menu_return_destination_and_site_remain_visible ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_keys_actions_require_the_displayed_capability_and_preserve_slot_order ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_queue_preview_encodes_only_remaining_progress_and_navigation ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_queue_preview_rejects_bad_progress_and_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"

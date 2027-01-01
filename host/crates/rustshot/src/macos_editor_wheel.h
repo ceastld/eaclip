@@ -5,7 +5,7 @@
     switch (parameter) {
         case RSEWheelWidth: return m ? rseInkWidth(m) : self.weight * (tool == RSEHighlight ? 5 : 1);
         case RSEWheelFont: return m ? rseFontSize(m) :
-            ([[self.toolPresets style:tool][@"font"] doubleValue] ?: MAX(14,self.weight*5));
+            (rsepSize([self.toolPresets style:tool],YES) ?: MAX(14,self.weight*5));
         case RSEWheelOpacity: return m ? rseMarkOpacity(m) : self.highlighterOpacity;
         default: return 0;
     }
@@ -123,9 +123,8 @@
             else copy.opacity = @((NSUInteger)out.value);
             next[i] = copy;
         } else {
-            NSString *field = parameter == RSEWheelWidth ? @"widthPx" :
-                              parameter == RSEWheelFont ? @"font" : @"opacity";
-            [self rememberParameters:@{field:@((NSUInteger)lround(out.value))}];
+            [self rememberParameters:parameter == RSEWheelOpacity ? @{@"opacity":@((NSUInteger)out.value)} :
+                rsepSizeFields(parameter == RSEWheelFont,out.value)];
             if (parameter == RSEWheelOpacity) self.highlighterOpacity = (NSUInteger)out.value;
         }
     }

@@ -1,10 +1,11 @@
-//! AppKit returns the choice index and, only for explicit clipboard actions,
-//! the change counter observed at that click.
+//! The shared menu and its AppKit fallback return the choice index and,
+//! only for explicit clipboard actions, the change counter at that click.
 //! The host keeps the original list ticket and the view checks the presentation.
 use super::{tr, Context, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::{Candidate, Offer};
 use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
+use crate::menu::ContextMenuPopup;
 use crate::native_dialog::PathPicker;
 use crate::view::macos_return_ui::{FavoriteStamp, HoverOffer, HoverRow, Mode, Selection};
 use cliphost_core::host::{MacClipboardFavorite, NativeClipboardActionRequest};
@@ -79,7 +80,7 @@ fn popup_with_version(
     }
 }
 
-type Choice = (&'static str, &'static str);
+pub(crate) type Choice = (&'static str, &'static str);
 const SEPARATOR: Choice = ("", "");
 
 /// A right-click in the phrase column owns a favorite, never the selected
@@ -166,7 +167,7 @@ impl SidebarImage {
     }
 }
 
-fn image_command(key: &str) -> Option<ItemAction> {
+pub(crate) fn image_command(key: &str) -> Option<ItemAction> {
     Some(match key {
         "pin" => ItemAction::Pin,
         "annotate" => ItemAction::Annotate,
@@ -212,7 +213,7 @@ fn offer_url(items: &mut Vec<Choice>) {
     }
 }
 
-fn choices(
+pub(crate) fn choices(
     row: Option<(&str, bool)>,
     full_page: bool,
     undo: bool,
@@ -854,6 +855,7 @@ impl NativeFavoritesView {
         &mut self,
         id: String,
         sidebar: Option<SidebarImage>,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
         if !interactive() {
@@ -903,6 +905,8 @@ impl NativeFavoritesView {
         self.menu_lease = Some((lease, id.clone()));
         self.cancel_native_hover();
         cx.notify();
+        // Capture the original owner and pointer before link validation can yield.
+        let anchor = crate::platform::popup::ContextAnchor::capture(window);
         let target = crate::macos_return::destination(&host);
         let selection = target
             .as_ref()
@@ -922,6 +926,7 @@ impl NativeFavoritesView {
                     view.menu_lease
                         .as_ref()
                         .is_some_and(|(current, item)| *current == lease && *item == id)
+                        && macos_menu_url::masked(cx) == masked
                         && view.macos_menu_scope(&id, cx).as_ref() == Some(&scope)
                 })
                 .unwrap_or(false)
@@ -958,10 +963,59 @@ impl NativeFavoritesView {
                         _ => label.to_owned(),
                     })
                     .collect::<Vec<_>>();
-                popup_with_version(&labels, clipboard_indices(&items, &id, scope.full_page)).await
+                let clipboard = clipboard_indices(&items, &id, scope.full_page);
+                if let Some(anchor) = anchor {
+                    let (tx, mut rx) = oneshot::channel();
+                    let shown = this.update(cx, |view, cx| {
+                        let handle = ContextMenuPopup::show_mac_favorites(
+                            &host, lease, anchor, &items, &labels, clipboard,
+                            view.tokens.clone(), view.dark, tx, cx,
+                        )?;
+                        view.menu = Some(handle);
+                        cx.notify();
+                        Some(handle)
+                    }).ok().flatten();
+                    // A changed folder, mask or retired lease must also dismiss an
+                    // idle panel. Do not leave its URL or previous target visible.
+                    if let Some(handle) = shown {
+                        let answer = loop {
+                            tokio::select! {
+                                result = &mut rx => break result.ok().flatten(),
+                                _ = gpui::Timer::after(std::time::Duration::from_millis(80)) => {
+                                    if !host.native_context_menu_is_current(lease)
+                                        || !host.is_native_clipboard_action_current(&ticket)
+                                        || !current(cx)
+                                    {
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        // Drop our own panel even if the owner went away. The
+                        // lease is still needed for the dialogs below, and a
+                        // replacement may already own the view's menu field.
+                        let _ = cx.update(|app| ContextMenuPopup::hide(handle, app));
+                        let _ = this.update(cx, |view, cx| {
+                            if view.menu_lease.as_ref().is_some_and(|(active, _)| *active == lease) {
+                                view.menu = None;
+                                cx.notify();
+                            }
+                        });
+                        answer
+                    } else {
+                        None
+                    }
+                } else {
+                    popup_with_version(&labels, clipboard).await
+                }
             } else {
                 None
             };
+            let choice = choice.filter(|_| {
+                host.native_context_menu_is_current(lease)
+                    && host.is_native_clipboard_action_current(&ticket)
+                    && current(cx)
+            });
             let (key, version, clicked) = choice
                 .map(|(i, version, clicked)| (items.get(i).map(|entry| entry.0), version, clicked))
                 .unwrap_or_else(|| (None, -1, Instant::now()));

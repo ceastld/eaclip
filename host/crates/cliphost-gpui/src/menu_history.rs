@@ -431,6 +431,13 @@ impl ContextMenuPopup {
         history.open_task = None;
         let host = history.host.clone();
         let select = history.on_select.clone();
+        // The two favorites import handlers only capture changeCount and
+        // complete a oneshot. Sampling after a defer could bind a later copy.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if matches!(selection, MenuSelection::Action("add-clipboard-text" | "add-clipboard-media")) {
+            select(lease, selection, cx);
+            return;
+        }
         cx.defer(move |cx| {
             if host.native_context_menu_is_current(lease) {
                 select(lease, selection, cx);

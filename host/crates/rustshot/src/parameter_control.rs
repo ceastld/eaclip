@@ -185,14 +185,13 @@ impl ParameterSpec {
         }
     }
     fn parse(self, text: &str) -> Result<f32, String> {
-        let value = text.trim().parse::<f32>().ok().filter(|v| v.is_finite());
-        match value {
-            Some(value)
-                if (self.min..=self.max).contains(&value)
-                    && (self.parameter != Parameter::Block || value.fract() == 0.) =>
-            {
-                Ok(value)
-            }
+        match crate::parameter_values::parse(
+            text,
+            self.min,
+            self.max,
+            self.parameter == Parameter::Block,
+        ) {
+            Some(value) => Ok(value),
             _ if self.parameter == Parameter::Block => Err(trf!(
                 "请输入 {}–{} 的整数",
                 "Enter a whole number from {} to {}",
@@ -208,25 +207,12 @@ impl ParameterSpec {
         }
     }
     fn slider_value(self, fraction: f32) -> f32 {
-        let fraction = if fraction.is_finite() {
-            fraction.clamp(0., 1.)
-        } else {
-            0.
-        };
-        if fraction == 0. {
-            return self.min;
-        }
-        if fraction == 1. {
-            return self.max;
-        }
-        let value =
-            f64::from(self.min) + f64::from(fraction) * (f64::from(self.max) - f64::from(self.min));
-        let units = if self.parameter == Parameter::Block {
-            1.
-        } else {
-            10.
-        };
-        ((value * units).round() / units) as f32
+        crate::parameter_values::slider_value(
+            fraction,
+            self.min,
+            self.max,
+            self.parameter == Parameter::Block,
+        )
     }
     fn fraction(self, value: f32) -> f32 {
         ((f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min)))
@@ -908,38 +894,12 @@ impl ParameterControl {
             return None;
         }
         let values: &[(&'static str, &'static str, f32)] = match self.spec.panel {
-            ToolbarPanel::Width if self.spec.tool == Tool::LocalFill => &[
-                ("fill1", "1", 1.),
-                ("fill5", "5", 5.),
-                ("fill10", "10", 10.),
-                ("fill25", "25", 25.),
-                ("fill50", "50", 50.),
-            ],
-            ToolbarPanel::Width if self.spec.tool == Tool::PixelEraser => &[
-                ("erase4", "4", 4.),
-                ("erase8", "8", 8.),
-                ("erase16", "16", 16.),
-                ("erase32", "32", 32.),
-                ("erase64", "64", 64.),
-            ],
-            ToolbarPanel::Width => &[
-                ("thin", "2", 2.),
-                ("medium", "4", 4.),
-                ("thick", "8", 8.),
-                ("brush", "24", 24.),
-                ("largebrush", "48", 48.),
-            ],
-            ToolbarPanel::Font => &[
-                ("font18", "18", 18.),
-                ("font28", "28", 28.),
-                ("font40", "40", 40.),
-                ("font56", "56", 56.),
-            ],
-            ToolbarPanel::Block => &[
-                ("block8", "8", 8.),
-                ("block16", "16", 16.),
-                ("block32", "32", 32.),
-            ],
+            ToolbarPanel::Width
+            | ToolbarPanel::Font
+            | ToolbarPanel::Block
+            | ToolbarPanel::Opacity => {
+                crate::parameter_values::presets(self.spec.parameter, self.spec.tool)
+            }
             ToolbarPanel::Radius => &[
                 (
                     "corner0",
@@ -948,11 +908,6 @@ impl ParameterControl {
                 ),
                 ("corner8", "8", crate::rectangle_corners::PRESETS[1]),
                 ("corner20", "20", crate::rectangle_corners::PRESETS[2]),
-            ],
-            ToolbarPanel::Opacity => &[
-                ("alpha35", "35%", 35.),
-                ("alpha65", "65%", 65.),
-                ("alpha100", "100%", 100.),
             ],
             ToolbarPanel::TextOutline => &[
                 ("outline-1", "1", 1.),

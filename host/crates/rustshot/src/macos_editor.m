@@ -1905,6 +1905,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @end
 
 #import "macos_editor_presets.h"
+#import "macos_editor_parameter.h"
 
 @interface RSEWindow : NSPanel
 @property(strong) RSECanvas *parked;
@@ -2045,6 +2046,9 @@ typedef struct {
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
 - (void)editColour;
+- (RSEParameterForm *)parameterForm;
+- (BOOL (^)(RSEParameterForm *))parameterCommit;
+- (void)editParameter;
 - (void)editCorners;
 - (BOOL)hasCornerTarget;
 - (BOOL)canEditCorners;
@@ -2751,16 +2755,18 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                        MAX(0, MIN(NSHeight(f), (p.y - NSMinY(b))/z)));
 }
 - (CGFloat)weight {
-    NSNumber *width = [self.toolPresets style:self.tool][@"widthPx"];
-    if (width) return width.doubleValue / (self.tool == RSEHighlight ? 5. : 1.);
+    NSDictionary *style = [self.toolPresets style:self.tool];
+    if (style[@"filterPx"]) return [style[@"filterPx"] doubleValue] /
+        (rseBrush(self.tool) ? 8. : self.tool == RSEMosaic ? 4. : 1.);
+    CGFloat width = rsepSize(style,NO);
+    if (width) return width / (self.tool == RSEHighlight ? 5. : 1.);
     return rseWeights[self.weightIndex];
 }
 - (void)cycleToolWeight {
     NSDictionary *style = [self.toolPresets style:self.tool];
     BOOL text = self.tool == RSEText || self.tool == RSENumber;
-    NSNumber *override = style[text ? @"font" : @"widthPx"];
-    if (override) {
-        CGFloat current = text ? override.doubleValue : self.weight;
+    if (rsepSize(style,text) || style[@"filterPx"]) {
+        CGFloat current = text ? rsepSize(style,YES) : self.weight;
         NSUInteger i = 0;
         while (i < RSEWeightCount && (text ? MAX(14,rseWeights[i]*5) : rseWeights[i]) <= current) ++i;
         self.weightIndex = i % RSEWeightCount;
@@ -3406,17 +3412,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     @"Click to cycle colors. Right-click or press ⇧⌘K for custom color and opacity. Each tool remembers its style. Editing existing annotations leaves defaults unchanged.")];
         }
         if (i == RSEWeight) {
-            if (self.tool == RSEHighlightBox || (self.picks.count == 1 && self.picked.tool == RSEHighlightBox))
-                button.enabled = NO;
             RSETool kind = self.picked ? self.picked.tool : self.tool;
             BOOL text = kind == RSEText || kind == RSENumber;
             CGFloat size = self.picked ? rseFontSize(self.picked) : MAX(14,self.weight*5);
             if (!self.picked && text)
-                size = [[self.toolPresets style:kind][@"font"] doubleValue] ?: size;
+                size = rsepSize([self.toolPresets style:kind],YES) ?: size;
             CGFloat width = self.picked ? self.picked.weight : self.weight;
             if (kind == RSEHighlight) width *= 5;
-            button.title = text ? [NSString stringWithFormat:@"%.0f",size] :
-                [NSString stringWithFormat:@"%.0f px",width];
+            button.title = text ? [NSString stringWithFormat:@"%.5g",size] :
+                [NSString stringWithFormat:@"%.5g px",width];
             button.toolTip = kind == RSENumber ?
                 rseBarText(@"切换序号字号，编辑模式下可拖四角缩放",@"Cycle number sizes. In Edit mode, drag a corner to resize.") :
                 text ?
@@ -3437,11 +3441,24 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     @"Change brush size in original pixels and adjust mosaic or blur strength.");
             } else if (rseFilter(self.tool)) button.toolTip = rseBarText(@"切换马赛克颗粒大小或模糊强度",
                 @"Change the mosaic block size or blur strength");
-            else if (rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter) {
-                NSString *gesture = self.overlay ? rseBarText(@"滚轮",@"Scroll") : rseBarText(@"⌥滚轮",@"⌥-scroll");
-                button.toolTip = [NSString stringWithFormat:@"%@\n%@%@%@",button.toolTip,gesture,
-                    rseBarText(@"在画布内微调参数",@" on the canvas to fine-tune"),
-                    kind == RSEBox ? rseBarText(@"，加 ⇧ 调整圆角",@", add ⇧ for corners") : @""];
+            if (kind == RSEHighlightBox) button.title = [NSString stringWithFormat:@"%lu%%",
+                (unsigned long)(self.picked ? rseMarkOpacity(self.picked) : self.highlighterOpacity)];
+            if (kind == RSEMosaic || kind == RSEBlur)
+                button.title = [NSString stringWithFormat:@"%.0f px",
+                    kind == RSEMosaic ? MAX(8,self.weight*4) : MAX(2,self.weight)];
+            if (!self.draft && (rseFilter(kind) || rseEraser(kind) || kind == RSEFillBrush ||
+                rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter)) {
+                button.toolTip = rseBarText(@"点按输入数值、拖动滑杆或选择预设。",
+                    @"Click to enter a value, drag a slider or choose a preset.");
+                if (!self.picks.count && kind != RSEHighlightBox && !self.captureBar.legacy)
+                    button.toolTip = [button.toolTip stringByAppendingString:
+                        rseBarText(@" 右键切换档位。",@" Right-click to cycle.")];
+                if (!rseFilter(kind) && !rseEraser(kind) && kind != RSEFillBrush)
+                    button.toolTip = [button.toolTip stringByAppendingString:self.overlay ?
+                        rseBarText(@" 画布上滚轮微调。",@" Scroll on the canvas to fine-tune.") :
+                        rseBarText(@" 画布上 ⌥ 滚轮微调。",@" ⌥-scroll on the canvas to fine-tune.")];
+                if (kind == RSEBox) button.toolTip = [button.toolTip stringByAppendingString:
+                    rseBarText(@" 加 ⇧ 调整圆角。",@" Add ⇧ for corners.")];
             }
         }
     }
@@ -4719,6 +4736,132 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 #import "macos_editor_wheel.h"
 
+- (CGFloat)parameterValueFor:(RSETool)tool mark:(RSEMark *)m {
+    if (rseEraser(tool) || tool == RSEFillBrush) return self.eraseSize;
+    if (rseBrush(tool)) return rseDiameter(self.weight);
+    if (tool == RSEMosaic) return MAX(8,self.weight*4);
+    if (tool == RSEBlur) return MAX(2,self.weight);
+    return [self wheelValue:tool == RSEText || tool == RSENumber ? RSEWheelFont :
+        tool == RSEHighlightBox ? RSEWheelOpacity : RSEWheelWidth mark:m];
+}
+- (BOOL)parameterSpec:(RSEParameterSpec *)spec value:(float *)seed mixed:(BOOL *)mixed {
+    if (!self.source || NSIsEmptyRect(self.selection) || !self.canArrangeTools || self.rendering ||
+        self.pinAccess.revoked || self.regionAction || self.automatic || self.marquee || self.stitchJob ||
+        (self.picks.count && (self.tool != RSEEdit || !rseGroupSafe(self,self.picks)))) return NO;
+    *mixed = NO;
+    for (NSUInteger i=0;i<MAX(1u,self.picks.count);i++) {
+        RSEMark *m = self.picks.count ? self.picks[i] : nil;
+        RSETool tool = m ? m.tool : self.tool;
+        if ((m && (m.cut || rseProtected(m))) ||
+            (rseFigure(tool) && tool != RSEHighlightBox && (m ? m.filled : self.figureFilled))) return NO;
+        float current = [self parameterValueFor:tool mark:m];
+        RSEParameterSpec item = {0};
+        if (!rustshot_editor_parameter_spec(rsepKeys()[@(tool)].UTF8String,current,&item)) return NO;
+        if (i == 0) { *seed = current; *spec = item; continue; }
+        if (spec->kind != item.kind) return NO;
+        *mixed |= *seed != current;
+        spec->min = MAX(spec->min,item.min);
+        spec->max = MIN(spec->max,item.max);
+    }
+    if (!(spec->min < spec->max)) return NO;
+    *seed = MAX(spec->min,MIN(*seed,spec->max));
+    uint32_t count = 0;
+    for (uint32_t i=0;i<spec->count;i++) {
+        float x = spec->presets[i];
+        if (x >= spec->min && x <= spec->max) spec->presets[count++] = x;
+    }
+    spec->count = count;
+    return YES;
+}
+- (RSEParameterForm *)parameterForm {
+    RSEParameterSpec spec = {0};
+    float value = 0;
+    BOOL mixed = NO;
+    if (![self parameterSpec:&spec value:&value mixed:&mixed]) return nil;
+    return [[RSEParameterForm alloc] initWithSpec:spec value:value mixed:mixed count:self.picks.count];
+}
+- (BOOL (^)(RSEParameterForm *))parameterCommit {
+    id source = self.source;
+    NSArray *marks = self.marks, *picks = self.picks;
+    RSShape *shape = self.shape;
+    NSRect crop = self.selection;
+    NSUInteger revision = self.editRevision;
+    RSETool tool = self.tool;
+    NSDictionary *style = [self.toolPresets style:tool];
+    return ^BOOL(RSEParameterForm *form) {
+        RSEParameterSpec spec = {0};
+        float current = 0;
+        BOOL mixed = NO;
+        if (!form || self.source != source || self.marks != marks || self.picks != picks ||
+            self.editRevision != revision || self.tool != tool || self.shape != shape ||
+            !NSEqualRects(self.selection,crop) || [self.toolPresets style:tool] != style ||
+            ![self parameterSpec:&spec value:&current mixed:&mixed] ||
+            spec.kind != form.spec.kind || form.seed != current || mixed != form.mixed) return NO;
+        [form refreshDraft:nil];
+        float value = form.draft;
+        if (!form.applyButton.enabled || !isfinite(value) || value < spec.min || value > spec.max ||
+            (spec.integer && floor(value) != value)) return NO;
+        if (!mixed && current == value) return YES;
+        self.parameterWheel = nil;
+        if (picks.count) {
+            NSMutableArray *next = [picks mutableCopy];
+            for (NSUInteger i=0;i<picks.count;i++) {
+                RSEMark *m = picks[i];
+                if ((float)[self parameterValueFor:m.tool mark:m] == value) continue;
+                RSEMark *copy = [m copy];
+                if (spec.kind == RSEWheelFont) copy.fontSize = value;
+                else if (spec.kind == RSEWheelWidth) copy.weight = value/(m.tool == RSEHighlight ? 5. : 1.);
+                else if (spec.kind == RSEWheelOpacity) copy.opacity = @((NSUInteger)value);
+                else return NO;
+                next[i] = copy;
+            }
+            if (!rseGroupSafe(self,next)) return NO;
+            [self replacePicks:next];
+            return self.editRevision != revision;
+        }
+        if (spec.kind == RSEWheelWidth || spec.kind == RSEWheelFont) {
+            [self rememberParameters:rsepSizeFields(spec.kind == RSEWheelFont,value)];
+        } else if (spec.kind == RSEWheelOpacity) {
+            self.highlighterOpacity = (NSUInteger)value;
+            [self rememberParameters:@{@"opacity":@((NSUInteger)value)}];
+        } else if (rseFilter(tool)) {
+            [self rememberParameters:@{@"filterPx":@((NSUInteger)value)}];
+        } else if (spec.kind == RSEParameterDiameter) {
+            if (tool == RSEFillBrush) self.fillSize = value;
+            else if (tool == RSEPixelEraser) self.pixelSize = value;
+            else self.objectSize = value;
+            [self rememberParameters:@{@"diameter":@((NSUInteger)value)}];
+        } else return NO;
+        [self refresh];
+        return YES;
+    };
+}
+- (void)editParameter {
+    NSWindow *owner = self.window;
+    if (!owner || owner.contentView != self || owner.attachedSheet) return;
+    RSEParameterForm *form = self.parameterForm;
+    if (!form) {
+        self.hint.stringValue = rseBarText(@"请选择同一参数类型、位于选区内且未被遮盖的标注。",
+            @"Choose marks with a common property, inside the selection and clear of protected areas.");
+        return;
+    }
+    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
+        backing:NSBackingStoreBuffered defer:NO];
+    sheet.releasedWhenClosed = NO;
+    sheet.title = rseParameterLabel(form.spec.kind);
+    sheet.contentView = form;
+    sheet.initialFirstResponder = form.value;
+    BOOL (^commit)(RSEParameterForm *) = self.parameterCommit;
+    [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
+        if (!owner.visible || self.window != owner || owner.contentView != self) return;
+        [owner makeFirstResponder:self];
+        if (response == NSModalResponseOK && !commit(form))
+            self.hint.stringValue = rseBarText(@"未应用。请检查选区、标注边界和遮盖区域。",
+                @"Not applied. Check the selection, mark bounds and protected areas.");
+    }];
+    [form.value selectText:nil];
+}
+
 - (void)commit:(RSEMark *)mark {
     self.draft = nil;
     [self change:nil to:mark];
@@ -4849,7 +4992,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     mark.colour = self.sample ?: self.palette[self.colourIndex];
     mark.opacity = @(rseProtected(mark) ? 100 : (rseHighlighter(mark.tool) ? self.highlighterOpacity : self.inkOpacity));
     if (mark.tool == RSEText) rsepApplyText(mark,[self.toolPresets style:RSEText]);
-    if (mark.tool == RSENumber) mark.fontSize = [[self.toolPresets style:RSENumber][@"font"] integerValue];
+    if (mark.tool == RSENumber) mark.fontSize = rsepSize([self.toolPresets style:RSENumber],YES);
 }
 - (BOOL)allowsCustomColour {
     if (!self.source || NSIsEmptyRect(self.selection) || self.working || self.selecting ||
@@ -6910,6 +7053,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (void)press:(NSButton *)sender {
     self.finishClick = (RSEFinishClick){0};
     [self.captureBar dismiss];
+    if (sender.tag == RSEWeight && sender.enabled && !self.draft && !self.shapeDraft) {
+        RSETool kind = self.picked ? self.picked.tool : self.tool;
+        if (self.picks.count || rseFilter(kind) || rseEraser(kind) || kind == RSEFillBrush ||
+            rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter) {
+            [self editParameter];
+            return;
+        }
+    }
     if (sender.tag == RSEEdit && self.overlay && self.tool == RSEEdit && sender.enabled &&
         !self.shape && !self.shapeDraft) {
         [self invoke:RSESelect];
@@ -12447,6 +12598,111 @@ static BOOL rseSmokeApplyPin(id source) {
     return [canvas performKeyEquivalent:event] && canvas.command == RSEApplyPin;
 }
 
+@interface RSEParameterProbe : RSECanvas
+@property(strong) RSEParameterForm *opened;
+@end
+@implementation RSEParameterProbe
+- (void)editParameter { self.opened = self.parameterForm; }
+@end
+
+static int rseSmokeNumericPanel(id source) {
+    RSEParameterProbe *v = [[RSEParameterProbe alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
+    v.overlay = YES;
+    v.source = source;
+    v.toolPresets = [RSEToolPresets new];
+    [v configure];
+    v.selection = v.full;
+    v.tool = RSEBox;
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    RSEBarButton *item = (RSEBarButton *)[v visibleCommand:RSEWeight];
+    if (!item || item.superview != v.captureBar.properties || !item.enabled) return 2200;
+    [v pressStripButton:item];
+    RSEParameterForm *form = v.opened;
+    if (!form || !NSEqualSizes(form.frame.size,NSMakeSize(300,232)) ||
+        form.choices.count != 5 || form.draft != 4 || !form.applyButton.enabled) return 2201;
+    for (NSView *child in form.subviews) if (!NSContainsRect(form.bounds,child.frame)) return 2202;
+    BOOL (^commit)(RSEParameterForm *) = v.parameterCommit;
+    form.slider.doubleValue = .5;
+    [form slide:form.slider];
+    if (form.draft != 25.5 || v.weight != 4 || v.toolPresets.dirty) return 2203;
+    [form choose:form.choices[3]];
+    if (form.draft != 24 || v.weight != 4 || v.history.count) return 2204;
+    [form cancelOperation:nil];
+    if (v.weight != 4 || v.toolPresets.dirty) return 2205;
+    form = v.parameterForm;
+    for (NSString *bad in @[@"",@"0",@"999",@"NaN",@"17px"]) {
+        form.value.stringValue = bad;
+        [form refreshDraft:nil];
+        if (form.applyButton.enabled || commit(form) || v.weight != 4) return 2206;
+    }
+    form.value.stringValue = @"17.125";
+    if (!commit(form) || v.weight != 17.125 || v.history.count || commit(form)) return 2207;
+    v.tool = RSEText;
+    form = v.parameterForm;
+    form.value.stringValue = @"28.5";
+    if (!v.parameterCommit(form)) return 2208;
+    RSEMark *text = rseEffectFixture(RSEText,NSMakePoint(30,45),NSMakePoint(30,45));
+    text.label = @"Example";
+    [v applyInkToMark:text];
+    if (rseFontSize(text) != 28.5) return 2209;
+    v.tool = RSEBox;
+    if (v.weight != 17.125) return 2210;
+    v.tool = RSEPixelEraser;
+    form = v.parameterForm;
+    form.value.stringValue = @"17.5";
+    if (v.parameterCommit(form)) return 2211;
+    form.value.stringValue = @"17";
+    if (!v.parameterCommit(form) || v.pixelSize != 17) return 2212;
+    v.tool = RSEMosaic;
+    form = v.parameterForm;
+    form.value.stringValue = @"7";
+    if (v.parameterCommit(form)) return 2213;
+    form.value.stringValue = @"32";
+    if (!v.parameterCommit(form) || v.weight != 8) return 2214;
+    NSDictionary *defaults = [v.toolPresets.styles copy];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"tools":defaults} options:0 error:NULL];
+    if (![rsepDecode(json) isEqual:defaults] || rsepValid(RSECover,@{@"widthE5":@100000}) ||
+        rsepValid(RSEMosaic,@{@"filterPx":@2}) || rsepValid(RSEText,@{@"fontE5":@800000,@"font":@8}))
+        return 2215;
+    v.tool = RSEEdit;
+    RSEMark *box = rseEffectFixture(RSEBox,NSMakePoint(60,60),NSMakePoint(170,180));
+    RSEMark *oval = rseEffectFixture(RSEOval,NSMakePoint(245,90),NSMakePoint(390,200));
+    oval.weight = 5;
+    NSArray *original = @[box,oval];
+    v.marks = v.picks = original;
+    form = v.parameterForm;
+    commit = v.parameterCommit;
+    if (!form.mixed || form.applyButton.enabled || commit(form)) return 2216;
+    form.value.stringValue = @"17";
+    [form refreshDraft:nil];
+    CGImageRef image = (__bridge CGImageRef)source;
+    NSData *before = rseFinishPixels(rseRender(image,v.full,v.marks));
+    if (!before || v.marks.firstObject != box || !commit(form) || v.history.count != 1 ||
+        v.picks.count != 2 || v.picks[0].weight != 17 || v.picks[1].weight != 17 ||
+        ![v.toolPresets.styles isEqual:defaults] || commit(form)) return 2217;
+    NSData *after = rseFinishPixels(rseRender(image,v.full,v.marks));
+    if (!after || [before isEqual:after]) return 2218;
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:original] ||
+        ![before isEqual:rseFinishPixels(rseRender(image,v.full,v.marks))]) return 2219;
+    [v invoke:RSERedo];
+    if (![after isEqual:rseFinishPixels(rseRender(image,v.full,v.marks))]) return 2220;
+    v.picks = @[box];
+    RSEMark *mask = rseEffectFixture(RSECover,NSMakePoint(173,80),NSMakePoint(236,120));
+    v.marks = @[box,mask];
+    form = v.parameterForm;
+    form.value.stringValue = @"20";
+    if (!form || v.parameterCommit(form) || v.picked != box || v.history.count != 1) return 2221;
+    commit = v.parameterCommit;
+    v.picks = @[mask];
+    if (commit(form) || v.parameterForm) return 2222;
+    v.marks = v.picks = @[box,text];
+    if (v.parameterForm) return 2223;
+    puts("Numeric annotation panels validated presets, draft values, protected selections and undo.");
+    return 0;
+}
+
 // No OS scroll events, preference installation or clipboard. Drive the same
 // canvas entry used by -scrollWheel: with synthetic pointer positions.
 static int rseSmokeParameterWheel(id source) {
@@ -12656,6 +12912,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (wheel) return wheel;
             int parameters = rseSmokeParameterWheel(source);
             if (parameters) return parameters;
+            int numeric = rseSmokeNumericPanel(source);
+            if (numeric) return numeric;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
             int groups = rseSmokeGroups(source);

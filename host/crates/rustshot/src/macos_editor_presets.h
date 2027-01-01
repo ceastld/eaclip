@@ -43,6 +43,17 @@ static NSDictionary *rsepCornerFields(RSEBoxCorners c) {
              @"cornerBR":@(lround(c.values[2]*100000.)),@"cornerBL":@(lround(c.values[3]*100000.)),
              @"separate":@(c.independent)};
 }
+// Preserve integer fields used by existing profiles. Fractional widths and
+// font sizes use the same bounded fixed-point precision as corner radii.
+static CGFloat rsepSize(NSDictionary *style, BOOL font) {
+    NSNumber *fine = style[font ? @"fontE5" : @"widthE5"];
+    return fine ? fine.doubleValue/100000. : [style[font ? @"font" : @"widthPx"] doubleValue];
+}
+static NSDictionary *rsepSizeFields(BOOL font, CGFloat value) {
+    NSUInteger fixed = (NSUInteger)lround(value*100000);
+    return fixed%100000 ? @{(font ? @"fontE5" : @"widthE5"):@(fixed)} :
+        @{(font ? @"font" : @"widthPx"):@(fixed/100000)};
+}
 static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if (t == RSEBox && [key isEqual:@"separate"]) return n <= 1;
     if (t == RSEBox && [@[@"cornerTL",@"cornerTR",@"cornerBR",@"cornerBL"] containsObject:key])
@@ -54,10 +65,15 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     // Weight remains the legacy four-position button index. The optional
     // physical width is the precise wheel override, including a highlighter's
     // 5x stroke. Old highlighter presets can start at 70 px.
-    if ([key isEqual:@"widthPx"]) {
-        if (t == RSEHighlight) return n >= 4 && n <= 70;
+    if ([key isEqual:@"filterPx"]) {
+        if (t == RSEMosaicBrush || t == RSEBlurBrush) return n >= 16 && n <= 200;
+        return (t == RSEMosaic || t == RSEBlur) && n >= (t == RSEMosaic ? 8 : 2) && n <= 64;
+    }
+    if ([key isEqual:@"widthPx"] || [key isEqual:@"widthE5"]) {
+        NSUInteger scale = [key isEqual:@"widthE5"] ? 100000 : 1;
+        if (t == RSEHighlight) return n >= 4*scale && n <= 70*scale;
         return (t == RSEPen || rseArrowTool(t) || (rseFigure(t) && t != RSEHighlightBox)) &&
-            n >= 1 && n <= 50;
+            n >= scale && n <= 50*scale;
     }
     if (!rsepInk(t)) return NO;
     if ([key isEqual:@"palette"]) return n < 8;
@@ -69,6 +85,8 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"level"]) return t == RSELens ? (n == 2 || n == 3 || n == 4 || n == 6) :
         t == RSESpotlight && (n == 30 || n == 50 || n == 70 || n == 85);
     if ([key isEqual:@"font"]) return (t == RSEText || t == RSENumber) && n >= RSEFontMin && n <= RSEFontMax;
+    if ([key isEqual:@"fontE5"]) return (t == RSEText || t == RSENumber) &&
+        n >= RSEFontMin*100000 && n <= RSEFontMax*100000;
     if (t != RSEText) return NO;
     if ([key isEqual:@"alignment"]) return n == NSTextAlignmentLeft ||
         n == NSTextAlignmentCenter || n == NSTextAlignmentRight;
@@ -81,7 +99,8 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
 
 static BOOL rsepValid(RSETool tool, NSDictionary *style) {
     if (!rsepKeys()[@(tool)] || ![style isKindOfClass:NSDictionary.class] || !style.count ||
-        (style[@"rgb"] && style[@"palette"])) return NO;
+        (style[@"rgb"] && style[@"palette"]) || (style[@"fontE5"] && style[@"font"]) ||
+        (style[@"widthE5"] && style[@"widthPx"])) return NO;
     for (NSString *field in style) {
         NSNumber *value = style[field];
         if (!rsepInteger(value) || !rsepValidField(tool,field,value.unsignedIntegerValue)) return NO;
@@ -146,9 +165,14 @@ static dispatch_queue_t rsepQueue(void) {
     if (changes[@"rgb"]) [style removeObjectForKey:@"palette"];
     if (changes[@"palette"]) [style removeObjectForKey:@"rgb"];
     if (changes[@"weight"]) {
+        [style removeObjectsForKeys:@[@"widthE5",@"fontE5",@"filterPx"]];
         [style removeObjectForKey:@"widthPx"];
         if (tool == RSEText || tool == RSENumber) [style removeObjectForKey:@"font"];
     }
+    if (changes[@"font"]) [style removeObjectForKey:@"fontE5"];
+    if (changes[@"fontE5"]) [style removeObjectForKey:@"font"];
+    if (changes[@"widthPx"]) [style removeObjectForKey:@"widthE5"];
+    if (changes[@"widthE5"]) [style removeObjectForKey:@"widthPx"];
     [style addEntriesFromDictionary:changes];
     if (!rsepValid(tool,style) || [style isEqual:_styles[name]]) return;
     _styles[name] = style.copy;
@@ -189,7 +213,7 @@ void rustshot_editor_presets_install(NSString *root, int dir) {
 }
 
 static void rsepApplyText(RSEMark *m, NSDictionary *style) {
-    m.fontSize = [style[@"font"] integerValue];
+    m.fontSize = rsepSize(style,YES);
     m.regular = [style[@"regular"] boolValue];
     m.italic = [style[@"italic"] boolValue];
     m.alignment = [style[@"alignment"] integerValue];

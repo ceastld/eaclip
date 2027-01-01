@@ -11,6 +11,8 @@ mod geometry;
 #[cfg(any(windows, target_os = "macos"))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod annotation_tool;
+#[cfg(any(windows, target_os = "macos"))]
+mod parameter_values;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // GPUI also uses effect selection, cursors and text panels.
 mod interaction;

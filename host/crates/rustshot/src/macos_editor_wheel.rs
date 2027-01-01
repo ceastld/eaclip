@@ -85,6 +85,156 @@ unsafe extern "C" fn rustshot_editor_wheel_steps(remainder: *mut f32, notches: f
     whole_steps(remainder, notches)
 }
 
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+struct NumericSpec {
+    kind: u32,
+    min: f32,
+    max: f32,
+    integer: u32,
+    panel_width: f32,
+    panel_height: f32,
+    count: u32,
+    presets: [f32; 5],
+}
+
+fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
+    use crate::parameter_values::{presets, POPUP_SIZE};
+    use Tool::*;
+    if !current.is_finite() || !(0.0..=65535.).contains(&current) {
+        return None;
+    }
+    let (tool, parameter) = match name {
+        b"eraser" => (Eraser, Parameter::Width),
+        b"pixelEraser" => (PixelEraser, Parameter::Width),
+        b"fillBrush" => (LocalFill, Parameter::Width),
+        b"mosaic" => (Mosaic, Parameter::Block),
+        b"blur" => (Blur, Parameter::Block),
+        b"mosaicBrush" => (MosaicBrush, Parameter::Width),
+        b"blurBrush" => (BlurBrush, Parameter::Width),
+        _ => route(name, false)?,
+    };
+    let (mut min, mut max) = parameter.limits(tool)?;
+    // Keep the existing AppKit brush and privacy minima. A committed filter
+    // never enters this interface, only the tool used for the next stroke.
+    let kind = match (tool, parameter) {
+        (LocalFill, _) => {
+            (min, max) = (4., 80.);
+            5
+        }
+        (Eraser | PixelEraser, _) => 5,
+        (MosaicBrush | BlurBrush, _) => {
+            min = 16.;
+            5
+        }
+        (Mosaic, _) => {
+            min = 8.;
+            6
+        }
+        (Blur, _) => 6,
+        (_, Parameter::Width) => 1,
+        (_, Parameter::Font) => 2,
+        (_, Parameter::Opacity) => 4,
+        _ => return None,
+    };
+    let mut spec = NumericSpec {
+        kind,
+        min: min.min(current),
+        max: max.max(current),
+        integer: u32::from(kind >= 4),
+        panel_width: POPUP_SIZE.0,
+        panel_height: POPUP_SIZE.1,
+        ..Default::default()
+    };
+    for (_, _, value) in presets(parameter, tool) {
+        if (min..=max).contains(value) && spec.count < spec.presets.len() as u32 {
+            spec.presets[spec.count as usize] = *value;
+            spec.count += 1;
+        }
+    }
+    Some(spec)
+}
+
+#[no_mangle]
+unsafe extern "C" fn rustshot_editor_parameter_spec(
+    key: *const c_char,
+    current: f32,
+    out: *mut NumericSpec,
+) -> bool {
+    if key.is_null() || out.is_null() {
+        return false;
+    }
+    let name = unsafe { CStr::from_ptr(key) }.to_bytes();
+    let Some(spec) = numeric_spec(name, current) else {
+        return false;
+    };
+    unsafe { out.write(spec) };
+    true
+}
+
+// A null input means map the slider fraction; a non-null input is always
+// decoded by length so that a NUL pasted in a number cannot truncate it.
+#[no_mangle]
+unsafe extern "C" fn rustshot_editor_parameter_value(
+    spec: *const NumericSpec,
+    input: *const u8,
+    len: usize,
+    fraction: f32,
+) -> f32 {
+    use crate::parameter_values::{parse, slider_value};
+    let Some(s) = (unsafe { spec.as_ref() }) else {
+        return f32::NAN;
+    };
+    if !s.min.is_finite() || !s.max.is_finite() || s.min < 0. || s.max > 65535. || s.max <= s.min {
+        return f32::NAN;
+    }
+    if input.is_null() {
+        return slider_value(fraction, s.min, s.max, s.integer != 0).clamp(s.min, s.max);
+    }
+    if len == 0 || len > 128 {
+        return f32::NAN;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(input, len) };
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| parse(text, s.min, s.max, s.integer != 0))
+        .unwrap_or(f32::NAN)
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::*;
+    #[test]
+    fn numeric_panels_share_bounds_presets_and_slider_precision() {
+        let spec = numeric_spec(b"rectangle", 4.).unwrap();
+        assert_eq!((spec.panel_width, spec.panel_height), (300., 232.));
+        assert_eq!(spec.presets, [2., 4., 8., 24., 48.]);
+        let slide = |v| unsafe { rustshot_editor_parameter_value(&spec, std::ptr::null(), 0, v) };
+        assert_eq!((slide(-0.1), slide(0.5), slide(2.)), (1., 25.5, 50.));
+        let label = numeric_spec(b"text", 90.).unwrap();
+        assert_eq!(label.max, 90.);
+        assert_eq!(&label.presets[..4], &[18., 28., 40., 56.]);
+        assert_eq!(numeric_spec(b"mosaic", 8.).unwrap().min, 8.);
+        assert_eq!(numeric_spec(b"blurBrush", 16.).unwrap().min, 16.);
+        assert!(numeric_spec(b"cover", 1.).is_none());
+        assert!(numeric_spec(b"pen", f32::NAN).is_none());
+    }
+    #[test]
+    fn numeric_panels_reject_nonfinite_fractional_diameters_and_partial_input() {
+        let line = numeric_spec(b"line", 4.).unwrap();
+        let brush = numeric_spec(b"fillBrush", 16.).unwrap();
+        let parse = |s: &NumericSpec, t: &[u8]| unsafe {
+            rustshot_editor_parameter_value(s, t.as_ptr(), t.len(), 0.)
+        };
+        assert_eq!(parse(&line, b" 17.125 "), 17.125);
+        assert_eq!(parse(&brush, b"80"), 80.);
+        assert!(parse(&brush, b"17.125").is_nan());
+        for invalid in ["", "NaN", "inf", "1\0x", "51", "-1", "2,0"] {
+            assert!(parse(&line, invalid.as_bytes()).is_nan());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,9 @@ use gpui::DisplayId;
 use rustshot::macos_pin::{menu_site, HistoryMenuSummary, ItemAction};
 use tokio::sync::oneshot;
 
+#[path = "macos_favorites_menu.rs"]
+mod favorites;
+
 pub(crate) fn image_menu_key(action: ItemAction) -> Option<&'static str> {
     use ItemAction::*;
     Some(match action {
@@ -286,23 +289,12 @@ impl ContextMenuPopup {
         reply: Reply,
         cx: &mut App,
     ) -> Option<WindowHandle<Self>> {
-        if !host.native_context_menu_is_current(lease) {
-            return None;
-        }
         let Offer {
             entries,
             choices,
             context,
         } = offer;
-        let work = snapshot.work.tuple();
         let groups = Groups::new(entries);
-        let layout = Layout::place(
-            (snapshot.trigger.0, snapshot.trigger.1),
-            work,
-            1.,
-            groups.height(model::ROOT_WIDTH, context.count > 1),
-            groups.max_child_height(0),
-        );
         let tx = RefCell::new(Some(reply));
         let selected: HistorySelectHandler = Rc::new(move |current, selection, _| {
             if current != lease {
@@ -316,6 +308,35 @@ impl ContextMenuPopup {
                 let _ = tx.send((choice, Instant::now()));
             }
         });
+        Self::present_mac_cards(
+            host, lease, display, anchor, snapshot, groups, context, tokens, dark, selected, cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_mac_cards(
+        host: &HostState,
+        lease: u64,
+        display: DisplayId,
+        anchor: Option<popup::ContextAnchor>,
+        snapshot: popup::Anchor,
+        groups: Groups,
+        context: HistoryMenuContext,
+        tokens: DesignTokens,
+        dark: bool,
+        selected: HistorySelectHandler,
+        cx: &mut App,
+    ) -> Option<WindowHandle<Self>> {
+        if !host.native_context_menu_is_current(lease) {
+            return None;
+        }
+        let layout = Layout::place(
+            (snapshot.trigger.0, snapshot.trigger.1),
+            snapshot.work.tuple(),
+            1.,
+            groups.height(model::ROOT_WIDTH, context.count > 1),
+            groups.max_child_height(0),
+        );
         let mut handle = None;
         if Self::show_history_layout(
             &mut handle,
@@ -351,10 +372,7 @@ impl ContextMenuPopup {
         tokens: &DesignTokens,
         cx: &mut gpui::AsyncApp,
     ) {
-        use gpui::{
-            point, px, AnyWindowHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-            PlatformInput,
-        };
+        use gpui::AnyWindowHandle;
         use ItemAction::*;
         assert!(cliphost_core::is_headless());
         assert_eq!(
@@ -449,16 +467,49 @@ impl ContextMenuPopup {
             draw(app);
         })
         .unwrap();
+        Self::exercise_child_click(handle, "image-pdf", "history-menu-light.png", cx).await;
+        assert_eq!(rx.try_recv().unwrap().0, Some(ExportPdf));
+        assert!(host.release_native_context_menu(lease));
+        cx.update(|app| {
+            Self::hide(handle, app);
+            let (handle, lease, mut rx) = create(app);
+            assert!(host.release_native_context_menu(lease));
+            assert!(!Self::handle_history_key(handle, lease, "delete", app));
+            assert!(rx.try_recv().is_err());
+            Self::hide(handle, app);
+        })
+        .unwrap();
+        println!("Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.");
+        Self::exercise_mac_favorites(host, tokens, cx).await;
+    }
+
+    async fn exercise_child_click(
+        handle: WindowHandle<Self>,
+        key: &'static str,
+        filename: &'static str,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        use gpui::{
+            point, px, AnyWindowHandle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            PlatformInput,
+        };
+        assert!(cliphost_core::is_headless());
+        assert_eq!(std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(), Ok("1"));
         Timer::after(Duration::from_millis(420)).await;
         let position = cx
             .update(|app| {
-                draw(app);
+                AnyWindowHandle::from(handle)
+                    .update(app, |_, window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
                 handle
                     .update(app, |view, window, _| {
                         let history = view.history.as_ref().unwrap();
                         assert_eq!(history.card_regions.borrow().len(), 2);
                         let rect = history.row_bounds.borrow()
-                            [&format!("{:?}", Target::Child("image-pdf"))];
+                            [&format!("{:?}", Target::Child(key))];
                         assert!(rect.2 > 60. && rect.3 > 10.);
                         if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
                             let id =
@@ -468,7 +519,7 @@ impl ContextMenuPopup {
                             assert!(root.is_absolute() && id > 0);
                             let folder = root.join("mac-history");
                             std::fs::create_dir_all(&folder).unwrap();
-                            let file = folder.join("history-menu-light.png");
+                            let file = folder.join(filename);
                             assert!(!file.exists());
                             let status = std::process::Command::new("/usr/sbin/screencapture")
                                 .args(["-x", "-o", &format!("-l{id}")])
@@ -511,18 +562,6 @@ impl ContextMenuPopup {
             })
             .unwrap();
         Timer::after(Duration::from_millis(30)).await;
-        assert_eq!(rx.try_recv().unwrap().0, Some(ExportPdf));
-        assert!(host.release_native_context_menu(lease));
-        cx.update(|app| {
-            Self::hide(handle, app);
-            let (handle, lease, mut rx) = create(app);
-            assert!(host.release_native_context_menu(lease));
-            assert!(!Self::handle_history_key(handle, lease, "delete", app));
-            assert!(rx.try_recv().is_err());
-            Self::hide(handle, app);
-        })
-        .unwrap();
-        println!("Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.");
     }
 }
 
