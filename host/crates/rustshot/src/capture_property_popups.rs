@@ -69,14 +69,10 @@ impl CaptureView {
                 let rows = items::style_rows(&self.property_context(self.popup_tool())).len();
                 (316., rows.max(1) as f32 * 38. - 10. + 24.)
             }
-            ToolbarPanel::Angle => (
-                236.,
-                if self.editor.tool == Tool::Watermark {
-                    136.
-                } else {
-                    170.
-                },
-            ),
+            ToolbarPanel::Angle => {
+                let (width, height) = crate::toolbar_popup::ANGLE_SIZE;
+                (width, if self.editor.tool == Tool::Watermark { 136. } else { height })
+            }
             ToolbarPanel::Arrange => (240., arrange_height(self.editor.group_scope_depth())),
             ToolbarPanel::TextOutlineStyle => (252., 24. + 32. + 10. + 28. + 38.),
             ToolbarPanel::TextBackgroundStyle => (252., 24. + 32. + 10. + 28. + 2. * 38.),

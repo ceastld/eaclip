@@ -141,6 +141,8 @@ extern "C" fn rustshot_toolbar_color(light: bool, index: usize) -> u32 {
         p.hover,
         p.selected,
         p.accent,
+        p.track,
+        p.track_hover,
     ]
     .get(index)
     .copied()
@@ -433,7 +435,9 @@ mod tests {
             rustshot_toolbar_color(false, 6),
             crate::ui_palette::Palette::new(false).accent
         );
-        assert_eq!(rustshot_toolbar_color(false, 7), 0);
+        assert_eq!(rustshot_toolbar_color(false, 7), crate::ui_palette::Palette::new(false).track);
+        assert_eq!(rustshot_toolbar_color(true, 8), crate::ui_palette::Palette::new(true).track_hover);
+        assert_eq!(rustshot_toolbar_color(false, 9), 0);
     }
 
     #[cfg(windows)]
@@ -469,6 +473,8 @@ mod tests {
                 p.hover,
                 p.selected,
                 p.accent,
+                p.track,
+                p.track_hover,
             ];
             for (index, color) in expected.into_iter().enumerate() {
                 assert_eq!(rustshot_toolbar_color(light, index), color);

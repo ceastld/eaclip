@@ -94,6 +94,8 @@ mod region_stitch;
 mod seam_alignment;
 #[cfg(any(windows, target_os = "macos"))]
 mod selection_size;
+#[cfg(any(windows, target_os = "macos"))]
+mod selection_rotation;
 #[cfg(target_os = "macos")]
 mod selection_wheel;
 #[cfg(target_os = "macos")]

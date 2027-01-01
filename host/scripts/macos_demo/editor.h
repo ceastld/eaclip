@@ -104,6 +104,8 @@ static id ecEditorPoster(void) {
 - (BOOL)helpFocused { return YES; }
 @end
 
+#import "rotation.h"
+
 int rustshot_editor_demo(void) {
     if (!NSThread.isMainThread || ![NSApplication sharedApplication]) return 1;
     NSDictionary *profile = rseTestToolbarSettings;
@@ -552,6 +554,8 @@ int rustshot_editor_demo(void) {
         [wrap refresh];
         [wrap layoutSubtreeIfNeeded];
         ecDemoFrame(wrap,@"wrap",0,NSMakePoint(1058,493),NO);
+        int rotation = ecRotationDemo(window,v.source);
+        if (rotation) return rotation;
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

@@ -238,6 +238,28 @@ const SHOW_WINDOW_LOCATION_ITEMS: &[(&str, Text, Text)] = &[
     ("mouserightbottom", Text("鼠标右下", "Below cursor"), Text("", "")),
 ];
 
+// The Mac list used to restore the last frame unconditionally. Keep that
+// default and the user's choice separate from the Windows trigger slots.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_clipboard_location(value: &str) -> Option<crate::window_place::ShowWindowLocation> {
+    let (key, _, _) = SHOW_WINDOW_LOCATION_ITEMS.iter().find(|(key, _, _)| key.eq_ignore_ascii_case(value))?;
+    crate::window_place::ShowWindowLocation::parse_cli(key)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn with_mac_clipboard_location(mut form: Value, stored: Option<&str>) -> Value {
+    if form["configId"] == "clip" {
+        if let Some(location) = stored.and_then(mac_clipboard_location) {
+            if let Some(field) = form["fields"].as_array_mut().and_then(|fields|
+                fields.iter_mut().find(|field| field["key"] == "MacClipboardWindowLocation"))
+            {
+                field["value"] = json!(location.as_str().to_ascii_lowercase());
+            }
+        }
+    }
+    form
+}
+
 const NUMBER_KEY_PASTE_DESCRIPTION: Text = Text("按 1 至 9 粘贴对应条目，按 0 粘贴第 10 项。支持小键盘。", "Press 1–9 to paste an item or 0 for the tenth. Numpad keys also work.");
 
 pub fn catalog() -> Value {
@@ -635,6 +657,17 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             "boolean",
             30,
             json!(cfg.remember_clipboard_tab),
+        ),
+        #[cfg(target_os = "macos")]
+        enum_field(
+            "MacClipboardWindowLocation",
+            tr("剪贴板窗口打开位置", "Clipboard window position"),
+            tr("自动保留上次位置。其他选项使用鼠标所在的屏幕，也适用于收藏页。",
+               "Auto keeps the last position. Other choices use the screen under the pointer, including when opening Favorites."),
+            tr("列表筛选", "List filters"),
+            31,
+            "na",
+            SHOW_WINDOW_LOCATION_ITEMS,
         ),
     ];
     let choices = [
@@ -1091,6 +1124,8 @@ mod tests {
                 "ClipListTabMode",
                 #[cfg(all(target_os = "macos", feature = "fusion"))]
                 "RememberClipboardTab",
+                #[cfg(target_os = "macos")]
+                "MacClipboardWindowLocation",
             ].into_iter().chain(crate::image_menu::TOOLS.iter().map(|tool| tool.field)).collect::<Vec<_>>()
         );
         assert!(!keys.iter().any(|k| {

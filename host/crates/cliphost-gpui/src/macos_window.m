@@ -151,21 +151,29 @@ void eaclip_prepare_tool_window(void *rawView) {
 }
 
 // Retained tools can reopen on another screen. Apply one screen-local
-// rectangle before ordering the window. Never resize inside a GPUI borrow.
+// rectangle when presenting the window. Never resize inside a GPUI borrow.
 static char ecToolPlacement;
 bool eaclip_place_tool_window(void *rawView, const ECListFrame *requested) {
-    if (!NSThread.isMainThread || !rawView || !requested || !requested->screen) return false;
+    if (!NSThread.isMainThread || !rawView) return false;
     __weak NSView *owner = (__bridge NSView *)rawView;
     __weak NSWindow *destination = owner.window;
     if (!destination) return false;
+    if (!requested) {
+        objc_setAssociatedObject(destination,&ecToolPlacement,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return true;
+    }
+    if (!requested->screen) return false;
     ECListFrame frame = *requested;
     NSObject *ticket = [NSObject new];
     objc_setAssociatedObject(destination, &ecToolPlacement, ticket, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *w = destination;
-        if (!w || owner.window != w || objc_getAssociatedObject(w,&ecToolPlacement) != ticket) return;
+        if (!w || objc_getAssociatedObject(w,&ecToolPlacement) != ticket) return;
         objc_setAssociatedObject(w,&ecToolPlacement,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (w.inLiveResize || w.zoomed || (w.styleMask & NSWindowStyleMaskFullScreen)) return;
+        if (owner.window != w) return;
+        ECListChrome *chrome = objc_getAssociatedObject(w,&ecListChromeKey);
+        if (w.inLiveResize || (!chrome.collapsed && w.zoomed) ||
+            (w.styleMask & NSWindowStyleMaskFullScreen)) return;
         NSScreen *screen = nil;
         for (NSScreen *candidate in NSScreen.screens) {
             if (ecScreenNumber(candidate) == frame.screen) { screen = candidate; break; }
@@ -177,6 +185,9 @@ bool eaclip_place_tool_window(void *rawView, const ECListFrame *requested) {
         if (NSIsEmptyRect(work)) return;
         CGFloat width = MIN(NSWidth(work),MAX(w.minSize.width,frame.width));
         CGFloat height = MIN(NSHeight(work),MAX(w.minSize.height,frame.height));
+        // When Show wakes a folded list, move its title bar first. The next
+        // chrome pass restores the normal size from this same top edge.
+        if (chrome.collapsed) height = NSHeight(w.frame);
         CGFloat x = NSMinX(screen.frame)+frame.x, y = NSMaxY(screen.frame)-frame.y-height;
         NSRect rect = NSMakeRect(MAX(NSMinX(work),MIN(x,NSMaxX(work)-width)),
                                  MAX(NSMinY(work),MIN(y,NSMaxY(work)-height)),width,height);
@@ -484,6 +495,8 @@ bool eaclip_list_frame(void *rawView, bool fold, bool pin, ECListFrame *out) {
         }
         state.wantsCollapse = fold;
         state.pinned = pin;
+        // An old display or minimized frame must not replace the requested one.
+        if (objc_getAssociatedObject(window,&ecToolPlacement)) return false;
         if (!ecCanResize(window) || !window.visible) return false;
         if (!state.installed || state.collapsed != fold ||
             window.level != (pin ? NSFloatingWindowLevel : state.originalLevel)) {

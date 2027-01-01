@@ -1,7 +1,10 @@
 //! Standalone image editing shares a movable drawing strip and fit area.
 //! All bar rectangles are in logical points measured from the top left.
 use super::{primary_rows, primary_width, Item, Kind, GAP};
-use crate::{geometry::Rect, toolbar_popup::PanelRect};
+use crate::{
+    geometry::Rect,
+    toolbar_popup::{PanelRect, Placement},
+};
 
 pub(crate) const IMAGE_HEADER: f32 = 52.;
 pub(crate) const IMAGE_FOOTER: f32 = 32.;
@@ -46,11 +49,13 @@ pub(crate) struct ImageStrip {
     pub height: f32,
 }
 
-pub(crate) struct Placement {
-    pub monitor: PanelRect,
-    pub primary: PanelRect,
-    pub properties: PanelRect,
-    pub properties_above: bool,
+pub(crate) fn work_area(width: f32, height: f32) -> PanelRect {
+    PanelRect {
+        x: 0.,
+        y: IMAGE_HEADER,
+        width,
+        height: (height - IMAGE_HEADER - IMAGE_FOOTER).max(1.),
+    }
 }
 
 impl ImageStrip {
@@ -87,12 +92,7 @@ impl ImageStrip {
         position: Option<(f32, f32)>,
         property_size: (f32, f32),
     ) -> Placement {
-        let monitor = PanelRect {
-            x: 0.,
-            y: IMAGE_HEADER,
-            width,
-            height: (height - IMAGE_HEADER - IMAGE_FOOTER).max(1.),
-        };
+        let monitor = work_area(width, height);
         let (pw, ph) = property_size;
         let (x, y) = position.unwrap_or(((width - self.width) / 2., height - self.bottom_inset()));
         let top = monitor.y + 10.;

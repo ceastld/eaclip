@@ -45,87 +45,25 @@ fn frame(items: &[(ObjectId, Annotation)]) -> (Bounds, crate::transform::Rotatio
 pub fn pivot(items: &[(ObjectId, Annotation)]) -> Point {
     frame(items).1.center
 }
-#[derive(Clone, Copy)]
-pub struct RotationControl {
-    pub anchor: Point,
-    pub position: Point,
-    pub pivot: Point,
-}
+pub use crate::selection_rotation::RotationControl;
 pub fn rotation_control(
     items: &[(ObjectId, Annotation)],
     canvas: Rect,
     gap: f32,
 ) -> RotationControl {
     let (b, rotation) = frame(items);
-    let center = crate::transform::center(b);
-    // 连接点和把手一起从局部坐标转到画布坐标，不能分别使用水平外接框。
-    let candidates = [
-        (
-            Point {
-                x: center.x,
-                y: b.y,
-            },
-            Point {
-                x: center.x,
-                y: b.y - gap,
-            },
-        ),
-        (
-            Point {
-                x: center.x,
-                y: b.y + b.height,
-            },
-            Point {
-                x: center.x,
-                y: b.y + b.height + gap,
-            },
-        ),
-        (
-            Point {
-                x: b.x + b.width,
-                y: center.y,
-            },
-            Point {
-                x: b.x + b.width + gap,
-                y: center.y,
-            },
-        ),
-        (
-            Point {
-                x: b.x,
-                y: center.y,
-            },
-            Point {
-                x: b.x - gap,
-                y: center.y,
-            },
-        ),
-    ]
-    .map(|(anchor, position)| RotationControl {
-        anchor: rotation.map(anchor),
-        position: rotation.map(position),
-        pivot: center,
-    });
-    let margin = gap / 4.;
-    let left = margin.min(canvas.width as f32 / 2.);
-    let top = margin.min(canvas.height as f32 / 2.);
-    let right = canvas.width as f32 - left;
-    let bottom = canvas.height as f32 - top;
-    // 优先上边；贴近画布边缘时使用仍能完整点击的另一边。
-    candidates
-        .into_iter()
-        .find(|c| {
-            c.position.x >= left
-                && c.position.x <= right
-                && c.position.y >= top
-                && c.position.y <= bottom
-        })
-        .unwrap_or_else(|| {
-            let mut c = candidates[0];
-            c.position.x = c.position.x.clamp(left, right);
-            c.position.y = c.position.y.clamp(top, bottom);
-            c
-        })
+    // GPUI pointer coordinates are relative to the capture canvas.
+    crate::selection_rotation::control(
+        b,
+        rotation,
+        Bounds {
+            x: 0.,
+            y: 0.,
+            width: canvas.width as f32,
+            height: canvas.height as f32,
+        },
+        gap,
+    )
 }
 pub fn preview(
     before: &[(ObjectId, Annotation)],
@@ -150,12 +88,9 @@ pub fn preview(
             }
         }
         Manipulation::Rotate { pivot, angle } => {
-            if p.distance(pivot) < 1. {
+            let Some(delta) = crate::selection_rotation::delta(pivot, angle, p) else {
                 return;
-            }
-            let delta = ((p.y - pivot.y).atan2(p.x - pivot.x).to_degrees() - angle + 180.)
-                .rem_euclid(360.)
-                - 180.;
+            };
             for (_, a) in current.iter_mut() {
                 a.rotate_about(pivot, delta);
             }

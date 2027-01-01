@@ -7,8 +7,8 @@ use crate::{
 };
 use cliphost_core::{i18n::tr, HostState};
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Div, Entity, MouseButton, Stateful,
-    Subscription, Task, Timer, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, prelude::*, px, size, App, Context, Div, Entity, MouseButton, Stateful,
+    Subscription, Task, Timer, Window, WindowHandle, WindowKind, WindowOptions,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -111,25 +111,17 @@ impl TextPin {
             }
         }
         let slot = (0..OFFSETS.len()).min_by_key(|&i| occupied[i]).unwrap();
-        let bounds = Bounds::centered(None, size(px(width as f32), px(height as f32)), cx);
-        #[cfg(target_os = "macos")]
-        let bounds = {
-            // The Mac uses creation bounds directly. Offset successive pins
-            // like the Windows geometry helper so the previous pin stays reachable.
-            let delta = px(OFFSETS[slot] as f32);
-            Bounds::new(bounds.origin + gpui::point(delta, delta), bounds.size)
-        };
+        let minimum = size(px(224.), px(80.));
+        let (bounds, display) = platform::cascaded_popup_bounds(
+            size(px(width as f32), px(height as f32)), minimum, OFFSETS[slot], cx,
+        );
         let hidden = cfg!(debug_assertions) && cliphost_core::is_headless();
         let handle = cx
             .open_window(
                 WindowOptions {
-                    titlebar: None,
                     kind: WindowKind::Floating,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(224.), px(80.))),
-                    focus: false,
                     show: !cfg!(windows) && !hidden,
-                    ..Default::default()
+                    ..platform::hidden_tool_options(bounds, display, minimum, false)
                 },
                 move |window, cx| {
                     window.set_window_title(tr("文本悬浮窗", "Text pin"));

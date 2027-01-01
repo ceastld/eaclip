@@ -545,4 +545,38 @@ async fn exercise_placement(cx: &mut gpui::AsyncApp, target: AnyWindowHandle, ho
     println!(
         "AppKit list hit testing folded on leave, respected manual folding and restored on hover."
     );
+
+    // Reuse the actual list frame, a synthetic pointer and this fixture's
+    // private settings. No system cursor movement or app activation.
+    let location = |value: &str| {
+        host.settings_form_update(&serde_json::json!({
+            "configId":"clip", "values":{"MacClipboardWindowLocation":value}
+        })).unwrap();
+    };
+    let present = |cx: &mut gpui::AsyncApp, point| {
+        target.update(cx, |_, window, _| {
+            ClipboardWindow::check_position_at(window, host, display, point)
+        }).unwrap()
+    };
+    location("mouserightbottom");
+    host.apply_window_action("setPinned", true);
+    host.apply_window_action("setCollapsed", true);
+    assert_eq!(settle(cx, Some(36.)).await, folded);
+    assert!(present(cx, (88, 84)).is_none());
+    host.window_hide();
+    assert!(present(cx, (88, 84)).is_none());
+    host.request_show();
+    let expected = present(cx, (88, 84)).expect("Missing pointer placement");
+    let relocated = settle(cx, Some(558.)).await;
+    let (_, left, top) = host.macos_clipboard_position().unwrap();
+    assert!((left - expected.0).abs() < 1. && (top - expected.1).abs() < 1.);
+    assert!(host.hide_snapshot().is_pinned);
+    assert_eq!(relocated.size, normal.size);
+    assert_eq!(host.clipboard_window_size(false), (463., 558.));
+    location("na");
+    assert!(present(cx, (310, 180)).is_none());
+    assert_eq!(settle(cx, Some(558.)).await, relocated);
+    host.apply_window_action("setPinned", false);
+    settle(cx, Some(558.)).await;
+    println!("Mac clipboard reopened at the requested position and kept its expanded size.");
 }

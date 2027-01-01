@@ -58,6 +58,9 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_ocr_filter_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_document.h");
         println!("cargo:rerun-if-changed=src/macos_editor_groups.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_rotation.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_rotation_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_angle.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_style.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
@@ -73,7 +76,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_image_bar.h");
         if std::env::var_os("CARGO_FEATURE_SMOKE_TESTS").is_some() {
             build.define("RUSTSHOT_SMOKE", None);
-            for header in ["frames.h", "editor.h", "compare.h", "adjust.h", "pins.h", "save.h"] {
+            for header in ["frames.h", "editor.h", "rotation.h", "compare.h", "adjust.h", "pins.h", "save.h"] {
                 println!("cargo:rerun-if-changed=../../scripts/macos_demo/{header}");
             }
         }

@@ -224,20 +224,26 @@ impl NativeWindow {
                 ChromeCommand::Hide => {
                     self.motion = None;
                     #[cfg(target_os = "macos")]
-                    window.minimize_window();
+                    {
+                        crate::macos_window::ClipboardWindow::cancel_position(window);
+                        window.minimize_window();
+                    }
                     #[cfg(not(target_os = "macos"))]
                     platform::hide(window)?;
                 }
                 ChromeCommand::Show => {
                     self.motion = None;
-                    let collapsed = host.hide_snapshot().is_collapsed;
                     platform::set_no_activate(window, host.clipboard_no_activate())?;
-                    let size = host.clipboard_window_size(collapsed);
-                    let position = host.place_main_window_logical(size.0, size.1).or_else(|| {
-                        host.edge_show_restore_position()
-                            .map(|(x, y)| (x as i32, y as i32))
-                    });
-                    platform::set_clipboard_geometry(window, position, size, collapsed)?;
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let collapsed = host.hide_snapshot().is_collapsed;
+                        let size = host.clipboard_window_size(collapsed);
+                        let position = host.place_main_window_logical(size.0, size.1).or_else(|| {
+                            host.edge_show_restore_position()
+                                .map(|(x, y)| (x as i32, y as i32))
+                        });
+                        platform::set_clipboard_geometry(window, position, size, collapsed)?;
+                    }
                     if host.chrome_command_lifecycle_allowed(command) {
                         let explicit = host.chrome_task_explicit_presentation(task);
                         platform::show_clipboard(
@@ -246,6 +252,10 @@ impl NativeWindow {
                             explicit,
                             host.should_activate_on_show(),
                         )?;
+                        // Queue after AppKit restores a minimized list. Placement
+                        // itself must never activate the view or change its owner.
+                        #[cfg(target_os = "macos")]
+                        crate::macos_window::ClipboardWindow::present(window, host, explicit);
                         #[cfg(all(windows, feature = "fusion"))]
                         {
                             self.explicit_show = explicit.then_some(task);
@@ -255,6 +265,10 @@ impl NativeWindow {
                 ChromeCommand::Fold | ChromeCommand::Unfold => {
                     self.motion = None;
                     let collapsed = command == ChromeCommand::Fold;
+                    #[cfg(target_os = "macos")]
+                    if collapsed {
+                        crate::macos_window::ClipboardWindow::cancel_position(window);
+                    }
                     platform::set_clipboard_geometry(
                         window,
                         None,

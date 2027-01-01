@@ -751,7 +751,7 @@ static CGPathRef rseCreateFigure(RSEMark *m) {
     return path;
 }
 
-static CGRect rseInkBounds(RSEMark *m) {
+static CGRect rseLocalInkBounds(RSEMark *m) {
     CGRect box = rseBounds(m);
     if (m.tool == RSEText) {
         box = rseTextBounds(m);
@@ -783,6 +783,12 @@ static CGRect rseInkBounds(RSEMark *m) {
         CGFloat pad = rseInkWidth(m)/2;
         box = CGRectInset(box,-pad,-pad);
     }
+    return box;
+}
+
+static CGRect rseInkBounds(RSEMark *m) {
+    CGRect box = rseLocalInkBounds(m);
+    if (rseBrush(m.tool)) return box;
     return m.rotation ? CGRectApplyAffineTransform(box,rsePlacement(m)) : CGRectOffset(box,m.offset.x,m.offset.y);
 }
 
@@ -2085,6 +2091,7 @@ typedef struct {
 #import "macos_editor_loupe.h"
 #import "macos_editor_help.h"
 
+@class RSETurnDrag;
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
 @property(strong) id opaqueSource;
@@ -2101,6 +2108,9 @@ typedef struct {
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
+@property(strong) RSETurnDrag *turnDrag;
+@property(readonly) BOOL rotating;
+- (void)applyRotationDelta:(NSInteger)delta reset:(BOOL)reset;
 @property(strong) RSEMarquee *marquee;
 @property(strong) RSETextPress *textPress;
 @property BOOL bending, dashed;
@@ -2498,69 +2508,7 @@ static BOOL rseCopyString(NSString *text) {
 #import "macos_editor_vertices.h"
 #import "macos_editor_recognition_actions.h"
 
-// Use the same conservative coverage test as grouping, before AND after a
-// turn. A clipped member, a covered label or a sampling effect locks the
-// whole selection. An operation never moves just part of a closed group.
-static BOOL rseCanTurn(RSECanvas *v) {
-    return rseGroupSafe(v,v.picks) && rseGroupSelection(v,v.picks).count == v.picks.count;
-}
-
-static CGPoint rseInkCenter(CGRect box) {
-    return CGPointMake(CGRectGetMidX(box),CGRectGetMidY(box));
-}
-
-static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction action) {
-    NSInteger delta;
-    switch (action) {
-        case RSEObjectLeft15: delta = -15; break;
-        case RSEObjectRight15: delta = 15; break;
-        case RSEObjectLeft90: delta = -90; break;
-        case RSEObjectRight90: delta = 90; break;
-        case RSEObjectHalfTurn: delta = 180; break;
-        case RSEObjectResetAngle: delta = 0; break;
-        default: return nil;
-    }
-    // The bounding box of an asymmetric group can change its center on
-    // every step. Reuse a common axis while its members still share one.
-    RSEMark *first = picks.firstObject;
-    CGPoint shared = rseaAdd(first.rotationPivot,first.offset,1);
-    BOOL sameAxis = YES, sameAngle = YES, changed = delta != 0;
-    CGRect bounds = CGRectNull;
-    for (RSEMark *m in picks) {
-        if (m.rotationCount != picks.count ||
-            rseaDist(shared,rseaAdd(m.rotationPivot,m.offset,1)) > .00001) sameAxis = NO;
-        if (m.rotation != first.rotation) sameAngle = NO;
-        if (m.rotation) changed = YES;
-        bounds = CGRectUnion(bounds,rseInkBounds(m));
-    }
-    if (!changed || CGRectIsEmpty(bounds)) return nil;
-    // Resizing a label or moving an endpoint may have changed its center.
-    if (picks.count == 1 && rseaDist(shared,rseInkCenter(bounds)) > .00001) sameAxis = NO;
-    CGPoint center = sameAxis ? shared : rseInkCenter(bounds);
-    NSMutableArray *result = [NSMutableArray arrayWithCapacity:picks.count];
-    for (RSEMark *m in picks) {
-        RSEMark *copy = [m copy];
-        // Reset a rigid group around its shared axis. For independently
-        // angled members, straighten each one in place, as on Windows.
-        BOOL individual = !delta && !(sameAxis && sameAngle);
-        CGPoint pivot = individual ? rseInkCenter(rseInkBounds(m)) : center;
-        if (!sameAxis || individual) {
-            // Decompose the existing placement about the new pivot. The
-            // pivot stays fixed even after regrouping or editing one member.
-            CGPoint local = rseLocalPoint(m,pivot);
-            copy.rotationPivot = local;
-            if (m.rotation) copy.offset = rseaAdd(pivot,local,-1);
-        }
-        NSInteger next = delta ? m.rotation + delta : 0;
-        copy.rotation = next > 180 ? next-360 : next <= -180 ? next+360 : next;
-        // A member of a mixed-angle group can pass through 0° while the
-        // others keep turning. It must retain their axis for the next step.
-        copy.rotationCount = (copy.rotation || (delta && !sameAngle)) ? picks.count : 0;
-        if (!copy.rotationCount) copy.rotationPivot = CGPointZero;
-        [result addObject:copy];
-    }
-    return result;
-}
+#import "macos_editor_rotation.h"
 
 // Draw the diagonal arrows once at the current backing scale, with a
 // white outline so a light or dark screen doesn't swallow the cursor.
@@ -2800,7 +2748,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (self.lasso) { [self invoke:RSECancel]; return NO; }
     if (self.smartPass) { [self cancelSmart]; return NO; }
     if (self.eraseJob) { [self finishErase:NO]; return NO; }
-    if (self.resizeGrip || self.cornerGrab || self.textPress || self.movingVertex) {
+    if (self.rotating || self.resizeGrip || self.cornerGrab || self.textPress || self.movingVertex) {
         [self finishDrag:NO];
         return NO;
     }
@@ -2836,7 +2784,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (self.draft.tool == RSEFillBrush) [self invoke:RSECancel];
     if (self.eraseJob) [self finishErase:NO];
     if (self.erasePointerVisible) { self.erasePointerVisible = NO; self.needsDisplay = YES; }
-    if (self.resizeGrip || self.cornerGrab || self.marquee || self.textPress || self.movingVertex)
+    if (self.rotating || self.resizeGrip || self.cornerGrab || self.marquee || self.textPress || self.movingVertex)
         [self finishDrag:NO];
 }
 - (BOOL)canAdjustRectangle {
@@ -2874,6 +2822,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self.toolPresets flush];
     self.marquee = nil;
     if (self.textPress) self.editingDrag = NO;
+    if (self.rotating) {
+        self.editingDrag = NO;
+        self.preview = nil;
+        self.turnDrag = nil;
+    }
     self.textPress = nil;
     self.regionAction = nil;
     self.selecting = NO;
@@ -4043,16 +3996,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     CGFloat unit = 1/self.scale;
     CGContextSaveGState(c);
     CGContextSetLineDash(c,0,NULL,0);
-    CGContextSetLineWidth(c,1.5*unit);
-    CGContextSetStrokeColorWithColor(c,NSColor.systemTealColor.CGColor);
-    CGContextSetFillColorWithColor(c,NSColor.whiteColor.CGColor);
+    CGContextSetLineWidth(c,unit);
+    CGContextSetRGBStrokeColor(c,108./255,159./255,252./255,1);
+    CGContextSetRGBFillColor(c,108./255,159./255,252./255,1);
     if (items.count > 1) CGContextStrokeRect(c,layout.box);
     for (RSEGrip g=RSEGripNW; g<=RSEGripEnd; g++) {
         CGPoint p;
         if (![self gripPoint:g layout:layout unit:unit point:&p]) continue;
-        CGRect rect = rseDab(p,(g == self.resizeGrip ? 9 : 7)*unit);
-        CGContextFillRect(c,rect);
-        CGContextStrokeRect(c,rect);
+        CGContextFillEllipseInRect(c,rseDab(p,(g == self.resizeGrip ? 8 : 6)*unit));
     }
     CGPoint corners[4];
     if ([self cornerHandles:corners marks:items]) {
@@ -4148,17 +4099,21 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         [self.textPress drawIn:c unit:1/self.scale];
     if (self.draft.tool == RSEPolyline) [self drawVertices:self.draft context:c];
     NSArray *shown = self.marquee.selected ? nil : (self.preview ?: self.picks);
+    BOOL groupedFrame = shown.count > 1 && self.tool == RSEEdit &&
+        rseResizeAllowed(shown,self.marks,self.selection,self.shape);
     for (RSEMark *mark in shown) {
+        if (groupedFrame) break;
         CGFloat unit = 1/self.scale;
-        CGRect box = CGRectInset(rseInkBounds(mark),-3*unit,-3*unit);
+        CGContextSaveGState(c);
         CGContextSetLineDash(c,0,NULL,0);
         CGContextSetLineWidth(c,unit);
-        CGContextSetStrokeColorWithColor(c,NSColor.whiteColor.CGColor);
-        CGContextStrokeRect(c,box);
-        CGFloat dash[] = {4*unit,3*unit};
-        CGContextSetLineDash(c,0,dash,2);
-        CGContextSetStrokeColorWithColor(c,NSColor.blackColor.CGColor);
-        CGContextStrokeRect(c,box);
+        CGContextSetRGBStrokeColor(c,108./255,159./255,252./255,1);
+        RSEGripLayout layout = rseGripLayout(@[mark]);
+        if (mark.rotation) {
+            CGContextConcatCTM(c,rsePlacement(mark));
+            CGContextStrokeRect(c,layout.oriented ? layout.local : rseLocalInkBounds(mark));
+        } else CGContextStrokeRect(c,CGRectIsEmpty(layout.box) ? rseInkBounds(mark) : layout.box);
+        CGContextRestoreGState(c);
         if (mark.tool == RSEPolyline && self.picks.count == 1) [self drawVertices:mark context:c];
         if ([self showBendHandle:mark]) {
             CGPoint p = rseArrowHandle(mark);
@@ -4171,7 +4126,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         }
     }
     if (self.marquee.selected) rseDrawMarquee(c,self.marquee,1/self.scale);
-    else [self drawResizeGrips:c marks:shown];
+    else {
+        [self drawResizeGrips:c marks:shown];
+        rseDrawTurnControl(c,self,shown);
+    }
     if (self.erasePointerVisible && self.eraseTracking) [self drawEraserCursor:c];
     CGContextRestoreGState(c);
     if (shape) return;
@@ -5599,6 +5557,65 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     else [next addObjectsFromArray:unit];
     self.picks = next;
 }
+- (BOOL)rotating { return self.turnDrag != nil; }
+- (BOOL)beginTurnAt:(CGPoint)p {
+    RSETurnControl c;
+    if (!self.canEditObjects || !rseTurnControl(self,self.picks,&c) ||
+        rseaDist(c.knob,p)*self.scale > 6 || ![self containsSelectedPoint:p] ||
+        rseTouchesMask(rseDab(p,1),self.marks,nil)) return NO;
+    RSETurnDrag *t = [RSETurnDrag new];
+    t.picks = self.picks;
+    t.marks = self.marks;
+    t.source = self.source;
+    t.scope = self.groupScope;
+    t.shape = self.shape;
+    t.crop = self.selection;
+    t.frame = self.frameForImage;
+    t.revision = self.editRevision;
+    t.pivot = c.pivot;
+    self.finishClick = (RSEFinishClick){0};
+    self.chosenVertex = nil;
+    self.anchor = self.resizePointer = p;
+    self.editingDrag = YES;
+    self.turnDrag = t;
+    [self refresh];
+    return YES;
+}
+- (void)turnTo:(CGPoint)p shift:(BOOL)shift {
+    if (!rseCurrentTurn(self)) { [self finishDrag:NO]; return; }
+    self.resizePointer = p;
+    RSETurnDrag *t = self.turnDrag;
+    CGFloat z = self.scale;
+    NSInteger delta = (NSInteger)rustshot_editor_rotation_delta(t.pivot.x*z,t.pivot.y*z,
+        self.anchor.x*z,self.anchor.y*z,p.x*z,p.y*z,shift);
+    NSArray<RSEMark *> *next = rseTurnedBy(t.picks,delta,NO);
+    t.rejected = next && !rseGroupSafe(self,next);
+    self.preview = t.rejected ? nil : next;
+    RSEMark *primary = self.preview.lastObject ?: t.picks.lastObject;
+    NSInteger shown = primary.rotation;
+    NSButton *field = (NSButton *)[self.captureBar.properties viewWithTag:RSEBarAngle];
+    field.title = [NSString stringWithFormat:@"%ld°",(long)shown];
+    field.needsDisplay = YES;
+    self.hint.stringValue = t.rejected ? rseRotationBlocked() :
+        [NSString stringWithFormat:rseBarText(@"旋转 %ld°    ⇧ 吸附 15°    Esc 取消",
+            @"Rotate %ld°    ⇧ Snap to 15°    Esc Cancel"),(long)shown];
+    self.needsDisplay = YES;
+}
+- (void)applyRotationDelta:(NSInteger)delta reset:(BOOL)reset {
+    if (!self.canEditObjects) return;
+    if (!rseCanTurn(self)) {
+        self.hint.stringValue = rseBarText(@"请选择选区内未被遮挡的普通标注，不能旋转放大框或聚光灯",
+            @"Select uncovered annotations inside the selection. Magnifiers and spotlights cannot rotate.");
+        return;
+    }
+    NSArray *next = rseTurnedBy(self.picks,delta,reset);
+    if (!next) return;
+    if (!rseGroupSafe(self,next)) {
+        self.hint.stringValue = rseRotationBlocked();
+        return;
+    }
+    [self replacePicks:next];
+}
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle allowMarquee:(BOOL)allow {
     self.movingVertex = 0;
     self.chosenVertex = nil;
@@ -5684,6 +5701,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self dragPickTo:p shift:NO];
 }
 - (void)dragPickTo:(NSPoint)p shift:(BOOL)shift {
+    if (self.rotating) { [self turnTo:p shift:shift]; return; }
     if (self.textPress) {
         if (![self.textPress current:self] || !NSEqualRects(self.textPress.frame,self.frameForImage)) {
             [self finishDrag:NO];
@@ -5794,6 +5812,20 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.needsDisplay = YES;
 }
 - (void)finishDrag:(BOOL)commit {
+    if (self.rotating) {
+        BOOL valid = commit && rseCurrentTurn(self);
+        BOOL rejected = valid && self.turnDrag.rejected;
+        NSArray *next = valid ? self.preview : nil;
+        self.turnDrag = nil;
+        self.preview = nil;
+        self.editingDrag = NO;
+        if (next && rseGroupSafe(self,next)) [self replacePicks:next];
+        else {
+            [self refresh];
+            if (rejected || next) self.hint.stringValue = rseRotationBlocked();
+        }
+        return;
+    }
     if (self.textPress) {
         RSETextPress *press = self.textPress;
         self.textPress = nil;
@@ -6129,7 +6161,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (self.selecting) {
         [self dragRectangleTo:self.cropPointer shift:shift];
         self.needsDisplay = YES;
-    } else if (self.editingDrag && self.resizeGrip) {
+    } else if (self.editingDrag && (self.resizeGrip || self.rotating)) {
         [self dragPickTo:self.resizePointer shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
     } else if (self.draft && (rseShiftConstraint(self.draft.tool) ||
                (self.draft.tool == RSEHighlight && self.highlighterGesture == RSEStrokeLine))) {
@@ -6171,6 +6203,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         }
         return;
     }
+    if (self.tool == RSEEdit && event.clickCount == 1 &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption)) &&
+        NSPointInRect(viewPoint,self.frameForImage) && [self beginTurnAt:p]) return;
     // Preserve dedicated gestures such as editing a label, entering a
     // group, closing a polyline, choosing a color and moving a handle.
     if (self.captureDocument && !self.regionAction && self.canArrangeTools &&
@@ -7188,7 +7223,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             @"The original pin was cropped or protected. Finish redaction and reopen it before pinning.");
         return;
     }
-    if (tool == RSECancel && self.resizeGrip) { [self finishDrag:NO]; return; }
+    if (tool == RSECancel && (self.resizeGrip || self.rotating)) { [self finishDrag:NO]; return; }
     // Escape abandons an in-progress adjustment, keeping the committed
     // crop and annotations. One-shot capture still cancels its output.
     if (tool == RSECancel && self.selecting && !self.regionAction) {
@@ -7406,19 +7441,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     if (action >= RSEObjectLeft15) {
-        if (!rseCanTurn(self)) {
-            self.hint.stringValue = rseBarText(@"请选择选区内未被遮挡的普通标注，不能旋转放大框或聚光灯",
-                @"Select uncovered annotations inside the selection. Magnifiers and spotlights cannot rotate.");
-            return;
-        }
-        NSArray *next = rseTurned(self.picks,action);
-        if (!next) return;
-        if (!rseGroupSafe(self,next)) {
-            self.hint.stringValue = rseBarText(@"旋转会超出选区或触及保护区域，请先移动或缩小标注",
-                @"Rotation would cross a boundary or protected area. Move or shrink the selection first.");
-            return;
-        }
-        [self replacePicks:next];
+        [self applyRotationDelta:rseTurnStep(action) reset:action == RSEObjectResetAngle];
         return;
     }
     if (action >= RSEObjectGroup) { rseEditGroup(self,action); return; }
@@ -13363,9 +13386,19 @@ static int rseSmokeRotationAxis(id source) {
     return 0;
 }
 
+#import "macos_editor_rotation_smoke.h"
+
 static int rseSmokeRotation(id source) {
     int axis = rseSmokeRotationAxis(source);
     if (axis) return axis;
+    int control = rseSmokeTurnControl(source);
+    if (control) return control;
+    RSECanvas *angles = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,880,600)];
+    angles.source = source;
+    angles.overlay = YES;
+    [angles configure];
+    int panel = [angles smokeAnglePanel];
+    if (panel) return panel;
     RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     v.source = source;
     [v configure];
@@ -13389,7 +13422,7 @@ static int rseSmokeRotation(id source) {
     [v chooseObjectAction:[v.objectMenu itemWithTag:RSEObjectRight90]];
     RSEMark *turned = v.picked;
     NSData *red = rseWatermarkPixels(source,crop,v.marks,nil);
-    if (turned.rotation != 90 || !rseGripLayout(v.picks).uniform ||
+    if (turned.rotation != 90 || !rseGripLayout(v.picks).oriented ||
         !CGRectEqualToRect(rseInkBounds(turned),CGRectMake(70,24,28,68)) ||
         !rseEffectPixel(red,52,29,255,0,0) || !rseEffectPixel(red,40,36,255,255,255) ||
         rsePick(v.marks,CGPointMake(72,39),0) != turned || rsePick(v.marks,CGPointMake(60,46),0)) return 923;
