@@ -14080,8 +14080,8 @@ int rustshot_macos_canvas_smoke(void) {
             id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
             CGContextRelease(ctx);
             if (!rseSmokeApplyPin(source)) return 31;
-            int resize = rseSmokeCropResize(source);
-            if (resize) return resize;
+            int cropResize = rseSmokeCropResize(source);
+            if (cropResize) return cropResize;
             int wheel = rseSmokeSelectionWheel(source);
             if (wheel) return wheel;
             int parameters = rseSmokeParameterWheel(source);
