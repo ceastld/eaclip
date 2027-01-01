@@ -554,6 +554,43 @@ int rustshot_editor_demo(void) {
         [wrap refresh];
         [wrap layoutSubtreeIfNeeded];
         ecDemoFrame(wrap,@"wrap",0,NSMakePoint(1058,493),NO);
+        // Overlapping rounded openings use the same dim layer. Verify the
+        // real border and radius controls before capturing the comparison.
+        RSECanvas *spots = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        spots.overlay = YES;
+        spots.source = v.source;
+        spots.toolPresets = [RSEToolPresets new];
+        window.contentView = spots;
+        [spots configure];
+        spots.selection = NSMakeRect(76,42,1048,568);
+        [spots invoke:RSESpotlight];
+        if (![spots changeSpotlight:RSEWheelOpacity value:68 steps:0 wheel:nil] ||
+            ![spots changeSpotlight:RSEWheelWidth value:3 steps:0 wheel:nil] ||
+            ![spots changeSpotlight:RSEWheelRadius value:28 steps:0 wheel:nil]) return 51;
+        for (NSValue *region in @[[NSValue valueWithRect:NSMakeRect(106,145,484,118)],
+                                  [NSValue valueWithRect:NSMakeRect(106,234,322,93)],
+                                  [NSValue valueWithRect:NSMakeRect(786,124,252,252)]]) {
+            NSRect area = region.rectValue;
+            RSEMark *light = [RSEMark new];
+            light.tool = RSESpotlight;
+            light.weight = spots.weight;
+            [spots applyInkToMark:light];
+            light.start = area.origin;
+            light.end = NSMakePoint(NSMaxX(area),NSMaxY(area));
+            [spots beginMark:light shift:NO];
+            [spots commit:light];
+        }
+        [spots refresh];
+        [spots layoutSubtreeIfNeeded];
+        if (spots.marks.count != 3 || ![spots visibleCommand:RSESpotRadius] ||
+            ![spots visibleCommand:RSEEffect]) return 52;
+        ecDemoFrame(spots,@"spot",0,NSMakePoint(674,380),NO);
+        RSEParameterForm *border = spots.parameterForm;
+        if (!border || border.spec.kind != RSEWheelWidth) return 53;
+        border.value.stringValue = @"0";
+        if (!spots.parameterCommit(border) || spots.marks[0].weight || spots.marks[2].weight) return 54;
+        [spots layoutSubtreeIfNeeded];
+        ecDemoFrame(spots,@"spot",1,NSMakePoint(674,380),NO);
         int rotation = ecRotationDemo(window,v.source);
         if (rotation) return rotation;
         return frame == 228 ? 0 : 9;

@@ -54,7 +54,16 @@ static NSDictionary *rsepSizeFields(BOOL font, CGFloat value) {
     return fixed%100000 ? @{(font ? @"fontE5" : @"widthE5"):@(fixed)} :
         @{(font ? @"font" : @"widthPx"):@(fixed/100000)};
 }
+// Old files use whole percentages. Keep them readable and add fixed-point
+// fields for fractional darkness and per-hole radii.
+static CGFloat rsepDimming(NSDictionary *style) {
+    if (style[@"levelE5"]) return [style[@"levelE5"] doubleValue]/100000.;
+    return style[@"level"] ? [style[@"level"] doubleValue] : 50;
+}
+
 static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
+    if (t == RSESpotlight && [key isEqual:@"radiusE5"]) return n <= 5000000;
+    if (t == RSESpotlight && [key isEqual:@"levelE5"]) return n <= 10000000;
     if (t == RSEBox && [key isEqual:@"separate"]) return n <= 1;
     if (t == RSEBox && [@[@"cornerTL",@"cornerTR",@"cornerBR",@"cornerBL"] containsObject:key])
         return n <= 5000000;
@@ -71,6 +80,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     }
     if ([key isEqual:@"widthPx"] || [key isEqual:@"widthE5"]) {
         NSUInteger scale = [key isEqual:@"widthE5"] ? 100000 : 1;
+        if (t == RSESpotlight) return n <= 20*scale;
         if (t == RSEHighlight) return n >= 4*scale && n <= 70*scale;
         return (t == RSEPen || rseArrowTool(t) || (rseFigure(t) && t != RSEHighlightBox)) &&
             n >= scale && n <= 50*scale;
@@ -86,7 +96,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"arrow"]) return t == RSEArrow && n <= RSEADart && n != RSEALine;
     if ([key isEqual:@"dashed"]) return rseArrowTool(t) && n <= 1;
     if ([key isEqual:@"level"]) return t == RSELens ? (n == 2 || n == 3 || n == 4 || n == 6) :
-        t == RSESpotlight && (n == 30 || n == 50 || n == 70 || n == 85);
+        t == RSESpotlight && n <= 100;
     if ([key isEqual:@"font"]) return (t == RSEText || t == RSENumber) && n >= RSEFontMin && n <= RSEFontMax;
     if ([key isEqual:@"fontE5"]) return (t == RSEText || t == RSENumber) &&
         n >= RSEFontMin*100000 && n <= RSEFontMax*100000;
@@ -113,6 +123,7 @@ static BOOL rsepValid(RSETool tool, NSDictionary *style) {
         NSNumber *value = style[field];
         if (!rsepInteger(value) || !rsepValidField(tool,field,value.unsignedIntegerValue)) return NO;
     }
+    if (tool == RSESpotlight && style[@"level"] && style[@"levelE5"]) return NO;
     if (tool == RSEBox) {
         NSUInteger fields = 0;
         for (NSString *key in @[@"cornerTL",@"cornerTR",@"cornerBR",@"cornerBL",@"separate"])
@@ -180,6 +191,12 @@ static dispatch_queue_t rsepQueue(void) {
         style[@"blend"] = @(rseBlendMode(nil));
         style[@"rgb"] = @(fresh.rgb);
     }
+    if (tool == RSESpotlight && !_styles[name]) {
+        style[@"weight"] = @0;
+        style[@"rgb"] = @0xffffff;
+    }
+    if (changes[@"level"]) [style removeObjectForKey:@"levelE5"];
+    if (changes[@"levelE5"]) [style removeObjectForKey:@"level"];
     if (changes[@"rgb"]) [style removeObjectForKey:@"palette"];
     if (changes[@"palette"]) [style removeObjectForKey:@"rgb"];
     if (changes[@"weight"]) {

@@ -22,9 +22,51 @@ static BOOL rseCurrentPinRender(RSECanvas *canvas, NSUInteger revision, id sourc
         !canvas.editingDrag && !canvas.selecting && !canvas.renderCancelled;
 }
 
+static BOOL rsePinPoint(CGPoint p) {
+    return isfinite(p.x) && isfinite(p.y) && fabs(p.x) <= 1e7 && fabs(p.y) <= 1e7;
+}
+
+// Dimming and the outline are shared, but each opening owns its radius.
+// A fully dark surround or a stroke that could fill the entire opening
+// must never reveal the base by undoing a layer or replaying a region.
+static BOOL rsePinSpotlight(RSEMark *m, CGRect crop) {
+    if (!isfinite(m.level) || m.level < 0 || m.level >= 100 ||
+        !isfinite(m.weight) || m.weight < 0 || m.weight > 20 ||
+        !isfinite(m.spotRadius) || m.spotRadius < 0 || m.spotRadius > 65535 ||
+        m.rotation || m.rotationCount || m.groupPath.count || m.path || m.mosaic ||
+        m.fillRuns || m.cut || m.filled || !CGRectEqualToRect(m.filterFrame,CGRectZero) ||
+        !rsePinPoint(m.start) || !rsePinPoint(m.end) || !rsePinPoint(m.offset) ||
+        (m.opacity && (![m.opacity isKindOfClass:NSNumber.class] ||
+            m.opacity.doubleValue != rseMarkOpacity(m)))) return NO;
+    NSColor *colour = [m.colour colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!(colour.alphaComponent > 0 && colour.alphaComponent <= 1) ||
+        !isfinite(colour.redComponent) || !isfinite(colour.greenComponent) ||
+        !isfinite(colour.blueComponent)) return NO;
+    CGRect frame = rseFrame(m);
+    CGFloat side = MIN(frame.size.width,frame.size.height);
+    BOOL border = m.weight > 0 && rseMarkOpacity(m) > 0;
+    if (side < 8 || (border && side - m.weight < 2)) return NO;
+    if (!border && (!m.level || (!m.spotRadius && CGRectEqualToRect(frame,crop)))) return NO;
+    return CGRectContainsRect(crop,CGRectInset(frame,-m.weight/2,-m.weight/2));
+}
+
+static BOOL rsePinSpotlights(NSArray<RSEMark *> *marks, CGRect crop) {
+    NSUInteger count = 0;
+    RSEMark *first = nil;
+    for (RSEMark *m in marks) if (m.tool == RSESpotlight) {
+        if (++count > RSELightLimit || !rsePinSpotlight(m,crop)) return NO;
+        if (!first) first = m;
+        else if (first.level != m.level || first.weight != m.weight ||
+                 rseMarkOpacity(first) != rseMarkOpacity(m) ||
+                 ![first.colour isEqual:m.colour]) return NO;
+    }
+    return YES;
+}
+
 static BOOL rseSensitivePin(NSArray<RSEMark *> *marks, RSShape *shape, BOOL stitched,
                             BOOL applying, CGRect crop, CGRect full) {
     if (shape || stitched || (applying && !CGRectEqualToRect(crop,full))) return YES;
+    if (!rsePinSpotlights(marks,crop)) return YES;
     for (RSEMark *m in marks) {
         if (rseProtected(m) || m.mosaic || m.fillRuns || m.cut || m.filled ||
             (m.tool == RSEText && (m.decoration.background || !rseValidDecoration(rseDecoration(m)))) ||
@@ -35,10 +77,6 @@ static BOOL rseSensitivePin(NSArray<RSEMark *> *marks, RSShape *shape, BOOL stit
 
 static BOOL rsePinStroke(RSETool tool) {
     return tool == RSEPen || tool == RSEHighlight || tool == RSEPolyline;
-}
-
-static BOOL rsePinPoint(CGPoint p) {
-    return isfinite(p.x) && isfinite(p.y) && fabs(p.x) <= 1e7 && fabs(p.y) <= 1e7;
 }
 
 // Rebase only the current samples. Neither the mutable array, nor a cached
@@ -80,6 +118,9 @@ static BOOL rsePinCopyStroke(RSEMark *m, RSEMark *layer, CGRect crop) {
 // an eraser mask, or text from a mark that no longer draws that text.
 static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     switch (m.tool) {
+        case RSESpotlight:
+            if (!rsePinSpotlight(m,crop)) return nil;
+            break;
         case RSEArrow: case RSELine: case RSEBox: case RSEOval:
         case RSETriangle: case RSEDiamond: case RSEStar: case RSEText:
         case RSEPen: case RSEPolyline: case RSENumber:
@@ -93,7 +134,7 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         (rseHighlighter(m.tool) && rseMarkOpacity(m) == 100) ||
         !rsePinPoint(m.start) || !rsePinPoint(m.end) || !rsePinPoint(m.offset) ||
         m.mosaic || m.fillRuns || m.cut || m.filled || !m.colour ||
-        !rseMarkOpacity(m) || !(m.weight > 0) || !isfinite(m.weight) ||
+        (m.tool != RSESpotlight && (!rseMarkOpacity(m) || !(m.weight > 0))) || !isfinite(m.weight) ||
         m.rotation < -180 || m.rotation > 180 ||
         (m.rotation && !m.rotationCount) || m.rotationCount > 256 ||
         (m.rotationCount && (!isfinite(m.rotationPivot.x) || !isfinite(m.rotationPivot.y)))) return nil;
@@ -110,7 +151,10 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     if (!(colour.alphaComponent > 0)) return nil;
     RSEMark *layer = [RSEMark new];
     layer.tool = m.tool;
-    if (m.tool == RSEBox) {
+    if (m.tool == RSESpotlight) {
+        layer.level = m.level;
+        layer.spotRadius = m.spotRadius;
+    } else if (m.tool == RSEBox) {
         if (!rseValidCorners(m.corners)) return nil;
         layer.corners = m.corners;
     }
@@ -186,7 +230,7 @@ static RSEPinDocument *rseBuildPinDocument(CGImageRef source, CGRect crop, NSArr
         !CGRectEqualToRect(crop,CGRectIntegral(crop)) ||
         !CGRectContainsRect(CGRectMake(0,0,CGImageGetWidth(source),CGImageGetHeight(source)),crop)) return nil;
     // Charge storage and per-object overhead before allocating any image.
-    if (!rseGroupTree(marks,NULL)) return nil;
+    if (!rseGroupTree(marks,NULL) || !rsePinSpotlights(marks,crop)) return nil;
     NSUInteger metadata = 4096 + 1024*marks.count;
     // Preflight before duplicating any arrays. Charge the boxed sample,
     // array slot and a worst-case cubic even for a currently raw stroke.
@@ -255,7 +299,7 @@ static BOOL rseResumePin(RSECanvas *canvas, RSEPinDocument *document) {
     // Rebuild only safe add operations in visible stacking order. Undo may
     // remove all visible ink, never undo the crop or resurrect deleted marks.
     NSUInteger high = 0;
-    if (!rseGroupTree(document.marks,&high)) return NO;
+    if (!rseGroupTree(document.marks,&high) || !rsePinSpotlights(document.marks,canvas.selection)) return NO;
     NSArray<RSEMark *> *layers = [[NSArray alloc] initWithArray:document.marks copyItems:YES];
     NSMutableSet *included = [NSMutableSet set];
     NSArray<RSEMark *> *marks = @[];

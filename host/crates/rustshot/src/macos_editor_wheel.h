@@ -12,6 +12,13 @@
 }
 - (void)wheelNotice:(uint32_t)parameter {
     RSEMark *m = self.picked;
+    if (self.effectTool == RSESpotlight) {
+        NSString *label = parameter == RSEWheelOpacity ? rseBarText(@"暗度",@"Dimming") :
+            parameter == RSEWheelRadius ? rseBarText(@"圆角",@"Radius") : rseBarText(@"边框线宽",@"Border width");
+        self.hint.stringValue = [NSString stringWithFormat:@"%@  %g%@",label,
+            [self spotValue:parameter mark:self.draft ?: m],parameter == RSEWheelOpacity ? @"%" : @" px"];
+        return;
+    }
     if (parameter == RSEWheelRadius) {
         RSEBoxCorners c = m ? m.corners : self.boxCorners;
         if (m.tool != RSEBox) for (RSEMark *item in self.picks)
@@ -32,9 +39,12 @@
 - (BOOL)wheelParameterAt:(NSPoint)point delta:(CGFloat)delta precise:(BOOL)precise
                    flags:(NSEventModifierFlags)flags time:(NSTimeInterval)time {
     BOOL shift = (flags & NSEventModifierFlagShift) != 0;
+    BOOL control = (flags & NSEventModifierFlagControl) != 0;
+    BOOL spotlight = self.effectTool == RSESpotlight;
     if ((!self.overlay && !(flags & NSEventModifierFlagOption)) ||
-        (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) ||
-        !delta || !isfinite(delta) || !isfinite(time) || !self.source || !self.canArrangeTools ||
+        (flags & NSEventModifierFlagCommand) || (control && !spotlight) ||
+        !delta || !isfinite(delta) || !isfinite(time) || !self.source ||
+        !(spotlight ? self.canAdjustSpots : self.canArrangeTools) ||
         self.rendering || self.marquee || self.stitchJob || self.pinAccess.revoked ||
         self.captureBar.flyout || self.captureBar.moving || self.automatic || self.regionAction ||
         (self.window && (!self.window.isKeyWindow || self.window.firstResponder != self)) ||
@@ -50,16 +60,18 @@
     if (picks.count && self.tool != RSEEdit) return NO;
     // As on Windows, Shift targets just rectangles within a mixed group.
     RSETool tool = shift && self.hasCornerTarget ? RSEBox : (picks.count ? self.picked.tool : self.tool);
-    uint32_t parameter = rustshot_editor_wheel_value(rsepKeys()[@(tool)].UTF8String,shift,0,0).parameter;
+    uint32_t parameter = rustshot_editor_wheel_value(rsepKeys()[@(tool)].UTF8String,shift,control,0,0).parameter;
     if (!parameter || (!picks.count && parameter == RSEWheelWidth &&
         rseFigure(tool) && self.figureFilled)) return NO;
     for (RSEMark *m in picks) {
         if (rseProtected(m) || m.cut) return NO;
+        if (spotlight) continue;
+        if (m.tool == RSESpotlight) return NO;
         if (parameter == RSEWheelRadius && m.tool != RSEBox) continue;
         // Different types of pen/line can be adjusted together, but mixing
         // a label and a shape must not silently change two different units.
         if ((parameter == RSEWheelWidth && m.filled) ||
-            rustshot_editor_wheel_value(rsepKeys()[@(m.tool)].UTF8String,shift,0,0).parameter != parameter)
+            rustshot_editor_wheel_value(rsepKeys()[@(m.tool)].UTF8String,shift,control,0,0).parameter != parameter)
             return NO;
     }
 
@@ -80,6 +92,18 @@
     int32_t steps = rustshot_editor_wheel_steps(&fraction,precise ? delta/14. : delta);
     burst.remainder = fraction;
     if (!steps) return YES;
+    if (spotlight) {
+        if (![self changeSpotlight:parameter value:0 steps:steps wheel:burst]) {
+            self.parameterWheel = nil;
+            self.hint.stringValue = rseBarText(@"请让聚光区域避开遮盖和孔洞。",
+                @"Keep spotlights clear of protected regions and cutouts.");
+            return YES;
+        }
+        burst.revision = self.editRevision;
+        burst.targets = self.picks;
+        [self wheelNotice:parameter];
+        return YES;
+    }
 
     // Verify original and proposed ink, including glyph bounds after changing
     // the font, rotated strokes, polygon holes and immutable privacy layers.
@@ -97,7 +121,7 @@
             RSEBoxCorners current = m ? m.corners : self.boxCorners, adjusted = current;
             if (!rseValidCorners(current)) return YES;
             for (int k=0;k<4;k++) {
-                RSEWheelValue out = rustshot_editor_wheel_value(key.UTF8String,true,current.values[k],steps);
+                RSEWheelValue out = rustshot_editor_wheel_value(key.UTF8String,true,false,current.values[k],steps);
                 if (out.parameter != RSEWheelRadius) return YES;
                 adjusted.values[k] = out.value;
             }
@@ -113,7 +137,7 @@
             continue;
         }
         CGFloat current = [self wheelValue:parameter mark:m];
-        RSEWheelValue out = rustshot_editor_wheel_value(key.UTF8String,false,current,steps);
+        RSEWheelValue out = rustshot_editor_wheel_value(key.UTF8String,false,false,current,steps);
         if (out.parameter != parameter) return YES;
         if (out.value == current) continue;
         if (m) {

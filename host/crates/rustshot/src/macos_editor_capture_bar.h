@@ -219,13 +219,17 @@
             rseDeleteVertex(self);
     } else if (item.tag == RSEBarSize) {
         [self editSelectionSize:item];
+    } else if (item.tag == RSESpotRadius) {
+        if (item.superview == bar.properties && !bar.properties.hidden && self.canAdjustSpots &&
+            [[item.cell representedObject] isEqual:self.annotationContext])
+            [self editParameterFor:RSEWheelRadius];
     } else if (item.tag == RSEBoxRadius) {
         [self editCorners];
     } else if (item.tag == RSEToolbarMore) {
         [[self captureMoreMenu] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
     } else if (item.tag == RSEBarSwatch) {
         if (!self.allowsCustomColour) return;
-        RSEColourForm *form = [[RSEColourForm alloc] initWithColour:self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]
+        RSEColourForm *form = [[RSEColourForm alloc] initWithColour:self.activeInk
             opacity:self.currentOpacity cover:self.tool == RSECover];
         form.hex.stringValue = [NSString stringWithFormat:@"#%06X",rseColourRGB(item.swatch)];
         [form controlTextDidChange:nil];
@@ -338,6 +342,25 @@
         item.title = rseBarText(@"外观  ⌄",@"Style  ⌄");
         item.image = nil;
         item.selectedTool = rsfEnabled(self.finishStyle);
+    } else if (tag == RSESpotRadius) {
+        [item.cell setRepresentedObject:self.annotationContext];
+        item.enabled = self.canAdjustSpots;
+        item.image = nil;
+        CGFloat radius = [self spotValue:RSEWheelRadius mark:self.draft ?: self.picked];
+        item.title = [NSString stringWithFormat:rseBarText(@"圆角 %.4g",@"R %.4g"),radius];
+        item.accessibilityLabel = item.toolTip = rseBarText(@"聚光灯圆角 · 按住 ⇧ 滚动调整",
+            @"Spotlight radius · Hold ⇧ and scroll to adjust");
+    } else if (tag == RSEEffect && self.effectTool == RSESpotlight) {
+        [item.cell setRepresentedObject:self.annotationContext];
+        item.image = nil;
+        __weak RSECanvas *weak = self;
+        __weak RSEBarButton *button = item;
+        item.secondaryClick = ^{
+            RSECanvas *v = weak;
+            RSEBarButton *anchor = button;
+            if (v.canAdjustSpots && anchor.enabled && anchor.superview == v.captureBar.properties)
+                [v.effectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:anchor];
+        };
     } else if (tag == RSEBoxRadius) {
         item.enabled = self.canEditCorners;
         item.image = nil;
@@ -351,7 +374,7 @@
             RSECanvas *v = weak;
             if (!v || !v.canArrangeTools || ![v commandForTag:RSEWeight].enabled) return;
             RSETool kind = v.picked ? v.picked.tool : v.tool;
-            if (kind == RSEHighlightBox || v.picks.count) return;
+            if (kind == RSEHighlightBox || v.picks.count || (kind == RSESpotlight && !v.canAdjustSpots)) return;
             [v invoke:RSEWeight];
         };
     } else if (tag == RSEColour) {
@@ -364,6 +387,7 @@
 }
 - (CGFloat)stripItemWidth:(NSInteger)tag height:(CGFloat)height {
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
+    if (tag == RSESpotRadius) return 76;
     return tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
         tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
         tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
@@ -392,7 +416,7 @@
         }
         item.frame = tag == RSEBarAngle ? NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle) ||
+        if (old && old.tag == tag && ((tag != RSEBarEditText && tag != RSEBarAngle && tag != RSESpotRadius && tag != RSEEffect) ||
             [[old.cell representedObject] isEqual:[item.cell representedObject]]) && (tag != RSEBarDeleteVertex ||
             ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
@@ -611,6 +635,7 @@
             }
             for (NSNumber *tag in @[@(RSEWeight),@(RSEArrowStyle),@(RSEEffect)])
                 if ([self commandForTag:tag.integerValue].enabled) [properties addObject:tag];
+            if (tool == RSESpotlight) [properties addObject:@(RSESpotRadius)];
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
         if (self.hasBlendTarget) {

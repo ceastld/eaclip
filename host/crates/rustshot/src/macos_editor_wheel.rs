@@ -7,7 +7,7 @@ use crate::{
 };
 use std::ffi::{c_char, CStr};
 
-fn route(name: &[u8], shift: bool) -> Option<(Tool, Parameter)> {
+fn route(name: &[u8], shift: bool, control: bool) -> Option<(Tool, Parameter)> {
     let tool = match name {
         b"pen" => Tool::Pen,
         b"highlighter" => Tool::Highlighter,
@@ -20,15 +20,17 @@ fn route(name: &[u8], shift: bool) -> Option<(Tool, Parameter)> {
         b"polyline" => Tool::Polyline,
         b"text" => Tool::Text,
         b"serial" => Tool::Serial,
+        b"spotlight" => Tool::Spotlight,
         b"highlighterRect" => Tool::HighlighterRect,
         _ => return None,
     };
-    // Shift may translate vertical scroll to horizontal pan in AppKit. Keep
-    // that gesture reserved except where there are actual corner controls.
-    if shift && tool != Tool::Rectangle {
+    // Keep system gestures reserved outside tools with matching controls.
+    if (shift && !matches!(tool, Tool::Rectangle | Tool::Spotlight))
+        || (control && tool != Tool::Spotlight)
+    {
         return None;
     }
-    Some((tool, Parameter::for_tool(tool, shift, false)?))
+    Some((tool, Parameter::for_tool(tool, shift, control)?))
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -44,6 +46,7 @@ struct Change {
 unsafe extern "C" fn rustshot_editor_wheel_value(
     key: *const c_char,
     shift: bool,
+    control: bool,
     value: f64,
     steps: i32,
 ) -> Change {
@@ -51,7 +54,7 @@ unsafe extern "C" fn rustshot_editor_wheel_value(
         return Change::default();
     }
     let name = unsafe { CStr::from_ptr(key) }.to_bytes();
-    let Some((tool, parameter)) = route(name, shift) else {
+    let Some((tool, parameter)) = route(name, shift, control) else {
         return Change::default();
     };
     let kind = match parameter {
@@ -112,7 +115,9 @@ fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
         b"blur" => (Blur, Parameter::Block),
         b"mosaicBrush" => (MosaicBrush, Parameter::Width),
         b"blurBrush" => (BlurBrush, Parameter::Width),
-        _ => route(name, false)?,
+        b"spotlightWidth" => (Spotlight, Parameter::Width),
+        b"spotlightRadius" => (Spotlight, Parameter::Radius),
+        _ => route(name, false, false)?,
     };
     let (mut min, mut max) = parameter.limits(tool)?;
     // Keep the existing AppKit brush and privacy minima. A committed filter
@@ -132,6 +137,7 @@ fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
             6
         }
         (Blur, _) => 6,
+        (Spotlight, Parameter::Radius) => 3,
         (_, Parameter::Width) => 1,
         (_, Parameter::Font) => 2,
         (_, Parameter::Opacity) => 4,
@@ -141,12 +147,22 @@ fn numeric_spec(name: &[u8], current: f32) -> Option<NumericSpec> {
         kind,
         min: min.min(current),
         max: max.max(current),
-        integer: u32::from(kind >= 4),
+        integer: u32::from(kind >= 4 && tool != Spotlight),
         panel_width: POPUP_SIZE.0,
         panel_height: POPUP_SIZE.1,
         ..Default::default()
     };
-    for (_, _, value) in presets(parameter, tool) {
+    let choices: &[(&str, &str, f32)] = if parameter == Parameter::Radius {
+        use crate::rectangle_corners::PRESETS;
+        &[
+            ("corner0", "0", PRESETS[0]),
+            ("corner8", "8", PRESETS[1]),
+            ("corner20", "20", PRESETS[2]),
+        ]
+    } else {
+        presets(parameter, tool)
+    };
+    for (_, _, value) in choices {
         if (min..=max).contains(value) && spec.count < spec.presets.len() as u32 {
             spec.presets[spec.count as usize] = *value;
             spec.count += 1;
@@ -205,6 +221,54 @@ unsafe extern "C" fn rustshot_editor_parameter_value(
 mod numeric_tests {
     use super::*;
     #[test]
+    fn macos_spotlight_wheel_uses_the_shared_parameter_routes() {
+        let adjust = |shift, control, value, steps| {
+            let change = unsafe {
+                rustshot_editor_wheel_value(c"spotlight".as_ptr(), shift, control, value, steps)
+            };
+            (change.parameter, change.value)
+        };
+        assert_eq!(adjust(false, false, 50.4, 1), (4, 51.));
+        assert_eq!(adjust(false, false, 0., -1), (4, 0.));
+        assert_eq!(adjust(false, false, 98., 4), (4, 100.));
+        assert_eq!(adjust(false, true, 1., -2), (1, 0.));
+        assert_eq!(adjust(false, true, 19.5, 1), (1, 20.));
+        assert_eq!(adjust(true, false, 49., 2), (3, 50.));
+        assert_eq!(adjust(true, true, 80., -1), (3, 79.));
+        assert_eq!(adjust(true, true, 80., 1), (3, 80.));
+        assert!(route(b"rectangle", false, true).is_none());
+        assert!(route(b"pen", true, true).is_none());
+    }
+
+    #[test]
+    fn macos_spotlight_forms_allow_zero_fractional_and_scaled_values() {
+        for (key, kind, max) in [
+            (&b"spotlight"[..], 4, 100.),
+            (b"spotlightWidth", 1, 20.),
+            (b"spotlightRadius", 3, 50.),
+        ] {
+            let spec = numeric_spec(key, 0.).unwrap();
+            assert_eq!(
+                (spec.kind, spec.min, spec.max, spec.integer),
+                (kind, 0., max, 0)
+            );
+            let parse = |t: &[u8]| unsafe {
+                rustshot_editor_parameter_value(&spec, t.as_ptr(), t.len(), 0.)
+            };
+            assert_eq!(parse(b"0"), 0.);
+            assert_eq!(parse(b"7.625"), 7.625);
+            assert!(parse(b"-1").is_nan());
+            assert!(parse(b"101").is_nan());
+        }
+        let spec = numeric_spec(b"spotlightRadius", 87.).unwrap();
+        assert_eq!(spec.max, 87.);
+        assert_eq!(
+            &spec.presets[..spec.count as usize],
+            &crate::rectangle_corners::PRESETS
+        );
+    }
+
+    #[test]
     fn numeric_panels_share_bounds_presets_and_slider_precision() {
         let spec = numeric_spec(b"rectangle", 4.).unwrap();
         assert_eq!((spec.panel_width, spec.panel_height), (300., 232.));
@@ -242,7 +306,8 @@ mod tests {
     #[test]
     fn shared_routes_resize_text_strokes_corners_and_highlight_opacity() {
         fn change(name: &CStr, shift: bool, value: f64, steps: i32) -> (u32, f64) {
-            let out = unsafe { rustshot_editor_wheel_value(name.as_ptr(), shift, value, steps) };
+            let out =
+                unsafe { rustshot_editor_wheel_value(name.as_ptr(), shift, false, value, steps) };
             (out.parameter, out.value)
         }
         for key in [
@@ -284,11 +349,11 @@ mod tests {
             c"unknown",
         ] {
             assert_eq!(
-                unsafe { rustshot_editor_wheel_value(key.as_ptr(), false, 10., 2) },
+                unsafe { rustshot_editor_wheel_value(key.as_ptr(), false, false, 10., 2) },
                 Change::default()
             );
         }
-        assert!(route(b"text", true).is_none());
+        assert!(route(b"text", true, false).is_none());
         let mut rest = 0.;
         for (delta, expected) in [
             (0.5, 0),

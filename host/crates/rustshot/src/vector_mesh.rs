@@ -2,6 +2,7 @@
 //! 模型保留曲线，网格不包含图像像素；显示比例变化时边缘按设备像素重新抗锯齿。
 use crate::{
     annotation::{Point, Style},
+    spotlight_contours::{self, point_from, signed_area},
     vector_path::{Span, VectorPath},
     Result,
 };
@@ -10,10 +11,7 @@ use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, StrokeOptions,
     StrokeTessellator, StrokeVertex, VertexBuffers,
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 #[derive(Default)]
 pub struct VectorMesh {
     pub vertices: Vec<Point>,
@@ -42,12 +40,6 @@ const DRAFT_PIECE_SPANS: usize = 32;
 /// 描边曲线与圆头／圆角连接的细分容差（全屏物理像素）。与 `VectorPath::flattened`
 /// 的 0.03 px 一致，铅笔拟合已为它预留误差预算；更细只会成倍增加顶点而看不出差别。
 const STROKE_TOLERANCE: f32 = 0.03;
-fn signed_area(a: Point, b: Point, c: Point) -> f32 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-}
-fn point_from(p: lyon_path::math::Point) -> Point {
-    Point { x: p.x, y: p.y }
-}
 fn polygon(points: &[Point]) -> Path {
     let mut builder = Path::builder();
     if let Some(first) = points.first() {
@@ -62,60 +54,12 @@ fn polygon(points: &[Point]) -> Path {
 impl VectorMesh {
     /// 一次填充所有同绕向轮廓，重叠区域只覆盖一次；不隐式增加描边。
     pub fn fill_contours(contours: &[Vec<Point>]) -> Result<Self> {
-        let mut builder = Path::builder();
-        for contour in contours {
-            if contour.len() < 3 {
-                continue;
-            }
-            builder.begin(point(contour[0].x, contour[0].y));
-            for p in &contour[1..] {
-                builder.line_to(point(p.x, p.y));
-            }
-            builder.end(true);
-        }
-        let mut mesh = VertexBuffers::<Point, u32>::new();
-        FillTessellator::new()
-            .tessellate_path(
-                &builder.build(),
-                &FillOptions::default()
-                    .with_fill_rule(FillRule::NonZero)
-                    .with_tolerance(0.01),
-                &mut BuffersBuilder::new(&mut mesh, |v: FillVertex| point_from(v.position())),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(Self::from_buffers(mesh))
+        spotlight_contours::fill_contours(contours).map(Self::from_buffers)
     }
 
     /// 已经消去内部交线的闭合边界，保留外环/内环绕向。
     pub fn boundary_contours(&self) -> Result<Vec<Vec<Point>>> {
-        let mut outgoing = HashMap::<u32, Vec<u32>>::new();
-        for &(a, b) in &self.edges {
-            outgoing.entry(a).or_default().push(b);
-        }
-        let mut contours = Vec::new();
-        for &(start, _) in &self.edges {
-            while outgoing.get(&start).is_some_and(|v| !v.is_empty()) {
-                let mut contour = Vec::new();
-                let mut current = start;
-                loop {
-                    contour.push(self.vertices[current as usize]);
-                    current = outgoing
-                        .get_mut(&current)
-                        .and_then(Vec::pop)
-                        .ok_or("矢量边界未闭合")?;
-                    if current == start {
-                        break;
-                    }
-                    if contour.len() > self.edges.len() {
-                        return Err("矢量边界连接异常".into());
-                    }
-                }
-                if contour.len() >= 3 {
-                    contours.push(contour);
-                }
-            }
-        }
-        Ok(contours)
+        spotlight_contours::boundary_contours(&self.vertices, &self.edges)
     }
 
     pub fn build(path: &VectorPath, style: Style, dashed_arrow: bool) -> Result<Self> {
@@ -394,30 +338,7 @@ impl VectorMesh {
     }
 
     fn from_buffers(mut mesh: VertexBuffers<Point, u32>) -> Self {
-        let mut edges = HashMap::new();
-        for t in mesh.indices.chunks_exact_mut(3) {
-            if signed_area(
-                mesh.vertices[t[0] as usize],
-                mesh.vertices[t[1] as usize],
-                mesh.vertices[t[2] as usize],
-            ) < 0.
-            {
-                t.swap(1, 2);
-            }
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                let key = (a.min(b), a.max(b));
-                match edges.entry(key) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Some((a, b)));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        e.insert(None);
-                    }
-                }
-            }
-        }
-        let mut edges: Vec<_> = edges.into_values().flatten().collect();
-        edges.sort_unstable();
+        let edges = spotlight_contours::outer_edges(&mut mesh);
         let mut normals = vec![Point { x: 0., y: 0. }; mesh.vertices.len()];
         let mut sides = vec![Vec::new(); mesh.vertices.len()];
         for &(a, b) in &edges {

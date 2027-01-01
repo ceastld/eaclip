@@ -627,7 +627,14 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
         field(
             "MaskSensitiveText",
             tr("遮挡疑似密码和密钥", "Mask passwords & keys"),
-            tr("在收藏列表和收藏侧栏中模糊遮挡疑似密码和密钥。剪贴板历史、悬浮预览和编辑框显示原文。", "Blur suspected passwords and keys in favorites lists and the favorites sidebar. Clipboard history, hover previews and editors show the original text."),
+            if cfg!(target_os = "macos") {
+                tr(
+                    "遮挡收藏、收藏侧栏和搜索结果中的疑似密码和密钥。历史列表和编辑框仍可能显示原文。复制提示隐藏内容，悬停预览受到限制。开启遮挡会停止跨设备自动同步，关闭遮挡后需手动重新开启同步。",
+                    "Mask suspected passwords and keys in favorites, the favorites sidebar and search results. History and editors may still show the original text. Copy notifications hide their contents and hover previews are limited. Automatic clipboard sync stops. Turn sync back on manually after turning masking off.",
+                )
+            } else {
+                tr("在收藏列表和收藏侧栏中模糊遮挡疑似密码和密钥。剪贴板历史、悬浮预览和编辑框显示原文。", "Blur suspected passwords and keys in favorites lists and the favorites sidebar. Clipboard history, hover previews and editors show the original text.")
+            },
             tr("常规", "General"),
             "boolean",
             28,

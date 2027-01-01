@@ -4,6 +4,7 @@ use crate::{
     annotation::{distance_to_segment, Annotation, Point, Style, Tool},
     capture::Image,
     geometry::Rect,
+    spotlight_contours::rounded_hole,
     vector_mesh::VectorMesh,
     vector_path::VectorPath,
     Result,
@@ -53,18 +54,7 @@ impl SpotlightGeometry {
                 continue;
             }
             let rotation = a.rotation_transform();
-            let mut contour: Vec<_> = VectorPath::rectangle(b, a.style.radius)
-                .flattened()
-                .iter()
-                .map(|&(p, _)| rotation.map(p))
-                .collect();
-            if contour.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
-                return Err("聚光灯坐标不是有限数值".into());
-            }
-            if area(&contour) < 0. {
-                contour.reverse();
-            }
-            contours.push(contour);
+            contours.push(rounded_hole(b, a.style.radius, |p| rotation.map(p))?);
         }
         // NonZero 同绕向填充是真正并集；重叠孔不会形成 EvenOdd 反转。
         let union = VectorMesh::fill_contours(&contours)?;
@@ -175,16 +165,6 @@ impl SpotlightGeometry {
 
 fn p(x: f32, y: f32) -> Point {
     Point { x, y }
-}
-
-fn area(contour: &[Point]) -> f32 {
-    contour
-        .iter()
-        .zip(contour.iter().cycle().skip(1))
-        .take(contour.len())
-        .map(|(a, b)| a.x * b.y - a.y * b.x)
-        .sum::<f32>()
-        * 0.5
 }
 
 /// 凸孔的 Sutherland–Hodgman 裁剪；圆角折线和旋转均保持原来的绕向。

@@ -15,6 +15,7 @@ extern float rustshot_editor_parameter_value(const RSEParameterSpec *,const uint
 static NSString *rseParameterLabel(uint32_t kind) {
     switch (kind) {
         case RSEWheelWidth: return rseBarText(@"线宽",@"Line width");
+        case RSEWheelRadius: return rseBarText(@"圆角",@"Radius");
         case RSEWheelFont: return rseBarText(@"字号",@"Font size");
         case RSEWheelOpacity: return rseBarText(@"不透明度",@"Opacity");
         case RSEParameterDiameter: return rseBarText(@"直径",@"Diameter");
@@ -30,6 +31,7 @@ static NSString *rseNumberText(float value) {
 
 @interface RSEParameterForm : NSView <NSTextFieldDelegate>
 @property RSEParameterSpec spec;
+@property(copy) NSString *label;
 @property float seed, draft;
 @property BOOL mixed;
 @property(strong) NSTextField *value, *notice;
@@ -38,23 +40,26 @@ static NSString *rseNumberText(float value) {
 @property(strong) NSMutableArray<NSButton *> *choices;
 @property float fraction;
 @property NSTimeInterval lastScroll;
-- (instancetype)initWithSpec:(RSEParameterSpec)spec value:(float)value mixed:(BOOL)mixed count:(NSUInteger)count;
+- (instancetype)initWithSpec:(RSEParameterSpec)spec value:(float)value mixed:(BOOL)mixed count:(NSUInteger)count spotlight:(BOOL)spotlight;
 - (void)refreshDraft:(id)sender;
 - (void)slide:(NSSlider *)sender;
 - (void)choose:(NSButton *)sender;
 @end
 
 @implementation RSEParameterForm
-- (instancetype)initWithSpec:(RSEParameterSpec)s value:(float)value mixed:(BOOL)mixed count:(NSUInteger)count {
+- (instancetype)initWithSpec:(RSEParameterSpec)s value:(float)value mixed:(BOOL)mixed count:(NSUInteger)count spotlight:(BOOL)spotlight {
     self = [super initWithFrame:NSMakeRect(0,0,s.width,s.height)];
     if (!self) return nil;
     _spec = s;
     _seed = value;
     _mixed = mixed;
     CGFloat w = s.width, top = s.height;
-    NSString *label = rseParameterLabel(s.kind);
-    NSString *caption = count ? [NSString stringWithFormat:rseBarText(@"%@ · 已选 %lu 项",@"%@ · %lu selected"),
-        label,(unsigned long)count] : [NSString stringWithFormat:rseBarText(@"%@ · 下一笔",@"%@ · Next mark"),label];
+    _label = spotlight && s.kind == RSEWheelOpacity ? rseBarText(@"暗度",@"Dimming") :
+        spotlight && s.kind == RSEWheelWidth ? rseBarText(@"边框线宽",@"Border width") : rseParameterLabel(s.kind);
+    NSString *caption = spotlight && s.kind != RSEWheelRadius ?
+        [NSString stringWithFormat:rseBarText(@"聚光灯 · %@",@"Spotlight · %@"),_label] :
+        count ? [NSString stringWithFormat:rseBarText(@"%@ · 已选 %lu 项",@"%@ · %lu selected"),
+            _label,(unsigned long)count] : [NSString stringWithFormat:rseBarText(@"%@ · 下一笔",@"%@ · Next mark"),_label];
     NSTextField *title = [NSTextField labelWithString:caption];
     title.frame = NSMakeRect(16,top-40,w-128,22);
     title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
@@ -65,7 +70,7 @@ static NSString *rseNumberText(float value) {
     _value.delegate = self;
     _value.stringValue = mixed ? @"" : rseNumberText(value);
     _value.placeholderString = mixed ? rseBarText(@"混合",@"Mixed") : @"";
-    _value.accessibilityLabel = label;
+    _value.accessibilityLabel = _label;
     _value.target = self;
     _value.action = @selector(confirm:);
     [self addSubview:_value];
@@ -73,7 +78,7 @@ static NSString *rseNumberText(float value) {
         target:self action:@selector(slide:)];
     _slider.frame = NSMakeRect(13,top-78,w-26,24);
     _slider.continuous = YES;
-    _slider.accessibilityLabel = label;
+    _slider.accessibilityLabel = _label;
     [self addSubview:_slider];
     for (int i=0; i<2; i++) {
         NSString *unit = s.kind == RSEWheelOpacity ? @"%" : @" px";

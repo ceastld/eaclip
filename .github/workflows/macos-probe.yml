@@ -261,6 +261,12 @@ jobs:
           grep -F 'macos_pin_color_processes_immutable_base_without_alpha_leaks ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_color_history_accounts_for_evicted_bases_and_clears_private_steps ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_rotation_handle_turns_both_ends_about_the_displayed_center ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_spotlight_rounded_overlap_has_no_internal_seam ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_spotlight_enclosed_island_keeps_opposite_winding ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_spotlight_live_drags_preserve_negative_origins_and_scaled_radii ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_spotlight_rejects_invalid_input_before_any_callback ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_spotlight_wheel_uses_the_shared_parameter_routes ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_spotlight_forms_allow_zero_fractional_and_scaled_values ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_rotation_handle_switches_edges_inside_offset_and_tiny_viewports ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_rotation_delta_snaps_relative_to_press_and_wraps_across_the_seam ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_rotation_rejects_invalid_outputs_clicks_and_pivot_crossings ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -442,6 +448,10 @@ jobs:
           grep -F 'Rotation handle turned 23 degrees, snapped on Shift, retained pin layers and cancelled stale or protected drags.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Rotated selection grips followed local edges and preserved the opposite anchor after resizing text and shapes.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Angle popup applied presets, relative turns and reset while rejecting stale and protected selections.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Spotlight pin layers survived reopening and flattened opaque, protected and oversized documents.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Rounded spotlights exported one exterior border, no overlap seams and a clean zero-width zero-dimming image.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Spotlight controls shared dimming, width and color, preserved local radii and rejected stale or protected edits.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Spotlight wheel bursts, draft cancellation, undo and fractional presets passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Layered pin comparison, output isolation and OCR guards passed.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Batch output names followed format, dimensions and naming controls.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Movie playback speed, volume, mute and loop checks passed.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -550,7 +560,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -566,7 +576,7 @@ jobs:
           for step in (66, 109):
               name = f"turn-{step:04}.png"
               shutil.copyfile(folder / name, preview / name)
-          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action", "parameter", "smooth", "blend", "stroke", "help", "wrap", "adjust"):
+          for prefix in ("save", "preview", "style", "flyout", "image", "loupe", "queue", "corner", "action", "parameter", "smooth", "blend", "stroke", "help", "wrap", "adjust", "spot"):
               for p in folder.glob(prefix + "-*.png"):
                   p.rename(preview / p.name)
           PY
@@ -1275,6 +1285,9 @@ jobs:
           grep -F 'macos_panel_menu_never_defaults_to_removal ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_panel_keeps_placement_and_styles_without_changing_windows_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_clipboard_placement_is_searchable_without_windows_trigger_slots ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_masking_explains_scope_and_keeps_privacy_searchable ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_masking_hints_cover_previews_and_quick_panels ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_settings_mask_blocks_sync_start_but_keeps_stop_available ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'panel_style_reads_saved_setting_values_and_legacy_keys ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_embedded_gallery_pick_keeps_single_image_tools_distinct_and_refuses_ineligible_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_notice_folder_requires_an_explicit_unmasked_offer_without_capture_tools ... ok' "$RUNNER_TEMP/mac-actions.txt"

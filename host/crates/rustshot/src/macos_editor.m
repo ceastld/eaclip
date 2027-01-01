@@ -46,7 +46,7 @@ extern RSEFrame rustshot_editor_resize_crop(RSEFrame, uint32_t, CGPoint, CGPoint
 extern RSEFrame rustshot_editor_wheel_crop(RSEFrame, uint32_t, uint32_t, int32_t);
 typedef struct { double value; uint32_t parameter; } RSEWheelValue;
 enum { RSEWheelWidth = 1, RSEWheelFont, RSEWheelRadius, RSEWheelOpacity };
-extern RSEWheelValue rustshot_editor_wheel_value(const char *, bool, double, int32_t);
+extern RSEWheelValue rustshot_editor_wheel_value(const char *, bool, bool, double, int32_t);
 extern int32_t rustshot_editor_wheel_steps(float *, float);
 extern CGPoint rustshot_editor_snap(RSEFrame, CGPoint, CGPoint, uint32_t);
 extern uint32_t rustshot_local_fill_padding(uint32_t, uint32_t);
@@ -230,7 +230,7 @@ static BOOL rseBlur(RSETool tool) { return tool == RSEBlur || tool == RSEBlurBru
 static BOOL rseFilter(RSETool tool) { return tool == RSEMosaic || tool == RSEMosaicBrush || rseBlur(tool); }
 static CGFloat rseDiameter(CGFloat weight) { return MAX(16,weight*8); }
 
-enum { RSEOutline = 1001, RSEFilled, RSEFinishLine, RSECancelLine, RSEBoxRadius, RSEMaxVertices = 512 };
+enum { RSEOutline = 1001, RSEFilled, RSEFinishLine, RSECancelLine, RSEBoxRadius, RSESpotRadius, RSEMaxVertices = 512 };
 static BOOL rseFigure(RSETool tool) {
     return tool == RSEBox || tool == RSEOval || (tool >= RSETriangle && tool <= RSEPolyline);
 }
@@ -301,7 +301,7 @@ typedef struct {
 #import "macos_editor_corners.h"
 @class RSECut;
 @interface RSEMark : NSObject <NSCopying>
-@property RSETool tool;
+@property(nonatomic) RSETool tool;
 @property(copy) NSArray<NSNumber *> *groupPath; // Outer to inner, no references to other marks.
 @property CGPoint start, end, offset;
 // The pivot is in the same local pixel space as start and end. Translation
@@ -315,7 +315,8 @@ typedef struct {
 @property BOOL filled;
 @property RSEBoxCorners corners;
 @property CGPoint bend; // midpoint displacement from the chord, in image pixels
-@property NSUInteger level; // lens magnification or shared spotlight dimming percent
+@property CGFloat level; // lens magnification or shared spotlight dimming percent
+@property CGFloat spotRadius; // source pixels, capped by the short side when drawn
 @property(strong) NSColor *colour;
 @property(copy) NSNumber *opacity; // Percent. Nil preserves the tool's original default.
 @property uint32_t blend; // 0 keeps old marks and generated highlights unchanged.
@@ -345,6 +346,11 @@ typedef struct {
 @property BOOL brushOverflow;
 @end
 @implementation RSEMark
+@synthesize tool = _tool;
+- (void)setTool:(RSETool)tool {
+    if (tool == RSESpotlight && _tool != tool) self.level = 50;
+    _tool = tool;
+}
 // Resizing and moving share committed samples with history and pending exports.
 // A vertex edit replaces the path with its own mutable copy.
 - (id)copyWithZone:(NSZone *)zone {
@@ -364,6 +370,7 @@ typedef struct {
     m.corners = self.corners;
     m.bend = self.bend;
     m.level = self.level;
+    m.spotRadius = self.spotRadius;
     m.colour = self.colour;
     m.opacity = self.opacity;
     m.blend = self.blend;
@@ -471,6 +478,18 @@ static BOOL rseProtected(RSEMark *mark) {
 
 // A lens samples only its own current frame. Nothing copied into a history
 // entry or the internal object clipboard can contain a magnified raster.
+static BOOL rseSameSpotStyle(RSEMark *a, RSEMark *b) {
+    return a.level == b.level && a.weight == b.weight && rseMarkOpacity(a) == rseMarkOpacity(b) &&
+        (a.colour == b.colour || [a.colour isEqual:b.colour]);
+}
+
+static void rseCopySpotStyle(RSEMark *from, RSEMark *to) {
+    to.level = from.level;
+    to.weight = from.weight;
+    to.colour = from.colour;
+    to.opacity = from.opacity;
+}
+
 static CGRect rseFrame(RSEMark *mark) {
     return CGRectIntegral(CGRectOffset(rseBounds(mark),mark.offset.x,mark.offset.y));
 }
@@ -802,7 +821,16 @@ static BOOL rseNearSegment(CGPoint p, CGPoint a, CGPoint b, CGFloat radius) {
 #import "macos_editor_eraser.h"
 
 // Points are in image coordinates. The extra pick tolerance is in view points.
+static BOOL rseSpotContains(RSEMark *m, CGPoint point, CGFloat margin) {
+    CGRect box = rseFrame(m);
+    CGFloat radius = MIN(m.spotRadius,MIN(box.size.width,box.size.height)*.5);
+    CGFloat x = MAX(CGRectGetMinX(box)+radius,MIN(point.x,CGRectGetMaxX(box)-radius));
+    CGFloat y = MAX(CGRectGetMinY(box)+radius,MIN(point.y,CGRectGetMaxY(box)-radius));
+    return hypot(point.x-x,point.y-y) <= radius+margin;
+}
+
 static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
+    if (m.tool == RSESpotlight) return rseSpotContains(m,p,m.weight*.5+tolerance);
     if (m.cut && rseCutAt(m,p)) return NO;
     p = rseLocalPoint(m,p);
     if (m.tool == RSENumber) {
@@ -825,7 +853,7 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
     }
     CGFloat radius = rseInkWidth(m)/2 + tolerance;
     CGRect box = rseBounds(m);
-    if (m.tool == RSESpotlight || m.tool == RSELens)
+    if (m.tool == RSELens)
         return CGRectContainsPoint(CGRectInset(box,-radius,-radius),p);
     if (rseFigure(m.tool)) {
         CGPathRef path = rseCreateFigure(m);
@@ -1242,62 +1270,58 @@ static CGImageRef rseHighlightAlpha(CGImageRef source, RSEMark *m,
 
 enum { RSELightLimit = 64, RSELensLimit = 16 };
 
-static int rseCompareEdge(const void *a, const void *b) {
-    CGFloat x = *(const CGFloat *)a, y = *(const CGFloat *)b;
-    return (x > y) - (x < y);
+extern bool rustshot_spotlight_contours(const double *,size_t,void *,void (*)(void *,const float *,size_t));
+
+static void rseLightContour(void *context, const float *points, size_t count) {
+    CGMutablePathRef path = context;
+    if (count < 3) return;
+    CGPathMoveToPoint(path,NULL,points[0],points[1]);
+    for (size_t i=1;i<count;++i) CGPathAddLineToPoint(path,NULL,points[i*2],points[i*2+1]);
+    CGPathCloseSubpath(path);
 }
 
-static int rseCompareTop(const void *a, const void *b) {
-    CGFloat x = CGRectGetMinY(*(const CGRect *)a), y = CGRectGetMinY(*(const CGRect *)b);
-    return (x > y) - (x < y);
-}
-
-// Form the complement of the union one vertical strip at a time. There
-// is only one dim layer, including where highlights overlap. Clip strokes
-// to the same complement so no interior seams or full-frame masks are needed.
+// Windows and Mac use the same nonzero union, including islands. Cut that
+// union out once. Clip the final strokes, never invent an edge at the crop.
 static void rseLights(CGContextRef ctx, CGRect crop, NSArray<RSEMark *> *layers) {
-    CGRect holes[RSELightLimit+1];
-    CGFloat edges[2*(RSELightLimit+1)+2] = {CGRectGetMinX(crop),CGRectGetMaxX(crop)};
-    NSUInteger count = 0, level = 50;
-    for (RSEMark *light in layers) {
-        if (light.tool != RSESpotlight || count == RSELightLimit+1) continue;
-        CGRect hole = CGRectIntersection(crop,rseFrame(light));
-        if (CGRectIsEmpty(hole)) continue;
-        if (light.level) level = light.level;
-        edges[2+2*count] = CGRectGetMinX(hole);
-        edges[3+2*count] = CGRectGetMaxX(hole);
-        holes[count++] = hole;
+    double holes[RSELightLimit+1][5];
+    NSUInteger count = 0;
+    RSEMark *style = nil;
+    for (RSEMark *m in layers) {
+        if (m.tool != RSESpotlight || count == RSELightLimit+1) continue;
+        CGRect box = rseFrame(m);
+        if (CGRectIsEmpty(box)) continue;
+        double *hole = holes[count++];
+        hole[0] = box.origin.x;
+        hole[1] = box.origin.y;
+        hole[2] = box.size.width;
+        hole[3] = box.size.height;
+        hole[4] = m.spotRadius;
+        style = m;
     }
     if (!count) return;
-    qsort(edges,2*count+2,sizeof(*edges),rseCompareEdge);
-    qsort(holes,count,sizeof(*holes),rseCompareTop);
+    CGMutablePathRef path = CGPathCreateMutable();
+    BOOL valid = rustshot_spotlight_contours(&holes[0][0],count,path,rseLightContour);
     CGContextSaveGState(ctx);
-    CGContextBeginPath(ctx);
-    for (NSUInteger i=1; i<2*count+2; ++i) {
-        CGFloat x = edges[i-1], right = edges[i], y = CGRectGetMinY(crop);
-        if (right <= x) continue;
-        for (NSUInteger j=0; j<count; ++j) {
-            CGRect h = holes[j];
-            if (CGRectGetMaxX(h) <= x || CGRectGetMinX(h) >= right) continue;
-            if (CGRectGetMinY(h) > y)
-                CGContextAddRect(ctx,CGRectMake(x,y,right-x,CGRectGetMinY(h)-y));
-            y = MAX(y,CGRectGetMaxY(h));
-        }
-        if (y < CGRectGetMaxY(crop))
-            CGContextAddRect(ctx,CGRectMake(x,y,right-x,CGRectGetMaxY(crop)-y));
-    }
-    if (CGContextIsPathEmpty(ctx)) { CGContextRestoreGState(ctx); return; }
-    CGContextClip(ctx);
+    CGContextClipToRect(ctx,crop);
     CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
-    CGContextSetRGBFillColor(ctx,0,0,0,MIN(90,level)/100.);
-    CGContextFillRect(ctx,crop);
-    for (RSEMark *light in layers) if (light.tool == RSESpotlight) {
-        CGContextSetAlpha(ctx,rseMarkOpacity(light)/100.);
-        CGContextSetStrokeColorWithColor(ctx,light.colour.CGColor);
-        CGContextSetLineWidth(ctx,light.weight);
-        CGContextStrokeRect(ctx,rseFrame(light));
+    if (style.level > 0) {
+        CGContextBeginPath(ctx);
+        CGContextAddRect(ctx,crop);
+        if (valid) CGContextAddPath(ctx,path);
+        CGContextSetRGBFillColor(ctx,0,0,0,MIN(100,style.level)/100.);
+        CGContextEOFillPath(ctx);
+    }
+    if (valid && style.weight > 0 && rseMarkOpacity(style)) {
+        CGContextSetAlpha(ctx,rseMarkOpacity(style)/100.);
+        CGContextSetStrokeColorWithColor(ctx,style.colour.CGColor);
+        CGContextSetLineWidth(ctx,style.weight);
+        CGContextSetLineJoin(ctx,kCGLineJoinRound);
+        CGContextBeginPath(ctx);
+        CGContextAddPath(ctx,path);
+        CGContextStrokePath(ctx);
     }
     CGContextRestoreGState(ctx);
+    CGPathRelease(path);
 }
 
 static void rseDrawLens(CGContextRef ctx, CGImageRef source, RSEMark *m, CGRect crop,
@@ -2169,7 +2193,7 @@ typedef struct {
 @property(strong) NSMutableDictionary *pendingParameters;
 @property(strong) NSColor *pickedInk, *canvasInk;
 @property NSUInteger inkOpacity, highlighterOpacity, editRevision;
-@property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
+@property NSUInteger colourIndex, weightIndex, lensFactor;
 @property NSRect selection, rectanglePreview;
 @property uint32_t cropEdges;
 @property NSPoint cropPointer;
@@ -2235,6 +2259,10 @@ typedef struct {
 - (void)refresh;
 - (void)refreshControlsResuming:(BOOL)resume;
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks;
+- (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks wheel:(RSEWheelBurst *)wheel;
+- (RSEMark *)spotLayer;
+- (NSColor *)activeInk;
+- (RSETool)effectTool;
 - (int)checkFill:(CGRect)target sample:(CGRect *)sample;
 - (BOOL)finishShape;
 - (BOOL)canStyleArrows;
@@ -2242,6 +2270,7 @@ typedef struct {
 - (RSEParameterForm *)parameterForm;
 - (BOOL (^)(RSEParameterForm *))parameterCommit;
 - (void)editParameter;
+- (void)editParameterFor:(uint32_t)kind;
 - (void)editCorners;
 - (BOOL)hasCornerTarget;
 - (BOOL)canEditCorners;
@@ -2590,10 +2619,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     RSETool tool = self.tool;
     if (!self.toolPresets || !rsepKeys()[@(tool)]) return;
     NSDictionary *s = [self.toolPresets style:tool];
-    self.weightIndex = s[@"weight"] ? [s[@"weight"] unsignedIntegerValue] : 1;
+    self.weightIndex = s[@"weight"] ? [s[@"weight"] unsignedIntegerValue] : tool == RSESpotlight && !s ? 0 : 1;
     if (rsepInk(tool)) {
-        self.colourIndex = [s[@"palette"] unsignedIntegerValue];
+        self.colourIndex = tool == RSESpotlight && !s ? 7 : [s[@"palette"] unsignedIntegerValue];
         self.sample = self.canvasInk ?: (s[@"rgb"] ? rseRGBColour([s[@"rgb"] unsignedIntValue]) : nil);
+        if (tool == RSESpotlight && !s && !self.sample) self.sample = rseRGBColour(0xffffff);
         if (rseHighlighter(tool)) {
             RSEBlendStyle blend = rustshot_highlighter_style(rseBlendMode(s));
             self.highlighterOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : blend.percent;
@@ -2608,7 +2638,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (rseFigure(tool)) self.figureFilled = [s[@"filled"] boolValue];
     if (tool == RSEBox) self.boxCorners = rsepCorners(s);
     if (tool == RSELens) self.lensFactor = [s[@"level"] unsignedIntegerValue];
-    if (tool == RSESpotlight) self.dimPercent = [s[@"level"] unsignedIntegerValue];
+
     if (tool == RSEEraser) self.objectSize = [s[@"diameter"] integerValue] ?: 48;
     if (tool == RSEPixelEraser) self.pixelSize = [s[@"diameter"] integerValue] ?: 16;
     if (tool == RSEFillBrush) self.fillSize = [s[@"diameter"] integerValue] ?: 16;
@@ -3004,13 +3034,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (style[@"filterPx"]) return [style[@"filterPx"] doubleValue] /
         (rseBrush(self.tool) ? 8. : self.tool == RSEMosaic ? 4. : 1.);
     CGFloat width = rsepSize(style,NO);
+    if (self.tool == RSESpotlight && (style[@"widthPx"] || style[@"widthE5"])) return width;
     if (width) return width / (self.tool == RSEHighlight ? 5. : 1.);
     return rseWeights[self.weightIndex];
 }
 - (void)cycleToolWeight {
     NSDictionary *style = [self.toolPresets style:self.tool];
     BOOL text = self.tool == RSEText || self.tool == RSENumber;
-    if (rsepSize(style,text) || style[@"filterPx"]) {
+    if (rsepSize(style,text) || style[@"filterPx"] || style[@"widthPx"]) {
         CGFloat current = text ? rsepSize(style,YES) : self.weight;
         NSUInteger i = 0;
         while (i < RSEWeightCount && (text ? MAX(14,rseWeights[i]*5) : rseWeights[i]) <= current) ++i;
@@ -3022,10 +3053,19 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     RSETool tool = self.picked ? self.picked.tool : self.tool;
     return tool == RSESpotlight || tool == RSELens ? tool : RSESelect;
 }
-- (NSUInteger)levelFor:(RSETool)tool {
+- (RSEMark *)spotLayer {
+    if (self.draft.tool == RSESpotlight) return self.draft;
+    for (RSEMark *m in self.marks.reverseObjectEnumerator) if (m.tool == RSESpotlight) return m;
+    return nil;
+}
+- (NSColor *)activeInk {
+    RSEMark *m = self.picked ?: self.draft ?: (self.tool == RSESpotlight ? self.spotLayer : nil);
+    return m.colour ?: self.sample ?: self.palette[self.colourIndex];
+}
+- (CGFloat)levelFor:(RSETool)tool {
     if (tool == RSESpotlight) {
-        for (RSEMark *m in self.marks) if (m.tool == RSESpotlight && m.level) return m.level;
-        return self.dimPercent ?: 50;
+        RSEMark *layer = self.spotLayer;
+        return layer ? layer.level : rsepDimming([self.toolPresets style:tool]);
     }
     if (self.picked.tool == RSELens && self.picked.level) return self.picked.level;
     return self.lensFactor ?: 2;
@@ -3580,8 +3620,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if (i == RSEEffect) {
             RSETool effect = self.effectTool;
             button.enabled &= effect != RSESelect && !self.editingDrag && !self.selecting && !self.draft;
-            button.title = effect == RSESelect ? rseBarText(@"强度",@"Level") : [NSString stringWithFormat:
-                effect == RSELens ? @"%lu×" : @"%lu%%",(unsigned long)[self levelFor:effect]];
+            button.title = effect == RSESelect ? rseBarText(@"强度",@"Level") : effect == RSELens ?
+                [NSString stringWithFormat:@"%lu×",(unsigned long)[self levelFor:effect]] :
+                [NSString stringWithFormat:@"%.5g%%",[self levelFor:effect]];
+            if (effect == RSESpotlight) button.toolTip = rseBarText(@"调整所有聚光区域的背景暗度",
+                @"Adjust background dimming for all spotlights");
         }
         if (i == RSEObjects) button.enabled &= self.tool == RSEEdit && !self.editingDrag &&
             !self.draft && !self.selecting && (self.marks.count || self.copiedMarks.count || self.groupScope.count);
@@ -3655,7 +3698,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                 i == RSEColour || i == RSEWeight || (i == RSERedo && self.vertexRedo.count));
             if (i == RSECancel) button.toolTip = rseBarText(@"取消当前折线 Esc",@"Cancel polyline Esc");
         }
-        button.contentTintColor = i == RSEColour ? (self.picked.colour ?: self.sample ?: self.palette[self.colourIndex]) :
+        button.contentTintColor = i == RSEColour ? self.activeInk :
             (i == active || (i == RSEFigures && rseFigure(active)) ||
              (i == RSECopy && !self.captureDocument) || i == RSEApplyPin || (i == RSEWatermark && self.watermark) ||
              (i == RSEFinish && rsfEnabled(self.finishStyle))
@@ -3675,6 +3718,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             if (!self.picked && text)
                 size = rsepSize([self.toolPresets style:kind],YES) ?: size;
             CGFloat width = self.picked ? self.picked.weight : self.weight;
+            if (kind == RSESpotlight && self.spotLayer) width = self.spotLayer.weight;
             if (kind == RSEHighlight) width *= 5;
             button.title = text ? [NSString stringWithFormat:@"%.5g",size] :
                 [NSString stringWithFormat:@"%.5g px",width];
@@ -3704,7 +3748,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                 button.title = [NSString stringWithFormat:@"%.0f px",
                     kind == RSEMosaic ? MAX(8,self.weight*4) : MAX(2,self.weight)];
             if (!self.draft && (rseFilter(kind) || rseEraser(kind) || kind == RSEFillBrush ||
-                rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter)) {
+                rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,false,0,0).parameter)) {
                 button.toolTip = rseBarText(@"点按输入数值、拖动滑杆或选择预设。",
                     @"Click to enter a value, drag a slider or choose a preset.");
                 if (!self.picks.count && kind != RSEHighlightBox && !self.captureBar.legacy)
@@ -3716,6 +3760,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                         rseBarText(@" 画布上 ⌥ 滚轮微调。",@" ⌥-scroll on the canvas to fine-tune.")];
                 if (kind == RSEBox) button.toolTip = [button.toolTip stringByAppendingString:
                     rseBarText(@" 加 ⇧ 调整圆角。",@" Add ⇧ for corners.")];
+                if (kind == RSESpotlight) button.toolTip = rseBarText(
+                    @"边框线宽 0–20 px，设为 0 隐藏边框。按住 ⌃ 滚动调整。",
+                    @"Border width 0–20 px. Use 0 for no border. Hold ⌃ and scroll to adjust.");
             }
         }
     }
@@ -3799,8 +3846,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         self.hint.stringValue = rseBarText(@"拖方形端点调整长短    ⇧ 吸附方向    拖圆点弯曲    拖线身移动    线型切换箭头或拉直",
             @"Drag a square to resize, the dot to bend, or the line to move. Hold ⇧ to snap. Line Style sets arrows or straightens.");
     if (valid && !draft && self.effectTool == RSESpotlight)
-        self.hint.stringValue = rseBarText(@"聚光灯 S    可连续框选    点击百分比调暗度    V 移动或删除    ⇧ 画正方形",
-            @"Spotlight S    Drag to add areas    Click the percentage to dim    V Move or delete    ⇧ Square");
+        self.hint.stringValue = self.overlay ?
+            rseBarText(@"聚光灯 S    滚轮调暗度    ⌃ 边框    ⇧ 圆角    V 移动或删除",
+                @"Spotlight S    Scroll to dim    ⌃ Border    ⇧ Radius    V Move or delete") :
+            rseBarText(@"聚光灯 S    ⌥ 滚轮调暗度    加 ⌃ 调边框    加 ⇧ 调圆角",
+                @"Spotlight S    ⌥ Scroll to dim    Add ⌃ for border or ⇧ for radius");
     if (valid && !draft && self.effectTool == RSELens)
         self.hint.stringValue = rseBarText(@"局部放大 Z    点击倍率调整    V 移动后放大新位置    避开遮盖和选区边界",
             @"Magnifier Z    Click to change zoom    V Move    Keep clear of covers and selection edges");
@@ -4308,7 +4358,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (error) { [self refresh]; self.hint.stringValue = error; return; }
     RSEChange *previous = wheel.change;
     if (previous && previous == self.history.lastObject && previous.after == self.marks &&
-        [previous.nextPicks isEqualToArray:self.picks] && !self.undone.count) {
+        (previous.nextPicks == self.picks || [previous.nextPicks isEqualToArray:self.picks]) && !self.undone.count) {
         previous.after = marks;
         previous.nextPicks = picks;
         [self applyChange:previous forward:YES];
@@ -4643,19 +4693,22 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
     return menu;
 }
+#import "macos_editor_spotlight.h"
+
 - (void)chooseLevel:(NSMenuItem *)sender {
     RSETool tool = self.effectTool;
     if (tool == RSESelect || tool != [sender.representedObject integerValue] || self.draft || self.working ||
         self.editingDrag || self.selecting || self.shapeDraft || self.window.attachedSheet) return;
     NSUInteger level = sender.tag;
     if (!rsepValidField(tool,@"level",level)) return;
+    if (tool == RSESpotlight) {
+        [self changeSpotlight:RSEWheelOpacity value:level steps:0 wheel:nil];
+        return;
+    }
     if (!self.picks.count) {
-        if (tool == RSELens) self.lensFactor = level;
-        else self.dimPercent = level;
+        self.lensFactor = level;
         [self rememberParameters:@{@"level":@(level)}];
     }
-    // Dimming is one shared layer. Lens zoom is per object; without a
-    // selection the value applies only to subsequently drawn lenses.
     NSMutableArray *next = [self.marks mutableCopy];
     NSMutableArray *picks = [self.picks mutableCopy];
     BOOL changed = NO;
@@ -4678,7 +4731,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (tool == RSESelect) return nil;
     NSMenu *menu = [NSMenu new];
     NSArray *levels = tool == RSELens ? @[@2,@3,@4,@6] : @[@30,@50,@70,@85];
-    NSUInteger active = [self levelFor:tool];
+    CGFloat active = [self levelFor:tool];
     for (NSNumber *number in levels) {
         NSString *title = [NSString stringWithFormat:tool == RSELens ?
             rseBarText(@"放大 %@ 倍",@"Magnify %@×") :
@@ -5088,7 +5141,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return [self wheelValue:tool == RSEText || tool == RSENumber ? RSEWheelFont :
         tool == RSEHighlightBox ? RSEWheelOpacity : RSEWheelWidth mark:m];
 }
-- (BOOL)parameterSpec:(RSEParameterSpec *)spec value:(float *)seed mixed:(BOOL *)mixed {
+- (BOOL)parameterSpec:(RSEParameterSpec *)spec value:(float *)seed mixed:(BOOL *)mixed kind:(uint32_t)kind {
+    if (self.effectTool == RSESpotlight) return [self spotSpec:kind spec:spec value:seed mixed:mixed];
+    if (kind != RSEWheelWidth) return NO;
     if (!self.source || NSIsEmptyRect(self.selection) || !self.canArrangeTools || self.rendering ||
         self.pinAccess.revoked || self.regionAction || self.automatic || self.marquee || self.stitchJob ||
         (self.picks.count && (self.tool != RSEEdit || !rseGroupSafe(self,self.picks)))) return NO;
@@ -5097,7 +5152,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         RSEMark *m = self.picks.count ? self.picks[i] : nil;
         RSETool tool = m ? m.tool : self.tool;
         if ((m && (m.cut || rseProtected(m))) ||
-            (rseFigure(tool) && tool != RSEHighlightBox && (m ? m.filled : self.figureFilled))) return NO;
+            tool == RSESpotlight || (rseFigure(tool) && tool != RSEHighlightBox && (m ? m.filled : self.figureFilled))) return NO;
         float current = [self parameterValueFor:tool mark:m];
         RSEParameterSpec item = {0};
         if (!rustshot_editor_parameter_spec(rsepKeys()[@(tool)].UTF8String,current,&item)) return NO;
@@ -5118,13 +5173,20 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return YES;
 }
 - (RSEParameterForm *)parameterForm {
+    return [self parameterFormFor:RSEWheelWidth];
+}
+- (RSEParameterForm *)parameterFormFor:(uint32_t)kind {
     RSEParameterSpec spec = {0};
     float value = 0;
     BOOL mixed = NO;
-    if (![self parameterSpec:&spec value:&value mixed:&mixed]) return nil;
-    return [[RSEParameterForm alloc] initWithSpec:spec value:value mixed:mixed count:self.picks.count];
+    if (![self parameterSpec:&spec value:&value mixed:&mixed kind:kind]) return nil;
+    return [[RSEParameterForm alloc] initWithSpec:spec value:value mixed:mixed count:self.picks.count
+        spotlight:self.effectTool == RSESpotlight];
 }
 - (BOOL (^)(RSEParameterForm *))parameterCommit {
+    return [self parameterCommitFor:RSEWheelWidth];
+}
+- (BOOL (^)(RSEParameterForm *))parameterCommitFor:(uint32_t)kind {
     id source = self.source;
     NSArray *marks = self.marks, *picks = self.picks;
     RSShape *shape = self.shape;
@@ -5139,7 +5201,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if (!form || self.source != source || self.marks != marks || self.picks != picks ||
             self.editRevision != revision || self.tool != tool || self.shape != shape ||
             !NSEqualRects(self.selection,crop) || [self.toolPresets style:tool] != style ||
-            ![self parameterSpec:&spec value:&current mixed:&mixed] ||
+            ![self parameterSpec:&spec value:&current mixed:&mixed kind:kind] ||
             spec.kind != form.spec.kind || form.seed != current || mixed != form.mixed) return NO;
         [form refreshDraft:nil];
         float value = form.draft;
@@ -5147,6 +5209,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             (spec.integer && floor(value) != value)) return NO;
         if (!mixed && current == value) return YES;
         self.parameterWheel = nil;
+        if (self.effectTool == RSESpotlight)
+            return [self changeSpotlight:kind value:value steps:0 wheel:nil];
         if (picks.count) {
             NSMutableArray *next = [picks mutableCopy];
             for (NSUInteger i=0;i<picks.count;i++) {
@@ -5181,9 +5245,12 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     };
 }
 - (void)editParameter {
+    [self editParameterFor:RSEWheelWidth];
+}
+- (void)editParameterFor:(uint32_t)kind {
     NSWindow *owner = self.window;
     if (!owner || owner.contentView != self || owner.attachedSheet) return;
-    RSEParameterForm *form = self.parameterForm;
+    RSEParameterForm *form = [self parameterFormFor:kind];
     if (!form) {
         self.hint.stringValue = rseBarText(@"请选择同一参数类型、位于选区内且未被遮盖的标注。",
             @"Choose marks with a common property, inside the selection and clear of protected areas.");
@@ -5192,10 +5259,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
         backing:NSBackingStoreBuffered defer:NO];
     sheet.releasedWhenClosed = NO;
-    sheet.title = rseParameterLabel(form.spec.kind);
+    sheet.title = form.label;
     sheet.contentView = form;
     sheet.initialFirstResponder = form.value;
-    BOOL (^commit)(RSEParameterForm *) = self.parameterCommit;
+    BOOL (^commit)(RSEParameterForm *) = [self parameterCommitFor:kind];
     [owner beginSheet:sheet completionHandler:^(NSModalResponse response) {
         if (!owner.visible || self.window != owner || owner.contentView != self) return;
         [owner makeFirstResponder:self];
@@ -5209,6 +5276,22 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)commit:(RSEMark *)mark {
     rsePreparePen(mark);
     self.draft = nil;
+    if (mark.tool == RSESpotlight && self.spotLayer) {
+        // Publish a draft's shared style with its insertion, in one undo.
+        self.parameterWheel = nil;
+        NSMutableArray<RSEMark *> *next = [self.marks mutableCopy];
+        for (NSUInteger i=0;i<next.count;i++) {
+            RSEMark *m = next[i];
+            if (m.tool != RSESpotlight || rseSameSpotStyle(m,mark)) continue;
+            RSEMark *copy = [m copy];
+            rseCopySpotStyle(mark,copy);
+            if (![self safeSpot:m] || ![self safeSpot:copy]) { [self refresh]; return; }
+            next[i] = copy;
+        }
+        [next addObject:mark];
+        [self updateMarks:next picks:@[mark]];
+        return;
+    }
     [self change:nil to:mark];
 }
 - (void)finishFilter {
@@ -5328,7 +5411,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     });
 }
 - (NSUInteger)currentOpacity {
-    RSEMark *mark = self.picked ?: self.draft;
+    RSEMark *mark = self.picked ?: self.draft ?: (self.tool == RSESpotlight ? self.spotLayer : nil);
     if (mark) return rseMarkOpacity(mark);
     if (self.tool == RSECover || rseFillTool(self.tool) || rseFilter(self.tool)) return 100;
     return rseHighlighter(self.tool) ? self.highlighterOpacity : self.inkOpacity;
@@ -5355,6 +5438,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     BOOL setOpacity = form.opacityEdited && self.tool != RSECover;
     NSUInteger opacity = form.opacity.integerValue;
     NSColor *colour = form.colourEdited ? rseRGBColour(rgb) : nil;
+    if (self.effectTool == RSESpotlight)
+        return [self changeSpotInk:colour alpha:setOpacity ? @(opacity) : nil];
     if (self.picks.count) {
         // Changing just the opacity retains each object's own colour, and
         // vice versa. Preserve z-order and the entire selection in one undo.
@@ -5408,7 +5493,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)editColour {
     NSWindow *owner = self.window;
     if (!owner || owner.contentView != self || owner.attachedSheet || !self.allowsCustomColour) return;
-    NSColor *colour = self.picked.colour ?: self.draft.colour ?: self.sample ?: self.palette[self.colourIndex];
+    NSColor *colour = self.activeInk;
     RSEColourForm *form = [[RSEColourForm alloc] initWithColour:colour opacity:self.currentOpacity
         cover:self.tool == RSECover];
     NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
@@ -5429,7 +5514,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [form.hex selectText:nil];
 }
 - (void)restyle:(RSETool)action {
-    RSEMark *mark = self.picked;
+    RSEMark *mark = self.picked ?: self.spotLayer;
     NSColor *colour = nil;
     CGFloat weight = 0;
     if (action == RSEColour) {
@@ -5443,6 +5528,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             while (i < RSEWeightCount && rseWeights[i] <= mark.weight) ++i;
         }
         weight = rseWeights[i%RSEWeightCount];
+    }
+    if (mark.tool == RSESpotlight) {
+        if (colour) [self changeSpotInk:colour alpha:nil];
+        else [self changeSpotlight:RSEWheelWidth value:weight steps:0 wheel:nil];
+        return;
     }
     NSMutableArray *next = [NSMutableArray arrayWithCapacity:self.picks.count];
     for (RSEMark *m in self.picks) {
@@ -6099,8 +6189,13 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         mark.arrowKind = mark.tool == RSELine ? RSEALine : self.arrowKind;
         mark.dashed = self.dashed && mark.arrowKind != RSEADart;
     }
-    if (mark.tool == RSESpotlight || mark.tool == RSELens)
-        mark.level = [self levelFor:mark.tool];
+    if (mark.tool == RSESpotlight) {
+        RSEMark *layer = self.spotLayer;
+        if (layer) rseCopySpotStyle(layer,mark);
+        else mark.level = [self levelFor:RSESpotlight];
+        mark.spotRadius = [[self.toolPresets style:RSESpotlight][@"radiusE5"] doubleValue]/100000.;
+        self.parameterWheel = nil;
+    } else if (mark.tool == RSELens) mark.level = [self levelFor:RSELens];
     // Freehand and straight strokes are different gestures. Choose once on
     // mouse down; pressing or releasing Shift later cannot discard samples.
     if (mark.tool == RSEHighlight) {
@@ -6446,7 +6541,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (self.shortcutHelp) return;
     self.finishClick = (RSEFinishClick){0};
     if (self.eraseJob) { [self finishErase:NO]; return; }
-    if (rseFigure(self.draft.tool) || self.draft.tool == RSEHighlight) { [self invoke:RSECancel]; return; }
+    if (rseFigure(self.draft.tool) || self.draft.tool == RSEHighlight || self.draft.tool == RSESpotlight) { [self invoke:RSECancel]; return; }
     if (self.fillJob || rseFillTool(self.draft.tool) || rseFilter(self.draft.tool)) { [self invoke:RSECancel]; return; }
     if (self.working || self.selecting || self.draft || self.window.attachedSheet) return;
     if (self.shapeDraft) {
@@ -7240,7 +7335,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     if (tool == RSECancel && (rseFilter(self.draft.tool) || rseFigure(self.draft.tool) ||
-                              self.draft.tool == RSEHighlight)) {
+                              self.draft.tool == RSEHighlight || self.draft.tool == RSESpotlight)) {
+        self.parameterWheel = nil;
         self.draft = nil;
         [self refresh];
         return;
@@ -7370,7 +7466,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                     button:rseBarText(@"继续使用原图",@"Use Original") then:^{ [self invoke:tool confirmed:YES]; }];
         return;
     }
-    if (self.picked && (tool == RSEColour || tool == RSEWeight)) {
+    if ((self.picked || (self.tool == RSESpotlight && self.spotLayer)) && (tool == RSEColour || tool == RSEWeight)) {
         [self restyle:tool];
         return;
     }
@@ -7507,7 +7603,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             @"Groups are limited to 16 levels. Leave the group before pasting.");
         return;
     }
-    for (RSEMark *m in copies) if (m.tool == RSESpotlight) m.level = [self levelFor:RSESpotlight];
+    RSEMark *layer = self.spotLayer;
+    for (RSEMark *m in copies) if (m.tool == RSESpotlight) {
+        if (layer) rseCopySpotStyle(layer,m);
+        else layer = m;
+    }
     [self updateMarks:[self.marks arrayByAddingObjectsFromArray:copies] picks:copies];
     if (action == RSEObjectPaste && self.picked == copies.lastObject) {
         self.copiedMarks = copies;
@@ -7660,7 +7760,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (sender.tag == RSEWeight && sender.enabled && !self.draft && !self.shapeDraft) {
         RSETool kind = self.picked ? self.picked.tool : self.tool;
         if (self.picks.count || rseFilter(kind) || rseEraser(kind) || kind == RSEFillBrush ||
-            rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter) {
+            rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,false,0,0).parameter) {
             [self editParameter];
             return;
         }
@@ -7691,6 +7791,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     if (sender.tag == RSEEffect) {
+        if (sender.enabled && self.effectTool == RSESpotlight && !self.captureBar.legacy) {
+            [self editParameterFor:RSEWheelOpacity];
+            return;
+        }
         if (sender.enabled) [self.effectMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
         return;
     }
@@ -12921,6 +13025,8 @@ static int rseSmokeFilterReplay(id source) {
     return 0;
 }
 
+#import "macos_spotlight_pin_smoke.h"
+
 static int rseSmokeEffects(void) {
     if (!rseSmokeShortcuts()) return 116;
     CGContextRef ctx = rseBitmap(128,96);
@@ -12934,6 +13040,9 @@ static int rseSmokeEffects(void) {
     if (!source) return 117;
     int replay = rseSmokeFilterReplay(source);
     if (replay) return replay;
+    int spotlightPin = rseSmokeSpotlightPin(source);
+    if (spotlightPin) return spotlightPin;
+    puts("Spotlight pin layers survived reopening and flattened opaque, protected and oversized documents.");
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,640,480)];
     v.source = source;
     [v configure];
@@ -12948,6 +13057,24 @@ static int rseSmokeEffects(void) {
     [v chooseLevel:[v.effectMenu itemWithTag:70]];
     if (v.history.count != 3 || v.marks[0].level != 70 || v.marks[1].level != 70 ||
         !rseEffectPixel(rseWatermarkPixels(source,v.full,v.marks,nil),3,4,77,77,77)) return 119;
+    NSArray<RSEMark *> *rounded = @[[v.marks[0] copy],[v.marks[1] copy]];
+    for (RSEMark *hole in rounded) {
+        hole.spotRadius = 18;
+        hole.level = 75;
+        hole.weight = 4;
+        hole.colour = rseRGBColour(0x000000);
+    }
+    NSData *ring = rseWatermarkPixels(source,v.full,rounded,nil);
+    // Top-left corner belongs to the surround. The left and right
+    // sides of the overlap are interior, and only the exterior is ink.
+    if (!rseEffectPixel(ring,16,16,64,64,64) || !rseEffectPixel(ring,16,41,0,0,0) ||
+        !rseEffectPixel(ring,42,40,255,255,255) || !rseEffectPixel(ring,64,40,255,255,255) ||
+        !rseEffectPixel(ring,74,40,255,255,255) || rseHit(rounded[0],CGPointMake(16,16),0) ||
+        !rseHit(rounded[0],CGPointMake(30,40),0)) return 3920;
+    for (RSEMark *hole in rounded) { hole.weight = 0; hole.level = 0; }
+    NSData *clear = rseWatermarkPixels(source,v.full,rounded,nil);
+    if (![clear isEqual:rseWatermarkPixels(source,v.full,@[],nil)]) return 3921;
+    puts("Rounded spotlights exported one exterior border, no overlap seams and a clean zero-width zero-dimming image.");
     [v invoke:RSEUndo];
     [v invoke:RSEUndo];
     [v invoke:RSEUndo];
@@ -14159,6 +14286,7 @@ static BOOL rseSmokeApplyPin(id source) {
 @end
 @implementation RSEParameterProbe
 - (void)editParameter { self.opened = self.parameterForm; }
+- (void)editParameterFor:(uint32_t)kind { self.opened = [self parameterFormFor:kind]; }
 @end
 
 // Exercise the installed-family picker and both property-bar paths with
@@ -14498,6 +14626,8 @@ static int rseSmokeTypography(id source) {
     puts("Annotation typography shared font controls, preserved styles in layered pins and protected hidden text.");
     return 0;
 }
+
+#import "macos_editor_spotlight_smoke.h"
 
 static int rseSmokeNumericPanel(id source) {
     RSEParameterProbe *v = [[RSEParameterProbe alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
@@ -15034,6 +15164,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (wheel) return wheel;
             int parameters = rseSmokeParameterWheel(source);
             if (parameters) return parameters;
+            int spots = rseSmokeSpotlightEditor(source);
+            if (spots) return spots;
             int numeric = rseSmokeNumericPanel(source);
             if (numeric) return numeric;
             int typography = rseSmokeTypography(source);
