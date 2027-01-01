@@ -177,6 +177,199 @@ impl PanelRect {
     }
 }
 
+pub(crate) const ANGLE_SIZE: (f32, f32) = (236., 170.);
+
+/// Main and property strips in the same coordinate system as the canvas.
+pub(crate) struct Placement {
+    pub monitor: PanelRect,
+    pub primary: PanelRect,
+    pub properties: PanelRect,
+    pub properties_above: bool,
+}
+
+impl Placement {
+    pub(crate) fn popup(
+        &self,
+        width: f32,
+        height: f32,
+        anchor: Option<(f32, f32)>,
+        properties: bool,
+        compact_height: Option<f32>,
+    ) -> PanelRect {
+        let width = width.min((self.monitor.width - 24.).max(64.));
+        let mut height = height.min((self.monitor.height - 24.).max(48.));
+        let x = anchor
+            .map_or(self.primary.right() - width, |p| p.0 - 16.)
+            .clamp(
+                self.monitor.x + 12.,
+                (self.monitor.right() - width - 12.).max(self.monitor.x + 12.),
+            );
+        let before = if properties {
+            self.properties.y.min(self.primary.y)
+        } else {
+            self.primary.y
+        } - height
+            - 8.;
+        let after = if properties {
+            self.properties.bottom().max(self.primary.bottom())
+        } else {
+            self.primary.bottom()
+        } + 8.;
+        let before_fits = before >= self.monitor.y + 12.;
+        let after_fits = after + height <= self.monitor.bottom() - 12.;
+        let y = match (self.properties_above, before_fits, after_fits) {
+            (true, true, _) | (false, true, false) => before,
+            (false, _, true) | (true, false, true) => after,
+            _ => {
+                // 上下都容不下时移到整组旁边，避免夹在两级栏之间。
+                let left = self.primary.x.min(self.properties.x) - width - 8.;
+                let right = self.primary.right().max(self.properties.right()) + 8.;
+                let lateral = if left >= self.monitor.x + 12. {
+                    Some(left)
+                } else if right + width <= self.monitor.right() - 12. {
+                    Some(right)
+                } else {
+                    None
+                };
+                if let Some(side_x) = lateral {
+                    return PanelRect {
+                        x: side_x,
+                        y: self.properties.y.clamp(
+                            self.monitor.y + 12.,
+                            (self.monitor.bottom() - height - 12.).max(self.monitor.y + 12.),
+                        ),
+                        width,
+                        height,
+                    };
+                }
+                if let Some(minimum) = compact_height {
+                    // Drop the hint before covering a toolbar. Keep the
+                    // angle field accessible if the bars cannot both fit.
+                    let room_above = before + height - (self.monitor.y + 12.);
+                    let room_below = self.monitor.bottom() - 12. - after;
+                    height = room_above
+                        .max(room_below)
+                        .clamp(minimum.min(height), height);
+                    if room_above >= height {
+                        self.primary.y.min(self.properties.y) - 8. - height
+                    } else if room_below >= height {
+                        after
+                    } else if self.properties.y - 8. - height >= self.monitor.y + 12. {
+                        self.properties.y - 8. - height
+                    } else {
+                        self.properties.bottom() + 8.
+                    }
+                } else if self.properties_above {
+                    before
+                } else {
+                    after
+                }
+            }
+        }
+        .clamp(
+            self.monitor.y + 12.,
+            (self.monitor.bottom() - height - 12.).max(self.monitor.y + 12.),
+        );
+        PanelRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PanelRect {
+    fn checked_child(self, [x, y, width, height]: [f32; 4]) -> Option<Self> {
+        let r = Self {
+            x,
+            y,
+            width,
+            height,
+        };
+        (x >= self.x
+            && y >= self.y
+            && width > 0.
+            && height > 0.
+            && r.right() <= self.right()
+            && r.bottom() <= self.bottom())
+        .then_some(r)
+    }
+
+    fn contains(self, x: f32, y: f32) -> bool {
+        (self.x..=self.right()).contains(&x) && (self.y..=self.bottom()).contains(&y)
+    }
+}
+
+/// # Safety
+/// Each input rectangle contains four readable floats (x, y, w, h). The
+/// output must hold four floats. A rejected frame leaves the output intact.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_angle_popup(
+    width: f32,
+    height: f32,
+    overlay: bool,
+    primary: *const f32,
+    properties: *const f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    result: *mut f32,
+) -> bool {
+    const COMPACT: f32 = 118.;
+    if result.is_null()
+        || primary.is_null()
+        || properties.is_null()
+        || !width.is_finite()
+        || !height.is_finite()
+    {
+        return false;
+    }
+    let monitor = if overlay {
+        PanelRect {
+            x: 0.,
+            y: 0.,
+            width,
+            height,
+        }
+    } else {
+        crate::toolbar_primary::image::work_area(width, height)
+    };
+    if monitor.width < ANGLE_SIZE.0 + 24. || monitor.height < COMPACT + 24. {
+        return false;
+    }
+    let Some(primary) =
+        monitor.checked_child(unsafe { primary.cast::<[f32; 4]>().read_unaligned() })
+    else {
+        return false;
+    };
+    let Some(properties) =
+        monitor.checked_child(unsafe { properties.cast::<[f32; 4]>().read_unaligned() })
+    else {
+        return false;
+    };
+    if !properties.contains(anchor_x, anchor_y) {
+        return false;
+    }
+    let layout = Placement {
+        monitor,
+        primary,
+        properties,
+        properties_above: properties.y < primary.y,
+    };
+    let panel = layout.popup(
+        ANGLE_SIZE.0,
+        ANGLE_SIZE.1,
+        Some((anchor_x.round(), anchor_y)),
+        true,
+        Some(COMPACT),
+    );
+    let values = [panel.x, panel.y, panel.width, panel.height];
+    unsafe { result.cast::<[f32; 4]>().write_unaligned(values) };
+    true
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ToolbarFlyout {
     pub panel: PanelRect,
@@ -298,26 +491,18 @@ unsafe extern "C" fn rustshot_toolbar_popup(
         width,
         height,
     };
-    let rect = |[x, y, w, h]: [f32; 4]| {
-        let r = PanelRect {
-            x,
-            y,
-            width: w,
-            height: h,
-        };
-        (x >= 0. && y >= 0. && w > 0. && h > 0. && r.right() <= width && r.bottom() <= height)
-            .then_some(r)
-    };
-    let Some(bar) = rect(unsafe { bar.cast::<[f32; 4]>().read_unaligned() }) else {
+    let Some(bar) = monitor.checked_child(unsafe { bar.cast::<[f32; 4]>().read_unaligned() })
+    else {
         return false;
     };
-    if !(bar.x..=bar.right()).contains(&anchor_x) || !(bar.y..=bar.bottom()).contains(&anchor_y) {
+    if !bar.contains(anchor_x, anchor_y) {
         return false;
     }
     let avoid = if avoid.is_null() {
         None
     } else {
-        let Some(r) = rect(unsafe { avoid.cast::<[f32; 4]>().read_unaligned() }) else {
+        let Some(r) = monitor.checked_child(unsafe { avoid.cast::<[f32; 4]>().read_unaligned() })
+        else {
             return false;
         };
         Some(r)
@@ -345,6 +530,166 @@ unsafe extern "C" fn rustshot_toolbar_popup(
 mod tests {
     use super::*;
     use std::ptr;
+
+    fn angle(
+        size: (f32, f32),
+        overlay: bool,
+        bar: [f32; 4],
+        properties: [f32; 4],
+        anchor: (f32, f32),
+    ) -> Option<[f32; 4]> {
+        let mut out = [-1.; 4];
+        let ok = unsafe {
+            rustshot_angle_popup(
+                size.0,
+                size.1,
+                overlay,
+                bar.as_ptr(),
+                properties.as_ptr(),
+                anchor.0,
+                anchor.1,
+                out.as_mut_ptr(),
+            )
+        };
+        if !ok {
+            assert_eq!(out, [-1.; 4]);
+        }
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn shared_toolbar_popup_angle_matches_the_desktop_property_panel() {
+        let bar = [120., 380., 550., 48.];
+        let props = [80., 330., 590., 42.];
+        let anchor = (620., 350.);
+        let panel = angle((800., 720.), true, bar, props, anchor).unwrap();
+        assert_eq!(panel, [552., 152., 236., 170.]);
+        let monitor = PanelRect {
+            x: 0.,
+            y: 0.,
+            width: 800.,
+            height: 720.,
+        };
+        let desktop = Placement {
+            monitor,
+            primary: monitor.checked_child(bar).unwrap(),
+            properties: monitor.checked_child(props).unwrap(),
+            properties_above: true,
+        }
+        .popup(ANGLE_SIZE.0, ANGLE_SIZE.1, Some(anchor), true, None);
+        assert_eq!(panel, [desktop.x, desktop.y, desktop.width, desktop.height]);
+        // Flipping above the property row would cover the image header.
+        assert_eq!(
+            angle(
+                (800., 720.),
+                false,
+                [120., 270., 550., 48.],
+                [80., 220., 590., 42.],
+                (240., 244.)
+            ),
+            Some([224., 326., 236., 170.])
+        );
+        // The image footer also excludes the lower side.
+        assert_eq!(
+            angle(
+                (800., 720.),
+                false,
+                [120., 420., 550., 48.],
+                [80., 476., 590., 42.],
+                (240., 496.)
+            ),
+            Some([224., 242., 236., 170.])
+        );
+    }
+
+    #[test]
+    fn shared_toolbar_popup_angle_prefers_a_free_side_before_compacting() {
+        let short = |x| {
+            angle(
+                (980., 310.),
+                true,
+                [x, 170., 320., 48.],
+                [x, 120., 320., 42.],
+                (x + 20., 133.),
+            )
+        };
+        assert_eq!(short(300.), Some([56., 120., 236., 170.]));
+        assert_eq!(short(90.), Some([418., 120., 236., 170.]));
+        // No side is wide enough. Fit all buttons and omit the hint.
+        assert_eq!(
+            angle(
+                (480., 340.),
+                true,
+                [28., 208., 420., 48.],
+                [20., 158., 440., 42.],
+                (80., 175.)
+            ),
+            Some([64., 12., 236., 138.])
+        );
+        assert_eq!(
+            angle(
+                (480., 260.),
+                true,
+                [28., 124., 420., 48.],
+                [20., 74., 440., 42.],
+                (80., 92.)
+            ),
+            Some([64., 124., 236., 118.])
+        );
+    }
+
+    #[test]
+    fn shared_toolbar_popup_angle_rejects_invalid_anchors_and_tiny_windows() {
+        let bar = [20., 100., 208., 30.];
+        let props = [12., 60., 216., 32.];
+        for (size, overlay, point) in [
+            ((259., 320.), true, (100., 72.)),
+            ((260., 141.), true, (100., 72.)),
+            ((260., 225.), false, (100., 72.)),
+            ((800., 600.), false, (100., 110.)),
+            ((800., 600.), true, (f32::NAN, 66.)),
+            ((f32::INFINITY, 600.), true, (90., 70.)),
+        ] {
+            assert_eq!(angle(size, overlay, bar, props, point), None);
+        }
+        let bad = [12., 60., f32::NAN, 32.];
+        assert_eq!(angle((800., 600.), true, bad, props, (100., 72.)), None);
+        assert_eq!(angle((800., 600.), true, bar, bad, (100., 72.)), None);
+        let mut out = [-1.; 4];
+        unsafe {
+            assert!(!rustshot_angle_popup(
+                800.,
+                600.,
+                true,
+                ptr::null(),
+                props.as_ptr(),
+                100.,
+                72.,
+                out.as_mut_ptr()
+            ));
+            assert!(!rustshot_angle_popup(
+                800.,
+                600.,
+                true,
+                bar.as_ptr(),
+                ptr::null(),
+                100.,
+                72.,
+                out.as_mut_ptr()
+            ));
+            assert!(!rustshot_angle_popup(
+                800.,
+                600.,
+                true,
+                bar.as_ptr(),
+                props.as_ptr(),
+                100.,
+                72.,
+                ptr::null_mut()
+            ));
+        }
+        assert_eq!(out, [-1.; 4]);
+    }
 
     fn popup(
         size: (f32, f32),

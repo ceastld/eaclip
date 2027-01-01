@@ -4,6 +4,7 @@ typedef struct { uint32_t kind, index; float x, y, width, height; } RSEBarItem;
 extern size_t rustshot_toolbar_layout(size_t,float,RSEBarItem *,size_t);
 extern uint32_t rustshot_toolbar_color(bool,size_t);
 extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float,float,size_t,float *);
+extern bool rustshot_angle_popup(float,float,bool,const float *,const float *,float,float,float *);
 // FlyoutHover<NonZeroU32> in toolbar_popup.rs. Zero means no button. The
 // entire state travels by value; only AppKit knows about the views.
 typedef struct {

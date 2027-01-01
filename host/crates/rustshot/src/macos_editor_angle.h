@@ -34,40 +34,18 @@
     if (reset || delta) [self applyRotationDelta:delta reset:reset];
 }
 
-// Match ToolbarLayout::popup. Anchor the 236 x 170 panel outside the two
-// strips, flip if necessary, then try the sides. Keep the image editor's
-// title and footer accessible. Short windows can omit the explanatory hint.
+// Send the visible strip frames in canvas coordinates. Both renderers
+// use Placement::popup for the anchor, edge insets, flip and side choice.
 - (NSRect)anglePopupFrame:(NSButton *)anchor {
     RSEStrip *bar = self.captureBar;
-    NSRect primary = bar.frame, property = bar.properties.frame;
-    NSRect both = NSUnionRect(primary,property);
-    NSRect area = NSInsetRect(self.bounds,12,12);
-    if (!self.overlay) { area.origin.y += 52; area.size.height -= 84; }
-    CGFloat width = 236, height = 170;
-    if (NSWidth(area) < width || NSHeight(area) < 118) return NSZeroRect;
-    NSPoint point = [anchor convertPoint:NSMakePoint(NSMidX(anchor.bounds),NSMidY(anchor.bounds)) toView:self];
-    CGFloat x = MAX(NSMinX(area),MIN(NSMaxX(area)-width,round(point.x)-16));
-    CGFloat before = NSMinY(both)-8-NSMinY(area);
-    CGFloat after = NSMaxY(area)-NSMaxY(both)-8;
-    BOOL above = NSMinY(property) < NSMinY(primary);
-    if (MAX(before,after) < height) {
-        CGFloat left = NSMinX(both)-8-width, right = NSMaxX(both)+8;
-        if (left >= NSMinX(area) || right+width <= NSMaxX(area)) {
-            height = MIN(height,NSHeight(area));
-            CGFloat y = MAX(NSMinY(area),MIN(NSMaxY(area)-height,NSMinY(property)));
-            return NSMakeRect(left >= NSMinX(area) ? left : right,y,width,height);
-        }
-        height = MAX(before,after) >= 118 ? MIN(height,MAX(before,after)) : 118;
-    }
-    if (above && before < height && after >= height) above = NO;
-    else if (!above && after < height && before >= height) above = YES;
-    CGFloat y = above ? NSMinY(both)-8-height : NSMaxY(both)+8;
-    if (MAX(before,after) < height) {
-        // If it must overlap, prefer covering the main bar over hiding
-        // the angle field. Escape and the same field both dismiss it.
-        y = NSMinY(property)-8-height >= NSMinY(area) ? NSMinY(property)-8-height : NSMaxY(property)+8;
-    }
-    return NSMakeRect(x,MAX(NSMinY(area),MIN(NSMaxY(area)-height,y)),width,height);
+    NSRect p = bar.frame, a = bar.properties.frame;
+    NSPoint center = [anchor convertPoint:NSMakePoint(NSMidX(anchor.bounds),NSMidY(anchor.bounds)) toView:self];
+    float main[] = {p.origin.x,p.origin.y,p.size.width,p.size.height};
+    float properties[] = {a.origin.x,a.origin.y,a.size.width,a.size.height};
+    float out[4];
+    if (!rustshot_angle_popup(NSWidth(self.bounds),NSHeight(self.bounds),self.overlay,
+        main,properties,center.x,center.y,out)) return NSZeroRect;
+    return NSMakeRect(out[0],out[1],out[2],out[3]);
 }
 
 - (void)syncAnglePopup {

@@ -1801,10 +1801,8 @@ pub(crate) fn initialize_centered_geometry(
             outer.right - outer.left,
             outer.bottom - outer.top,
         ).ok_or_else(|| "Invalid centered window rectangle.".to_string())?;
-        let position = window_place::clamp(
-            position.0 + (cascade * area.dpi_scale_x).round() as i32,
-            position.1 + (cascade * area.dpi_scale_y).round() as i32,
-            area.work, outer.right - outer.left, outer.bottom - outer.top,
+        let position = cascade_origin(
+            position, area, (outer.right - outer.left, outer.bottom - outer.top), cascade,
         );
         unsafe {
             SetWindowPos(hwnd, None, position.0, position.1, 0, 0, flags | SWP_NOSIZE)
@@ -1898,15 +1896,40 @@ pub(crate) fn initial_popup_bounds(
     minimum: gpui::Size<gpui::Pixels>,
     cx: &gpui::App,
 ) -> (gpui::Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
+    cascaded_popup_bounds(preferred, minimum, 0., cx)
+}
+
+/// AppKit takes the display and its local coordinates at creation. Windows
+/// applies the offset once the hidden HWND has the destination monitor's DPI.
+pub(crate) fn cascaded_popup_bounds(
+    preferred: gpui::Size<gpui::Pixels>,
+    minimum: gpui::Size<gpui::Pixels>,
+    cascade: f64,
+    cx: &gpui::App,
+) -> (gpui::Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
     #[cfg(target_os = "macos")]
     if let Some((area, display)) = initial_work_area(cx) {
-        if let Some(bounds) = popup_bounds_in_points(preferred, minimum, area) {
+        if let Some(bounds) = popup_bounds_in_points(preferred, minimum, area, cascade) {
             return (bounds, display);
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = minimum;
+    let _ = (minimum, cascade);
     (gpui::Bounds::centered(None, preferred, cx), None)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn cascade_origin(
+    center: (i32, i32),
+    area: cliphost_core::window_place::OverlayWorkArea,
+    size: (i32, i32),
+    offset: f64,
+) -> (i32, i32) {
+    cliphost_core::window_place::clamp(
+        center.0.saturating_add((offset * area.dpi_scale_x).round() as i32),
+        center.1.saturating_add((offset * area.dpi_scale_y).round() as i32),
+        area.work, size.0, size.1,
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1914,6 +1937,7 @@ fn popup_bounds_in_points(
     preferred: gpui::Size<gpui::Pixels>,
     minimum: gpui::Size<gpui::Pixels>,
     area: cliphost_core::window_place::OverlayWorkArea,
+    cascade: f64,
 ) -> Option<gpui::Bounds<gpui::Pixels>> {
     use gpui::{point, px, size, Bounds};
     let fit = |want: gpui::Pixels, min: gpui::Pixels, span: f64| {
@@ -1924,6 +1948,7 @@ fn popup_bounds_in_points(
         fit(preferred.height, minimum.height, area.work.height),
     );
     let (x, y, w, h) = ceabox_initial_rect((0, 0), area, extent)?;
+    let (x, y) = cascade_origin((x, y), area, (w, h), cascade);
     Some(Bounds::new(point(px(x as f32), px(y as f32)), size(px(w as f32), px(h as f32))))
 }
 
@@ -1961,7 +1986,7 @@ mod ceabox_placement_tests {
         let work = area(52., 24., 388., 510., 1.);
         let minimum = size(px(320.), px(250.));
         for width in [400., 480.] {
-            let bounds = super::popup_bounds_in_points(size(px(width), px(600.)), minimum, work).unwrap();
+            let bounds = super::popup_bounds_in_points(size(px(width), px(600.)), minimum, work, 0.).unwrap();
             for focus in [false, true] {
                 let options = super::hidden_tool_options(bounds, None, minimum, focus);
                 assert!(options.titlebar.is_none() && !options.show);
@@ -1980,15 +2005,46 @@ mod ceabox_placement_tests {
         let desired = size(px(680.), px(510.));
         let minimum = size(px(400.), px(300.));
         let work = area(72., 28., 1368., 872., 1.);
-        let popup = super::popup_bounds_in_points(desired, minimum, work).unwrap();
+        let popup = super::popup_bounds_in_points(desired, minimum, work, 0.).unwrap();
         assert_eq!(popup.origin, point(px(416.), px(209.)));
         assert_eq!(popup.size, desired);
-        let small = super::popup_bounds_in_points(desired, minimum, area(40., 20., 600., 410., 1.)).unwrap();
+        let small = super::popup_bounds_in_points(desired, minimum, area(40., 20., 600., 410., 1.), 0.).unwrap();
         assert_eq!(small.origin, point(px(40.), px(20.)));
         assert_eq!(small.size, size(px(600.), px(410.)));
-        let tiny = super::popup_bounds_in_points(desired, minimum, area(0., 30., 300., 240., 1.)).unwrap();
+        let tiny = super::popup_bounds_in_points(desired, minimum, area(0., 30., 300., 240., 1.), 0.).unwrap();
         assert_eq!(tiny.origin, point(px(0.), px(30.)));
         assert_eq!(tiny.size, minimum);
+    }
+
+    #[test]
+    fn macos_tool_popup_cascades_pins_inside_the_selected_work_area() {
+        use gpui::{point, px, size};
+        let desired = size(px(492.), px(416.));
+        let minimum = size(px(224.), px(80.));
+        // The Dock is on the left. A pin can move 72 points in either
+        // direction from center before it reaches a visible edge.
+        let work = area(60., 24., 636., 560., 1.);
+        for offset in [0_f64, 36., -36., 72., -72., 108., -108.] {
+            let pin = super::popup_bounds_in_points(desired, minimum, work, offset).unwrap();
+            let shift = offset.clamp(-72., 72.) as f32;
+            assert_eq!(pin.origin, point(px(132. + shift), px(96. + shift)));
+            assert_eq!(pin.size, desired);
+        }
+        let small = area(0., 32., 380., 300., 1.);
+        let pin = super::popup_bounds_in_points(desired, minimum, small, 108.).unwrap();
+        assert_eq!(pin.origin, point(px(0.), px(32.)));
+        assert_eq!(pin.size, size(px(380.), px(300.)));
+    }
+
+    #[test]
+    fn macos_tool_popup_scales_each_axis_once_on_an_offset_monitor() {
+        let mut work = area(-1920., -100., 1920., 1040., 1.25);
+        work.dpi_scale_y = 1.5;
+        let origin = |delta| super::cascade_origin((-1260, 120), work, (600, 600), delta);
+        assert_eq!(origin(36.), (-1215, 174));
+        assert_eq!(origin(-36.), (-1305, 66));
+        assert_eq!(origin(-720.), (-1920, -100));
+        assert_eq!(origin(720.), (-600, 340));
     }
 
     #[test]

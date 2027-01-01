@@ -396,69 +396,13 @@ impl ToolbarLayout {
         anchor: Option<(f32, f32)>,
         properties: bool,
     ) -> PanelRect {
-        let width = width.min((self.monitor.width - 24.).max(64.));
-        let height = height.min((self.monitor.height - 24.).max(48.));
-        let x = anchor
-            .map_or(self.primary.right() - width, |p| p.0 - 16.)
-            .clamp(
-                self.monitor.x + 12.,
-                (self.monitor.right() - width - 12.).max(self.monitor.x + 12.),
-            );
-        let before = if properties {
-            self.properties.y.min(self.primary.y)
-        } else {
-            self.primary.y
-        } - height
-            - 8.;
-        let after = if properties {
-            self.properties.bottom().max(self.primary.bottom())
-        } else {
-            self.primary.bottom()
-        } + 8.;
-        let before_fits = before >= self.monitor.y + 12.;
-        let after_fits = after + height <= self.monitor.bottom() - 12.;
-        let y = match (self.properties_above, before_fits, after_fits) {
-            (true, true, _) | (false, true, false) => before,
-            (false, _, true) | (true, false, true) => after,
-            _ => {
-                // 上下都容不下时移到整组旁边，避免夹在两级栏之间。
-                let left = self.primary.x.min(self.properties.x) - width - 8.;
-                let right = self.primary.right().max(self.properties.right()) + 8.;
-                let lateral = if left >= self.monitor.x + 12. {
-                    Some(left)
-                } else if right + width <= self.monitor.right() - 12. {
-                    Some(right)
-                } else {
-                    None
-                };
-                if let Some(side_x) = lateral {
-                    return PanelRect {
-                        x: side_x,
-                        y: self.properties.y.clamp(
-                            self.monitor.y + 12.,
-                            (self.monitor.bottom() - height - 12.).max(self.monitor.y + 12.),
-                        ),
-                        width,
-                        height,
-                    };
-                }
-                if self.properties_above {
-                    before
-                } else {
-                    after
-                }
-            }
+        crate::toolbar_popup::Placement {
+            monitor: self.monitor,
+            primary: self.primary,
+            properties: self.properties,
+            properties_above: self.properties_above,
         }
-        .clamp(
-            self.monitor.y + 12.,
-            (self.monitor.bottom() - height - 12.).max(self.monitor.y + 12.),
-        );
-        PanelRect {
-            x,
-            y,
-            width,
-            height,
-        }
+        .popup(width, height, anchor, properties, None)
     }
 
     /// 气泡对准分组按钮，优先展开在上方，避开两级栏。极窄显示器上允许图标换行。
