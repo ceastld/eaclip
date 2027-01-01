@@ -2737,6 +2737,13 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return YES;
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)resetRectangleDrag {
+    self.selecting = self.moving = NO;
+    self.cropEdges = 0;
+    self.cropPointer = NSZeroPoint;
+    self.rectanglePreview = NSZeroRect;
+    self.bar.hidden = self.hint.hidden = NO;
+}
 - (void)windowDidResignKey:(NSNotification *)note {
     self.parameterWheel = nil;
     self.wheelRemainder = 0;
@@ -2744,10 +2751,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self.captureBar dismiss];
     self.finishClick = (RSEFinishClick){0};
     if (self.selecting) {
-        self.selecting = NO;
-        self.cropEdges = 0;
-        self.rectanglePreview = NSZeroRect;
-        self.bar.hidden = self.hint.hidden = NO;
+        [self resetRectangleDrag];
         [self refresh];
     }
     if (self.lasso && self.regionDragging) [self invoke:RSECancel];
@@ -6193,12 +6197,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.needsDisplay = YES;
 }
 - (void)finishSelection {
-    self.selecting = NO;
-    self.cropEdges = 0;
-    self.bar.hidden = NO;
-    self.hint.hidden = NO;
     NSRect crop = self.rectanglePreview;
-    self.rectanglePreview = NSZeroRect;
+    [self resetRectangleDrag];
     if (NSIsEmptyRect(crop)) return;
     if (self.regionAction && (self.working || self.saving || self.scrolling || self.window.attachedSheet ||
         (self.source && !NSContainsRect(self.full,crop)))) return;
@@ -7048,6 +7048,13 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     if (tool == RSECancel && self.resizeGrip) { [self finishDrag:NO]; return; }
+    // Escape abandons an in-progress adjustment, keeping the committed
+    // crop and annotations. One-shot capture still cancels its output.
+    if (tool == RSECancel && self.selecting && !self.regionAction) {
+        [self resetRectangleDrag];
+        [self refresh];
+        return;
+    }
     if (self.draft.tool == RSEPolyline) {
         if (tool == RSECancel) [self finishPolyline:NO];
         else if (tool == RSEUndo || tool == RSERedo || tool == RSEColour || tool == RSEWeight)
@@ -7090,10 +7097,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if (self.editingDrag) { [self finishDrag:NO]; return; }
         if (self.draft || self.selecting) {
             self.draft = nil;
-            self.selecting = NO;
-            self.cropEdges = 0;
-            self.rectanglePreview = NSZeroRect;
-            self.bar.hidden = self.hint.hidden = NO;
+            [self resetRectangleDrag];
             [self refresh];
             return;
         }
@@ -7107,8 +7111,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
     if (tool == RSECancel) {
         self.regionAction = nil;
-        self.selecting = NO;
-        self.rectanglePreview = NSZeroRect;
+        if (self.selecting) [self resetRectangleDrag];
         self.renderCancelled = YES;
         [self.window close];
         return;
@@ -7650,6 +7653,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.finishClick = (RSEFinishClick){0};
     if (self.window.attachedSheet || (self.window && self.window.firstResponder != self)) {
         [super keyDown:event];
+        return;
+    }
+    if (event.keyCode == 53 && (self.selecting || event.isARepeat)) {
+        if (!event.isARepeat) [self invoke:RSECancel];
         return;
     }
     if (!hadFlyout && [self loupeKey:event]) return;
@@ -13960,9 +13967,14 @@ static int rseSmokeCropResize(id source) {
         [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,185,370)];
         if (!NSEqualRects(v.rectanglePreview,NSMakeRect(176,120,224,120))) return 3333;
         if (i) [v windowDidResignKey:nil];
-        else [v invoke:RSECancel];
+        else for (int repeat=0; repeat<2; ++repeat) {
+            [v keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                timestamp:1 windowNumber:0 context:nil characters:@"\x1b" charactersIgnoringModifiers:@"\x1b"
+                isARepeat:repeat != 0 keyCode:53]];
+        }
         [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,185,370)];
-        if (v.selecting || v.cropEdges || !NSEqualRects(v.selection,sized)) return 3334;
+        if (v.selecting || v.moving || v.cropEdges || !NSIsEmptyRect(v.rectanglePreview) ||
+            v.renderCancelled || v.bar.hidden || !NSEqualRects(v.selection,sized)) return 3334;
     }
     [v commitRectangle:NSMakeRect(160,120,160,96)];
     RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(176,136),NSMakePoint(204,160));
