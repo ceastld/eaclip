@@ -659,6 +659,7 @@ jobs:
           grep -F 'Shared GPUI history devices chose an offline receiver on Metal without sending.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorites menu drew a live Metal card and preserved favorite action identity.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI favorites menu opened the folder command on Metal without touching the clipboard.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'Shared GPUI text pin drew on Metal and preserved draft edits, copy selection and close confirmation.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Mac list restored screen-local bounds, pinning and the expanded window after folding.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'AppKit list hit testing folded on leave, respected manual folding and restored on hover.' "$RUNNER_TEMP/list-search.txt"
           EACLIP_MAC_WORKSPACE_VISUAL=1 target/debug/examples/macos_workspace_visual \
@@ -798,6 +799,7 @@ jobs:
           grep -F 'macos_inline_file_requires_current_record_tree_and_visible_owner ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_inline_file_dispatch_preserves_default_document_types ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_inline_url_keeps_visible_spelling_and_complete_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_inline_text_pin_reads_original_body_and_rejects_retired_sources ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_inline_url_opens_only_the_chosen_body_address ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_inline_url_rejects_stale_rows_mask_changes_and_expired_clicks ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_hover_inline_addresses_preserve_unicode_ranges_and_normalized_targets ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -1156,7 +1158,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
-            macos_workspace_ macos_inline_open_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
+            macos_workspace_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -1223,6 +1225,7 @@ jobs:
           grep -F 'macos_hover_panel_includes_short_text_and_preserves_favorite_identity ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_inline_open_preserves_each_address_and_skips_shell_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_inline_open_requires_a_single_original_file_member ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_inline_open_keeps_similar_file_names_distinct ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_hover_uses_matching_tree_metadata_and_rejects_recycled_tiles ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_finder_binds_one_unmasked_reference_and_folder ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_commands_are_scoped_to_rows_folders_and_empty_space ... ok' "$RUNNER_TEMP/mac-actions.txt"
@@ -1266,6 +1269,10 @@ jobs:
           grep -F 'macos_tool_popup_menus_and_previews_start_hidden_without_focus ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_tool_popup_retains_only_reusable_handles_after_dismissal ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_popup_preserves_actions_visibility_and_device_confirmation ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_history_popup_offers_editable_text_without_image_tools ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'pin_uses_the_full_body_and_retains_whitespace ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'pin_rejects_non_text_and_falls_back_to_rich_content_only ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'pin_fits_short_notes_and_caps_long_lines_and_many_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_popup_requires_bound_targets_and_never_substitutes_a_paste ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'image_menu_icons_are_embedded ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_keep_small_static_rasters_and_gif_first_frames ... ok' "$RUNNER_TEMP/mac-actions.txt"

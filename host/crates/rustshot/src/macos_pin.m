@@ -4362,6 +4362,7 @@ static NSMenu *historyItemMenu(RSPinChoice *choice, uint64_t actions, uint64_t s
             [NSString stringWithFormat:@"Open URL  %@",domain]);
     }
     add(536870912, @"文本操作…", @"Text Actions…");
+    add(1ull << 43, @"贴为文本悬浮窗", @"Pin Editable Text");
     add(33554432, @"连续粘贴…", @"Paste Queue…");
     add(67108864, @"预览视频…", @"Preview Video…");
     add(134217728, @"预览文本文件…", @"Preview Text File…");

@@ -119,8 +119,8 @@ impl MacHoverDocument {
         stamp: (u64, i64),
         open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.source
-            .dispatch_address(host, &self.store, stamp, link.address(), |_| true, open)
+        self.source.verify_read(host, &self.store, stamp, |_| true)?;
+        open(link.address())
     }
 
     #[cfg(test)]

@@ -92,10 +92,26 @@ mod native {
         report: impl FnOnce(&mut V, String) + 'static,
     ) {
         let clicked = Instant::now();
-        if !ContentOpenRequest::unmasked(cx) {
-            return;
-        }
-        let Some(epoch) = host.macos_finder_epoch() else {
+        let Some(epoch) = host
+            .macos_finder_epoch()
+            .filter(|_| ContentOpenRequest::unmasked(cx))
+        else {
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    if current(view, &request.item_id) {
+                        report(
+                            view,
+                            tr(
+                                "隐私遮挡开启时不能直接打开文件或网址。",
+                                "Direct opening is unavailable while privacy masking is on.",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    }
+                });
+            });
             return;
         };
         let id = request.item_id.clone();

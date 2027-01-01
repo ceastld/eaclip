@@ -1298,6 +1298,11 @@ impl NativeFavoritesView {
         let search_subscription =
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 SearchEvent::Changed(query) => {
+                    // The list changes before the debounced reload reaches core.
+                    #[cfg(target_os = "macos")]
+                    if this.active && this.query != *query {
+                        this.host.retire_native_clipboard_list_input();
+                    }
                     this.query = query.clone();
                     this.refresh(cx);
                 }
@@ -2616,6 +2621,12 @@ impl NativeFavoritesView {
         if self.menu_lease.as_ref().is_some_and(|(_, id)| !rows.contains(id)) {
             self.close_menu(cx);
         }
+        #[cfg(target_os = "macos")]
+        if self.sidebar.as_ref().is_some_and(|(old, ids)| {
+            old.tree.drag_revision != snapshot.tree.drag_revision || ids.as_slice() != rows.as_slice()
+        }) {
+            self.host.retire_native_clipboard_list_input();
+        }
         self.sidebar = Some((snapshot, rows));
     }
 
@@ -2623,6 +2634,8 @@ impl NativeFavoritesView {
         if self.sidebar.take().is_none() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.host.retire_native_clipboard_list_input();
         self.generation += 1;
         self.dialog_generation += 1;
         if self.dialog.take().is_some() {

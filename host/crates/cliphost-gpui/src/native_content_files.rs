@@ -63,7 +63,13 @@ pub fn project_file_paths(
         if entries.len() < FILE_CHIP_PREVIEW_LIMIT {
             entries.push(FileEntryProjection {
                 original_index,
-                path: path.to_owned(),
+                // POSIX names may differ only by trailing whitespace. Preserve
+                // the exact member for actions, even when its label is trimmed.
+                path: if cfg!(target_os = "macos") && path.starts_with('/') {
+                    raw.clone()
+                } else {
+                    path.to_owned()
+                },
                 name: file_name(path).to_owned(),
                 is_image: is_local_image_file_path(path),
             });
@@ -237,6 +243,20 @@ mod tests {
             &cliphost_core::model::ClipRecord::new_text("body", "fixture.exe"),
             None,
         )
+    }
+
+    #[test]
+    fn macos_inline_open_keeps_similar_file_names_distinct() {
+        let paths = ["/Users/test/a.txt ".to_owned(), "/Users/test/a.txt".to_owned()];
+        let projected = project_file_paths(&paths, ContentMode::Standard, "", &[]);
+        assert_eq!(projected.entries[0].original_index, 0);
+        assert_eq!(projected.entries[1].original_index, 1);
+        if cfg!(target_os = "macos") {
+            assert_eq!(projected.entries[0].path, paths[0]);
+            assert_eq!(projected.entries[1].path, paths[1]);
+            assert!(!super::super::inline_open::valid_path(&projected.entries[0].path));
+            assert!(super::super::inline_open::valid_path(&projected.entries[1].path));
+        }
     }
 
     #[test]

@@ -139,30 +139,26 @@ impl Source {
 
     /// The worker has already verified the body. Only check the writer
     /// versions and the owner on the UI thread, then let AppKit take focus.
-    fn dispatch_address(
+    fn verify_read(
         &self,
         host: &HostState,
         store: &std::sync::Weak<Mutex<AppStore>>,
         stamp: (u64, i64),
-        address: &str,
         eligible: impl FnOnce(&HostInner) -> bool,
-        open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        {
-            let store = store.upgrade().ok_or_else(stale)?;
-            let db = store.try_lock().ok_or_else(stale)?;
-            if db.change_stamp().ok() != Some(stamp) {
-                return Err(stale());
-            }
-            let inner = host.inner.try_lock().ok_or_else(stale)?;
-            if !Arc::ptr_eq(&store, &inner.store)
-                || !self.current(host, &inner)
-                || !eligible(&inner)
-            {
-                return Err(stale());
-            }
+        let store = store.upgrade().ok_or_else(stale)?;
+        let db = store.try_lock().ok_or_else(stale)?;
+        if db.change_stamp().ok() != Some(stamp) {
+            return Err(stale());
         }
-        open(address)
+        let inner = host.inner.try_lock().ok_or_else(stale)?;
+        if !Arc::ptr_eq(&store, &inner.store)
+            || !self.current(host, &inner)
+            || !eligible(&inner)
+        {
+            return Err(stale());
+        }
+        Ok(())
     }
 }
 

@@ -1,5 +1,5 @@
-//! Select one address in a list projection, including search results. Resolve
-//! it against the same record's plain body, never the title or an HTML href.
+//! Bind a list click to the original history or favorite row, including
+//! search results. Never use a title, snippet or HTML href as a destination.
 use super::*;
 use crate::dto::{ClipboardItemDto, FavorItemDto};
 use crate::macos_link::MacListAddress;
@@ -14,7 +14,7 @@ struct Checked {
     source: Source,
     store: Weak<Mutex<AppStore>>,
     stamp: (u64, i64),
-    address: MacListAddress,
+    payload: String,
     clicked: Instant,
 }
 
@@ -34,7 +34,7 @@ fn text(kind: ClipKind, body: &Option<String>) -> bool {
             | ClipKind::LinkClipItem
             | ClipKind::HtmlClipItem
             | ClipKind::QQRichTextItem
-    ) && body.as_ref().is_some_and(|s| s.len() <= 1024 * 1024)
+    ) && body.as_ref().is_none_or(|s| s.len() <= 1024 * 1024)
 }
 
 impl MacListItem {
@@ -59,7 +59,7 @@ impl MacListItem {
                 {
                     return None;
                 }
-                row.body_text
+                Some(row.body_text.unwrap_or_default())
             }
             Self::Favorite(item) => {
                 let row = db.get_favor(&item.id).ok()?;
@@ -89,6 +89,21 @@ impl MacListItem {
         request: &NativeClipboardActionRequest,
         clicked: Instant,
     ) -> Result<Checked, String> {
+        let mut checked = self.read(host, mask_epoch, request, clicked)?;
+        if !address.matches_body(&checked.payload) {
+            return Err(stale());
+        }
+        checked.payload = address.address().to_owned();
+        Ok(checked)
+    }
+
+    fn read(
+        &self,
+        host: &HostState,
+        mask_epoch: u64,
+        request: &NativeClipboardActionRequest,
+        clicked: Instant,
+    ) -> Result<Checked, String> {
         let (id, favorite) = match self {
             Self::History(item) => (&item.id, false),
             Self::Favorite(item) => (&item.id, true),
@@ -113,15 +128,65 @@ impl MacListItem {
             }
             (body, stamp)
         };
-        if !address.matches_body(&body) {
-            return Err(stale());
-        }
         Ok(Checked {
             source,
             store: Arc::downgrade(&store),
             stamp,
-            address,
+            payload: body,
             clicked,
+        })
+    }
+
+    fn text_pin(
+        &self,
+        host: &HostState,
+        mask_epoch: u64,
+        request: &NativeClipboardActionRequest,
+        clicked: Instant,
+        fallback: impl FnOnce(&HostState, &str) -> Result<String, String>,
+    ) -> Result<Checked, String> {
+        let Self::History(row) = self else {
+            return Err(stale());
+        };
+        if !matches!(
+            row.kind.as_str(),
+            "TextClipItem" | "HtmlClipItem" | "QQRichTextItem"
+        ) {
+            return Err(stale());
+        }
+        let mut checked = self.read(host, mask_epoch, request, clicked)?;
+        // Use the same rich-text extraction as the Windows pin. The database
+        // stamp spans both reads when no plain body was stored.
+        if checked.payload.is_empty() && row.kind != "TextClipItem" {
+            checked.payload = fallback(host, &row.id)?;
+        }
+        if checked.payload.trim().is_empty() || checked.payload.len() > 1024 * 1024 {
+            return Err(tr(
+                "文字为空或超过 1 MiB。",
+                "The text is empty or exceeds 1 MiB.",
+            )
+            .into());
+        }
+        Ok(checked)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn prepare_text_pin(
+        self,
+        host: Arc<HostState>,
+        mask_epoch: u64,
+        request: NativeClipboardActionRequest,
+        clicked: Instant,
+        fallback: fn(&HostState, &str) -> Result<String, String>,
+    ) -> Result<impl FnOnce() -> Result<String, String> + Send, String> {
+        host.require_external_effects("open editable text pin")?;
+        if !host.macos_link_interactive() {
+            return Err(stale());
+        }
+        let checked = self.text_pin(&host, mask_epoch, &request, clicked, fallback)?;
+        Ok(move || {
+            checked.verify(&host)?;
+            Ok(checked.payload)
         })
     }
 
@@ -147,19 +212,20 @@ impl MacListItem {
 }
 
 impl Checked {
+    fn verify(&self, host: &HostState) -> Result<(), String> {
+        self.source
+            .verify_read(host, &self.store, self.stamp, |inner| {
+                eligible(inner, self.clicked)
+            })
+    }
+
     fn dispatch(
         self,
         host: &HostState,
         open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.source.dispatch_address(
-            host,
-            &self.store,
-            self.stamp,
-            self.address.address(),
-            |inner| eligible(inner, self.clicked),
-            open,
-        )
+        self.verify(host)?;
+        open(&self.payload)
     }
 }
 
@@ -204,6 +270,32 @@ mod tests {
                 .unwrap();
             assert!(called);
         }
+    }
+
+    #[test]
+    fn macos_inline_text_pin_reads_original_body_and_rejects_retired_sources() {
+        let (_dir, host, _, favorite) = fixture();
+        let text = format!("首行\n{}末尾", "片段".repeat(720));
+        let mut row = ClipRecord::new_text(&text, "test");
+        row.title = Some("different title".into());
+        host.store().lock().insert_clip(&row, true).unwrap();
+        let row = host.store().lock().get_clip(&row.id).unwrap();
+        let item = MacListItem::History(clip_to_dto(&row, Some("片段")));
+        let ticket = host.capture_native_clipboard_action(None).unwrap();
+        let epoch = host.inner.lock().macos_mask_epoch;
+        let pin = |i: &MacListItem| {
+            i.text_pin(&host, epoch, &ticket, Instant::now(), |_, _| {
+                panic!("unexpected fallback")
+            })
+        };
+        let ready = pin(&item).unwrap();
+        assert_eq!(ready.payload, text);
+        assert!(ready.verify(&host).is_ok());
+        let fav = MacListItem::Favorite(crate::dto::favor_to_dto(&favorite));
+        assert!(pin(&fav).is_err());
+        host.retire_native_clipboard_list_input();
+        assert!(ready.verify(&host).is_err());
+        assert!(pin(&item).is_err());
     }
 
     #[test]

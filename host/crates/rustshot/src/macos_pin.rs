@@ -476,6 +476,7 @@ pub enum ItemAction {
     Table = 1 << 40,
     OpenUrl = 1 << 41,
     SaveImageToHistory = 1 << 42,
+    EditableText = 1 << 43,
 }
 
 fn menu_mask(actions: &[ItemAction]) -> u64 {

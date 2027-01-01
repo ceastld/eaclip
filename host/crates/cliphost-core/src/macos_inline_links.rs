@@ -60,6 +60,12 @@ fn valid_start(text: &str, start: usize) -> bool {
         .is_some_and(|c| !boundary(c) && !matches!(c, '<' | '(' | '[' | '"' | '\'' | '【'))
 }
 
+// The shared highlighter stops at prose punctuation. A following open
+// bracket may instead begin part of the path or query. Never open a prefix.
+fn cut_token(raw: &str, tail: &str) -> bool {
+    raw.ends_with('…') || tail.starts_with(['…', '(', '[', '{', '\'']) || tail.starts_with("...")
+}
+
 /// Preserve the spelling shown in the list. Normalization can hide a truncated
 /// target or turn a misleading numeric host into a different address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,9 +88,7 @@ impl MacListAddress {
         if raw.is_empty()
             || raw.len() > super::MAX_URL_BYTES
             || !valid_start(text, link.range.start)
-            || raw.ends_with('…')
-            || tail.starts_with('…')
-            || tail.starts_with("...")
+            || cut_token(raw, tail)
         {
             return None;
         }
@@ -171,7 +175,7 @@ pub fn hover_addresses(
                 return None;
             }
             let raw = shown.get(range.clone())?;
-            if raw.ends_with('…')
+            if cut_token(raw, &shown[range.end..])
                 || validated_url(raw)? != address
                 || sensitive(raw)
                 || sensitive(&address)
@@ -207,6 +211,21 @@ mod tests {
         assert!(!urls[1].matches_body("example.com/path?access_token=secret"));
         assert!(!urls[1].matches_body("https://example.com/path"));
         assert!(!urls[1].matches_body("example.com/path..."));
+        for text in [
+            "https://example.com/wiki/Swift_(language)",
+            "https://example.com/?filters[0]=id",
+            "https://example.com/it's-a-path",
+        ] {
+            assert!(hover_addresses(text, 0..text.len(), |_| false).is_empty());
+            assert!(collect_inline_links(text)
+                .iter()
+                .all(|l| MacListAddress::from_display(text, l, |_| false).is_none()));
+        }
+        let wrapped = "(https://example.com/path)";
+        assert_eq!(
+            hover_addresses(wrapped, 0..wrapped.len(), |_| false).len(),
+            1
+        );
         for s in [
             "https://127.1/file",
             "https://example.com/truncated...",

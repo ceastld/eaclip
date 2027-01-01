@@ -5727,6 +5727,9 @@ impl ClipboardPreview {
         };
         #[cfg(target_os = "macos")]
         {
+            if self.menu_lease.is_some() || self.favorite_lease.is_some() || self.list_overlay_open() {
+                return;
+            }
             let row = self.page.rows[index].item.clone();
             native_content::inline_open::start(
                 cx, host, source, cliphost_core::host::MacListItem::History(row), None, request,
