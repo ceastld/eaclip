@@ -333,6 +333,7 @@ pub struct HostState {
     clipboard_operation: Arc<Mutex<()>>,
     file_menu_operation: Arc<Mutex<()>>,
     settings_operation: Arc<Mutex<()>>,
+    auto_check_updates: tokio::sync::watch::Sender<bool>,
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     capture_settings: Arc<capture_settings::CaptureSettings>,
     account_favorites: Arc<account_favorites::Runtime>,
@@ -1625,6 +1626,7 @@ impl HostState {
             clipboard_operation: Arc::new(Mutex::new(())),
             file_menu_operation: Arc::new(Mutex::new(())),
             settings_operation: Arc::new(Mutex::new(())),
+            auto_check_updates: tokio::sync::watch::Sender::new(ui_prefs.auto_check_updates),
             #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             capture_settings: Arc::new(capture_settings::CaptureSettings::load(&paths.configs)),
             account_favorites: Arc::default(),
@@ -1789,7 +1791,7 @@ impl HostState {
                     recent_colors: {
                         // Hand-edited files may hold bad, duplicate or excess entries.
                         let mut colors = Vec::new();
-                        for color in ui_prefs.recent_colors.iter().rev() {
+                        for color in ui_prefs.recent_colors.iter().rev().filter_map(|s| normalize_recent_color(s)) {
                             push_recent_color_to(&mut colors, color);
                         }
                         colors
@@ -2360,6 +2362,7 @@ impl HostState {
         let clipboard_operation = self.clipboard_operation.clone();
         let file_menu_operation = self.file_menu_operation.clone();
         let settings_operation = self.settings_operation.clone();
+        let auto_check_updates = self.auto_check_updates.clone();
         #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let capture_settings = self.capture_settings.clone();
         let account_favorites = self.account_favorites.clone();
@@ -2414,6 +2417,7 @@ impl HostState {
                     clipboard_operation: clipboard_operation.clone(),
                     file_menu_operation: file_menu_operation.clone(),
                     settings_operation: settings_operation.clone(),
+                    auto_check_updates: auto_check_updates.clone(),
                     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
                     capture_settings: capture_settings.clone(),
                     account_favorites: account_favorites.clone(),
@@ -11099,7 +11103,19 @@ impl HostState {
     }
 
     pub fn set_show_tray_icon(&self, show: bool) -> Result<(), String> {
-        self.save_ui_preferences(None, Some(show))
+        self.save_ui_preferences(|prefs| prefs.show_tray_icon = show)
+    }
+
+    pub fn auto_check_updates(&self) -> bool {
+        *self.auto_check_updates.borrow()
+    }
+
+    pub fn subscribe_auto_check_updates(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.auto_check_updates.subscribe()
+    }
+
+    pub fn set_auto_check_updates(&self, enabled: bool) -> Result<(), String> {
+        self.save_ui_preferences(|prefs| prefs.auto_check_updates = enabled)
     }
 
     pub fn main_host_state_dto(&self) -> Value {
@@ -11254,7 +11270,7 @@ impl HostState {
                 } else {
                     "MinimizeToTray"
                 };
-                match self.save_ui_preferences(Some(behavior), None) {
+                match self.save_ui_preferences(|prefs| prefs.close_behavior = behavior.into()) {
                     Ok(()) => json!({ "ok": true, "closeBehavior": behavior }),
                     Err(error) => self.ui_preferences_save_failed(command, error),
                 }
@@ -11333,26 +11349,34 @@ impl HostState {
         })
     }
 
-    fn save_ui_preferences(&self, close_behavior: Option<&str>, show_tray_icon: Option<bool>) -> Result<(), String> {
+    fn save_ui_preferences(&self, patch: impl FnOnce(&mut UiPreferences)) -> Result<(), String> {
         // Serialize patches through the same gate as other settings. File I/O
         // must not hold the host state lock or expose a change before it is saved.
         let _operation = self.settings_operation.lock();
-        let (path, prefs) = {
+        let (path, mut prefs) = {
             let inner = self.inner.lock();
             (
                 inner.paths.data_root.join(UI_PREFERENCES_FILE),
                 UiPreferences {
-                    close_behavior: close_behavior.unwrap_or(&inner.ui.close_behavior).into(),
-                    show_tray_icon: show_tray_icon.unwrap_or(inner.ui.show_tray_icon),
+                    close_behavior: inner.ui.close_behavior.clone(),
+                    show_tray_icon: inner.ui.show_tray_icon,
+                    auto_check_updates: self.auto_check_updates(),
                     recent_colors: inner.ui.recent_colors.clone(),
                 },
             )
         };
+        patch(&mut prefs);
         save_json(&path, &prefs)?;
+        if self.auto_check_updates() != prefs.auto_check_updates {
+            self.auto_check_updates.send_replace(prefs.auto_check_updates);
+        }
         let mut inner = self.inner.lock();
-        inner.ui.close_behavior = prefs.close_behavior;
-        inner.ui.show_tray_icon = prefs.show_tray_icon;
-        push_chrome(&mut inner, ChromeCommand::PushWindowState);
+        if inner.ui.close_behavior != prefs.close_behavior || inner.ui.show_tray_icon != prefs.show_tray_icon {
+            inner.ui.close_behavior = prefs.close_behavior;
+            inner.ui.show_tray_icon = prefs.show_tray_icon;
+            push_chrome(&mut inner, ChromeCommand::PushWindowState);
+        }
+        inner.ui.recent_colors = prefs.recent_colors;
         Ok(())
     }
 
@@ -11366,25 +11390,8 @@ impl HostState {
     /// gate with `save_ui_preferences`; file I/O runs without the inner lock and
     /// memory only changes after the file was written.
     pub fn push_recent_color(&self, color: &str) -> Result<(), String> {
-        let _operation = self.settings_operation.lock();
-        let (path, prefs) = {
-            let inner = self.inner.lock();
-            let mut recent = inner.ui.recent_colors.clone();
-            if !push_recent_color_to(&mut recent, color) {
-                return Ok(());
-            }
-            (
-                inner.paths.data_root.join(UI_PREFERENCES_FILE),
-                UiPreferences {
-                    close_behavior: inner.ui.close_behavior.clone(),
-                    show_tray_icon: inner.ui.show_tray_icon,
-                    recent_colors: recent,
-                },
-            )
-        };
-        save_json(&path, &prefs)?;
-        self.inner.lock().ui.recent_colors = prefs.recent_colors;
-        Ok(())
+        let Some(color) = normalize_recent_color(color) else { return Ok(()) };
+        self.save_ui_preferences(|prefs| push_recent_color_to(&mut prefs.recent_colors, color))
     }
 
     fn ui_preferences_save_failed(&self, command: &str, error: String) -> Value {
@@ -17696,8 +17703,10 @@ const UI_PREFERENCES_FILE: &str = "clip-host-ui-preferences.json";
 struct UiPreferences {
     #[serde(default = "default_close_behavior")]
     close_behavior: String,
-    #[serde(default = "default_show_tray")]
+    #[serde(default = "default_enabled")]
     show_tray_icon: bool,
+    #[serde(default = "default_enabled")]
+    auto_check_updates: bool,
     /// Newest first `#AARRGGBB`; written by the GPUI color picker only.
     #[serde(default)]
     recent_colors: Vec<String>,
@@ -17716,26 +17725,25 @@ fn normalize_recent_color(input: &str) -> Option<String> {
     Some(if hex.len() == 6 { format!("#FF{hex}") } else { format!("#{hex}") })
 }
 
-fn push_recent_color_to(list: &mut Vec<String>, color: &str) -> bool {
-    let Some(color) = normalize_recent_color(color) else { return false };
+fn push_recent_color_to(list: &mut Vec<String>, color: String) {
     list.retain(|existing| *existing != color);
     list.insert(0, color);
     list.truncate(RECENT_COLORS_LIMIT);
-    true
 }
 
 fn default_close_behavior() -> String {
     "MinimizeToTray".into()
 }
 
-fn default_show_tray() -> bool {
+fn default_enabled() -> bool {
     true
 }
 
 fn load_ui_preferences(paths: &AppPaths) -> UiPreferences {
     load_json(&paths.data_root.join(UI_PREFERENCES_FILE)).unwrap_or(UiPreferences {
         close_behavior: default_close_behavior(),
-        show_tray_icon: default_show_tray(),
+        show_tray_icon: default_enabled(),
+        auto_check_updates: default_enabled(),
         recent_colors: Vec::new(),
     })
 }

@@ -200,6 +200,7 @@ pub(crate) async fn run_automatic_update_checks(host: Arc<HostState>) {
     }
     let updater = OnceLock::<Arc<UpdateRuntime>>::new();
     schedule::run(
+        host.subscribe_auto_check_updates(),
         || {
             if host.health()["windowRuntimeReady"] != true {
                 return false;
@@ -214,6 +215,7 @@ pub(crate) async fn run_automatic_update_checks(host: Arc<HostState>) {
                 runtime.start_automatic_check(host.clone());
             }
         },
+        schedule::STARTUP_DELAY,
         schedule::CHECK_INTERVAL,
     )
     .await;
@@ -488,7 +490,7 @@ pub(super) fn page_label() -> &'static str {
 pub(super) fn search_schema() -> Value {
     json!({"configLabel":page_label(),"fields":[
         {"key":"product","label":tr("关于 EaClip", "About EaClip"),"description":"官网 官方网站 项目源码 开源 复制版本信息 website source code github copy version info"},
-        {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"EaClip update 更新 升级 新版本 发行说明 更新记录 更新历史 changelog release notes download 下载 重启 restart"},
+        {"key":"version","label":tr("版本与检查更新", "Version & updates"),"description":"EaClip update 自动检查更新 自动更新 每天 升级 新版本 发行说明 更新记录 更新历史 automatic updates automatically check for updates daily changelog release notes download 下载 重启 restart"},
         {"key":"guide","label":tr("使用引导", "Getting started"),"description":"首次使用引导 欢迎页 onboarding welcome"},
         {"key":"feedback","label":tr("反馈问题与建议", "Feedback"),"description":"问题反馈 建议 issues report bug"},
         {"key":"installPath","label":tr("程序安装位置", "App folder"),"description":"安装目录 路径 exe installation path Program Files"},
@@ -509,6 +511,8 @@ pub(super) struct UpdateSettingsPage {
     tab_order: Vec<FocusHandle>,
     copied: Option<Task<()>>,
     guide_error: Option<String>,
+    saving_auto_check: bool,
+    auto_check_error: Option<String>,
     _watch: Task<()>,
 }
 
@@ -564,6 +568,8 @@ impl UpdateSettingsPage {
             tab_order: Vec::new(),
             copied: None,
             guide_error: None,
+            saving_auto_check: false,
+            auto_check_error: None,
             _watch: watch,
         }
     }
@@ -592,6 +598,7 @@ impl UpdateSettingsPage {
         let state = self.runtime.state.lock().unwrap();
         json!({"phase":snapshot.as_ref().map(|s| format!("{:?}",s.phase)),"busy":state.busy,
             "awaitingExit":state.awaiting_exit,"error":state.error,"installAllowed":snapshot.as_ref().is_some_and(|s| s.install_allowed),
+            "autoCheckUpdates":self.host.auto_check_updates(),"autoCheckError":self.auto_check_error,
             "installPath":self.runtime.executable.parent(),"dataRoot":self.runtime.data_root})
     }
     fn activate(&mut self, action: &PageAction, cx: &mut Context<Self>) {
@@ -600,6 +607,24 @@ impl UpdateSettingsPage {
         }
         match action {
             PageAction::Update(action) => self.runtime.start(*action, self.host.clone()),
+            PageAction::ToggleAutoCheck => {
+                if self.saving_auto_check || !IN_APP_UPDATES {
+                    return;
+                }
+                self.saving_auto_check = true;
+                self.auto_check_error = None;
+                let host = self.host.clone();
+                let enabled = !host.auto_check_updates();
+                cx.spawn(async move |this, cx| {
+                    let result = cx.background_executor()
+                        .spawn(async move { host.set_auto_check_updates(enabled) }).await;
+                    let _ = this.update(cx, |page, cx| {
+                        page.saving_auto_check = false;
+                        page.auto_check_error = result.err();
+                        cx.notify();
+                    });
+                }).detach();
+            }
             PageAction::Link(url) => self.open_link(url),
             PageAction::Folder(path) => {
                 let host = self.host.clone();
@@ -665,6 +690,7 @@ impl NotesDisclosure {
 #[derive(Clone)]
 enum PageAction {
     Update(UpdateAction),
+    ToggleAutoCheck,
     Link(String),
     Folder(PathBuf),
     Notes,
@@ -737,16 +763,8 @@ impl AboutView<'_, '_> {
             return button.opacity(0.5);
         }
 
-        // Collect only visible, enabled controls in reading order. Keep their
-        // identities stable as the updater adds and removes actions.
-        let cx = self.cx;
-        let focus = self.page.focus.entry(id).or_insert_with(|| cx.focus_handle());
-        self.page.tab_order.push(focus.clone());
-        let keyboard = action.clone();
         let focus_border = if primary { color(&self.t.text) } else { p.focus_border };
-        button
-            .track_focus(focus)
-            .cursor_pointer()
+        self.bind_action(button, id, action, focus_border)
             .hover(move |s| {
                 let s = s.bg(hover);
                 if style == Style::Outline {
@@ -756,6 +774,24 @@ impl AboutView<'_, '_> {
                 }
             })
             .active(move |s| s.bg(pressed))
+    }
+
+    // Collect only visible, enabled controls in reading order. Keep their
+    // identities stable as the updater adds and removes actions.
+    fn bind_action(
+        &mut self,
+        button: Stateful<Div>,
+        id: &'static str,
+        action: PageAction,
+        focus_border: gpui::Hsla,
+    ) -> Stateful<Div> {
+        let cx = self.cx;
+        let focus = self.page.focus.entry(id).or_insert_with(|| cx.focus_handle());
+        self.page.tab_order.push(focus.clone());
+        let keyboard = action.clone();
+        button
+            .track_focus(focus)
+            .cursor_pointer()
             .focus(move |s| s.border_color(focus_border))
             .on_click(cx.listener(move |page, _, _, cx| page.activate(&action, cx)))
             .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
@@ -1078,11 +1114,7 @@ fn update_status(snapshot: Option<&UpdateSnapshot>, error: bool, awaiting_exit: 
         if !snapshot.message.is_empty() && snapshot.message != "点击检查更新。" {
             return service_message(&snapshot.message);
         }
-        let hours = schedule::CHECK_INTERVAL.as_secs() / 3600;
-        return match displayed_language() {
-            LanguageMode::English => format!("Checks at startup and every {hours} hours."),
-            _ => format!("启动时自动检查更新，之后每 {hours} 小时检查一次。"),
-        };
+        return phase_label(UpdatePhase::Idle).into();
     }
     let status = phase_label(snapshot.phase);
     match (&snapshot.latest_version, snapshot.phase) {
@@ -1095,6 +1127,39 @@ fn update_status(snapshot: Option<&UpdateSnapshot>, error: bool, awaiting_exit: 
 }
 
 impl AboutView<'_, '_> {
+    fn auto_check(&mut self, awaiting_exit: bool) -> AnyElement {
+        let id = "settings-update-automatic";
+        let enabled = self.page.host.auto_check_updates();
+        let p = self.p;
+        let message = if enabled {
+            tr(
+                "启动约 1 分钟后检查，之后每 24 小时检查一次。",
+                "Checks about a minute after startup and every 24 hours after that.",
+            )
+        } else {
+            tr("已关闭自动检查。仍可手动检查更新。", "Only checks when you click Check for updates.")
+        };
+        let detail = div().flex().flex_col().min_w_0()
+            .child(widgets::description(p).child(message))
+            .children(self.page.auto_check_error.as_ref().map(|error| {
+                let label = tr("未能保存自动检查设置。", "Could not save the update preference.");
+                widgets::description(p).text_color(color(&self.t.error)).child(format!("{label} {error}"))
+            }));
+        let row = self.row(
+            "clock",
+            tr("自动检查更新", "Automatically check for updates"),
+            detail,
+            widgets::switch(enabled, &self.page.tokens.settings, self.t, p),
+            false,
+        ).id(id).border_1().border_color(gpui::transparent_black());
+        if self.page.leave_locked || awaiting_exit || self.page.saving_auto_check {
+            return row.opacity(0.6).into_any_element();
+        }
+        self.bind_action(row, id, PageAction::ToggleAutoCheck, p.focus_border)
+            .hover(move |style| style.bg(p.row_hover))
+            .into_any_element()
+    }
+
     fn updates(
         &mut self,
         snapshot: Option<&UpdateSnapshot>,
@@ -1270,7 +1335,12 @@ impl Render for UpdateSettingsPage {
         let mut view = AboutView { page: self, t, p, inner_width, busy, cx };
         let product = view.product();
         let updates = view.updates(snapshot.as_ref(), installable, awaiting_exit, error, window);
-        let support = widgets::card([updates, view.guide(), view.feedback()], s, p);
+        let mut support_rows = vec![updates];
+        if IN_APP_UPDATES {
+            support_rows.push(view.auto_check(awaiting_exit));
+        }
+        support_rows.extend([view.guide(), view.feedback()]);
+        let support = widgets::card(support_rows, s, p);
         let note = if IN_APP_UPDATES {
             tr(
                 "更新不会更改历史、收藏和设置的存放位置。",
