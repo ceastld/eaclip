@@ -177,11 +177,33 @@ def verify_disk_image(image, run):
             time.sleep(pause)
 
 
-def verify(stage, target, run, start=launch):
+def preview_build(env):
+    """A separate, unnotarized preview. Never change the normal disposable probe."""
+    number = env.get("EACLIP_PREVIEW_BUILD", "")
+    if not number:
+        return None
+    if (env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or env.get("GITHUB_REF") != "refs/heads/codex/macos-probe"
+            or not re.fullmatch("age1[a-z0-9]{58}", env.get("EACLIP_TEST_RECIPIENT", ""))
+            or not re.fullmatch("[1-9][0-9]{0,3}", number)):
+        raise ValueError("Expected a numbered manual preview with an encryption recipient")
+    return int(number)
+
+
+def verify(stage, target, run, start=launch, *, preview=None):
     stage = stage.resolve(strict=True)
     _, _, _, info = release.plan(release.options(["--output", str(stage / "candidate")]))
-    info["CFBundleIdentifier"] = "cc.alinko.eaclip.release-check"
-    info["CFBundleDisplayName"] = "EaClip Release Check"
+    if preview is None:
+        info["CFBundleIdentifier"] = "cc.alinko.eaclip.release-check"
+        info["CFBundleDisplayName"] = "EaClip Release Check"
+    else:
+        if type(preview) is not int or not 1 <= preview <= 9999:
+            raise ValueError("Invalid preview build")
+        info["CFBundleIdentifier"] = "cc.alinko.eaclip.preview"
+        info["CFBundleDisplayName"] = "EaClip"
+        info["CFBundleVersion"] = str(preview)
+        print("EaClip experimental preview · ad hoc · unnotarized", info["CFBundleShortVersionString"],
+              "build", preview, info["CFBundleIdentifier"], flush=True)
     app = release.assemble(stage, target, info, run)
     sign_local(app, run)
     original = fingerprint(app)
@@ -208,7 +230,7 @@ def verify(stage, target, run, start=launch):
     upgrade = stage / "upgrade" / app.name
     upgrade.parent.mkdir()
     run(DITTO, app, upgrade)
-    info["CFBundleVersion"] = "2"
+    info["CFBundleVersion"] = str(int(info["CFBundleVersion"]) + 1)
     (upgrade / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     sign_local(upgrade, run)
     updated = fingerprint(upgrade)
@@ -259,6 +281,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 1:
         sys.exit("The disposable check accepts no signing or output options")
     with tempfile.TemporaryDirectory(prefix="eaclip-release-check-") as folder:
-        size = verify(Path(folder), release.HOST / "target/macos-dist-build", release.command)
+        size = verify(Path(folder), release.HOST / "target/macos-dist-build", release.command,
+                      preview=preview_build(os.environ))
         device_test(Path(folder) / "EaClip-Release-Check.dmg", os.environ, release.command)
     print(f"Verified arm64 Release binary, app, icon, fixture and disposable DMG ({size} bytes)")

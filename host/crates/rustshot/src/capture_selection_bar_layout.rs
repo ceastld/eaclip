@@ -297,6 +297,11 @@ impl SelectionBarLayout {
         let start = x - width / 4.;
         let above = bar.y - AVOID_GAP - height;
         let below = bar.bottom() + AVOID_GAP;
+        // An image footer spans the window. Keep the drawing tools above
+        // it usable when a clear position is within one popup of the row.
+        let footer = bar.x <= monitor.x
+            && bar.right() >= monitor.right()
+            && bar.bottom() == monitor.bottom();
         let mut best = None;
         let mut consider = |left: f32, top: f32| {
             let rect = PanelRect {
@@ -318,7 +323,15 @@ impl SelectionBarLayout {
                 } else {
                     0.
                 };
-            let rank = (intersects(rect, button), intersects(rect, bar), travel);
+            let clear_near_footer = footer
+                && covered == 0.
+                && distance(rect, x, y) <= height + bar.height + 4. * AVOID_GAP;
+            let rank = (
+                intersects(rect, button),
+                intersects(rect, bar),
+                !clear_near_footer,
+                travel,
+            );
             if best.as_ref().is_none_or(|(score, _)| rank < *score) {
                 best = Some((rank, rect));
             }
@@ -495,6 +508,40 @@ fn shared_size_input_anchors_on_capture_and_image_rows_and_rejects_stale_buttons
         place(rect(f32::NAN, 0., 840., 720.), row, button, 12., 12.).width,
         0.
     );
+}
+
+#[cfg(test)]
+#[test]
+fn shared_size_input_keeps_the_narrow_pin_toolbar_accessible() {
+    let rect = |x, y, width, height| PanelRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    // Logical points, from the 540 x 540 pin editor at 2x.
+    let viewport = rect(0., 52., 540., 488.);
+    let footer = rect(0., 508., 540., 32.);
+    let button = rect(8., 511., 112., 26.);
+    let tools = rect(53., 446., 434., 50.);
+    let properties = rect(32., 396., 476., 42.);
+    for (click_x, click_y) in [(-1., -1.), (9., 512.), (119., 536.)] {
+        let popup = rustshot_selection_size_popup(
+            viewport,
+            rect(42., 68., 456., 285.),
+            footer,
+            button,
+            tools,
+            properties,
+            click_x,
+            click_y,
+        );
+        assert!(valid(popup) && contains(viewport, popup));
+        assert!(!intersects(popup, footer));
+        assert_eq!(overlap(popup, &[tools, properties]), 0.);
+        assert!(popup.x <= button.right());
+        assert_eq!(popup.bottom(), properties.y - AVOID_GAP);
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]

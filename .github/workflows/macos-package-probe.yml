@@ -26,6 +26,10 @@ on:
         type: choice
         options: [macos-15, macos-26]
         default: macos-15
+      preview_build:
+        description: Optional unnotarized preview build number (1–9999). Requires test_recipient. Never publishes.
+        type: string
+        default: ''
       test_recipient:
         description: Optional age public key for a private device test on codex/macos-probe
         type: string
@@ -91,6 +95,7 @@ jobs:
       - name: Install the disposable DMG and test the isolated clipboard on ZIP replacement and rollback
         env:
           EACLIP_TEST_RECIPIENT: ${{ inputs.test_recipient }}
+          EACLIP_PREVIEW_BUILD: ${{ inputs.preview_build }}
         run: |
           python3 -B scripts/verify_macos_release.py | tee "$RUNNER_TEMP/install-check.txt"
           grep -F 'Installed the read-only DMG in isolation, detached it and rendered a Chinese GPUI search result.' "$RUNNER_TEMP/install-check.txt"

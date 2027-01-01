@@ -280,6 +280,7 @@ jobs:
           grep -F 'macos_finish_looks_keep_separate_slots_and_plain_start ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_finish_picker_wheel_accumulates_reverses_and_stops_at_endpoints ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_size_input_anchors_on_capture_and_image_rows_and_rejects_stale_buttons ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_size_input_keeps_the_narrow_pin_toolbar_accessible ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_capture_bar_follows_edges_and_returns_from_manual_drag ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_capture_bar_preserves_the_monitor_and_measured_property_height ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_size_input_reports_each_field_without_overwriting_the_crop ... ok' "$RUNNER_TEMP/rustshot.txt"
