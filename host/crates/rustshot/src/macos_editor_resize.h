@@ -166,6 +166,11 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     if (m.rotationCount) copy.rotationPivot = CGPointApplyAffineTransform(m.rotationPivot,local);
     // A uniform transform scales style lengths. Stretching one edge just
     // changes the effective half-side cap in the shared drawing path.
+    if (m.tool == RSESpotlight && (uniform || fabs(sx-sy)<1e-7)) {
+        CGFloat radius = m.spotRadius*sx;
+        if (!isfinite(radius) || radius > 65535.) return m;
+        copy.spotRadius = radius;
+    }
     if (m.tool == RSEBox && (uniform || fabs(sx-sy)<1e-7)) {
         RSEBoxCorners c = m.corners;
         for (int i=0;i<4;i++) c.values[i] *= sx;

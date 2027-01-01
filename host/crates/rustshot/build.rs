@@ -60,6 +60,9 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_groups.h");
         println!("cargo:rerun-if-changed=src/macos_editor_rotation.h");
         println!("cargo:rerun-if-changed=src/macos_editor_rotation_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_spotlight.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_spotlight_smoke.h");
+        println!("cargo:rerun-if-changed=src/macos_spotlight_pin_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_angle.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_style.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_selection.h");

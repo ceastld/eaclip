@@ -12,6 +12,12 @@ pub(super) fn caption(key: &str) -> Option<&'static str> {
             "在这些应用中复制时不记录历史。",
             "Skip copies from these apps.",
         ),
+        #[cfg(target_os = "macos")]
+        "MaskSensitiveText" => tr(
+            "遮挡收藏和搜索结果中的敏感文字，限制预览并停止自动同步。历史列表和编辑框仍可能显示原文。",
+            "Masks sensitive text in favorites and search results, limits previews and stops automatic sync. History and editors may still show the original text.",
+        ),
+        #[cfg(not(target_os = "macos"))]
         "MaskSensitiveText" => tr(
             "只在收藏列表和侧栏遮挡，历史记录和预览仍显示原文。",
             "Only favorites lists and the sidebar are masked. History and previews still show the original.",

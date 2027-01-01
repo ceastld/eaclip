@@ -3,6 +3,15 @@
 
 use super::*;
 
+// A mask change can reach the renderer before the host's revocation event.
+// Keep an active switch available for stopping sync in the meantime.
+fn masked_sync_hint(enabled: bool, masked: bool) -> Option<&'static str> {
+    (masked && !enabled).then(|| tr(
+        "隐私遮挡已开启。要恢复自动同步，请先在「剪贴板 → 隐私与清空」关闭「遮挡疑似密码和密钥」，再回到这里开启同步。",
+        "Masking is on. To resume automatic sync, turn off Mask passwords & keys under Clipboard → Privacy & clearing, then turn sync back on here.",
+    ))
+}
+
 pub(super) struct DeviceSyncSettingsPage {
     host: Arc<HostState>,
     tokens: DesignTokens,
@@ -279,7 +288,12 @@ impl Render for DeviceSyncSettingsPage {
         let s = &self.tokens.settings;
         let palette = self.palette.unwrap_or_else(|| SettingsPalette::new(t));
         let enabled = self.status["enabled"] == true;
-        let ready = !self.loading
+        let mask_hint = masked_sync_hint(
+            enabled,
+            cfg!(target_os = "macos") && cx.try_global::<gpui::TextPaintMask>().is_some(),
+        );
+        let ready = mask_hint.is_none()
+            && !self.loading
             && !self.saving
             && !self.leave_locked
             && self.status["enabled"].is_boolean();
@@ -389,7 +403,9 @@ impl Render for DeviceSyncSettingsPage {
                         palette,
                     ))
                     .child(widgets::note(
-                        if cfg!(target_os = "macos") {
+                        if let Some(hint) = mask_hint {
+                            hint
+                        } else if cfg!(target_os = "macos") {
                             tr("先开启记录和局域网互传，再配对设备。开启同步后，已配对设备会双向同步新复制的文字和单张静态图，接收内容会写入历史和剪贴板。暂停记录、隐藏敏感文字或更换设备后需重新开启。",
                                "Start history and LAN sharing, then pair your devices. Sync shares new text and single still images both ways and saves incoming copies to history and the clipboard. Enable again after pausing history, masking sensitive text or changing devices.")
                         } else {
@@ -411,5 +427,14 @@ impl Render for DeviceSyncSettingsPage {
                 .child(widgets::note(error.to_string(), palette).text_color(color(&t.error)));
         }
         content
+    }
+}
+
+#[test]
+fn macos_settings_mask_blocks_sync_start_but_keeps_stop_available() {
+    assert!(masked_sync_hint(false, true).is_some());
+    assert!(masked_sync_hint(true, true).is_none());
+    for enabled in [false, true] {
+        assert!(masked_sync_hint(enabled, false).is_none());
     }
 }

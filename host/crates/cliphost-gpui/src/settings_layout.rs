@@ -71,6 +71,15 @@ fn layout() -> &'static Layout {
             term.aliases = Some("常用设置 Frequently used 点击操作 单击复制 双击复制 鼠标 click double click".into());
         }
         #[cfg(target_os = "macos")]
+        if let Some(term) = layout.terms.get_mut("MaskSensitiveText") {
+            // The shared label limits the scope to favorites on Windows.
+            // Use the form label for both compact and standalone Mac settings.
+            term.label = None;
+            term.aliases.get_or_insert_with(String::new).push_str(
+                " 隐私遮挡 敏感文字 敏感信息 搜索结果 复制提示 悬停预览 自动同步 privacy masking search results copy notifications hover previews automatic sync",
+            );
+        }
+        #[cfg(target_os = "macos")]
         if let Some(sections) = layout.sections.get_mut("quickPaste") {
             for section in sections {
                 section.keys.retain(|key| {

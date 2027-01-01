@@ -238,8 +238,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             }
             "ListLimit" => {
                 field["description"] = json!(tr(
-                    "显示最近的非置顶记录，置顶记录排在后面，共最多 256 条。可从菜单栏选择便捷复制，或单独启用本次便捷粘贴快捷键。",
-                    "Recent unpinned items appear first, then pinned items, up to 256 in total. Use Quick Copy from the menu bar or enable the Quick Paste shortcut for this session.",
+                    "显示最近的非置顶记录，置顶记录排在后面，共最多 256 条。可从菜单栏选择便捷复制，或单独启用本次便捷粘贴快捷键。开启隐私遮挡后，两种面板都会隐藏敏感或截断的文字和图片缩略图。",
+                    "Recent unpinned items appear first, then pinned items, up to 256 in total. Use Quick Copy from the menu bar or enable the Quick Paste shortcut for this session. With masking on, both panels hide sensitive or truncated text and image thumbnails.",
                 ));
             }
             "RememberSelection" => {
@@ -358,8 +358,8 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             "ClipListImageHoverPreviewEnabled" => {
                 field["label"] = json!(tr("图片悬停预览", "Image hover preview"));
                 field["description"] = json!(tr(
-                    "在窗口内预览本地保存的静态图片。关闭后仍可预览长文本。",
-                    "Preview local static images in the window. Long text previews remain available when off.",
+                    "预览本机图片。开启隐私遮挡时，图片只在窗口内预览。关闭图片预览后仍可预览长文本。",
+                    "Preview local images. With masking on, previews stay inside the window. Long text previews remain available when image previews are off.",
                 ));
             }
             "pairing" if id == DEVICES_PAGE => {
@@ -816,6 +816,7 @@ mod tests {
         use cliphost_core::dto::ClipConfigDto;
         let prefs = ClipConfigDto {
             max_item_size: 314,
+            mask_sensitive_text: true,
             black_list: "My App;com.example.Editor;Test Config.exe".into(),
             show_copy_message: true,
             copy_toast_placement: "topright".into(),
@@ -853,6 +854,7 @@ mod tests {
         );
         for (key, expected) in [
             ("MaxItemSize", json!(314)),
+            ("MaskSensitiveText", json!(true)),
             (
                 "BlackList",
                 json!("My App;com.example.Editor;Test Config.exe"),
@@ -906,6 +908,55 @@ mod tests {
             .unwrap()
             .iter()
             .all(|f| f["key"] != key));
+    }
+
+    #[test]
+    fn macos_settings_masking_explains_scope_and_keeps_privacy_searchable() {
+        let key = "MaskSensitiveText";
+        let mut clip = project_schema("clip", schema("clip", &Default::default()));
+        // Embedded settings reapply the presentation metadata on language changes.
+        project_fields("clip", clip["fields"].as_array_mut().unwrap());
+        let mask = field(&clip, key);
+        assert_eq!(mask["value"], false);
+        assert_eq!(ClipboardPage::for_key(key).id, "privacy");
+        let description = mask["description"].as_str().unwrap();
+        let caption = settings_clipboard::caption(key).unwrap();
+        let term = settings_layout::term(key).unwrap();
+
+        let mut index = SettingsSearchIndex::default();
+        index_settings_schema(&mut index, "clip", "", &clip);
+        let finds_mask = |query| index.matches(query, &["clip".to_owned()]).iter()
+            .any(|hit| hit.field_keys.contains(key));
+        assert!(finds_mask("收藏遮挡"));
+        if cfg!(target_os = "macos") {
+            assert!(term.label().is_none());
+            for text in [description, caption] {
+                assert!(text.contains("仍可能显示原文") || text.contains("may still show the original"));
+                assert!(text.contains("搜索结果") || text.contains("search results"));
+            }
+            assert!(description.contains("手动重新开启同步") || description.contains("manually"));
+            for query in ["隐私遮挡", "自动同步", "search results", "automatic sync"] {
+                assert!(finds_mask(query), "{query}");
+            }
+        } else {
+            assert!(term.label().is_some());
+            assert!(caption.contains("只在收藏") || caption.contains("Only favorites"));
+            assert!(!description.contains("自动同步") && !description.contains("sync"));
+        }
+    }
+
+    #[test]
+    fn macos_settings_masking_hints_cover_previews_and_quick_panels() {
+        let clip = project_schema("clip", schema("clip", &Default::default()));
+        let quick = project_schema("quickPaste", schema("quickPaste", &Default::default()));
+        for (form, key, zh, en) in [
+            (&clip, "ShowCopyMessage", "隐藏全部文字和图片预览", "hides text and image previews"),
+            (&clip, "ClipListImageHoverPreviewEnabled", "只在窗口内", "inside the window"),
+            (&quick, "ListLimit", "敏感或截断", "sensitive or truncated"),
+        ] {
+            let description = field(form, key)["description"].as_str().unwrap();
+            assert!(description.contains(zh) || description.contains(en), "{key}");
+        }
     }
 
     #[test]
