@@ -4,6 +4,7 @@
 use super::*;
 
 pub(super) const KINDS: [&str; 5] = ["Internal", "SingleReplace", "Pair", "Send", "ZExpression"];
+const REGEX_OPTIONS: [&str; 4] = ["IgnoreCase", "Multiline", "Singleline", "RightToLeft"];
 const INTERNAL: [&str; 5] = [
     "RemoveEmptyLine",
     "RemoveWhiteSpaceLine",
@@ -33,7 +34,7 @@ pub(super) fn project(mut list: Value) -> Value {
     for (key, allow) in [
         ("types", KINDS.as_slice()),
         ("internalTypes", INTERNAL.as_slice()),
-        ("regexOptions", &["IgnoreCase", "Multiline", "Singleline"][..]),
+        ("regexOptions", REGEX_OPTIONS.as_slice()),
     ] {
         if let Some(rows) = list.get_mut(key).and_then(Value::as_array_mut) {
             rows.retain(|row| row["id"].as_str().is_some_and(|id| allow.contains(&id)));
@@ -49,8 +50,11 @@ pub(super) fn local_draft(action: &Value) -> bool {
     let data = &action["data"];
     match action["type"].as_str() {
         Some("Internal") => data["Type"].as_str().is_some_and(|id| INTERNAL.contains(&id)),
-        Some("SingleReplace") => data["Options"].is_null()
-            || data["Options"].as_u64().is_some_and(|bits| bits & !(1 | 2 | 16) == 0),
+        Some("SingleReplace") => {
+            let allowed = REGEX_OPTIONS.iter().fold(0, |bits, id| bits | regex_bit(id));
+            data["Options"].is_null()
+                || data["Options"].as_u64().is_some_and(|bits| bits & !allowed == 0)
+        }
         Some("Pair" | "Send") => true,
         // Syntax, size and the local-only operation allowlist are checked in
         // core for both preview and save, so users get the same specific error.
@@ -125,7 +129,7 @@ mod tests {
         }
         let catalog = json!({"actions": rows, "types":[{"id":"QuickerAction"},{"id":"Pair"}],
             "internalTypes":[{"id":"ZipJson"},{"id":"Run"}],
-            "regexOptions":[{"id":"IgnoreCase"},{"id":"RightToLeft"}]});
+            "regexOptions":[{"id":"IgnoreCase"},{"id":"RightToLeft"},{"id":"ECMAScript"}]});
         let result = project(catalog.clone());
         assert_eq!(result["actions"], json!([local]));
         assert_eq!(catalog["actions"].as_array().unwrap().len(), 9);
@@ -135,7 +139,31 @@ mod tests {
         assert_eq!(editor_draft(matches.first(), "")["expectedRuleToken"], "revision");
         assert_eq!(result["types"], json!([{"id":"Pair"}]));
         assert_eq!(result["internalTypes"], json!([{"id":"ZipJson"}]));
-        assert_eq!(result["regexOptions"], json!([{"id":"IgnoreCase"}]));
+        assert_eq!(result["regexOptions"], json!([{"id":"IgnoreCase"},{"id":"RightToLeft"}]));
+    }
+
+    #[test]
+    fn macos_text_action_rtl_editor_preserves_combined_flags_and_rule_token() {
+        let rule = json!({"id":"7","ruleToken":"v1","type":"SingleReplace",
+            "builtin":false,"supported":true,"data":{"ObjType":2,"Options":83,
+                "UseRegex":true,"Pattern":"[0-9]{2}","ReplaceMent":"X"}});
+        let catalog = project(json!({"actions":[rule],
+            "regexOptions":cliphost_core::text_actions::regex_options()}));
+        let options = catalog["regexOptions"].as_array().unwrap();
+        assert_eq!(options.len(), 4);
+        let rtl = options.iter().find(|option| option["id"] == "RightToLeft").unwrap();
+        let bit = regex_bit(rtl["id"].as_str().unwrap());
+        assert_eq!(bit, 64);
+        let mut draft = editor_draft(catalog["actions"].as_array().unwrap().first(), "");
+        assert_eq!(draft["expectedRuleToken"], "v1");
+        for flags in [83, 83 & !bit, 64] {
+            draft["data"]["Options"] = json!(flags);
+            let preview = sample(&draft, "123").unwrap();
+            assert_eq!(preview["action"]["data"]["Options"], flags);
+            assert_eq!(draft["expectedRuleToken"], "v1");
+        }
+        draft["data"]["Options"] = json!(bit | 256);
+        assert!(sample(&draft, "123").is_err());
     }
 
     #[test]
@@ -167,7 +195,7 @@ mod tests {
             json!({"type":"ZExpression","data":{}}),
             json!({"type":"QuickerAction","data":{}}),
             json!({"type":"Internal","data":{"Type":"Run"}}),
-            json!({"type":"SingleReplace","data":{"Options":64}}),
+            json!({"type":"SingleReplace","data":{"Options":256}}),
             json!({"type":"Send","simulate":true,"data":{"Text":"abc"}}),
             json!({"type":"Script","data":{}}),
         ] {

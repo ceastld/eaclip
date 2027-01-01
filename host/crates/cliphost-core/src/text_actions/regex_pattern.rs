@@ -21,10 +21,23 @@ pub(super) fn compile(pattern: &str, options: i32) -> Result<Compiled, String> {
     compile_impl::<false>(pattern, options)
 }
 
+const RIGHT_TO_LEFT: i32 = 0x40;
+
+// A directional HIR must be searched in the same direction. Keep that bit
+// with the bounded pattern so local preview and delivery cannot diverge.
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct Bounded {
+    pub(super) compiled: Compiled,
+    pub(super) reverse: bool,
+}
+
 // The local previewer must never fall back to a backtracking engine.
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn compile_bounded(pattern: &str, options: i32) -> Result<Compiled, String> {
-    compile_impl::<true>(pattern, options)
+pub(super) fn compile_bounded(pattern: &str, options: i32) -> Result<Bounded, String> {
+    Ok(Bounded {
+        compiled: compile_impl::<true>(pattern, options)?,
+        reverse: options & RIGHT_TO_LEFT != 0,
+    })
 }
 
 // Stop nested counted repetitions before expanding instructions. The NFA
@@ -66,7 +79,7 @@ fn compile_impl<const BOUNDED: bool>(pattern: &str, options: i32) -> Result<Comp
         Err(_) => return super::regex_advanced::compile(pattern, options),
     };
     let mut names = vec![None];
-    let hir = rewrite(hir, options & 4 != 0, options & 64 != 0, &mut names)?;
+    let hir = rewrite(hir, options & 4 != 0, options & RIGHT_TO_LEFT != 0, &mut names)?;
     if BOUNDED && (names.len() > 33 || expansion_cost(&hir) > 8192) {
         return Err("Regular expression exceeds the complexity limit.".into());
     }

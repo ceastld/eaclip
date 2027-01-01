@@ -380,9 +380,12 @@ static bool copyColor(NSPasteboard *board, NSString *color) {
 - (void)languageChanged:(NSNotification *)notification {
     self.window.title = _readOnly ? inspectText(@"EaClip · 查看图片",@"EaClip · View Image") :
         inspectTitle(_requestedPair,_requestedPick);
-    if (_adjustmentFormat) {
+    if (_adjustmentFormat && _requestedPair) {
         self.window.title = [NSString stringWithFormat:inspectText(
             @"前后对比 · A 原图 / B %@ 成品",@"Compare · A Original / B %@ Output"),_adjustmentFormat];
+    } else if (_adjustmentFormat) {
+        self.window.title = [NSString stringWithFormat:inspectText(
+            @"取色与测量 · %@ 成品",@"Color & Measure · %@ Output"),_adjustmentFormat];
     }
     if (!_images.count) {
         _status.stringValue = _failed ? inspectText(@"无法查看。请选择静态图片，每张最多 3200 万像素。按 Esc 关闭。",
@@ -908,6 +911,15 @@ static bool copyColor(NSPasteboard *board, NSString *color) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+- (BOOL)checkMeasurement:(ToolSize)expected {
+    return !self.window.visible && _images.count == 1 && !_readOnly &&
+        _tools.selectedSegment == InspectPick && _tools.segmentCount == 3 &&
+        _sizes[0].width == expected.width && _sizes[0].height == expected.height &&
+        [self.window.title containsString:_adjustmentFormat] &&
+        [sampleHex((__bridge CGImageRef)_images[0],CGPointMake(expected.width/4,expected.height*3/4))
+            isEqual:@"#00000000"];
+}
+
 // Called on the real, hidden comparison window from the adjustment smoke.
 - (int)checkAdjustment:(id)source output:(RSStillFormat)output expected:(ToolSize)expected {
     if (!source) return _images ? 51 : 0;
@@ -1141,8 +1153,8 @@ static bool copyColor(NSPasteboard *board, NSString *color) {
 
 // Do not close or replace a standalone viewer while inspecting an edit.
 // A remains the unmodified oriented source even when the sides are swapped.
-NSWindow *rsAdjustmentComparison(id original, id encoded, RSStillFormat format, NSRect visible) {
-    if (!NSThread.isMainThread || !original || !encoded ||
+static NSWindow *adjustmentInspector(id original, id encoded, RSStillFormat format, NSRect visible) {
+    if (!NSThread.isMainThread || !encoded ||
         NSWidth(visible) < 760 || NSHeight(visible) < 340) return nil;
     NSWindow *window = nil;
     @try {
@@ -1158,8 +1170,8 @@ NSWindow *rsAdjustmentComparison(id original, id encoded, RSStillFormat format, 
         window.contentMinSize = NSMakeSize(760,300);
         window.contentView = view;
         view.adjustmentFormat = rsStillName(format);
-        [view prepareForPair:YES pick:NO];
-        [view showImages:@[original,encoded] startPicking:NO];
+        [view prepareForPair:original != nil pick:original == nil];
+        [view showImages:original ? @[original,encoded] : @[encoded] startPicking:original == nil];
         [window setFrameOrigin:NSMakePoint(floor(NSMidX(visible)-NSWidth(window.frame)/2),
                                            floor(NSMidY(visible)-NSHeight(window.frame)/2))];
         return window;
@@ -1167,6 +1179,14 @@ NSWindow *rsAdjustmentComparison(id original, id encoded, RSStillFormat format, 
         [window close];
         return nil;
     }
+}
+
+NSWindow *rsAdjustmentComparison(id original, id encoded, RSStillFormat format, NSRect visible) {
+    return original ? adjustmentInspector(original,encoded,format,visible) : nil;
+}
+
+NSWindow *rsAdjustmentMeasure(id encoded, RSStillFormat format, NSRect visible) {
+    return adjustmentInspector(nil,encoded,format,visible);
 }
 
 void rsRetireAdjustmentComparison(NSWindow *window) {
@@ -1208,6 +1228,47 @@ static NSArray<NSData *> *copyInputs(const InspectPart *parts, size_t count) {
     return inputs.copy;
 }
 
+extern bool rustshot_adjust_handoff_codes(const uint8_t *,size_t);
+
+BOOL rsAdjustmentCopyCodes(NSPasteboard *board, NSString *text) {
+    NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    return rustshot_adjust_handoff_codes(bytes.bytes,bytes.length) && copyColor(board,text);
+}
+
+static int inspectCodes(CGImageRef image, NSData *__autoreleasing *out) {
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    VNDetectBarcodesRequest *request = [VNDetectBarcodesRequest new];
+    if (![handler performRequests:@[request] error:NULL]) return 4;
+    NSMutableArray<NSString *> *values = [NSMutableArray array];
+    NSUInteger total = 0;
+    for (VNBarcodeObservation *observation in request.results) {
+        NSString *value = observation.payloadStringValue;
+        if (!value.length) continue;
+        if (values.count >= 128 || value.length > 65536 || total + value.length > 262144) return 5;
+        total += value.length;
+        [values addObject:value];
+    }
+    if (!values.count) return 6;
+    NSData *contents = [[values componentsJoinedByString:@"\n\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    if (!contents.length || contents.length > 1024 * 1024) return 5;
+    *out = contents;
+    return 0;
+}
+
+int rsAdjustmentReadCodes(id pixels, NSString *__autoreleasing *text) {
+    if (NSThread.isMainThread || !pixels || !text) return 1;
+    if (atomic_exchange(&scanning,true)) return 2;
+    @try {
+        NSData *data = nil;
+        int status = inspectCodes((__bridge CGImageRef)pixels,&data);
+        if (status) return status;
+        if (!rustshot_adjust_handoff_codes(data.bytes,data.length)) return 5;
+        *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        return *text ? 0 : 5;
+    } @catch (NSException *exception) { return 4; }
+    @finally { atomic_store(&scanning,false); }
+}
+
 // Synchronous worker call. Only local pixel data and plain textual payloads
 // cross the boundary. Never resolve a URL or act on the detected content.
 int rustshot_inspect_barcodes(const uint8_t *bytes, size_t length, void *context,
@@ -1220,25 +1281,9 @@ int rustshot_inspect_barcodes(const uint8_t *bytes, size_t length, void *context
             InspectPart part = {bytes, length};
             NSArray *frames = decodeFrames(copyInputs(&part, 1));
             if (frames.count != 1) return 3;
-            CGImageRef image = (__bridge CGImageRef)frames.firstObject;
-            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
-                initWithCGImage:image options:@{}];
-            VNDetectBarcodesRequest *request = [VNDetectBarcodesRequest new];
-            if (![handler performRequests:@[request] error:NULL]) return 4;
-            NSMutableArray<NSString *> *values = [NSMutableArray array];
-            NSUInteger total = 0;
-            for (VNBarcodeObservation *observation in request.results) {
-                NSString *value = observation.payloadStringValue;
-                if (!value.length) continue;
-                if (values.count >= 128 || value.length > 65536 || total + value.length > 262144)
-                    return 5;
-                total += value.length;
-                [values addObject:value];
-            }
-            if (!values.count) return 6;
-            NSData *contents = [[values componentsJoinedByString:@"\n\n"]
-                dataUsingEncoding:NSUTF8StringEncoding];
-            if (!contents.length || contents.length > 1024 * 1024) return 5;
+            NSData *contents = nil;
+            int status = inspectCodes((__bridge CGImageRef)frames.firstObject,&contents);
+            if (status) return status;
             sink(context, contents.bytes, contents.length);
             return 0;
         } @catch (NSException *exception) {
@@ -1472,6 +1517,11 @@ int rustshot_inspect_compare_fixture(void) {
 }
 
 #ifdef RUSTSHOT_SMOKE
+BOOL rsCheckAdjustmentMeasure(NSWindow *window, ToolSize expected) {
+    if (![window.contentView isKindOfClass:RSInspectView.class]) return NO;
+    return [(RSInspectView *)window.contentView checkMeasurement:expected];
+}
+
 int rsCheckAdjustmentComparison(NSWindow *window, id source, RSStillFormat format, ToolSize expected) {
     RSInspectView *view = (RSInspectView *)window.contentView;
     if (![view isKindOfClass:RSInspectView.class]) return source ? 50 : 0;

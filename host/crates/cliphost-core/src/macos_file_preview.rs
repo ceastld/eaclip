@@ -9,6 +9,37 @@ pub enum Kind {
     Video,
 }
 
+/// The menu asks only about a name. The worker also checks the pinned
+/// local file, its permissions and its header immediately before opening it.
+pub fn can_open_document(path: &str) -> bool {
+    can_reveal_member(path) && path.rsplit_once('.')
+        .is_some_and(|(_, suffix)| document_kind(&suffix.to_ascii_lowercase()).is_some())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum Document<'a> {
+    Text,
+    Pdf,
+    Rtf,
+    Office,
+    Image(&'a str),
+    Heif,
+    Video(&'a str),
+}
+
+pub(crate) fn document_kind(suffix: &str) -> Option<Document<'_>> {
+    Some(match suffix {
+        "txt" | "text" | "log" | "csv" | "tsv" | "md" | "markdown" | "srt" | "json" => Document::Text,
+        "pdf" => Document::Pdf,
+        "rtf" => Document::Rtf,
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" => Document::Office,
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "tif" | "tiff" => Document::Image(suffix),
+        "heic" | "heif" | "avif" => Document::Heif,
+        "mp4" | "m4v" | "mov" => Document::Video(suffix),
+        _ => return None,
+    })
+}
+
 /// Limit the amount of list metadata and the size of the native chooser.
 pub const MAX_GROUP_FILES: usize = 128;
 
@@ -416,6 +447,21 @@ mod tests {
     use super::*;
     use image::{DynamicImage, ImageFormat};
     use std::{io::Cursor, path::Path};
+
+    #[test]
+    fn macos_inline_file_menu_name_check_matches_the_document_reader() {
+        for name in ["a.txt", "A.PDF", "文,件.docx", "a.JPEG", "a.heic", "a.mov", "a.ods", "a.srt"] {
+            assert!(can_open_document(&format!("/Users/test/{name}")), "{name}");
+        }
+        for path in [
+            "https://example.com/a.pdf", "../a.md", "/Users/test/no-suffix",
+            "/Users/test/duplicate.txt ", "/Users/test/OneDrive/a.pdf",
+            "/Users/test/secret.json", "/Users/test/a.command",
+            "/Users/test/a.app/preview.png", "/Users/test/folder.txt/",
+        ] {
+            assert!(!can_open_document(path), "{path}");
+        }
+    }
 
     #[test]
     fn macos_file_preview_classifies_documents_without_resolving_paths() {

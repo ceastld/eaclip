@@ -25,11 +25,11 @@ pub(super) fn replace(
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn replace_bounded<const LIMIT: usize>(
-    compiled: &Compiled,
+    pattern: &super::regex_pattern::Bounded,
     input: &str,
     replacement: &str,
 ) -> Result<String, String> {
-    replace_impl::<LIMIT>(compiled, input, replacement, false, false)
+    replace_impl::<LIMIT>(&pattern.compiled, input, replacement, pattern.reverse, false)
 }
 
 fn replace_impl<const LIMIT: usize>(

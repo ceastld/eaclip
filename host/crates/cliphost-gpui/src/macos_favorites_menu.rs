@@ -274,6 +274,40 @@ mod tests {
     }
 
     #[test]
+    fn macos_finder_favorites_menu_opens_the_first_member_by_original_index() {
+        use crate::favorites::macos_favorites::FinderChoices;
+        for full in [true, false] {
+            for (kind, files, open) in [
+                ("File", vec!["/Users/user/工作/a,b.pdf"], true),
+                ("File", vec!["/work/a.txt", "/work/b.jpg"], true),
+                ("File", vec!["/work/a.command", "/work/b.txt"], false),
+                ("File", vec!["/work/a.txt", "/work/a.txt"], false),
+                ("File", vec!["/work/secret.txt"], false),
+                ("Directory", vec!["/work/folder"], false),
+                ("Directory", vec!["/a", "/b"], true),
+                ("Image", vec![], false),
+            ] {
+                let mut items = choices(Some((kind, false)), full, false, None);
+                let choice = FinderChoices::new(kind, false, files.len() as i32, files.len(), Some(2))
+                    .unwrap().with_paths(files.iter().copied());
+                FinderChoices::project(&mut items, Some(choice));
+                let FavoriteOffer { groups, indices } = project(&items);
+                let picked = choose(&indices, [-1; 2], MenuSelection::Action("open-file"), || {
+                    panic!("opening a document must not access the clipboard")
+                });
+                assert_eq!(picked.is_some(), open, "{kind} {files:?}");
+                if let Some((index, version, _)) = picked {
+                    assert_eq!(version, -1);
+                    assert_eq!(items[index].0, "open-file");
+                    assert!(groups.actions().any(|action| action.key == "open-file"
+                        && !action.label.contains(files[0])));
+                }
+                assert!(indices.contains_key("reveal-file"));
+            }
+        }
+    }
+
+    #[test]
     fn macos_finder_favorites_menu_matches_sidebar_card_and_native_indices() {
         use crate::favorites::macos_favorites::FinderChoices;
         for full in [true, false] {

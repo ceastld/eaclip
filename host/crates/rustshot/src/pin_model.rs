@@ -1,5 +1,8 @@
 //! 贴图的纯数据状态；缩放和窗口透明度不修改图片，处理历史只保存参数。
 use crate::{capture::Image, Result};
+#[path = "pin_adjustments.rs"]
+mod adjustments;
+pub use adjustments::Adjustments;
 #[path = "pin_processing_history.rs"]
 mod processing_snapshot;
 pub(crate) use processing_snapshot::WireProcessingHistory;
@@ -25,15 +28,6 @@ where
 pub(crate) const MAX_PIN_WINDOW_SIDE: u32 = 16_384;
 pub(crate) fn default_shadow_enabled() -> bool {
     true
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Adjustments {
-    pub turns: u8,
-    pub flip_x: bool,
-    pub flip_y: bool,
-    pub grayscale: bool,
-    pub invert: bool,
-    pub brightness: i16,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -379,20 +373,6 @@ impl Default for PinState {
     }
 }
 impl Adjustments {
-    pub fn rotated(mut self, delta: i8) -> Self {
-        self.turns = (self.turns as i8 + delta).rem_euclid(4) as u8;
-        if delta.rem_euclid(2) == 1 {
-            std::mem::swap(&mut self.flip_x, &mut self.flip_y);
-        }
-        self
-    }
-    pub fn dimensions(self, w: u32, h: u32) -> (u32, u32) {
-        if self.turns.is_multiple_of(2) {
-            (w, h)
-        } else {
-            (h, w)
-        }
-    }
     pub fn apply(self, image: &Image) -> Result<Image> {
         self.apply_bgra(image.width, image.height, &image.bgra)
     }
@@ -424,16 +404,8 @@ impl Adjustments {
                 let source = ((y * width + x) * 4) as usize;
                 let dest = ((ty * w + tx) * 4) as usize;
                 let p = &bgra[source..source + 4];
-                let gray =
-                    ((p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77 + 128) >> 8) as u8;
-                for c in 0..3 {
-                    let mut value = if self.grayscale { gray } else { p[c] } as i16;
-                    if self.invert {
-                        value = 255 - value;
-                    }
-                    bytes[dest + c] = (value + self.brightness * 255 / 100).clamp(0, 255) as u8;
-                }
-                bytes[dest + 3] = p[3];
+                let [r, g, b] = self.rgb(p[2], p[1], p[0], 255);
+                bytes[dest..dest + 4].copy_from_slice(&[b, g, r, p[3]]);
             }
         }
         Ok(Image {

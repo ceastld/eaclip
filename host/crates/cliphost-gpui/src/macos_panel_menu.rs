@@ -95,6 +95,7 @@ impl PanelFinder {
         if !files.iter().all(|path| path.as_str().is_some_and(FinderChoices::local_reference)) {
             return None;
         }
+        let choices = choices.with_paths(files.iter().filter_map(Value::as_str));
         Some(Self { id: id.clone(), folder: folder.into(), revision: revision.into(), choices })
     }
 
@@ -115,7 +116,14 @@ impl PanelFinder {
         match panel.host.capture_native_panel_action(None) {
             Ok(request) => {
                 let binding = self.clone();
+                let clicked = std::time::Instant::now();
                 panel.run(false, cx, move |host| {
+                    if key == "open-file" {
+                        return host.macos_open_panel_file(
+                            &binding.id, &binding.folder, &binding.revision, binding.choices.epoch,
+                            binding.choices.opens_directory(), &request, clicked,
+                        );
+                    }
                     host.macos_reveal_panel_favorite(
                         &binding.id, &binding.folder, &binding.revision, binding.choices.epoch,
                         binding.choices.folder_for(key), &request,
@@ -246,7 +254,7 @@ impl PanelWindow {
                         if panel.take_menu_selection(lease, cx).is_some_and(|ids| ids.is_empty()) {
                             panel.import_panel_clipboard(text, version, window, cx);
                         }
-                    } else if matches!(key, "reveal-file" | "reveal-folder") {
+                    } else if matches!(key, "open-file" | "reveal-file" | "reveal-folder") {
                         if let (Some(binding), Some(ids)) = (&finder, panel.take_menu_selection(lease, cx)) {
                             binding.dispatch(panel, key, &ids, cx);
                         }
@@ -299,6 +307,35 @@ impl PanelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_panel_menu_open_has_no_path_fallback_or_clipboard_slot() {
+        let mut tree = json!({"dragRevision":"one","items":{
+            "x":{"id":"x","kind":"File","fileCount":2,"filePaths":["/work/a.txt","/work/b.txt"],"isFolder":false}
+        }});
+        let keys = |tree: &Value| {
+            let mut entries = item_entries(1, false);
+            let ids = ["x".to_owned()];
+            if let Some(binding) = PanelFinder::from_tree(tree, "p", &ids, Some(17)) {
+                binding.offer(&mut entries);
+            }
+            entries.into_iter().filter_map(|entry| match entry {
+                MenuEntry::Action(a) => Some(a.key),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let actions = keys(&tree);
+        assert!(actions.contains(&"open-file"));
+        assert!(actions.contains(&"reveal-file"));
+        assert_eq!(clipboard_slots(actions.iter().copied()), [-1, -1]);
+        for first in ["/work/a.app", "/work/a.sh", "/work/b.txt", "/work/secret.txt", ""] {
+            tree["items"]["x"]["filePaths"][0] = json!(first);
+            assert!(!keys(&tree).contains(&"open-file"), "{first}");
+        }
+        tree["items"]["x"]["summary"] = json!("/work/show-me.txt");
+        tree["items"]["x"]["filePaths"] = json!([]);
+        assert!(!keys(&tree).contains(&"open-file"));
+    }
 
     #[test]
     fn macos_panel_menu_finder_binds_one_unmasked_reference_and_folder() {

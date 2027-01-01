@@ -142,6 +142,17 @@ fn printable_codes(bytes: Vec<u8>) -> Result<String, BarcodeError> {
     Ok(value)
 }
 
+// The adjustment window and history menu use the same payload policy. The
+// caller lends the Vision result for this synchronous check only.
+#[no_mangle]
+unsafe extern "C" fn rustshot_adjust_handoff_codes(ptr: *const u8, len: usize) -> bool {
+    if ptr.is_null() || !(1..=1024 * 1024).contains(&len) {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    printable_codes(bytes.to_vec()).is_ok()
+}
+
 /// A visible inspector has no pending edits and does not block quitting.
 pub fn is_busy() -> bool {
     unsafe { rustshot_inspect_busy() }
@@ -182,6 +193,20 @@ mod tests {
             );
         }
         assert_eq!(read_barcodes(&[]), Err(BarcodeError::Image));
+    }
+
+    #[test]
+    fn macos_adjust_handoff_barcode_review_rejects_binary_and_misleading_payloads() {
+        let valid = |bytes: &[u8]| unsafe {
+            rustshot_adjust_handoff_codes(bytes.as_ptr(), bytes.len())
+        };
+        assert!(valid("https://example.invalid/\n\n商品\tA".as_bytes()));
+        for value in [" ", "a\u{2069}", "\0", "a\u{202d}b"] {
+            assert!(!valid(value.as_bytes()));
+        }
+        assert!(!valid(&[0xff]));
+        assert!(!valid(&vec![b'a'; 1024 * 1024 + 1]));
+        assert!(!unsafe { rustshot_adjust_handoff_codes(std::ptr::null(), 1) });
     }
 
     #[test]

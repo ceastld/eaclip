@@ -4,6 +4,8 @@
 
 use std::{fmt, path::Path};
 
+#[path = "pin_adjustments.rs"]
+mod adjustments;
 #[path = "macos_pin_embedded.rs"]
 pub mod embedded;
 
@@ -134,6 +136,8 @@ unsafe extern "C" {
     fn rustshot_macos_pin_test_find() -> i32;
     #[cfg(test)]
     fn rustshot_macos_pin_test_adjustments() -> i32;
+    #[cfg(test)]
+    fn rustshot_macos_pin_test_color_history() -> i32;
     #[cfg(test)]
     fn rustshot_macos_pin_test_mark_ranges() -> i32;
     #[cfg(test)]
@@ -770,6 +774,11 @@ mod tests {
     #[test]
     fn pin_adjustments_preserve_png_alpha_redactions_and_history() {
         assert_eq!(unsafe { rustshot_macos_pin_test_adjustments() }, 0);
+    }
+
+    #[test]
+    fn macos_pin_color_history_accounts_for_evicted_bases_and_clears_private_steps() {
+        assert_eq!(unsafe { rustshot_macos_pin_test_color_history() }, 0);
     }
 
     #[test]
