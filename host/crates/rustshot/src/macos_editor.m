@@ -2621,9 +2621,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSDictionary *s = [self.toolPresets style:tool];
     self.weightIndex = s[@"weight"] ? [s[@"weight"] unsignedIntegerValue] : tool == RSESpotlight && !s ? 0 : 1;
     if (rsepInk(tool)) {
-        self.colourIndex = [s[@"palette"] unsignedIntegerValue];
-        if (tool == RSESpotlight && !s && !self.sample) self.sample = rseRGBColour(0xffffff);
+        self.colourIndex = tool == RSESpotlight && !s ? 7 : [s[@"palette"] unsignedIntegerValue];
         self.sample = self.canvasInk ?: (s[@"rgb"] ? rseRGBColour([s[@"rgb"] unsignedIntValue]) : nil);
+        if (tool == RSESpotlight && !s && !self.sample) self.sample = rseRGBColour(0xffffff);
         if (rseHighlighter(tool)) {
             RSEBlendStyle blend = rustshot_highlighter_style(rseBlendMode(s));
             self.highlighterOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : blend.percent;
