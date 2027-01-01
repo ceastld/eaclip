@@ -1,11 +1,10 @@
-//! One continuous settings page. Its tabs move the shared viewport; each
+//! Continuous settings pages for Clipboard and Super menu. Its tabs move the shared viewport; each
 //! underlying SettingsForm retains its original configuration and draft.
 
 use super::*;
 use std::rc::Rc;
 
-pub(super) const SUPER_MENU_SECTION_IDS: [&str; 5] =
-    ["general", "items", "windows", "files", "text-actions"];
+const SUPER_MENU_SECTION_IDS: [&str; 5] = ["general", "items", "windows", "files", "text-actions"];
 const NAV_HEIGHT: f32 = 42.0;
 const NAV_GAP: f32 = 18.0;
 const NAV_PADDING: f32 = 22.0;
@@ -21,12 +20,6 @@ pub(super) fn super_menu_section_label(id: &str) -> &'static str {
         "text-actions" => tr("文本操作", "Text actions"),
         _ => tr("常规", "General"),
     }
-}
-
-fn section_index(id: &str) -> Option<usize> {
-    SUPER_MENU_SECTION_IDS
-        .iter()
-        .position(|candidate| *candidate == id)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,8 +66,11 @@ impl Default for SectionState {
 
 /// Clones are shared with the retained forms, so their heading measurements
 /// refer to the same viewport and never require rebuilding a form.
-#[derive(Clone, Default)]
-pub(super) struct SuperMenuSections(Rc<RefCell<SectionState>>);
+#[derive(Clone)]
+pub(super) struct SettingsSections {
+    ids: &'static [&'static str; 5],
+    state: Rc<RefCell<SectionState>>,
+}
 
 fn anchor_target(
     scroll_top: f32,
@@ -139,27 +135,45 @@ fn horizontal_reveal(
     desired.clamp(-maximum.max(0.0), 0.0)
 }
 
-impl SuperMenuSections {
+impl SettingsSections {
+    pub(super) fn super_menu() -> Self {
+        Self {
+            ids: &SUPER_MENU_SECTION_IDS,
+            state: Default::default(),
+        }
+    }
+
+    pub(super) fn clipboard() -> Self {
+        Self {
+            ids: &ClipboardPage::SECTION_IDS,
+            state: Default::default(),
+        }
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.ids.iter().position(|candidate| *candidate == id)
+    }
+
     pub(super) fn focus_handles(&self) -> Vec<FocusHandle> {
-        self.0.borrow().focus.clone()
+        self.state.borrow().focus.clone()
     }
 
     pub(super) fn active(&self) -> &'static str {
-        SUPER_MENU_SECTION_IDS[self.0.borrow().active]
+        self.ids[self.state.borrow().active]
     }
 
     pub(super) fn pending(&self) -> Option<&'static str> {
-        self.0
+        self.state
             .borrow()
             .pending
-            .map(|pending| SUPER_MENU_SECTION_IDS[pending.index])
+            .map(|pending| self.ids[pending.index])
     }
 
     pub(super) fn request(&self, id: &str) -> bool {
-        let Some(index) = section_index(id) else {
+        let Some(index) = self.index(id) else {
             return false;
         };
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         state.active = index;
         state.reveal_requested = true;
         state.pending = Some(PendingAnchor {
@@ -171,7 +185,7 @@ impl SuperMenuSections {
     }
 
     pub(super) fn cancel_jump(&self) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if state.pending.take().is_some() {
             state.revision = state.revision.wrapping_add(1);
         }
@@ -180,7 +194,7 @@ impl SuperMenuSections {
     /// Discard geometry when this continuous page leaves the render tree.
     /// Active selection and the form entities are deliberately retained.
     pub(super) fn clear_layout(&self) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if state.viewport.is_none()
             && state.bounds.iter().all(Option::is_none)
             && state.nav_bounds.iter().all(Option::is_none)
@@ -194,10 +208,10 @@ impl SuperMenuSections {
     }
 
     pub(super) fn record_section(&self, id: &str, bounds: Bounds<Pixels>) -> bool {
-        let Some(index) = section_index(id) else {
+        let Some(index) = self.index(id) else {
             return false;
         };
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if state.bounds[index] == Some(bounds) {
             return false;
         }
@@ -207,12 +221,12 @@ impl SuperMenuSections {
     }
 
     pub(super) fn section_marker(&self, id: &str) -> AnyElement {
-        let index = section_index(id);
+        let index = self.index(id);
         let shared = self.clone();
         gpui::canvas(
             move |bounds, window, _| {
                 if let Some(index) = index {
-                    if shared.record_section(SUPER_MENU_SECTION_IDS[index], bounds) {
+                    if shared.record_section(shared.ids[index], bounds) {
                         // A section may finish loading after the viewport probe
                         // was prepainted. Observe that final geometry next frame.
                         window.request_animation_frame();
@@ -236,7 +250,7 @@ impl SuperMenuSections {
         maximum: f32,
         inset: f32,
     ) -> bool {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if state.viewport != Some(bounds) {
             state.reveal_requested = true;
         }
@@ -255,7 +269,7 @@ impl SuperMenuSections {
     }
 
     pub(super) fn diagnostics(&self) -> Value {
-        let state = self.0.borrow();
+        let state = self.state.borrow();
         let bounds =
             |bounds: Option<Bounds<Pixels>>| {
                 bounds.map(|bounds| json!({
@@ -264,21 +278,21 @@ impl SuperMenuSections {
         }))
             };
         json!({
-            "activeSection":SUPER_MENU_SECTION_IDS[state.active],
-            "pendingSection":state.pending.map(|pending| SUPER_MENU_SECTION_IDS[pending.index]),
+            "activeSection":self.ids[state.active],
+            "pendingSection":state.pending.map(|pending| self.ids[pending.index]),
             "pendingScrollTop":state.pending.and_then(|pending| pending.target),
             "scrollBounds":bounds(state.viewport), "scrollOffsetY":state.offset,
             "scrollTop":-state.offset, "maximumScrollTop":state.maximum, "anchorInset":state.inset,
             "navScrollOffsetX":f32::from(state.nav_scroll.offset().x),
             "navScrollBounds":bounds(Some(state.nav_scroll.bounds())),
-            "sections":SUPER_MENU_SECTION_IDS.iter().enumerate().map(|(index,id)| json!({
+            "sections":self.ids.iter().enumerate().map(|(index,id)| json!({
                 "id":id, "bounds":bounds(state.bounds[index]), "navBounds":bounds(state.nav_bounds[index]),
             })).collect::<Vec<_>>(),
         })
     }
 
     fn synchronize(&self) -> (bool, Option<f32>) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         state.synchronized_revision = state.revision;
         let Some(viewport) = state.viewport else {
             return (false, None);
@@ -329,7 +343,7 @@ impl SuperMenuSections {
     }
 
     fn reveal_active(&self) -> bool {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if !state.reveal_requested {
             return false;
         }
@@ -358,13 +372,27 @@ impl SuperMenuSections {
 }
 
 impl SettingsWindow {
-    pub(super) fn request_super_menu_section(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
-        if self.closed || self.leave.is_some() || self.search_input.read(cx).is_composing()
-            || self.visible_forms().iter().any(|form| form.read(cx).composition_active(cx))
+    pub(super) fn request_super_menu_section(&self, id: &str, cx: &mut Context<Self>) -> bool {
+        self.request_section(&self.super_menu_sections, id, cx)
+    }
+
+    fn request_section(
+        &self,
+        sections: &SettingsSections,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.closed
+            || self.leave.is_some()
+            || self.search_input.read(cx).is_composing()
+            || self
+                .visible_forms()
+                .iter()
+                .any(|form| form.read(cx).composition_active(cx))
         {
             return false;
         }
-        if self.super_menu_sections.request(id) {
+        if sections.request(id) {
             cx.notify();
             true
         } else {
@@ -372,23 +400,40 @@ impl SettingsWindow {
         }
     }
 
-    pub(super) fn cancel_super_menu_section_jump(&mut self, cx: &mut Context<Self>) {
-        let jumping = self.super_menu_sections.pending().is_some();
+    pub(super) fn cancel_section_jump(&mut self, cx: &mut Context<Self>) {
+        self.pending_maintenance_anchor = false;
+        let jumping = self.super_menu_sections.pending().is_some()
+            || self.clipboard_sections.pending().is_some();
         self.super_menu_sections.cancel_jump();
+        self.clipboard_sections.cancel_jump();
         if jumping {
             smooth_wheel::cancel_glide("settings-content", cx);
         }
         cx.notify();
     }
 
-    pub(super) fn render_super_menu_tabs(
-        &mut self,
+    pub(super) fn render_section_tabs(
+        &self,
+        shared: &SettingsSections,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shared = self.super_menu_sections.clone();
+        let clipboard = self.active == "clip";
+        let compact = clipboard
+            && width
+                < if cliphost_core::i18n::is_english() {
+                    670.
+                } else {
+                    500.
+                };
+        let prefix = if clipboard {
+            "settings-clipboard"
+        } else {
+            "settings-super-menu"
+        };
         let (scroll, focus) = {
-            let mut state = shared.0.borrow_mut();
+            let mut state = shared.state.borrow_mut();
             if state.focus.is_empty() {
                 state.focus = (0..5).map(|_| cx.focus_handle()).collect();
             }
@@ -398,26 +443,33 @@ impl SettingsWindow {
         let accent = color(&theme.accent);
         let palette = self.palette(theme);
         let mut tabs = div()
-            .id("settings-super-menu-tabs")
+            .id(SharedString::from(format!("{prefix}-tabs")))
             .h(px(NAV_HEIGHT))
             .flex_none()
             .min_w_0()
             .flex()
-            .gap(px(NAV_GAP))
+            .gap(px(if compact { 10. } else { NAV_GAP }))
             .px(px(NAV_PADDING))
             .border_b_1()
             .border_color(palette.row_border)
             .items_center()
             .overflow_x_scroll()
             .track_scroll(&scroll);
-        for (index, id) in SUPER_MENU_SECTION_IDS.iter().copied().enumerate() {
+        for (index, id) in shared.ids.iter().copied().enumerate() {
+            let label = if clipboard {
+                ClipboardPage::from_anchor(Some(id)).tab_label(compact)
+            } else {
+                super_menu_section_label(id)
+            };
             let geometry = shared.clone();
+            let click_sections = shared.clone();
+            let key_sections = shared.clone();
             let active = shared.active() == id;
             let focused = focus[index].is_focused(window);
             let click_focus = focus[index].clone();
             let key_focus = focus.clone();
             tabs = tabs.child(
-                widgets::tab(format!("settings-super-menu-tab-{id}").into(), active, theme, palette)
+                widgets::tab(format!("{prefix}-tab-{id}").into(), active, theme, palette)
                     .track_focus(&focus[index])
                     .px(px(TAB_PADDING))
                     .when(focused, |tab| {
@@ -430,11 +482,17 @@ impl SettingsWindow {
                                 .border_color(accent),
                         )
                     })
-                    .child(super_menu_section_label(id))
+                    .child(label)
+                    .when(compact, |tab| {
+                        tab.tooltip(settings_help(
+                            ClipboardPage::from_anchor(Some(id)).label().into(),
+                            theme.clone(),
+                        ))
+                    })
                     .child(
                         gpui::canvas(
                             move |bounds, window, _| {
-                                let mut state = geometry.0.borrow_mut();
+                                let mut state = geometry.state.borrow_mut();
                                 if state.nav_bounds[index] != Some(bounds) {
                                     state.nav_bounds[index] = Some(bounds);
                                     state.revision = state.revision.wrapping_add(1);
@@ -447,7 +505,7 @@ impl SettingsWindow {
                         .size_full(),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.request_super_menu_section(id, cx) {
+                        if this.request_section(&click_sections, id, cx) {
                             click_focus.focus(window);
                         }
                     }))
@@ -456,7 +514,7 @@ impl SettingsWindow {
                             return;
                         }
                         if let Some(next) = keyboard_index(index, &event.keystroke.key) {
-                            if this.request_super_menu_section(SUPER_MENU_SECTION_IDS[next], cx) {
+                            if this.request_section(&key_sections, key_sections.ids[next], cx) {
                                 key_focus[next].focus(window);
                             }
                             cx.stop_propagation();
@@ -469,8 +527,11 @@ impl SettingsWindow {
 
     /// Place in the scrolling content. Read ScrollHandle's fixed viewport,
     /// rather than this canvas's origin, which moves with the document.
-    pub(super) fn super_menu_scroll_probe(&self, cx: &Context<Self>) -> AnyElement {
-        let shared = self.super_menu_sections.clone();
+    pub(super) fn section_scroll_probe(
+        &self,
+        shared: SettingsSections,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let scroll = self.scroll.clone();
         let weak = cx.weak_entity();
         let page = self.active.clone();
@@ -484,12 +545,13 @@ impl SettingsWindow {
                 ) {
                     let weak = weak.clone();
                     let page = page.clone();
+                    let sections = shared.clone();
                     window.on_next_frame(move |window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             if this.closed || this.active != page || this.search_query.is_active() {
                                 return;
                             }
-                            let (changed, target) = this.super_menu_sections.synchronize();
+                            let (changed, target) = sections.synchronize();
                             if let Some(target) = target {
                                 smooth_wheel::glide_to(
                                     "settings-content",
@@ -499,7 +561,7 @@ impl SettingsWindow {
                                     cx,
                                 );
                             }
-                            let revealed = this.super_menu_sections.reveal_active();
+                            let revealed = sections.reveal_active();
                             if changed || revealed {
                                 cx.notify();
                             }
@@ -545,8 +607,22 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_tabs_retain_their_own_selection_and_exclude_child_pages() {
+        let clip = SettingsSections::clipboard();
+        let menu = SettingsSections::super_menu();
+        assert!(clip.request("display"));
+        assert!(!clip.request("image-menu"));
+        assert!(!clip.request("quickPaste"));
+        assert!(menu.request("items"));
+        clip.clear_layout();
+        assert_eq!(clip.active(), "display");
+        assert_eq!(menu.active(), "items");
+        assert_eq!(clip.pending(), Some("display"));
+    }
+
+    #[test]
     fn rapid_clicks_replace_pending_section_and_manual_scroll_releases_it() {
-        let state = SuperMenuSections::default();
+        let state = SettingsSections::super_menu();
         assert!(state.request("files"));
         assert!(state.request("items"));
         assert_eq!(state.active(), "items");
@@ -559,7 +635,7 @@ mod tests {
 
     #[test]
     fn anchor_waits_for_real_layout_and_finishes_without_motion_at_its_destination() {
-        let state = SuperMenuSections::default();
+        let state = SettingsSections::super_menu();
         state.request("general");
         assert_eq!(state.synchronize(), (false, None));
         assert_eq!(state.pending(), Some("general"));
@@ -576,10 +652,10 @@ mod tests {
         assert_eq!(state.synchronize(), (false, None));
         assert_eq!(state.pending(), None);
         state.clear_layout();
-        let revision = state.0.borrow().revision;
+        let revision = state.state.borrow().revision;
         state.clear_layout();
         assert_eq!(
-            state.0.borrow().revision,
+            state.state.borrow().revision,
             revision,
             "hidden pages do not keep invalidating layout"
         );

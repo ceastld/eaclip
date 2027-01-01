@@ -232,8 +232,10 @@ mod fixture {
                     "Run the clipboard scenario on its own");
                 options.page = "clip".into();
                 options.language = LanguageMode::Chinese;
+                options.default_size = false;
                 options.width = 900.;
                 options.height = 640.;
+                options.exit_after_ms = options.exit_after_ms.max(16_000);
             }
             if options.super_menu_scenario {
                 if options.page == "global" {
@@ -346,11 +348,11 @@ mod fixture {
         ("shot-gallery", Some((488., 74.))),
         ("shot-gallery", Some((255., 74.))), ("shot-gallery", Some((207., 74.))),
         ("shot-pins", Some((68., 139.))), ("shot-tools", None), ("shot-tools", Some((477., 73.))),
-        ("trigger", Some((68., 400.))),
+        ("trigger", Some((68., 217.))),
         // Expand "Select, copy & save", adopt the recent folder, then collapse it.
         ("trigger", Some((951., 363.))), ("trigger#recent", Some((734., 455.))),
         ("trigger", Some((951., 363.))),
-        ("shot-capture", Some((68., 462.))),
+        ("shot-capture", Some((68., 279.))),
         ("shot-pin", Some((247., 69.))), ("shot-translation", None),
         ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
@@ -472,31 +474,96 @@ mod fixture {
         Ok(())
     }
 
-    const CLIPBOARD_STEPS: usize = 27;
+    const CLIPBOARD_STEPS: usize = 31;
+    const CLIPBOARD_SECTIONS: [&str; 5] = ["history", "copy", "paste", "display", "privacy"];
+
+    // The active tab changes as soon as a jump is requested. Wait for the actual
+    // painted heading as well, including the clamped target near the bottom.
+    fn clipboard_anchor_ready(settings: &Value, target: &str, wheel: bool) -> Result<bool> {
+        let menu = &settings["clipboardSections"];
+        if settings["activeCategory"] != "clip" || settings["query"] != ""
+            || settings["clipboardPage"] != target || menu["activeSection"] != target
+            || !menu["pendingSection"].is_null() || !menu["scrollBounds"].is_object()
+        {
+            return Ok(false);
+        }
+        let sections = menu["sections"].as_array().context("Missing clipboard sections")?;
+        ensure!(sections.iter().map(|section| section["id"].as_str()).eq(CLIPBOARD_SECTIONS.map(Some)),
+            "Unexpected clipboard tabs or order: {sections:?}");
+        if sections.iter().any(|section| !section["bounds"].is_object() || !section["navBounds"].is_object()) {
+            return Ok(false);
+        }
+        let viewport = finite_bounds(&menu["scrollBounds"])?;
+        let top = menu["scrollTop"].as_f64().context("Missing clipboard scroll position")?;
+        let maximum = menu["maximumScrollTop"].as_f64().context("Missing clipboard scroll range")?;
+        ensure!(maximum > 0. && top >= -2. && top <= maximum + 2., "Invalid clipboard scroll range");
+        let expected = if wheel {
+            maximum
+        } else {
+            let section = sections.iter().find(|section| section["id"] == target)
+                .context("Missing clipboard heading")?;
+            let heading = measured_bounds(&section["bounds"])?;
+            let inset = menu["anchorInset"].as_f64().context("Missing clipboard heading inset")?;
+            (top + f64::from(heading.1 - viewport.1) - inset).clamp(0., maximum)
+        };
+        Ok((top - expected).abs() <= 2.)
+    }
+
+    fn clipboard_sidebar_point(settings: &Value, row: usize) -> Result<(f32, f32)> {
+        let pages = settings["sidebarPages"].as_array().context("Missing sidebar")?;
+        let preceding = pages.iter().position(|id| id == "clip").context("Missing clipboard entry")?;
+        ensure!(!pages.iter().any(|id| id == "quickPaste"), "Quick paste must only be a child entry");
+        // Title bar, padding, preceding workspace rows, Basics heading and row centre.
+        Ok((72., 44. + 6. + (preceding + row) as f32 * 31. + 28. + 15.))
+    }
 
     // Only dispatch to this non-activating fixture. No global input or clipboard is involved.
     fn clipboard_step(
-        step: usize, handle: WindowHandle<SettingsWindow>, value: &Value, cx: &mut impl AppContext,
-    ) -> Result<()> {
+        step: usize, entity: &mut Option<u64>, handle: WindowHandle<SettingsWindow>,
+        value: &Value, cx: &mut impl AppContext,
+    ) -> Result<bool> {
         #[cfg(windows)]
         ensure!(value["native"]["noActivate"] == true && value["native"]["isForeground"] == false);
         let settings = &value["settings"];
         let tabs = &value["tabs"];
+        if settings["schemaLoading"] == true || settings["leaving"] == true
+            || (step == 0 && !tabs["body"].is_object())
+        {
+            return Ok(false);
+        }
+        let menu = &settings["clipboardSections"];
+        let id = settings["formEntityIds"]["clip"].as_u64().context("Missing retained clipboard form")?;
+        ensure!(*entity.get_or_insert(id) == id, "Clipboard navigation recreated its form");
         let fields = settings["visibleClipKeys"].as_array().context("Missing clipboard projection")?;
         let has = |key: &str| fields.iter().any(|field| field == key);
         let key = |name: &str, cx: &mut _| AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
-            let (alt, key) = name.strip_prefix("alt-").map_or((false, name), |key| (true, key));
-            let keystroke = gpui::Keystroke {
-                key: key.into(),
-                modifiers: gpui::Modifiers { alt, ..Default::default() },
-                ..Default::default()
-            };
+            let keystroke = gpui::Keystroke::parse(name).expect("valid fixture keystroke");
             window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                 keystroke: keystroke.clone(), is_held: false,
             }), cx);
             window.dispatch_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
         });
         let page = &settings["clipboardPage"];
+        let target = match step {
+            0 | 22 | 29 => Some("history"),
+            17 => Some("copy"),
+            18 | 20 => Some("paste"),
+            19 => Some("display"),
+            21 | 23 | 25 => Some("privacy"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if !clipboard_anchor_ready(settings, target, step == 23)? {
+                return Ok(false);
+            }
+            for key in ["FilterItems", "MaxItemSize", "ClipListTabMode", "ShowCopyMessage",
+                "TextProcessExpresstion", "PlainTextPasteByDefault", "ClipListExecuteMode",
+                "DismissBehavior", "ClipListLayoutDensity", "BlackList", "MaskSensitiveText"] {
+                ensure!(has(key), "Missing {key} in continuous clipboard page at {target}");
+            }
+            ensure!(!fields.iter().any(|field| field.as_str().is_some_and(|key| key.starts_with("ImageMenu"))),
+                "Image menu controls leaked into the continuous clipboard page");
+        }
         let editor = || -> Result<_> {
             let bounds = finite_bounds(&tabs["body"])?;
             ensure!(tabs["visibleEditors"] == 1 && (bounds.3 - 54.).abs() <= 1.,
@@ -505,9 +572,7 @@ mod fixture {
         };
         match step {
             0 => {
-                ensure!(page == "history" && has("FilterItems") && has("MaxItemSize")
-                    && has("ClipListTabMode") && tabs["tabMode"] == "default");
-                ensure!(!has("ClipListExecuteMode") && !has("ShowCopyMessage"));
+                ensure!(tabs["tabMode"] == "default");
                 ensure!(tabs["rows"] == 6 && tabs["selected"] == 0 && tabs["dirty"] == false,
                     "Expected six categories with the first selected: {tabs}");
                 let (x, y, _, _) = editor()?;
@@ -608,53 +673,57 @@ mod fixture {
             16 => {
                 ensure!(tabs["tabMode"] == "iconText" && tabs["dirty"] == true
                     && tabs["rows"] == 7 && tabs["selected"] == 6, "Style lost a draft: {tabs}");
-                dispatch_click(handle, (72., 213.), cx)?; // Copy & process in the sidebar
+                return dispatch_tab(handle, menu, "copy", cx);
             }
-            17 => {
-                ensure!(page == "copy" && has("ShowCopyMessage") && has("TextProcessExpresstion")
-                    && !has("FilterItems"), "Expected copy page, got {page}");
-                key("down", cx)?;
-            }
-            18 => {
-                ensure!(page == "paste" && has("PlainTextPasteByDefault") && has("ClipListExecuteMode"));
-                key("down", cx)?;
-            }
-            19 => {
-                ensure!(page == "display" && has("DismissBehavior") && has("ClipListLayoutDensity"));
-                key("down", cx)?;
-            }
-            20 => {
-                ensure!(page == "image-menu" && has("ImageMenuPin") && has("ImageMenuCopyGif"));
-                dispatch_wheel(handle, (490., 350.), (0., -180.), cx)?;
-            }
-            21 => {
-                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y < -1.));
-                key("end", cx)?;
-            }
+            17 | 18 => key("right", cx)?, // Paste, then Display
+            19 => key("left", cx)?, // Back to Paste
+            20 => key("end", cx)?,
+            21 => key("home", cx)?,
             22 => {
-                ensure!(page == "privacy" && has("BlackList") && !has("ImageMenuPin"));
-                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y.abs() < 1.));
-                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some("纯文本"), window, cx))?;
+                let (x, y, w, h) = finite_bounds(&menu["scrollBounds"])?;
+                ensure!(menu["scrollTop"].as_f64().is_some_and(|top| top.abs() <= 2.));
+                dispatch_wheel(handle, (x + w / 2., y + h / 2.), (0., -20_000.), cx)?;
             }
             23 => {
-                ensure!(fields.len() == 1 && has("PlainTextPasteByDefault"));
-                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some(""), window, cx))?;
+                key(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" }, cx)?;
+                handle.update(cx, |view, window, cx| view.reveal_settings_visual(None, Some("纯文本"), window, cx))?;
             }
             24 => {
-                ensure!(page == "privacy" && has("MaskSensitiveText") && !has("PlainTextPasteByDefault"));
-                dispatch_click(handle, (72., 182.), cx)?; // History & tabs
+                ensure!(settings["query"] == "纯文本" && fields.len() == 1 && has("PlainTextPasteByDefault"),
+                    "Search must isolate the paste preference: {fields:?}");
+                key("escape", cx)?;
             }
-            25 => {
-                ensure!(page == "history" && tabs["rows"] == 7 && tabs["selected"] == 6 && tabs["dirty"] == true,
+            25 => dispatch_click(handle, clipboard_sidebar_point(settings, 1)?, cx)?, // Quick paste
+            26 => {
+                ensure!(settings["activeCategory"] == "quickPaste" && settings["formEntityIds"]["quickPaste"].is_number(),
+                    "Quick paste must open its own settings and retain the clipboard form");
+                dispatch_click(handle, clipboard_sidebar_point(settings, 2)?, cx)?; // Image menu
+            }
+            27 => {
+                ensure!(settings["activeCategory"] == "clip" && page == "image-menu"
+                    && has("ImageMenuCopyGif") && fields.iter().all(|field|
+                        field.as_str().is_some_and(|key| key.starts_with("ImageMenu"))),
+                    "Expected only image menu controls, found {fields:?}");
+                ensure!(settings["scrollOffsetY"].as_f64().is_some_and(|y| y.abs() < 1.));
+                dispatch_wheel(handle, (490., 350.), (0., -180.), cx)?;
+            }
+            28 => {
+                if !settings["scrollOffsetY"].as_f64().is_some_and(|y| y < -1.) {
+                    return Ok(false);
+                }
+                dispatch_click(handle, clipboard_sidebar_point(settings, 0)?, cx)?; // Parent
+            }
+            29 => {
+                ensure!(tabs["rows"] == 7 && tabs["selected"] == 6 && tabs["dirty"] == true,
                     "Switching destinations must retain the draft: {tabs}");
                 let (x, y, w, h) = editor()?;
                 dispatch_click(handle, (x + w - 90., y + h + 24.), cx)?; // Cancel draft
             }
-            26 => ensure!(tabs["rows"] == 6 && tabs["dirty"] == false && tabs["tabMode"] == "iconText",
+            30 => ensure!(tabs["rows"] == 6 && tabs["dirty"] == false && tabs["tabMode"] == "iconText",
                 "Cancelling the category draft must keep the saved style: {tabs}"),
             _ => unreachable!(),
         }
-        Ok(())
+        Ok(true)
     }
 
     fn dispatch_wheel(
@@ -722,10 +791,9 @@ mod fixture {
                 })
                 .context("No visible navigation tab can receive focus")?;
             dispatch_click(handle, visible, cx)?;
-            let index = MENU_SECTIONS
-                .iter()
-                .position(|candidate| *candidate == id)
-                .unwrap();
+            let index = menu["sections"].as_array().unwrap().iter()
+                .position(|candidate| candidate["id"] == id)
+                .context("Missing tab in overflow navigation")?;
             AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
                 for key in std::iter::once("home").chain(std::iter::repeat_n("right", index)) {
                     window.dispatch_input(
@@ -1323,6 +1391,7 @@ mod fixture {
                 let mut fusion_at = started;
                 let mut fusion_error = None;
                 let mut clip_step = 0;
+                let mut clip_entity = None;
                 let mut clip_error = None;
                 let mut pairing_code_changed_on_open = false;
                 loop {
@@ -1337,7 +1406,7 @@ mod fixture {
                             settings.reveal_settings_visual(options.expand.as_deref().or(options.choice.as_deref()), options.query.as_deref(), window, cx);
                             // Old menu routes have a real anchor request. The
                             // default zero probe must not cancel that request.
-                            if !options.super_menu_scenario
+                            if !options.super_menu_scenario && !options.clipboard_scenario
                                 && (matches!(options.page.as_str(), "global" | "clip")
                                     || options.scroll_y > 0.)
                             {
@@ -1452,15 +1521,19 @@ mod fixture {
                         value["fusionScenario"] = json!({"completedSteps":fusion_step, "error":fusion_error,
                             "passed":fusion_step == FUSION_STEPS.len()});
                     }
-                    if options.clipboard_scenario && started.elapsed() >= Duration::from_secs(1)
-                        && value["settings"]["schemaLoading"] == false {
+                    if options.clipboard_scenario && scroll_set_at.is_some() {
                         if clip_step < CLIPBOARD_STEPS && clip_error.is_none() {
-                            match clipboard_step(clip_step, handle, &value, cx) {
-                                Ok(()) => clip_step += 1,
+                            match clipboard_step(clip_step, &mut clip_entity, handle, &value, cx) {
+                                Ok(true) => clip_step += 1,
+                                Ok(false) if self_exit => clip_error = Some(format!(
+                                    "Timed out at step {clip_step}, page {}, sections {}",
+                                    value["settings"]["clipboardPage"], value["settings"]["clipboardSections"])),
+                                Ok(false) => (),
                                 Err(error) => clip_error = Some(error.to_string()),
                             }
                         }
-                        value["clipboardScenario"] = json!({"completedSteps":clip_step, "error":clip_error, "passed":clip_step == CLIPBOARD_STEPS});
+                        value["clipboardScenario"] = json!({"completedSteps":clip_step, "expectedSteps":CLIPBOARD_STEPS,
+                            "retainedFormEntityId":clip_entity, "error":clip_error, "passed":clip_step == CLIPBOARD_STEPS});
                     }
                     if options.super_menu_scenario {
                         if let Err(error) = menu_scenario.tick(handle, &value, &report, cx) {
@@ -1520,7 +1593,8 @@ mod fixture {
         if image_menu_route {
             let settings = &final_value["settings"];
             let fields = settings["visibleClipKeys"].as_array().context("Missing clipboard fields")?;
-            ensure!(settings["activeCategory"] == "clip" &&
+            ensure!(settings["activeCategory"] == "clip" && settings["clipboardPage"] == "image-menu" &&
+                fields.iter().all(|field| field.as_str().is_some_and(|key| key.starts_with("ImageMenu"))) &&
                 cliphost_core::image_menu::TOOLS.iter().all(|tool|
                     fields.iter().any(|key| key == tool.field) == !(clipboard_only && tool.field == "ImageMenuPin")),
                 "Image menu route did not reveal the expected placement controls");

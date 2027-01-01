@@ -240,7 +240,7 @@ impl SettingsForm {
             self.host.capture_enabled(),
         );
         if self.show_clipboard_page() {
-            groups.retain(|group| ClipboardPage::from_anchor(group.anchor) == self.clipboard_page);
+            groups.retain(|group| self.clipboard_page.shares_view(ClipboardPage::from_anchor(group.anchor)));
         }
         #[cfg(target_os = "macos")]
         if self.config_id == "quickPaste" {
@@ -274,7 +274,7 @@ impl SettingsForm {
             return keys.contains(key);
         }
         if self.show_clipboard_page() {
-            return self.clipboard_page == ClipboardPage::for_key(key);
+            return self.clipboard_page.shares_view(ClipboardPage::for_key(key));
         }
         if self.show_trigger_tabs() && !self.trigger_tab.includes(
             section("trigger", key).and_then(|g| g.anchor.as_deref())
@@ -537,11 +537,17 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_pages_are_flat_and_every_field_has_one_destination() {
+    fn clipboard_has_five_continuous_sections_and_a_separate_image_menu() {
         let data = schema("clip");
         let fields = data["fields"].as_array().unwrap();
         let normal = groups("clip", fields, true, None, true);
         assert!(normal.iter().all(|group| group.disclosure.is_none()));
+        let mut anchors = normal.iter().filter_map(|group| group.anchor)
+            .filter(|anchor| ClipboardPage::default().shares_view(ClipboardPage::from_anchor(Some(anchor))))
+            .collect::<Vec<_>>();
+        anchors.dedup();
+        assert_eq!(anchors, ClipboardPage::SECTION_IDS);
+        assert!(!ClipboardPage::IMAGE_MENU.shares_view(ClipboardPage::default()));
         let mut covered = HashSet::new();
         for page in ClipboardPage::ALL {
             let before = covered.len();
