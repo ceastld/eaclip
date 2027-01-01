@@ -68,6 +68,8 @@ impl Groups {
                 "paste-standard-text",
                 "reverse-paste",
                 "fifo-paste",
+                "copy-plain",
+                "copy-reverse",
             ],
         );
         let location = take(&mut actions, &["reveal-file", "reveal-folder"]);

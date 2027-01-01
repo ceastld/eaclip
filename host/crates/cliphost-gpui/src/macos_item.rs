@@ -270,23 +270,7 @@ fn image_menu_layout(actions: &mut Vec<ItemAction>, config: &serde_json::Value) 
     use ItemAction::*;
     let mut submenu = Vec::new();
     actions.retain(|action| {
-        let key = match action {
-            Pin | PinImages => "raishot-pin",
-            Annotate => "raishot-edit",
-            Adjust => "image-adjust",
-            Compare => "image-compare",
-            Compose => "image-collage",
-            Recognize => "raishot-ocr",
-            Inspect => "image-view",
-            Measure => "image-measure",
-            Barcode => "image-barcode",
-            Table => "image-table",
-            SplitImage => "image-split",
-            CopyGif => "copy-as-gif",
-            ExportPdf => "image-pdf",
-            ExportBatch => "image-batch",
-            _ => return true,
-        };
+        let Some(key) = crate::menu::image_menu_key(*action) else { return true };
         match TOOLS
             .iter()
             .find(|tool| tool.key == key)
@@ -914,7 +898,12 @@ impl ClipboardPreview {
         .detach();
     }
 
-    pub(super) fn open_macos_item_menu(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn open_macos_item_menu(
+        &mut self,
+        id: &str,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(item) = self
             .macos_selection(cx)
             .filter(|item| !item.favorite && item.ids.iter().any(|row| row == id))
@@ -932,6 +921,9 @@ impl ClipboardPreview {
             host.release_native_context_menu(lease);
             return false;
         };
+        // Capture in the original mouse event. A file or link check may finish
+        // after the pointer has moved to a different row or display.
+        let anchor = crate::platform::popup::ContextAnchor::capture(window);
         self.cancel_native_hover();
         let check_link = item.ids.len() == 1
             && self.page.rows.iter().any(|r| {
@@ -1053,19 +1045,57 @@ impl ClipboardPreview {
             add_return_actions(&mut actions, target.as_ref().and(item.return_mode));
             let (tx, rx) = tokio::sync::oneshot::channel();
             let summary = displayed_summary(item.summary, masked);
-            macos_pin::history_item_menu(
-                &actions,
-                &submenu,
-                target.as_ref().map(|target| target.name.as_str()),
-                link.as_ref().map(|url| url.site()),
-                summary,
-                move |action| {
-                    let _ = tx.send((action, std::time::Instant::now()));
-                },
-            );
+            let target_name = target.as_ref().map(|target| target.name.as_str());
+            let site = link.as_ref().map(|url| url.site());
+            let attached = if let Some(anchor) = anchor {
+                let shown = this.update(cx, |this, cx| {
+                    let Some(handle) = crate::menu::ContextMenuPopup::show_mac_history(
+                        &host, lease, anchor, &actions, &submenu, target_name, site, summary,
+                        this.tokens.clone(), this.dark, tx, cx,
+                    ) else { return false };
+                    this.menu = Some(handle);
+                    this.menu_lease = Some((lease, item.ids.clone()));
+                    cx.notify();
+                    true
+                }).unwrap_or(false);
+                if !shown {
+                    host.release_native_context_menu(lease);
+                    return;
+                }
+                true
+            } else {
+                // Non-pointer invocations have no attached screen position.
+                macos_pin::history_item_menu(
+                    &actions, &submenu, target_name, site, summary,
+                    move |action| {
+                        let _ = tx.send((action, std::time::Instant::now()));
+                    },
+                );
+                false
+            };
             let (choice, clicked) = rx
                 .await
                 .unwrap_or_else(|_| (None, std::time::Instant::now()));
+            if attached {
+                // Close the view while retaining the original host lease.
+                // Prepared file, link and return offers revalidate it below.
+                let current = this.update(cx, |this, cx| {
+                    if this.menu_lease.as_ref().map(|(id, _)| *id) != Some(lease) { return false; }
+                    this.menu_lease = None;
+                    if let Some(handle) = this.menu.take() {
+                        crate::menu::ContextMenuPopup::hide(handle, cx);
+                    }
+                    cx.notify();
+                    this.macos_selection(cx).as_ref() == Some(&item)
+                        && macos_menu_url::masked(cx) == masked
+                }).unwrap_or(false);
+                if !current || choice.is_none() || !host.native_context_menu_is_current(lease)
+                    || !host.is_native_clipboard_action_current(&request)
+                {
+                    host.release_native_context_menu(lease);
+                    return;
+                }
+            }
             if choice == Some(ItemAction::SaveImageToHistory) {
                 let current = |cx: &mut gpui::AsyncApp| {
                     this.update(cx, |view, cx| {

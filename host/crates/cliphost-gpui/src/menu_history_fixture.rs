@@ -325,7 +325,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 let _ = write_report(&finish_report, &report); cx.quit();
             });
             let mut existing = None;
-            ContextMenuPopup::show_history_layout(&mut existing, &host, owner_hwnd, lease,
+            ContextMenuPopup::show_history_layout(&mut existing, &host, super::HistoryOwner::Desktop(owner_hwnd), lease,
                 groups, context, peers, layout, tokens, theme == "dark", finish, cx).map_err(|error| anyhow!(error))?;
             let popup = existing.context("Fixture popup was not created")?;
             popup.update(cx, |_, window, _| {

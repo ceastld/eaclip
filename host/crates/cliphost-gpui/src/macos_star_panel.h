@@ -21,20 +21,13 @@ static NSRect starScreenRect(NSView *view, NSRect anchor) {
 }
 
 static BOOL starOwnerReady(NSWindow *owner) {
-    return owner && NSApp.active && owner == NSApp.keyWindow && owner.visible &&
-        !owner.miniaturized && !owner.ignoresMouseEvents && !owner.attachedSheet && !NSApp.modalWindow;
+    return ecPopupOwnerReady(owner);
 }
 
 static BOOL starHit(NSView *view, NSRect screenRect, NSPoint point) {
     NSWindow *window = view.window;
-    if (!starOwnerReady(window) || NSIsEmptyRect(screenRect) || !NSPointInRect(point,screenRect) ||
-        NSEvent.pressedMouseButtons ||
-        [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] != window.windowNumber) return NO;
-    NSView *content = window.contentView;
-    NSPoint p = [window convertPointFromScreen:point];
-    if (content.superview) p = [content.superview convertPoint:p fromView:nil];
-    NSView *hit = [content hitTest:p];
-    return hit == view || [hit isDescendantOf:view];
+    return starOwnerReady(window) && !NSIsEmptyRect(screenRect) && NSPointInRect(point,screenRect) &&
+        !NSEvent.pressedMouseButtons && ecPopupHit(view,point);
 }
 
 static NSRect starPanelFrame(NSRect anchor, NSRect visible, NSUInteger rows) {
@@ -139,27 +132,20 @@ bool eaclip_destination_attach(uint64_t lease, void *raw, uint32_t display, ECPo
     ECStarHover *hover = destinationHover;
     NSWindow *owner = destinationOwner;
     NSView *view = (__bridge NSView *)raw;
-    NSPanel *panel = (NSPanel *)view.window;
-    if (![panel isKindOfClass:NSPanel.class] || panel.visible || panel.parentWindow ||
-        !(panel.styleMask & NSWindowStyleMaskNonactivatingPanel) ||
-        hover.view.window != owner || !NSEqualRects(owner.frame,hover.ownerFrame) ||
+    if (hover.view.window != owner || !NSEqualRects(owner.frame,hover.ownerFrame) ||
         !NSEqualRects(starScreenRect(hover.view,hover.anchor),hover.screenAnchor) ||
         !starHit(hover.view,hover.screenAnchor,NSEvent.mouseLocation)) return false;
     NSScreen *screen = ecPopupDisplay(hover.screenAnchor);
-    NSRect global = ecPopupScreen(screen.frame,frame);
-    if (!screen || !NSContainsRect(screen.visibleFrame,global)) return false;
+    if (!screen) return false;
     ECAttachedPopup *popup = [ECAttachedPopup new];
-    popup.view = view;
     popup.triggerView = hover.view;
     popup.owner = owner;
-    popup.panel = panel;
     popup.ownerFrame = hover.ownerFrame;
     popup.anchor = hover.screenAnchor;
     popup.work = screen.visibleFrame;
-    popup.frame = global;
+    if (![popup bind:view frame:ecPopupScreen(screen.frame,frame)]) return false;
     hover.popup = popup;
     destinationQueued = true;
-    objc_setAssociatedObject(panel,&ecPopupAssociation,popup,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dispatch_async(dispatch_get_main_queue(),^{
         if (hover.closed || destinationHover != hover || lease != destinationLease ||
             !starHit(hover.view,hover.screenAnchor,NSEvent.mouseLocation)) {

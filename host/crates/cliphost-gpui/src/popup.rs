@@ -75,7 +75,7 @@ mod native {
             (self.0, self.1, self.2, self.3)
         }
     }
-    #[derive(Default)]
+    #[derive(Clone, Copy, Debug, Default)]
     #[repr(C)]
     pub(crate) struct Anchor {
         pub work: Rect,
@@ -84,6 +84,20 @@ mod native {
     }
 
     unsafe extern "C" {
+        fn eaclip_context_capture(view: *mut c_void, anchor: *mut Anchor) -> *mut c_void;
+        fn eaclip_context_release(context: *mut c_void);
+        fn eaclip_context_attach(
+            context: *mut c_void,
+            view: *mut c_void,
+            display: u32,
+            frame: Rect,
+        ) -> bool;
+        fn eaclip_popup_local_pointer(view: *mut c_void, x: *mut i32, y: *mut i32) -> bool;
+        #[cfg(debug_assertions)]
+        fn eaclip_popup_fixture_panel_id(view: *mut c_void) -> u32;
+        fn eaclip_popup_dismiss(view: *mut c_void);
+        fn eaclip_popup_take_key(view: *mut c_void) -> u8;
+        fn eaclip_popup_clear_keys(view: *mut c_void);
         fn eaclip_popup_pointer(view: *mut c_void) -> i32;
         fn eaclip_popup_regions(view: *mut c_void, rects: *const f32, count: usize) -> bool;
         fn eaclip_popup_focus(view: *mut c_void) -> bool;
@@ -99,6 +113,90 @@ mod native {
 
     fn unavailable() -> String {
         cliphost_core::i18n::tr("弹窗已关闭，请重试。", "Popup closed. Please try again.").into()
+    }
+
+    /// Main-thread-only click snapshot. Native state observes the owner weakly
+    /// while the model loads. On attachment the hidden panel owns its binding.
+    pub(crate) struct ContextAnchor {
+        native: std::ptr::NonNull<c_void>,
+        position: Anchor,
+    }
+
+    impl ContextAnchor {
+        pub(crate) fn capture(owner: &Window) -> Option<Self> {
+            let mut position = Anchor::default();
+            let raw = with_view(owner, |v| unsafe { eaclip_context_capture(v, &mut position) })?;
+            Some(Self {
+                native: std::ptr::NonNull::new(raw)?,
+                position,
+            })
+        }
+
+        pub(crate) fn anchor(&self) -> Anchor {
+            self.position
+        }
+
+        pub(crate) fn attach(
+            &self,
+            window: &Window,
+            display: DisplayId,
+            (x, y, w, h): (i32, i32, i32, i32),
+        ) -> bool {
+            with_view(window, |v| unsafe {
+                eaclip_context_attach(self.native.as_ptr(), v, u32::from(display), Rect(x, y, w, h))
+            })
+            .unwrap_or(false)
+        }
+    }
+
+    impl Drop for ContextAnchor {
+        fn drop(&mut self) {
+            unsafe { eaclip_context_release(self.native.as_ptr()) }
+        }
+    }
+
+    /// Coordinates outside the painted cards are meaningful for submenu leave.
+    pub(crate) fn local_pointer(window: &Window) -> Option<(i32, i32)> {
+        let (mut x, mut y) = (0, 0);
+        with_view(window, |v| unsafe { eaclip_popup_local_pointer(v, &mut x, &mut y) })?
+            .then_some((x, y))
+    }
+
+    pub(crate) fn dismiss(window: &Window) {
+        let _ = with_view(window, |v| unsafe { eaclip_popup_dismiss(v) });
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn fixture_panel_id(window: &Window) -> Option<u32> {
+        if !cliphost_core::is_headless()
+            || std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref() != Ok("1")
+        {
+            return None;
+        }
+        with_view(window, |v| unsafe { eaclip_popup_fixture_panel_id(v) }).filter(|id| *id > 0)
+    }
+
+    pub(crate) fn clear_keys(window: &Window) {
+        let _ = with_view(window, |v| unsafe { eaclip_popup_clear_keys(v) });
+    }
+
+    /// Match the shared history menu's logical key names. The panel never
+    /// takes keyboard focus from the list or its original paste receiver.
+    pub(crate) fn take_key(window: &Window) -> Option<&'static str> {
+        match with_view(window, |v| unsafe { eaclip_popup_take_key(v) })? {
+            1 => Some("left"),
+            2 => Some("right"),
+            3 => Some("down"),
+            4 => Some("up"),
+            5 => Some("enter"),
+            6 => Some("space"),
+            7 => Some("escape"),
+            8 => Some("tab"),
+            9 => Some("delete"),
+            10 => Some("ctrl-c"),
+            11 => Some("ctrl-p"),
+            _ => None,
+        }
     }
 
     pub(crate) fn pointer(window: &Window, _: &HostState, _: u64) -> Option<bool> {

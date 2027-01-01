@@ -131,6 +131,37 @@ extern "C" fn rustshot_editor_crop(
     }
 }
 
+// The gesture's position is in points but the crop and steps are original
+// pixels. Reject fractional or stale rectangles instead of snapping them.
+#[no_mangle]
+extern "C" fn rustshot_editor_wheel_crop(
+    crop: Frame,
+    width: u32,
+    height: u32,
+    steps: i32,
+) -> Frame {
+    if [crop.x, crop.y, crop.width, crop.height]
+        .iter()
+        .any(|v| v.fract() != 0. || *v < 0. || *v > f64::from(u32::MAX))
+    {
+        return Frame::default();
+    }
+    let rect = Rect {
+        x: crop.x as u32,
+        y: crop.y as u32,
+        width: crop.width as u32,
+        height: crop.height as u32,
+    };
+    crate::selection_wheel::crop_from_center(Rect::full(width, height), rect, steps)
+        .map(|r| Frame {
+            x: r.x.into(),
+            y: r.y.into(),
+            width: r.width.into(),
+            height: r.height.into(),
+        })
+        .unwrap_or_default()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Endpoint {
@@ -831,6 +862,21 @@ mod tests {
             rustshot_editor_snap(crop, start, Endpoint { x: 999., y: 72. }, 3),
             Endpoint { x: 170., y: 110. }
         );
+    }
+
+    #[test]
+    fn centered_wheel_uses_source_pixels_and_rejects_stale_or_fractional_crops() {
+        let crop = rustshot_editor_crop(10., 20., 31., 49., 90, 70);
+        assert_eq!(
+            rustshot_editor_wheel_crop(crop, 90, 70, 2),
+            rustshot_editor_crop(8., 18., 33., 51., 90, 70)
+        );
+        for x in [-1., 0.5, f64::INFINITY, f64::NAN, 70.] {
+            assert_eq!(
+                rustshot_editor_wheel_crop(Frame { x, ..crop }, 90, 70, -1),
+                Frame::default()
+            );
+        }
     }
 
     #[test]

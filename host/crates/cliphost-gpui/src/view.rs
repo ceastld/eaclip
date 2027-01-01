@@ -4033,7 +4033,14 @@ impl ClipboardPreview {
         ]), cx);
     }
 
-    fn open_row_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn open_row_menu(&mut self, index: usize, _window: &Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        {
+            if self.search.read(cx).is_composing() { return; }
+            if self.menu_lease.is_some() || self.favorite_lease.is_some() {
+                self.close_menu(cx);
+            }
+        }
         let Some(id) = self.page.rows.get(index).map(|row| row.item.id.clone()) else {
             return;
         };
@@ -4041,7 +4048,7 @@ impl ClipboardPreview {
             self.select_single(index);
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        if self.open_macos_item_menu(&id, cx) {
+        if self.open_macos_item_menu(&id, _window, cx) {
             cx.notify();
             return;
         }
@@ -4169,6 +4176,8 @@ impl ClipboardPreview {
         }
         if let Some(menu) = self.menu {
             ContextMenuPopup::hide(menu, cx);
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            { self.menu = None; }
         }
         cx.notify();
     }
@@ -7145,7 +7154,7 @@ impl ClipboardPreview {
                 cx.new(|_| drag.clone())
             })
         })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
             let _ = menu_view.update(cx, |this, cx| {
                 if this.generation == generation
@@ -7155,7 +7164,7 @@ impl ClipboardPreview {
                         .get(index)
                         .is_some_and(|row| row.item.id == menu_id)
                 {
-                    this.open_row_menu(index, cx);
+                    this.open_row_menu(index, window, cx);
                 }
             });
         })

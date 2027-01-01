@@ -4,6 +4,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let mut build = cc::Build::new();
         println!("cargo:rerun-if-changed=src/macos_display_filter.h");
+        println!("cargo:rerun-if-changed=src/macos_scroll_trim.h");
         println!("cargo:rerun-if-changed=src/macos_language.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_record_sync_test.h");
@@ -25,6 +26,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_table.h");
         println!("cargo:rerun-if-changed=src/macos_editor_recognition_actions.h");
         println!("cargo:rerun-if-changed=src/macos_image_adjust.h");
+    println!("cargo:rerun-if-changed=src/macos_image_tools_collage.h");
         println!("cargo:rerun-if-changed=src/macos_watermark.h");
         println!("cargo:rerun-if-changed=src/macos_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_arrow.h");

@@ -182,6 +182,60 @@ impl HistoryMenu {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_history_popup.rs"]
+pub(crate) mod mac;
+
+enum HistoryOwner {
+    Desktop(isize),
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    Attached(gpui::DisplayId, Option<platform::popup::ContextAnchor>),
+}
+
+impl HistoryOwner {
+    fn options(&self, _layout: Layout) -> gpui::WindowOptions {
+        match self {
+            Self::Desktop(_) => platform::popup::passive_options(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            Self::Attached(display, _anchor) => {
+                let options = platform::popup::options(Some(*display), _layout.window);
+                #[cfg(debug_assertions)]
+                if _anchor.is_none() && cliphost_core::is_headless()
+                    && std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref() == Ok("1")
+                {
+                    return gpui::WindowOptions { show: true, ..options };
+                }
+                options
+            }
+        }
+    }
+
+    fn present(&self, window: &mut Window, layout: Layout) -> Result<(), String> {
+        match self {
+            Self::Desktop(owner_hwnd) => {
+                // Select the hidden HWND's monitor before converting the DIP region.
+                platform::set_geometry(window, Some((layout.window.0, layout.window.1)), None)?;
+                platform::overlay_set_regions(window, vec![shadow(layout.root)])?;
+                platform::overlay_show(window, *owner_hwnd, layout.window)
+            }
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            Self::Attached(display, anchor) => {
+                if !anchor.as_ref().is_some_and(|a| a.attach(window, *display, layout.window)) {
+                    return Err(tr("菜单已关闭。", "The menu has closed.").into());
+                }
+                platform::overlay_set_regions(window, vec![shadow(layout.root)])
+            }
+        }
+    }
+}
+
+fn history_cursor(_window: &Window) -> Option<(i32, i32)> {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    { platform::popup::local_pointer(_window) }
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+    { platform::cursor_position() }
+}
+
 impl ContextMenuPopup {
     #[allow(clippy::too_many_arguments)]
     pub fn show_history(
@@ -224,7 +278,7 @@ impl ContextMenuPopup {
             groups.max_child_height(peers.len()),
         );
         Self::show_history_layout(
-            existing, host, owner_hwnd, lease, groups, context, peers, layout, tokens, dark,
+            existing, host, HistoryOwner::Desktop(owner_hwnd), lease, groups, context, peers, layout, tokens, dark,
             on_select, cx,
         )
     }
@@ -233,7 +287,7 @@ impl ContextMenuPopup {
     fn show_history_layout(
         existing: &mut Option<WindowHandle<Self>>,
         host: &HostState,
-        owner_hwnd: isize,
+        owner: HistoryOwner,
         lease: u64,
         groups: Groups,
         context: HistoryMenuContext,
@@ -253,7 +307,7 @@ impl ContextMenuPopup {
         } else {
             let handle = cx
                 .open_window(
-                    crate::platform::popup::passive_options(),
+                    owner.options(layout),
                     |window, cx| {
                         window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
                         cx.new(|_| Self {
@@ -329,12 +383,14 @@ impl ContextMenuPopup {
                         return Err(tr("菜单已关闭。", "The menu has closed.").into());
                     }
                 }
-                this.watch_history(window, cx);
                 cx.notify();
-                // Set the hidden HWND's monitor before converting the DIP region.
-                platform::set_geometry(window, Some((layout.window.0, layout.window.1)), None)?;
-                platform::overlay_set_regions(window, vec![shadow(layout.root)])?;
-                platform::overlay_show(window, owner_hwnd, layout.window)
+                #[cfg(all(target_os = "macos", feature = "fusion", debug_assertions))]
+                if matches!(owner, HistoryOwner::Attached(_, None)) && cliphost_core::is_headless() {
+                    return Ok(());
+                }
+                owner.present(window, layout)?;
+                this.watch_history(window, cx);
+                Ok(())
             })
             .map_err(|error| error.to_string())?
     }
@@ -409,6 +465,8 @@ impl ContextMenuPopup {
             return;
         };
         history.focus_epoch = history.focus_epoch.wrapping_add(1);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        platform::popup::clear_keys(window);
         #[cfg(windows)]
         if let Ok(hwnd) = platform::hwnd(window) {
             history.host.register_native_context_menu_keyboard(
@@ -445,7 +503,7 @@ impl ContextMenuPopup {
             history.root_scroll_y = f32::from(history.root_scroll.offset().y);
         }
         history.keyboard_pointer = if keyboard && submenu.is_some() {
-            platform::cursor_position()
+            history_cursor(window)
         } else {
             None
         };
@@ -521,6 +579,19 @@ impl ContextMenuPopup {
                     if this.lease != lease || !this.history_current() {
                         return false;
                     }
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    {
+                        if platform::popup::local_pointer(window).is_none() {
+                            this.select_history(lease, MenuSelection::Dismiss, cx);
+                            return false;
+                        }
+                        // The owner stays key so the user's original paste
+                        // destination survives opening a context menu.
+                        while let Some(key) = platform::popup::take_key(window) {
+                            this.history_key(key, window, cx);
+                            if !this.history_current() { return false; }
+                        }
+                    }
                     #[cfg(windows)]
                     if let Ok(hwnd) = platform::hwnd(window) {
                         let history = this.history.as_ref().unwrap();
@@ -556,7 +627,7 @@ impl ContextMenuPopup {
                         this.history_submenu(None, false, window, cx);
                         return true;
                     }
-                    let cursor = platform::cursor_position();
+                    let cursor = history_cursor(window);
                     // A keyboard-opened submenu has no pointer-leave event.
                     // Keep its keyboard path until the pointer actually moves.
                     if history.keyboard_pointer.is_some() && history.keyboard_pointer == cursor {
@@ -565,35 +636,22 @@ impl ContextMenuPopup {
                     }
                     history.keyboard_pointer = None;
                     let inside = cursor.is_some_and(|(x, y)| {
-                        if !history.host.native_context_menu_pointer_inside(lease, x, y) {
-                            return false;
-                        }
-                        let (left, top, scale) = {
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        let (x, y) = (x as f32, y as f32);
+                        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+                        let (x, y) = {
+                            if !history.host.native_context_menu_pointer_inside(lease, x, y) {
+                                return false;
+                            }
+                            let fallback = (history.layout.window.0, history.layout.window.1, history.layout.scale);
                             #[cfg(windows)]
-                            {
-                                if let Ok(geometry) = platform::geometry(window) {
-                                    (geometry.left, geometry.top, geometry.scale)
-                                } else {
-                                    (
-                                        history.layout.window.0,
-                                        history.layout.window.1,
-                                        history.layout.scale,
-                                    )
-                                }
-                            }
+                            let (left, top, scale) = platform::geometry(window)
+                                .map(|g| (g.left, g.top, g.scale))
+                                .unwrap_or(fallback);
                             #[cfg(not(windows))]
-                            {
-                                (
-                                    history.layout.window.0,
-                                    history.layout.window.1,
-                                    history.layout.scale,
-                                )
-                            }
+                            let (left, top, scale) = fallback;
+                            ((f64::from(x - left) / scale) as f32, (f64::from(y - top) / scale) as f32)
                         };
-                        let (x, y) = (
-                            (f64::from(x - left) / scale) as f32,
-                            (f64::from(y - top) / scale) as f32,
-                        );
                         history
                             .trigger_rect(key)
                             .is_some_and(|rect| contains(rect, x, y))
@@ -626,6 +684,11 @@ impl ContextMenuPopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if !cliphost_core::is_headless() && platform::popup::local_pointer(window).is_none() {
+            self.select_history(self.lease, MenuSelection::Dismiss, cx);
+            return;
+        }
         if let Some(key) = target.opens(&self.history.as_ref().unwrap().groups) {
             self.history_submenu(Some(key), true, window, cx);
             if pointer {
@@ -739,7 +802,7 @@ impl ContextMenuPopup {
         history.active = Some(targets[next].clone());
         history.hovered = None;
         if active_child.is_some() {
-            history.keyboard_pointer = platform::cursor_position();
+            history.keyboard_pointer = history_cursor(window);
             history.outside_since = None;
         }
         history.focus.focus(window);
@@ -968,7 +1031,7 @@ impl ContextMenuPopup {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .when(style == ActionStyle::Child, |label| label.truncate())
+                    .when(style == ActionStyle::Child || (cfg!(target_os = "macos") && style == ActionStyle::Row), |label| label.truncate())
                     .child(label),
             );
         }

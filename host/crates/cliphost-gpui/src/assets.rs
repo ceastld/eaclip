@@ -16,9 +16,10 @@ impl AssetSource for DesignAssets {
         if let Some(bytes) = embedded_asset(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        #[cfg(all(windows, feature = "fusion"))]
-        return rustshot::embedded_view::IconAssets.load(path);
-        #[cfg(not(all(windows, feature = "fusion")))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+        if let Some(bytes) = rustshot::icon_asset(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         Ok(None)
     }
 
@@ -28,13 +29,14 @@ impl AssetSource for DesignAssets {
             .filter(|name| name.starts_with(path))
             .map(|name| SharedString::from(*name))
             .collect::<Vec<_>>();
-        #[cfg(all(windows, feature = "fusion"))]
+        #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let names = {
             let mut merged = names;
             if "fusion.svg".starts_with(path) {
                 merged.push("fusion.svg".into());
             }
-            merged.extend(rustshot::embedded_view::IconAssets.list(path)?);
+            merged.extend(rustshot::ICON_ASSET_PATHS.iter().copied()
+                .filter(|name| name.starts_with(path)).map(SharedString::from));
             merged.sort_unstable();
             merged.dedup();
             merged

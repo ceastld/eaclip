@@ -8,6 +8,8 @@
 #import "macos_display_filter.h"
 #include <stdbool.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 typedef struct { uint32_t width, height, offset, length, undo; } RSSProgress;
 typedef void (*RSSSink)(void *, const uint8_t *, uint32_t, uint32_t, void *);
@@ -56,6 +58,8 @@ static id rssRender(void *engine, bool full) {
     rustshot_scroll_render(engine,full,&output,rssPixels);
     return CFBridgingRelease(output);
 }
+
+#import "macos_scroll_trim.h"
 
 // NSWindow uses a bottom-left global origin, even for negative display origins.
 // SCStreamConfiguration.sourceRect is top-left and local to the selected screen.
@@ -109,7 +113,9 @@ typedef void (^RSSCompletion)(id, NSString *);
 @property(nonatomic, strong) NSPanel *panel, *outline;
 @property(nonatomic, strong) RSSPreview *preview;
 @property(nonatomic, strong) NSTextField *status, *size;
-@property(nonatomic, strong) NSButton *pause, *undo, *done;
+@property(nonatomic, strong) NSButton *pause, *undo, *done, *trimButton;
+@property(nonatomic, strong) RSSTrimView *trimView;
+@property(nonatomic) BOOL trimRequested;
 @property(nonatomic, copy) RSSCompletion completion;
 @property(nonatomic, strong) dispatch_queue_t queue;
 @property(nonatomic) CGRect region;
@@ -173,21 +179,26 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     view.wantsLayer = YES;
     view.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
     view.layer.cornerRadius = 12;
-    self.size = [NSTextField labelWithString:horizontal ? @"横向长截图" : @"纵向长截图"];
-    self.size.frame = NSMakeRect(14,217,w-28,22);
+    self.size = [NSTextField labelWithString:horizontal ? rssText(@"横向长截图",@"Horizontal capture")
+                                                       : rssText(@"纵向长截图",@"Vertical capture")];
+    self.size.frame = NSMakeRect(14,217,w-116,22);
     self.size.font = [NSFont boldSystemFontOfSize:14];
     [view addSubview:self.size];
+    self.trimButton = rssButton(view,rssText(@"裁剪…",@"Trim…"),self,@selector(trimCapture:),w-89);
+    self.trimButton.frame = NSMakeRect(w-89,214,80,30);
+    self.trimButton.toolTip = rssText(@"停止采集，删除中段或裁边后再标注。",
+        @"Stop capturing and remove sections or crop edges before annotating.");
     self.preview = [[RSSPreview alloc] initWithFrame:NSMakeRect(14,76,w-28,135)];
     self.preview.horizontal = horizontal;
     [view addSubview:self.preview];
-    self.status = [NSTextField labelWithString:@"正在准备选区…"];
+    self.status = [NSTextField labelWithString:rssText(@"正在准备选区…",@"Preparing selection…")];
     self.status.frame = NSMakeRect(14,46,w-28,22);
     [view addSubview:self.status];
-    self.pause = rssButton(view,@"暂停",self,@selector(togglePause:),9);
-    self.undo = rssButton(view,@"撤销",self,@selector(undoLast:),93);
-    rssButton(view,@"取消",self,@selector(cancel:),177);
-    self.done = rssButton(view,@"完成",self,@selector(finish:),261);
-    self.pause.enabled = self.undo.enabled = self.done.enabled = NO;
+    self.pause = rssButton(view,rssText(@"暂停",@"Pause"),self,@selector(togglePause:),9);
+    self.undo = rssButton(view,rssText(@"撤销",@"Undo"),self,@selector(undoLast:),93);
+    rssButton(view,rssText(@"取消",@"Cancel"),self,@selector(cancel:),177);
+    self.done = rssButton(view,rssText(@"完成",@"Done"),self,@selector(finish:),261);
+    self.pause.enabled = self.undo.enabled = self.done.enabled = self.trimButton.enabled = NO;
     [self.outline orderFrontRegardless];
     [self.panel orderFrontRegardless];
 }
@@ -198,18 +209,19 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     }
     self.preview.progress = p;
     self.preview.needsDisplay = YES;
-    self.size.stringValue = [NSString stringWithFormat:@"%@长截图   %u × %u px",
-        self.preview.horizontal ? @"横向" : @"纵向",p.width,p.height];
-    self.done.enabled = YES;
+    self.size.stringValue = [NSString stringWithFormat:@"%@   %u × %u px",
+        self.preview.horizontal ? rssText(@"横向长截图",@"Horizontal") : rssText(@"纵向长截图",@"Vertical"),p.width,p.height];
+    self.done.enabled = self.trimButton.enabled = YES;
     self.pause.enabled = YES;
     self.undo.enabled = p.undo != 0;
     if (status == 5) {
-        [self interrupt:@"达到长图上限，请完成或取消。"];
-    } else if (self.paused) self.status.stringValue = @"已暂停。请回到绿框对应位置再继续。";
-    else if (status == 4) self.status.stringValue = @"重叠不足，请往回滚动一点。";
-    else if (status == 2) self.status.stringValue = @"当前位置已拼入，可以继续滚动。";
+        [self interrupt:rssText(@"达到上限，可裁剪、完成或取消。",@"Limit reached. Trim, finish or cancel.")];
+    } else if (self.paused) self.status.stringValue = rssText(@"已暂停。请回到绿框对应位置再继续。",@"Resume at the green outline.");
+    else if (status == 4) self.status.stringValue = rssText(@"重叠不足，请往回滚动一点。",@"Not enough overlap. Scroll back a little.");
+    else if (status == 2) self.status.stringValue = rssText(@"当前位置已拼入，可以继续滚动。",@"Already captured. Keep scrolling.");
     else self.status.stringValue = self.preview.horizontal ?
-        @"请在选区内缓慢左右滚动，保留重叠内容。" : @"请在选区内缓慢上下滚动，保留重叠内容。";
+        rssText(@"请在选区内缓慢左右滚动，保留重叠内容。",@"Scroll slowly left or right with overlap.") :
+        rssText(@"请在选区内缓慢上下滚动，保留重叠内容。",@"Scroll slowly up or down with overlap.");
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     @autoreleasepool {
@@ -246,6 +258,13 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     }
     [self.outline orderOut:nil];
 }
+- (void)deliver:(id)image message:(NSString *)message {
+    RSSCompletion callback = self.completion;
+    self.completion = nil;
+    self.trimView = nil;
+    if (rssActive == self) rssActive = nil;
+    if (callback) callback(image,message);
+}
 - (void)end:(BOOL)keep message:(NSString *)message {
     if (self.closing) return;
     self.closing = YES;
@@ -253,18 +272,31 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     [self detach];
     [self.outline close];
     [self.panel close];
+    BOOL trim = keep && self.trimRequested;
     // Drain any callback already holding a locked buffer before destroying
     // the engine. Late ScreenCaptureKit messages see closing and do nothing.
     dispatch_async(self.queue, ^{
         @autoreleasepool {
-            id image = keep ? rssRender(self.engine,true) : nil;
+            CGImageRef source = NULL;
+            void *document = trim ? rustshot_scroll_trim_create(self.engine,&source,rssPixels) : NULL;
+            id image = trim ? CFBridgingRelease(source) : (keep ? rssRender(self.engine,true) : nil);
             rustshot_scroll_destroy(self.engine);
             self.engine = NULL;
             dispatch_async(dispatch_get_main_queue(), ^{
-                RSSCompletion callback = self.completion;
-                self.completion = nil;
-                if (rssActive == self) rssActive = nil;
-                if (callback) callback(image,keep && !image ? @"长图生成失败，已返回原选区。" : message);
+                if (trim) {
+                    // Keep rssActive set through the trim and final render, including
+                    // cancellation, so capture cannot be disabled or reentered midway.
+                    self.trimView = [[RSSTrimView alloc] initWithSource:image document:document];
+                    if (self.trimView) {
+                        __weak RSSSession *weak = self;
+                        self.trimView.completion = ^(id output){ [weak deliver:output message:nil]; };
+                        @try { [self.trimView present]; }
+                        @catch (NSException *error) { [self.trimView completeWith:nil]; }
+                        return;
+                    }
+                }
+                [self deliver:image message:keep && !image ?
+                    rssText(@"长图生成失败，已返回原选区。",@"Could not compose. Returned to the selection.") : message];
             });
         }
     });
@@ -275,17 +307,22 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     self.stopped = YES;
     [self detach];
     self.status.stringValue = message;
-    self.done.enabled = YES;
+    self.done.enabled = self.trimButton.enabled = YES;
     self.pause.enabled = self.undo.enabled = NO;
 }
 - (void)finish:(id)sender { [self end:YES message:nil]; }
+- (void)trimCapture:(id)sender {
+    if (self.closing || !self.trimButton.enabled) return;
+    self.trimRequested = YES;
+    [self end:YES message:nil];
+}
 - (void)cancel:(id)sender { [self end:NO message:nil]; }
 - (void)displayChanged:(NSNotification *)note { [self interrupt:@"显示器已变更，可保存已拼接部分。"]; }
 - (void)pauseAndUndo:(BOOL)undo {
     if (self.closing || self.stopped || self.changing) return;
     self.changing = self.paused = YES;
-    self.undo.enabled = self.pause.enabled = self.done.enabled = NO;
-    self.status.stringValue = undo ? @"正在撤销…" : @"正在暂停…";
+    self.undo.enabled = self.pause.enabled = self.done.enabled = self.trimButton.enabled = NO;
+    self.status.stringValue = undo ? rssText(@"正在撤销…",@"Undoing…") : rssText(@"正在暂停…",@"Pausing…");
     // Invalidate old callbacks first. The queue barrier commits only work
     // already in progress. Resuming always creates a fresh SCStream.
     [self detach];
@@ -300,7 +337,7 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.closing || self.stopped || self.generation != generation) return;
             self.changing = NO;
-            self.pause.title = @"继续";
+            self.pause.title = rssText(@"继续",@"Resume");
             if (!ok) [self interrupt:@"无法恢复拼接状态。"];
             else [self publish:p thumbnail:image status:0];
         });
@@ -312,8 +349,8 @@ static NSButton *rssButton(NSView *view, NSString *label, id target, SEL action,
     self.changing = YES;
     self.paused = NO;
     self.undo.enabled = self.pause.enabled = NO;
-    self.pause.title = @"暂停";
-    self.status.stringValue = @"正在恢复长截图…";
+    self.pause.title = rssText(@"暂停",@"Pause");
+    self.status.stringValue = rssText(@"正在恢复长截图…",@"Resuming…");
     [self requestStream];
 }
 - (void)undoLast:(id)sender { [self pauseAndUndo:YES]; }
@@ -455,6 +492,8 @@ bool rustshot_scroll_check(void) {
         const uint8_t *last = CFDataGetBytePtr(bytes)+(159*129+128)*4;
         passed = last[0] == 37 && last[1] == 159 && last[2] == 128 && last[3] == 255;
         CFRelease(bytes);
+        if (passed) passed = rssTrimCheck(buffer,NO) && rssTrimCheck(buffer,YES);
+        if (passed) puts("Scrolling capture trimmed both axes, restored cuts and checked output pixels without screen access.");
     } @finally {
         CVPixelBufferRelease(buffer);
         rustshot_scroll_destroy(engine);

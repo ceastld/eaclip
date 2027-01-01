@@ -39,6 +39,7 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
 typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
+extern RSEFrame rustshot_editor_wheel_crop(RSEFrame, uint32_t, uint32_t, int32_t);
 extern CGPoint rustshot_editor_snap(RSEFrame, CGPoint, CGPoint, uint32_t);
 extern uint32_t rustshot_local_fill_padding(uint32_t, uint32_t);
 extern int rustshot_local_fill_color(uint8_t *, size_t, uint32_t, uint32_t, const uint8_t *, size_t, uint32_t *);
@@ -1963,6 +1964,11 @@ typedef struct {
 @property NSUInteger inkOpacity, highlighterOpacity, editRevision;
 @property NSUInteger colourIndex, weightIndex, lensFactor, dimPercent;
 @property NSRect selection, rectanglePreview;
+@property NSRect wheelCrop;
+@property CGFloat wheelRemainder;
+@property NSTimeInterval wheelTime;
+- (void)wheelSelectionAt:(NSPoint)point delta:(CGFloat)delta precise:(BOOL)precise
+                    time:(NSTimeInterval)time momentum:(BOOL)momentum;
 @property(strong) RSShape *shape, *shapeDraft;
 @property(strong) RSELassoTrace *lasso;
 @property(strong) NSMutableArray<RSShape *> *shapeRedo;
@@ -2346,6 +2352,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)setTool:(RSETool)tool {
     if (tool == _tool) return;
+    self.wheelRemainder = 0;
     _tool = tool;
     if (!self.toolPresets || !rsepKeys()[@(tool)]) return;
     if (self.pendingParameters.count) {
@@ -2528,6 +2535,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)windowDidResignKey:(NSNotification *)note {
+    self.wheelRemainder = 0;
     [self hideLoupe];
     [self.captureBar dismiss];
     self.finishClick = (RSEFinishClick){0};
@@ -2644,7 +2652,21 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         }
         return;
     }
-    if (self.overlay || self.selecting || self.regionDragging || self.editingDrag || self.draft || self.working) return;
+    if (self.overlay) {
+        if (event.phase & (NSEventPhaseBegan | NSEventPhaseCancelled)) self.wheelRemainder = 0;
+        CGFloat dx = event.scrollingDeltaX, dy = event.scrollingDeltaY;
+        if ((event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand |
+                                   NSEventModifierFlagOption | NSEventModifierFlagShift)) ||
+            (event.phase & NSEventPhaseCancelled) || fabs(dx) > fabs(dy)) {
+            self.wheelRemainder = 0;
+        } else {
+            [self wheelSelectionAt:[self convertPoint:event.locationInWindow fromView:nil]
+                delta:dy precise:event.hasPreciseScrollingDeltas time:event.timestamp
+                momentum:event.momentumPhase != NSEventPhaseNone];
+        }
+        return;
+    }
+    if (self.selecting || self.regionDragging || self.editingDrag || self.draft || self.working) return;
     CGFloat unit = event.hasPreciseScrollingDeltas ? 1 : 14;
     CGFloat dx = event.scrollingDeltaX*unit, dy = event.scrollingDeltaY*unit;
     if (event.modifierFlags & NSEventModifierFlagCommand) {
@@ -2854,7 +2876,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (NSArray<NSArray<NSString *> *> *)toolbarActions {
     return @[
         @[@"crop", rseBarText(@"选区",@"Select"),
-          rseBarText(@"拖动选区或四角调整范围，右键重选，⌘A 全选",
+          self.overlay ? rseBarText(@"拖动选区或四角调整范围，滚轮从中心微调，右键重选，⌘A 全选",
+              @"Drag to adjust or scroll to resize from the center. Right-click to start over. ⌘A selects all.") :
+              rseBarText(@"拖动选区或四角调整范围，右键重选，⌘A 全选",
               @"Drag the selection or its corners to adjust it. Right-click to start over. ⌘A selects all.")],
         @[@"point.3.connected.trianglepath.dotted", rseBarText(@"多边",@"Polygon"),
           rseBarText(@"多边形选区 · 单击添加顶点，双击或回车闭合",
@@ -3353,6 +3377,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.hint.toolTip = self.regionAction.output == RSEQuickSave ? rsqQuickTitle(self.regionAction.options,YES) :
         self.regionAction ? rseRegionHint(self.regionAction.output) :
         (draft || self.shape) ? nil : rseBarText(@"点此输入矩形位置与像素尺寸 ⌘K",@"Set rectangle position and size in pixels ⌘K");
+    if (valid && self.overlay && self.tool == RSESelect && !draft && !self.shape && !self.regionAction)
+        self.hint.toolTip = rseBarText(@"画布上滚轮微调选区，点此输入位置与像素尺寸 ⌘K",
+            @"Scroll on the canvas to resize from the center, or click to set position and size ⌘K.");
     if (draft) {
         if (self.lasso) self.hint.stringValue = ready ?
             [NSString stringWithFormat:rseBarText(@"套索 · %u × %u px    ↩ 应用    拖动重画    ⌘Z 撤销    Esc 取消",
@@ -4262,6 +4289,37 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (BOOL)allowsSelectionSize {
     return !self.working && !self.saving && !self.scrolling && !self.regionAction &&
         !self.shape && !self.shapeDraft && !self.draft && !self.selecting && !self.editingDrag;
+}
+- (void)wheelSelectionAt:(NSPoint)point delta:(CGFloat)delta precise:(BOOL)precise
+                    time:(NSTimeInterval)time momentum:(BOOL)momentum {
+    NSRect crop = self.selection;
+    if (momentum || !isfinite(delta) || !isfinite(time) || !self.overlay || !self.source ||
+        !self.allowsSelectionSize || !self.canArrangeTools || self.captureBar.moving || self.captureBar.flyout ||
+        self.automatic || self.rendering || self.groupScope.count || self.picks.count ||
+        (self.tool != RSESelect && self.tool != RSEEdit) || NSIsEmptyRect(crop) ||
+        (self.window && (!self.window.isKeyWindow || self.window.firstResponder != self)) ||
+        !NSPointInRect(point,self.frameForImage) || [self overCaptureUI:point] ||
+        (!self.hint.hidden && NSPointInRect(point,self.hint.frame))) {
+        self.wheelRemainder = 0;
+        return;
+    }
+    if (!delta) return;
+    // Keep fine trackpad movement separate from scrolling an image or adjusting
+    // an eraser. Use the same reversal, quiet-time and per-event limits as GPUI.
+    if (time < self.wheelTime || time-self.wheelTime > .45 || !NSEqualRects(self.wheelCrop,crop) ||
+        self.wheelRemainder*delta < 0) self.wheelRemainder = 0;
+    self.wheelTime = time;
+    self.wheelCrop = crop;
+    CGFloat total = self.wheelRemainder + MAX(-32.,MIN(32.,precise ? delta/14. : delta));
+    int32_t steps = (int32_t)trunc(total);
+    self.wheelRemainder = total-steps;
+    if (!steps) return;
+    RSEFrame frame = {NSMinX(crop),NSMinY(crop),NSWidth(crop),NSHeight(crop)};
+    NSRect next = rseRect(rustshot_editor_wheel_crop(frame,NSWidth(self.full),NSHeight(self.full),steps));
+    if (NSIsEmptyRect(next) || NSEqualRects(next,crop)) return;
+    [self commitRectangle:next];
+    self.wheelCrop = self.selection;
+    [self refresh];
 }
 - (void)editSelectionSize:(id)sender {
     if (![self allowsSelectionSize] || !self.window || self.window.attachedSheet) return;
@@ -5390,6 +5448,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     } else [super flagsChanged:event];
 }
 - (void)mouseDown:(NSEvent *)event {
+    self.wheelRemainder = 0;
     [self hideLoupe];
     [self.captureBar dismiss];
     RSEFinishClick previous = self.finishClick;
@@ -6317,8 +6376,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (void)startScroll {
     NSAlert *alert = [NSAlert new];
     alert.messageText = rseBarText(@"滚动截图",@"Scrolling Capture");
-    alert.informativeText = rseBarText(@"在原窗口缓慢滚动。绿色框标出当前视口，点击完成返回标注。",
-        @"Scroll slowly in the original window. The green outline marks the visible area. Click Done to return to the editor.");
+    alert.informativeText = rseBarText(@"在原窗口缓慢滚动。绿框标出当前视口。点“裁剪”可删段和裁边，点“完成”直接标注。",
+        @"Scroll slowly in the original window. The green outline marks the visible area. Choose Trim to cut sections or crop edges, or Done to annotate directly.");
     NSButton *borders = [NSButton checkboxWithTitle:rseBarText(@"自动识别固定栏",
         @"Detect fixed bars automatically") target:nil action:nil];
     borders.state = NSControlStateValueOn;
@@ -12298,6 +12357,60 @@ static BOOL rseSmokeApplyPin(id source) {
     return [canvas performKeyEquivalent:event] && canvas.command == RSEApplyPin;
 }
 
+static int rseSmokeSelectionWheel(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,320,240)];
+    v.overlay = YES;
+    v.source = source;
+    [v configure];
+    if (v.scale != .5) return 2000;
+    NSRect original = NSMakeRect(120,80,160,100);
+    [v commitRectangle:original];
+    RSEMark *mask = rseEffectFixture(RSECover,NSMakePoint(143,99),NSMakePoint(163,125));
+    v.marks = @[mask];
+    v.copiedOutput = [RSECopiedOutput new];
+    // Keep the gesture over canvas pixels even on a narrow, wrapped toolbar.
+    void (^wheel)(CGFloat,BOOL,double,BOOL) = ^(CGFloat delta, BOOL fine, double time, BOOL momentum) {
+        v.bar.hidden = v.hint.hidden = YES;
+        [v wheelSelectionAt:NSMakePoint(90,70) delta:delta precise:fine time:time momentum:momentum];
+    };
+    wheel(7,YES,1,NO);
+    if (!NSEqualRects(v.selection,original) || !v.copiedOutput) return 2001;
+    wheel(7,YES,1.1,NO);
+    if (!NSEqualRects(v.selection,NSInsetRect(original,-1,-1)) || v.copiedOutput ||
+        v.marks.firstObject != mask || v.history.count || v.undone.count) return 2002;
+    wheel(-1,NO,1.2,NO);
+    if (!NSEqualRects(v.selection,original)) return 2003;
+    wheel(7,YES,1.3,NO);
+    wheel(7,YES,2.1,NO);  // Quiet time resets the previous half step.
+    wheel(-7,YES,2.2,NO); // Reversing starts another gesture.
+    wheel(-7,YES,2.3,YES);
+    wheel(-7,YES,2.4,NO);
+    if (!NSEqualRects(v.selection,original)) return 2004;
+    v.draft = [RSEMark new];
+    wheel(2,NO,3,NO);
+    v.draft = nil;
+    v.shape = [RSShape new];
+    wheel(1,NO,4,NO);
+    v.shape = nil;
+    v.selecting = YES;
+    wheel(4,NO,5,NO);
+    v.selecting = NO;
+    v.working = YES;
+    wheel(1,NO,6,NO);
+    v.working = NO;
+    v.tool = RSEArrow;
+    wheel(1,NO,7,NO);
+    v.tool = RSESelect;
+    if (!NSEqualRects(v.selection,original) || v.history.count) return 2005;
+    [v commitRectangle:NSMakeRect(0,0,4,3)];
+    wheel(-5,NO,8,NO);
+    if (!NSEqualRects(v.selection,NSMakeRect(1,1,2,1))) return 2006;
+    wheel(2,NO,9,NO);
+    if (!NSEqualRects(v.selection,NSMakeRect(0,0,6,5)) || v.marks.firstObject != mask) return 2007;
+    puts("Selection wheel resized confirmed rectangles in source pixels and ignored masks, drafts and momentum.");
+    return 0;
+}
+
 extern bool rustshot_multiscreen_check(void);
 int rustshot_macos_canvas_smoke(void) {
     if (!NSThread.isMainThread) return 1;
@@ -12323,6 +12436,8 @@ int rustshot_macos_canvas_smoke(void) {
             id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
             CGContextRelease(ctx);
             if (!rseSmokeApplyPin(source)) return 31;
+            int wheel = rseSmokeSelectionWheel(source);
+            if (wheel) return wheel;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
             int groups = rseSmokeGroups(source);

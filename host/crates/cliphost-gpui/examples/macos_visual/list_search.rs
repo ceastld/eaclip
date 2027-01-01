@@ -343,6 +343,7 @@ pub(super) fn exercise(
                     &host, &editor_tokens, app,
                 );
             }).unwrap();
+            cliphost_gpui::menu::ContextMenuPopup::exercise_mac_history(&host, &editor_tokens, cx).await;
             exercise_direct_search(cx, host, editor_tokens).await;
             cx.update(ClipboardPreview::exercise_hover_addresses).unwrap();
             cx.update(|app| app.quit()).unwrap();

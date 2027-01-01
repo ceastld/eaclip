@@ -25,6 +25,8 @@ mod image_commands;
 #[cfg(target_os = "macos")]
 mod toolbar_icons;
 #[cfg(any(windows, target_os = "macos"))]
+pub use toolbar_icons::{icon_asset, ICON_ASSET_PATHS};
+#[cfg(any(windows, target_os = "macos"))]
 mod toolbar_popup;
 #[cfg(any(windows, target_os = "macos"))]
 mod toolbar_primary;
@@ -57,6 +59,8 @@ mod seam_alignment;
 #[cfg(any(windows, target_os = "macos"))]
 mod selection_size;
 #[cfg(target_os = "macos")]
+mod selection_wheel;
+#[cfg(target_os = "macos")]
 #[allow(dead_code)] // The Windows editor also uses the preset store and preview overlays.
 mod selection_finish;
 #[cfg(any(target_os = "macos", all(windows, test)))]
@@ -82,6 +86,11 @@ pub mod quick_action;
 #[cfg(target_os = "macos")]
 pub mod macos_capture;
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The scrolling editor uses only the geometry and export helpers.
+mod long_clip;
+#[cfg(target_os = "macos")]
+mod long_clip_export;
 #[cfg(target_os = "macos")]
 mod macos_scroll;
 
@@ -135,6 +144,9 @@ pub mod macos_record;
 
 #[cfg(target_os = "macos")]
 pub mod macos_image_tools;
+
+#[cfg(target_os = "macos")]
+mod image_collage;
 
 #[cfg(target_os = "macos")]
 mod image_tool_sharpen;

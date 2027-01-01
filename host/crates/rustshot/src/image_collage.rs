@@ -1,12 +1,12 @@
 //! 有界图片拼接；布局与像素生成共用同一计划，输入顺序就是成品顺序。
+use crate::image_tools::{validate_output, ToolError, ToolLimits, ToolResult};
+#[cfg(windows)]
 use crate::{
     capture::Image,
     image_resize::{ResizeFilter, RowResizer},
-    image_tools::{
-        allocate_pixels, check_cancel, validate_input, validate_output, ProcessedImage, ToolError,
-        ToolLimits, ToolResult,
-    },
+    image_tools::{allocate_pixels, check_cancel, validate_input, ProcessedImage},
 };
+#[cfg(windows)]
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,18 +67,38 @@ pub(crate) struct CollagePlacement {
 pub(crate) struct CollagePlan {
     width: u32,
     height: u32,
+    #[cfg(windows)]
     byte_len: usize,
+    #[cfg(windows)]
     background_bgra: [u8; 4],
     placements: Vec<CollagePlacement>,
 }
 
 impl CollagePlan {
+    #[cfg(windows)]
     pub(crate) fn new(
         images: &[&Image],
         options: CollageOptions,
         limits: ToolLimits,
     ) -> ToolResult<Self> {
-        if images.is_empty() || images.len() > limits.max_items {
+        Self::from_dimensions(
+            images.iter().map(|image| {
+                validate_input(image, limits)?;
+                Ok((image.width, image.height))
+            }),
+            options,
+            limits,
+        )
+    }
+
+    /// The native decoder retains its own pixels. Both callers supply the
+    /// oriented dimensions and use the same checked placement and budgets.
+    pub(crate) fn from_dimensions(
+        images: impl ExactSizeIterator<Item = ToolResult<(u32, u32)>>,
+        options: CollageOptions,
+        limits: ToolLimits,
+    ) -> ToolResult<Self> {
+        if images.len() == 0 || images.len() > limits.max_items {
             return Err(ToolError::Invalid(
                 tr!(
                     "拼接图片数量为空或超过上限",
@@ -87,11 +107,18 @@ impl CollagePlan {
                 .into(),
             ));
         }
-        // 先检查全部输入与合计预算，再展开有限的布局项。
+        let mut placements = Vec::new();
+        placements.try_reserve_exact(images.len()).map_err(|_| {
+            ToolError::Failed(tr!("无法分配拼接布局", "Unable to allocate collage layout").into())
+        })?;
         let mut input_pixels = 0_u64;
-        for image in images {
+        for (source_index, image) in images.enumerate() {
+            let (width, height) = image?;
+            if width == 0 || height == 0 || width.max(height) > limits.max_side {
+                return Err(size_overflow());
+            }
             input_pixels = input_pixels
-                .checked_add(validate_input(image, limits)?)
+                .checked_add(u64::from(width) * u64::from(height))
                 .ok_or_else(size_overflow)?;
             if input_pixels > limits.max_input_pixels {
                 return Err(ToolError::Invalid(
@@ -102,13 +129,7 @@ impl CollagePlan {
                     .into(),
                 ));
             }
-        }
-        let mut placements = Vec::new();
-        placements.try_reserve_exact(images.len()).map_err(|_| {
-            ToolError::Failed(tr!("无法分配拼接布局", "Unable to allocate collage layout").into())
-        })?;
-        for (source_index, image) in images.iter().enumerate() {
-            let (width, height) = scaled_size(image, options.sizing)?;
+            let (width, height) = scaled_size(width, height, options.sizing)?;
             placements.push(CollagePlacement {
                 source_index,
                 x: 0,
@@ -169,11 +190,13 @@ impl CollagePlan {
                 }
             }
         };
-        let byte_len = validate_output(width, height, limits)?;
+        let _byte_len = validate_output(width, height, limits)?;
         Ok(Self {
             width,
             height,
-            byte_len,
+            #[cfg(windows)]
+            byte_len: _byte_len,
+            #[cfg(windows)]
             background_bgra: options.background_bgra,
             placements,
         })
@@ -286,22 +309,22 @@ fn proportional_side(side: u32, target: u32, original: u32) -> ToolResult<u32> {
     u32::try_from(scaled.max(1)).map_err(|_| size_overflow())
 }
 
-fn scaled_size(image: &Image, sizing: CollageSizing) -> ToolResult<(u32, u32)> {
+fn scaled_size(width: u32, height: u32, sizing: CollageSizing) -> ToolResult<(u32, u32)> {
     match sizing {
-        CollageSizing::Original => Ok((image.width, image.height)),
-        CollageSizing::EqualWidth(width) => {
-            Ok((width, proportional_side(image.height, width, image.width)?))
+        CollageSizing::Original => Ok((width, height)),
+        CollageSizing::EqualWidth(target) => {
+            Ok((target, proportional_side(height, target, width)?))
         }
-        CollageSizing::EqualHeight(height) => Ok((
-            proportional_side(image.width, height, image.height)?,
-            height,
-        )),
+        CollageSizing::EqualHeight(target) => {
+            Ok((proportional_side(width, target, height)?, target))
+        }
     }
 }
 
 /// 保留按 floor(index * source / target) 采样的既有最近邻合同，不生成中间整图。
 /// straight alpha 按 over 合成背景。
 /// 调用方在源或参数变化时递增 request_id，保存时使用结果的代次保护。
+#[cfg(windows)]
 pub(crate) fn compose(
     images: &[&Image],
     options: CollageOptions,
@@ -314,6 +337,7 @@ pub(crate) fn compose(
 
 /// 可选像素中心最近邻或 alpha 感知双线性；只暂存一条最长 placement 的 BGRA 行。
 /// 双线性不等同于面积平均下采样，实际采样复用共用缩放器。
+#[cfg(windows)]
 pub(crate) fn compose_with_filter(
     images: &[&Image],
     options: CollageOptions,
@@ -325,6 +349,7 @@ pub(crate) fn compose_with_filter(
     compose_impl(images, options, Some(filter), limits, request_id, cancel)
 }
 
+#[cfg(windows)]
 fn compose_impl(
     images: &[&Image],
     options: CollageOptions,
@@ -405,6 +430,7 @@ fn compose_impl(
     ))
 }
 
+#[cfg(windows)]
 fn over(destination: &mut [u8], source: &[u8]) {
     let source_alpha = u32::from(source[3]);
     if source_alpha == 0 {
@@ -426,6 +452,67 @@ fn over(destination: &mut [u8], source: &[u8]) {
 }
 
 #[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[test]
+    fn image_collage_shared_positions_incomplete_rows_and_scaled_axes() {
+        for (alignment, first_y, last_x) in [
+            (CollageAlignment::Start, 0, 0),
+            (CollageAlignment::Center, 0, 1),
+            (CollageAlignment::End, 1, 3),
+        ] {
+            let plan = CollagePlan::from_dimensions(
+                [(4, 2), (2, 3), (1, 4)].into_iter().map(Ok),
+                CollageOptions {
+                    direction: CollageDirection::Grid { columns: 2 },
+                    alignment,
+                    gap: 1,
+                    ..Default::default()
+                },
+                ToolLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(plan.size(), (7, 8));
+            let cells = plan.placements();
+            assert_eq!(cells[0].y, first_y);
+            assert_eq!((cells[1].x, cells[1].y), (5, 0));
+            assert_eq!((cells[2].x, cells[2].y, cells[2].source_index), (last_x, 4, 2));
+        }
+        for (direction, sizing, expected) in [
+            (CollageDirection::Horizontal, CollageSizing::EqualHeight(480), (888, 480)),
+            (CollageDirection::Vertical, CollageSizing::EqualWidth(720), (720, 2648)),
+        ] {
+            let plan = CollagePlan::from_dimensions(
+                [(3, 2), (1, 3)].into_iter().map(Ok),
+                CollageOptions { direction, sizing, gap: 8, ..Default::default() },
+                ToolLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(plan.size(), expected);
+        }
+    }
+
+    #[test]
+    fn image_collage_shared_rejects_invalid_sources_and_scaled_overflow() {
+        for (sources, sizing, gap) in [
+            ([(0, 1), (3, 2)], CollageSizing::EqualWidth(720), 0),
+            ([(1, 65_535), (1, 1)], CollageSizing::EqualWidth(720), 0),
+            ([(1, 1), (1, 1)], CollageSizing::Original, u32::MAX),
+            ([(4000, 4001); 2], CollageSizing::EqualHeight(480), 0),
+            ([(1, 50), (1, 50)], CollageSizing::EqualWidth(720), 0),
+        ] {
+            assert!(CollagePlan::from_dimensions(
+                sources.into_iter().map(Ok),
+                CollageOptions { sizing, gap, ..Default::default() },
+                ToolLimits::default(),
+            )
+            .is_err());
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
 

@@ -2,7 +2,8 @@
 //! supplies file paths. A menu path can disqualify a selection, never open one.
 use super::*;
 use crate::macos_file_preview::{
-    classify, decode, FileContents, FileGroup, FileOrigin, Kind as PreviewKind, MAX_GROUP_FILES,
+    can_reveal_member, classify, decode, FileContents, FileGroup, FileOrigin, Kind as PreviewKind,
+    MAX_GROUP_FILES,
 };
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -107,6 +108,19 @@ struct Selection {
     revision: Option<String>,
 }
 
+impl Selection {
+    fn member(&self, group: &FileGroup, index: usize) -> Result<&String, String> {
+        if self.kind != ClipKind::FileClipItem
+            || self.updated != group.updated
+            || self.revision != group.revision
+            || self.files != group.files
+        {
+            return Err(unavailable());
+        }
+        self.files.get(index).ok_or_else(unavailable)
+    }
+}
+
 enum PreviewChoice<'a> {
     Single(&'a str),
     Member(&'a FileGroup, usize),
@@ -117,10 +131,11 @@ fn owns_preview(origin: &FileOrigin, inner: &HostInner) -> bool {
         FileOrigin::Menu(lease) => inner
             .native_context_menu
             .is_some_and(|menu| menu.id == *lease && menu.owner == "clipboard"),
-        FileOrigin::Hover { masked, retired } => {
+        FileOrigin::Hover { masked, mask_epoch, retired } => {
             !retired.load(std::sync::atomic::Ordering::Acquire)
                 && inner.native_context_menu.is_none()
                 && inner.config.mask_sensitive_text == *masked
+                && inner.macos_mask_epoch == *mask_epoch
         }
     }
 }
@@ -177,6 +192,7 @@ impl HostState {
     ) -> Result<FileGroup, String> {
         let origin = FileOrigin::Hover {
             masked,
+            mask_epoch: self.inner.lock().macos_mask_epoch,
             retired: false.into(),
         };
         self.preview_file_snapshot(id, favorite, count, shown, origin, request)
@@ -224,10 +240,11 @@ impl HostState {
         } else {
             count.min(crate::dto::FILE_LIST_PREVIEW_LIMIT)
         };
+        let finder = count > 1 && matches!(origin, FileOrigin::Hover { masked: false, .. });
         if files.len() != count
             || shown != &files[..visible]
             || files.iter().any(|p| p.len() > 16 * 1024)
-            || !files.iter().any(|p| classify(p).is_some())
+            || !files.iter().any(|p| classify(p).is_some() || (finder && can_reveal_member(p)))
         {
             return Err(unavailable());
         }
@@ -461,15 +478,7 @@ impl HostState {
                 [path] if path == *expected => path,
                 _ => return Err(unavailable()),
             },
-            PreviewChoice::Member(group, index) => {
-                if selected.updated != group.updated
-                    || selected.revision != group.revision
-                    || selected.files != group.files
-                {
-                    return Err(unavailable());
-                }
-                selected.files.get(*index).ok_or_else(unavailable)?
-            }
+            PreviewChoice::Member(group, index) => selected.member(group, *index)?,
         };
         if selected.kind != ClipKind::FileClipItem || classify(raw) != Some(kind) {
             return Err(unavailable());
@@ -537,11 +546,7 @@ impl HostState {
         self.reveal_in_finder(Source::Favorite(id), request)
     }
 
-    fn reveal_in_finder(
-        &self,
-        source: Source<'_>,
-        request: &NativeRevealRequest,
-    ) -> Result<Value, String> {
+    fn allow_finder(&self) -> Result<(), String> {
         self.require_external_effects("reveal files in Finder")?;
         if cfg!(test)
             || crate::clipboard::is_headless()
@@ -554,22 +559,58 @@ impl HostState {
             )
             .into());
         }
-        self.reveal_with_finder(
-            source,
-            request,
-            || {},
-            |mut command| {
-                if command.status().is_ok_and(|status| status.success()) {
-                    Ok(())
-                } else {
-                    Err(tr(
-                        "无法在 Finder 中显示所选项目。",
-                        "Could not show the selection in Finder.",
-                    )
-                    .into())
-                }
-            },
-        )
+        Ok(())
+    }
+
+    fn run_finder(mut command: Command) -> Result<(), String> {
+        if command.status().is_ok_and(|status| status.success()) {
+            Ok(())
+        } else {
+            Err(tr(
+                "无法在 Finder 中显示所选项目。",
+                "Could not show the selection in Finder.",
+            )
+            .into())
+        }
+    }
+
+    /// Called only by the current multi-file card after an explicit click.
+    /// A location is never accepted from the UI, even as a hint.
+    pub fn macos_hover_reveal_member(&self, group: &FileGroup, index: usize) -> Result<(), String> {
+        self.allow_finder()?;
+        self.reveal_hover_with(group, index, || {}, Self::run_finder)
+    }
+
+    fn reveal_hover_with(
+        &self,
+        group: &FileGroup,
+        index: usize,
+        after_read: impl FnOnce(),
+        run: impl FnOnce(Command) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !matches!(group.origin, FileOrigin::Hover { masked: false, .. })
+            || !(2..=MAX_GROUP_FILES).contains(&group.files.len())
+            || !group.files.get(index).is_some_and(|path| can_reveal_member(path))
+        {
+            return Err(unavailable());
+        }
+        let source = if group.favorite {
+            Source::Favorite(&group.id)
+        } else {
+            Source::History(&group.id)
+        };
+        let request = self.hold_native_reveal(group.request.clone(), None)?;
+        self.dispatch_finder(source, &request, Some((group, index)), after_read, run)
+            .map(|_| ())
+    }
+
+    fn reveal_in_finder(
+        &self,
+        source: Source<'_>,
+        request: &NativeRevealRequest,
+    ) -> Result<Value, String> {
+        self.allow_finder()?;
+        self.reveal_with_finder(source, request, || {}, Self::run_finder)
     }
 
     fn reveal_with_finder(
@@ -579,8 +620,22 @@ impl HostState {
         after_read: impl FnOnce(),
         run: impl FnOnce(Command) -> Result<(), String>,
     ) -> Result<Value, String> {
+        self.dispatch_finder(source, request, None, after_read, run)
+    }
+
+    fn dispatch_finder(
+        &self,
+        source: Source<'_>,
+        request: &NativeRevealRequest,
+        member: Option<(&FileGroup, usize)>,
+        after_read: impl FnOnce(),
+        run: impl FnOnce(Command) -> Result<(), String>,
+    ) -> Result<Value, String> {
         let verify = || {
             self.verify_native_reveal(request)?;
+            if member.is_some_and(|(group, _)| !owns_preview(&group.origin, &self.inner.lock())) {
+                return Err(unavailable());
+            }
             if let Source::History(id) | Source::ContainingFolder(id) = &source {
                 if !macos_fifo::visible(&self.inner.lock(), id) {
                     return Err(unavailable());
@@ -593,7 +648,8 @@ impl HostState {
             let inner = self.inner.lock();
             (inner.store.clone(), inner.paths.clone())
         };
-        let selected = source.read(&store.lock(), Some(&paths))?;
+        let image_paths = member.is_none().then_some(&paths);
+        let selected = source.read(&store.lock(), image_paths)?;
         verify()?;
         // Pin the whole selection until dispatch. Bound descriptor use and
         // never silently reveal just the first few paths of a longer record.
@@ -614,11 +670,21 @@ impl HostState {
             )
             .ok_or_else(unavailable)
         };
-        let pinned = selected
-            .files
+        // An ordinal is valid only against the original complete list. A
+        // missing unrelated sibling must not cause a probe or a fallback.
+        let files = match member {
+            Some((group, index)) => std::slice::from_ref(selected.member(group, index)?),
+            None => selected.files.as_slice(),
+        };
+        let pinned = files
             .iter()
             .map(|raw| open(raw))
             .collect::<Result<Vec<_>, _>>()?;
+        let stamp = || -> Result<_, String> {
+            let m = pinned[0].metadata().map_err(|_| unavailable())?;
+            Ok((m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+        };
+        let before = member.map(|_| stamp()).transpose()?;
         // Match the desktop history command: use the first path in the
         // first selected record. Never accept a parent supplied by the UI.
         let parent = if matches!(&source, Source::ContainingFolder(_)) {
@@ -642,15 +708,18 @@ impl HostState {
         };
         after_read();
         verify()?;
-        if selected != source.read(&store.lock(), Some(&paths))? {
+        if selected != source.read(&store.lock(), image_paths)? {
             return Err(unavailable());
         }
-        for (path, original) in selected.files.iter().zip(&pinned) {
+        for (path, original) in files.iter().zip(&pinned) {
             let a = original.metadata().map_err(|_| unavailable())?;
             let b = open(path)?.metadata().map_err(|_| unavailable())?;
             if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
                 return Err(unavailable());
             }
+        }
+        if member.map(|_| stamp()).transpose()? != before {
+            return Err(unavailable());
         }
         // Every argument is a validated absolute path, never a URL, option
         // or shell expression. -R asks Finder to select, even for .app files.
@@ -659,7 +728,7 @@ impl HostState {
             macos_local_paths::verify_pin(folder, pin).map_err(|_| unavailable())?;
             command.args(["-b", "com.apple.finder", *folder]);
         } else {
-            command.arg("-R").args(&selected.files);
+            command.arg("-R").args(files);
         }
         command
             .stdin(Stdio::null())

@@ -256,6 +256,79 @@ static ECFavoriteDestination *starPicker(StarProbe *probe, NSArray<NSString *> *
     return picker;
 }
 
+// No window is ordered in, no event is posted and no keyboard monitor is
+// installed. Use the same geometry, AppKit panel ownership and queue as a click.
+static BOOL ecContextSmoke(void) {
+    NSRect screen = NSMakeRect(-1440,-300,1440,900), work = NSMakeRect(-1440,-260,1440,836);
+    ECPopupAnchor a;
+    if (!ecPopupClick(screen,work,NSMakePoint(-1189.5,519.25),29,&a) ||
+        a.display != 29 || a.trigger.x != 250 || a.trigger.y != 80 ||
+        a.trigger.width != 1 || a.trigger.height != 1 || a.work.y != 24 ||
+        !ecPopupClick(screen,work,NSMakePoint(-1,-260),29,&a) ||
+        a.trigger.x != 1439 || a.trigger.y != 859 ||
+        ecPopupClick(screen,work,NSMakePoint(-20,578),29,&a) ||
+        ecPopupClick(screen,work,NSMakePoint(NAN,460),29,&a) ||
+        ecPopupClick(screen,work,NSZeroPoint,0,&a) ||
+        !NSEqualPoints(ecPopupPoint(screen,NSMakePoint(-1450,640)),NSMakePoint(-10,-40))) return NO;
+    NSScreen *current = NSScreen.screens.firstObject;
+    if (current) {
+        uint32_t display = [current.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (!ecPopupDisplayMatches(current.frame,current.visibleFrame,display,current) ||
+            ecPopupDisplayMatches(current.frame,NSOffsetRect(current.visibleFrame,1,0),display,current) ||
+            ecPopupDisplayMatches(current.frame,current.visibleFrame,display+1,current)) return NO;
+    }
+    if (ecPopupKey(124,NSEventModifierFlagFunction,@"") != ECPopupRight ||
+        ecPopupKey(36,0,@"") != ECPopupEnter || ecPopupKey(76,0,@"") != ECPopupEnter ||
+        ecPopupKey(51,0,@"") != ECPopupDelete || ecPopupKey(117,NSEventModifierFlagFunction,@"") != ECPopupDelete ||
+        ecPopupKey(53,0,@"") != ECPopupEscape || ecPopupKey(48,NSEventModifierFlagShift,@"") != ECPopupTab ||
+        ecPopupKey(8,NSEventModifierFlagCommand,@"c") != ECPopupCopy ||
+        ecPopupKey(35,NSEventModifierFlagCommand,@"P") != ECPopupPin ||
+        ecPopupKey(8,NSEventModifierFlagControl,@"c") || ecPopupKey(8,0,@"c") ||
+        ecPopupKey(8,NSEventModifierFlagCommand|NSEventModifierFlagOption,@"c") ||
+        ecPopupKey(36,NSEventModifierFlagShift,@"") ||
+        !ecPopupMarked([[ECStarMarkedInput alloc] initWithFrame:NSZeroRect])) return NO;
+    NSWindow *previousKey = NSApp.keyWindow;
+    NSPanel *menu = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,240,250)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    menu.releasedWhenClosed = NO;
+    NSView *view = [[NSView alloc] initWithFrame:menu.contentView.bounds];
+    menu.contentView = view;
+    void *raw = (__bridge void *)view;
+    NSRect frame = NSMakeRect(-1200,70,240,250);
+    ECAttachedPopup *popup = [ECAttachedPopup new];
+    popup.context = YES;
+    popup.work = work;
+    popup.keys = [NSMutableArray array];
+    if ([popup bind:view frame:screen] || ![popup bind:view frame:frame] ||
+        [popup bind:view frame:frame] || !menu.becomesKeyOnlyIfNeeded || menu.visible ||
+        NSApp.keyWindow != previousKey || eaclip_popup_focus(raw) ||
+        eaclip_popup_fixture_panel_id(raw) != 0 || eaclip_popup_fixture_panel_id(NULL) != 0) return NO;
+    ECAttachedPopup *other = [ECAttachedPopup new];
+    other.work = work;
+    if ([other bind:view frame:frame]) return NO;
+    eaclip_context_release((__bridge_retained void *)popup);
+    if (popup.invalid || ecPopupFor(raw) != popup) return NO;
+    [popup enqueue:ECPopupDown repeat:YES];
+    [popup enqueue:ECPopupEnter repeat:YES];
+    [popup enqueue:ECPopupDelete repeat:YES];
+    [popup enqueue:ECPopupPin repeat:YES];
+    [popup enqueue:ECPopupSpace repeat:NO];
+    if ([popup nextKey] != ECPopupDown || [popup nextKey] != ECPopupSpace || [popup nextKey]) return NO;
+    [popup enqueue:ECPopupDelete repeat:NO];
+    eaclip_popup_clear_keys(raw);
+    if ([popup nextKey]) return NO;
+    [popup enqueue:ECPopupCopy repeat:NO];
+    [popup retire:nil];
+    eaclip_popup_dismiss(raw);
+    int32_t x, y;
+    if (!popup.invalid || popup.keys.count || eaclip_popup_take_key(raw) ||
+        eaclip_popup_local_pointer(raw,&x,&y) || menu.visible || NSApp.keyWindow != previousKey) return NO;
+    [menu close];
+    eaclip_context_release((__bridge_retained void *)other);
+    return other.invalid;
+}
+
 int main(void) {
     @autoreleasepool {
         @try {
@@ -299,6 +372,8 @@ int main(void) {
                 eaclip_popup_regions(raw,root,1) || menu.visible) return 20;
             [menu close];
             puts("Mac GPUI popup tracked only painted cards and ignored stale input on a secondary screen.");
+            if (!ecContextSmoke()) return 21;
+            puts("Mac context popup preserved owner focus, scoped navigation and retired stale bindings offscreen.");
 
             NSTimeInterval left = 0;
             if (starDeparture(NSZeroPoint,bottom,up,1,&left) ||

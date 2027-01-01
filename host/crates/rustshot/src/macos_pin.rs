@@ -529,7 +529,7 @@ pub fn item_menu_with_target<F>(
     item_menu_with_site(actions, submenu, target, None, on_select);
 }
 
-fn menu_site(site: Option<&str>) -> Option<&str> {
+pub fn menu_site(site: Option<&str>) -> Option<&str> {
     site.filter(|text| {
         !text.is_empty()
             && text.len() <= 260
