@@ -1,6 +1,42 @@
 //! Physical pixel selection shared by the Windows toolbar and Mac editor.
 use crate::geometry::{Rect, ScreenRect};
 
+/// Logical points shared by the GPUI popup and the AppKit editor.
+pub(crate) mod popup {
+    pub(crate) const POPUP_WIDTH: f32 = 236.;
+    pub(crate) const PADDING: f32 = 8.;
+    pub(crate) const GAP: f32 = 6.;
+    pub(crate) const COLUMN_GAP: f32 = 8.;
+    pub(crate) const LABEL: f32 = 14.;
+    pub(crate) const FIELD_GAP: f32 = 4.;
+    pub(crate) const INPUT: f32 = 24.;
+    pub(crate) const FOOTER: f32 = 26.;
+    pub(crate) const HINT: f32 = 11.;
+    pub(crate) const POPUP_HEIGHT: f32 = 2. * (1. + PADDING + INPUT + GAP) + FOOTER;
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_size_field_layout(out: *mut f32) {
+    use popup::*;
+    if !out.is_null() {
+        let values = [
+            POPUP_WIDTH,
+            POPUP_HEIGHT,
+            PADDING + 1.,
+            GAP,
+            COLUMN_GAP,
+            LABEL,
+            FIELD_GAP,
+            INPUT,
+            FOOTER,
+            HINT,
+        ];
+        // The native form provides space for ten floats.
+        unsafe { out.cast::<[f32; 10]>().write_unaligned(values) };
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SelectionSizeDraft {
     pub x: String,
@@ -64,16 +100,16 @@ impl SelectionSizeDraft {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn image_rect(fields: &str, width: u32, height: u32) -> Option<[u32; 4]> {
+fn image_rect(fields: &str, width: u32, height: u32) -> Result<[u32; 4], u32> {
     let mut values = fields.split('\n');
     let draft = SelectionSizeDraft {
-        x: values.next()?.into(),
-        y: values.next()?.into(),
-        width: values.next()?.into(),
-        height: values.next()?.into(),
+        x: values.next().ok_or(8u32)?.into(),
+        y: values.next().ok_or(8u32)?.into(),
+        width: values.next().ok_or(8u32)?.into(),
+        height: values.next().ok_or(8u32)?.into(),
     };
     if values.next().is_some() {
-        return None;
+        return Err(8);
     }
     let rect = draft
         .checked_rect(ScreenRect {
@@ -82,8 +118,17 @@ fn image_rect(fields: &str, width: u32, height: u32) -> Option<[u32; 4]> {
             width,
             height,
         })
-        .ok()?;
-    Some([rect.x, rect.y, rect.width, rect.height])
+        .map_err(|error| match error {
+            SizeInputError::Integer("X") => 1u32,
+            SizeInputError::Integer("Y") => 2,
+            SizeInputError::Integer("W") => 3,
+            SizeInputError::Integer("H") => 4,
+            SizeInputError::PositiveSize => 5,
+            SizeInputError::OutsideDesktop => 6,
+            SizeInputError::InvalidDesktop => 7,
+            SizeInputError::Integer(_) => 8,
+        })?;
+    Ok([rect.x, rect.y, rect.width, rect.height])
 }
 
 // AppKit supplies four lines of UTF-8. Never modify the prior crop on failure.
@@ -96,22 +141,67 @@ unsafe extern "C" fn rustshot_image_rect(
     height: u32,
     out: *mut u32,
 ) -> bool {
-    if data.is_null() || out.is_null() || !(7..=512).contains(&len) {
-        return false;
+    unsafe { rustshot_image_rect_status(data, len, width, height, out) == 0 }
+}
+
+/// Preserve the original boolean ABI for the sheet and older hosts. Report
+/// which field failed to new callers without exposing the text to a log.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_image_rect_status(
+    data: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    out: *mut u32,
+) -> u32 {
+    if data.is_null() || out.is_null() || !(3..=512).contains(&len) {
+        return 8;
     }
     let Ok(fields) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(data, len) }) else {
-        return false;
+        return 8;
     };
-    let Some(rect) = image_rect(fields, width, height) else {
-        return false;
-    };
-    unsafe { out.copy_from_nonoverlapping(rect.as_ptr(), rect.len()) };
-    true
+    match image_rect(fields, width, height) {
+        Ok(rect) => {
+            unsafe { out.cast::<[u32; 4]>().write_unaligned(rect) };
+            0
+        }
+        Err(code) => code,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_size_input_reports_each_field_without_overwriting_the_crop() {
+        let mut out = [10, 20, 128, 96];
+        for (text, width, status) in [
+            ("\n0\n1\n1", 800, 1),
+            ("0\n-\n1\n1", 800, 2),
+            ("0\n0\n2.7\n1", 800, 3),
+            ("0\n0\n1\n", 800, 4),
+            ("0\n0\n0\n1", 800, 5),
+            ("-3\n0\n1\n1", 800, 6),
+            ("799\n0\n2\n1", 800, 6),
+            ("0\n0\n1\n1", 0, 7),
+            ("0\n0\n1\n1\n", 800, 8),
+        ] {
+            let code = unsafe {
+                rustshot_image_rect_status(text.as_ptr(), text.len(), width, 480, out.as_mut_ptr())
+            };
+            assert_eq!(code, status);
+            assert_eq!(out, [10, 20, 128, 96]);
+        }
+        let mut metrics = [0.; 10];
+        unsafe { rustshot_size_field_layout(metrics.as_mut_ptr()) };
+        assert_eq!(metrics, [236., 104., 9., 6., 8., 14., 4., 24., 26., 11.]);
+        assert_eq!(
+            metrics[1],
+            2. * (metrics[2] + metrics[3] + metrics[7]) + metrics[8]
+        );
+    }
 
     #[test]
     fn image_size_fields_preserve_the_last_pixel_and_reject_invalid_input_atomically() {

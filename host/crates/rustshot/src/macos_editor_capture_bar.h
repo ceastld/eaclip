@@ -449,9 +449,10 @@
         item.image = nil;
     } else if (tag == RSEBarSize) {
         item.enabled = self.allowsSelectionSize;
+        [item.cell setRepresentedObject:self.sizeInputContext];
         item.title = [NSString stringWithFormat:@"%.0f × %.0f  ⌄",NSWidth(self.selection),NSHeight(self.selection)];
         item.accessibilityLabel = item.title;
-        item.toolTip = rseBarText(@"精确选区 ⌘K",@"Set selection size ⌘K");
+        item.toolTip = self.selectionSizeTip;
     } else if (tag == RSEFinish) {
         item.image = nil;
         [self configureFinishTrigger:(RSFLookButton *)item];
@@ -834,7 +835,8 @@
 - (void)updateStripProperties:(BOOL)valid {
     RSEStrip *bar = self.captureBar;
     CGFloat width = NSWidth(self.bounds);
-    if (bar.flyout.propertyContext && (!valid || ![bar.flyout.propertyContext isEqual:self.annotationContext] ||
+    if (bar.flyout.propertyContext && (!valid ||
+        ![bar.flyout.propertyContext isEqual:[self contextForPopup:bar.flyout.propertyKind]] ||
         (bar.flyoutOwner.tag == RSEBarAngle && !self.canOpenAngle))) [bar dismiss];
     BOOL inlineText = valid && self.tool == RSEWatermark && !self.watermark.logo;
     if (!inlineText || !self.watermarkRow.bound) [self.watermarkRow detach];

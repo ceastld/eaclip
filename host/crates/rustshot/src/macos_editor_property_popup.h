@@ -1,11 +1,35 @@
 #pragma once
-// The canvas owns one transient panel. The Rust placement code is shared
-// with Windows. The visible property control, never a hidden toolbar proxy,
-// provides its anchor and the snapshot the action must still match.
-// Send the visible strip frames in canvas coordinates. Both renderers
-// use Placement::popup for the anchor, edge insets, flip and side choice.
+// One transient panel, anchored to the actual selection, image or
+// property button. Both toolbars use the Rust layout in window points.
+- (RSEStrip *)rowForPopup:(uint32_t)kind {
+    RSEStrip *bar = self.captureBar;
+    if (kind != RSEPopupSize) return bar.properties;
+    return self.overlay ? bar.selectionStrip : bar.footer;
+}
+- (NSArray *)contextForPopup:(uint32_t)kind {
+    return kind == RSEPopupSize ? self.sizeInputContext : self.annotationContext;
+}
+- (NSRect)sizePopupFrame:(NSButton *)anchor trigger:(NSPoint)point {
+    RSEStrip *bar = self.captureBar, *row = [self rowForPopup:RSEPopupSize];
+    if (!row || row.hidden || row.superview != self || anchor.superview != row ||
+        anchor.tag != (self.overlay ? RSEBarSize : RSEBarDimensions) ||
+        (!self.overlay && !self.imageControls) || !self.allowsSelectionSize) return NSZeroRect;
+    NSRect visible = self.bounds;
+    // In the image editor, the header remains accessible. The footer
+    // itself is excluded from popup candidates by the shared row policy.
+    if (!self.overlay) {
+        CGFloat header = NSMaxY(bar.selectionStrip.frame);
+        visible.origin.y += header;
+        visible.size.height -= header;
+    }
+    NSRect button = NSOffsetRect(anchor.frame,NSMinX(row.frame),NSMinY(row.frame));
+    RSFRect panel = rustshot_selection_size_popup(rsfRect(visible),rsfRect(self.screenSelection),
+        rsfRect(row.frame),rsfRect(button),rsfRect(bar.frame),rsfRect(bar.properties.frame),point.x,point.y);
+    return NSMakeRect(panel.x,panel.y,panel.width,panel.height);
+}
 - (NSRect)propertyPopupFrame:(NSButton *)anchor kind:(uint32_t)kind {
     RSEStrip *bar = self.captureBar;
+    if (kind == RSEPopupSize) return [self sizePopupFrame:anchor trigger:bar.flyout.sizeTrigger];
     NSRect p = bar.frame, a = bar.properties.frame;
     // Property buttons are direct children of the flipped strip. Use its
     // logical frame throughout, including during a window resize.
@@ -23,9 +47,9 @@
     RSEStrip *bar = self.captureBar;
     NSButton *anchor = bar.flyoutOwner;
     return popup && bar.flyout == popup && popup.superview == self &&
-        anchor.enabled && !anchor.hidden && anchor.superview == bar.properties &&
+        anchor.enabled && !anchor.hidden && anchor.superview == [self rowForPopup:popup.propertyKind] &&
         !bar.hidden && !bar.legacy && !bar.moving && !self.shortcutHelp && self.canChangeAnnotations &&
-        [popup.propertyContext isEqual:self.annotationContext] &&
+        [popup.propertyContext isEqual:[self contextForPopup:popup.propertyKind]] &&
         [popup.propertyContext isEqual:[anchor.cell representedObject]] &&
         NSEqualRects(popup.frame,[self propertyPopupFrame:anchor kind:popup.propertyKind]);
 }
@@ -36,15 +60,19 @@
 }
 
 - (RSEStrip *)propertyPopupFor:(RSEBarButton *)anchor kind:(uint32_t)kind {
-    RSEStrip *bar = self.captureBar;
-    if (!bar || !anchor.enabled || anchor.hidden || anchor.superview != bar.properties ||
-        bar.properties.hidden || bar.legacy || bar.moving || self.shortcutHelp ||
-        !self.canChangeAnnotations || ![[anchor.cell representedObject] isEqual:self.annotationContext])
-        return nil;
-    NSRect frame = [self propertyPopupFrame:anchor kind:kind];
+    return [self propertyPopupFor:anchor kind:kind trigger:NSMakePoint(-1,-1)];
+}
+- (RSEStrip *)propertyPopupFor:(RSEBarButton *)anchor kind:(uint32_t)kind trigger:(NSPoint)point {
+    RSEStrip *bar = self.captureBar, *row = [self rowForPopup:kind];
+    if (!bar || !row || row.hidden || !anchor.enabled || anchor.hidden || anchor.superview != row ||
+        bar.hidden || bar.legacy || bar.moving || self.shortcutHelp || !self.canChangeAnnotations ||
+        ![[anchor.cell representedObject] isEqual:[self contextForPopup:kind]]) return nil;
+    NSRect frame = kind == RSEPopupSize ? [self sizePopupFrame:anchor trigger:point] :
+                                         [self propertyPopupFrame:anchor kind:kind];
     if (NSIsEmptyRect(frame)) return nil;
     RSEStrip *popup = [[RSEStrip alloc] initWithFrame:frame];
     popup.propertyKind = kind;
+    popup.sizeTrigger = point;
     popup.propertyContext = [anchor.cell representedObject];
     return popup;
 }
@@ -58,6 +86,33 @@
     anchor.needsDisplay = YES;
     [self addSubview:popup];
     [bar syncPropertiesVisibility];
+}
+
+- (BOOL)presentSizeInput:(RSEBarButton *)anchor trigger:(NSPoint)point {
+    RSEStrip *popup = [self propertyPopupFor:anchor kind:RSEPopupSize trigger:point];
+    if (!popup) return NO;
+    BOOL chinese = [rseBarText(@"中",@"en") isEqual:@"中"];
+    RSESizeFields *fields = [[RSESizeFields alloc] initWithExtent:self.full.size
+        initial:self.selection chinese:chinese];
+    if (!fields || !NSEqualSizes(popup.bounds.size,fields.frame.size)) return NO;
+    __weak RSECanvas *weak = self;
+    __weak RSEStrip *panel = popup;
+    __weak NSWindow *window = self.window;
+    id source = self.source;
+    fields.completion = ^(RSESizeFields *form, BOOL apply, NSRect crop) {
+        RSECanvas *view = weak;
+        RSEStrip *shown = panel;
+        if (!shown || view.captureBar.flyout != shown || form.superview != shown) return;
+        BOOL valid = apply && view.source == source && view.window == window &&
+            (!window || window.contentView == view) && [view currentPropertyPopup:shown];
+        NSArray *context = shown.propertyContext;
+        [view.captureBar dismiss];
+        if (valid) [view applySizeInput:crop context:context];
+    };
+    [popup addSubview:fields];
+    [self showPropertyPopup:popup anchor:anchor];
+    if (self.window) [fields focusFirst];
+    return YES;
 }
 
 - (BOOL)configureInkOpacity:(RSEBarButton *)item {

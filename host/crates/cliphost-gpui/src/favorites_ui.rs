@@ -50,8 +50,13 @@ impl NativeFavoritesView {
                 .filter(|_| self.memory.layout.is_tree()))).collect();
         self.previous_rendered_paths = self.rendered_rows.iter().map(|row| row.path.clone()).collect();
         crate::list_reconcile::reconcile(&self.list, &self.rendered_rows, &rows);
+        let scope = self.favorite_scope();
+        // Sorting changes visible order but keeps the same occurrences selected.
+        let changed_scope = self.rendered_scope.as_ref().is_none_or(|old| old.layout != scope.layout
+            || old.folder != scope.folder || old.query != scope.query || old.category != scope.category);
+        self.drag_ui.reconcile_selection(&rows, changed_scope);
         self.rendered_rows = rows;
-        self.rendered_scope = Some(self.favorite_scope());
+        self.rendered_scope = Some(scope);
     }
 
     pub(super) fn resource_occurrences(&self) -> HashSet<(String, OccurrencePath, String)> {
@@ -601,6 +606,7 @@ impl NativeFavoritesView {
             {
                 self.selected_path = parent;
                 self.selected = self.tree_rows[index].item_id.clone();
+                self.collapse_drag_selection(index);
                 self.list.scroll_to_reveal_item(index);
                 self.save_view_memory(cx);
                 cx.notify();

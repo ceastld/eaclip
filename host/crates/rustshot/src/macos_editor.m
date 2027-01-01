@@ -23,7 +23,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-extern void rustshot_edit_selection_size(NSWindow *, NSSize, NSRect, void (^)(NSRect));
+#import "macos_selection_size.h"
 extern void rustshot_start_selection(uint32_t, void (^)(id, NSString *));
 extern int rustshot_macos_clipboard_version(int64_t *);
 extern int rustshot_publish_capture_png(NSPasteboard *, NSData *, NSInteger);
@@ -2298,6 +2298,8 @@ typedef struct {
 - (BOOL (^)(RSEParameterForm *))parameterCommit;
 - (BOOL)presentParameter:(RSEParameterForm *)form kind:(uint32_t)kind;
 - (BOOL)currentPropertyPopup:(RSEStrip *)popup;
+- (BOOL)presentSizeInput:(RSEBarButton *)anchor trigger:(NSPoint)point;
+- (NSButton *)visibleCommand:(NSInteger)tag;
 - (BOOL)fillColourPopup:(RSEStrip *)popup;
 - (BOOL)configureInkOpacity:(RSEBarButton *)item;
 - (void)editParameter;
@@ -4955,18 +4957,56 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.wheelCrop = self.selection;
     [self refresh];
 }
+- (NSArray *)sizeInputContext {
+    return @[self.annotationContext,
+             [NSValue valueWithPointer:(__bridge const void *)self.source],
+             [NSValue valueWithPointer:(__bridge const void *)self.marks],
+             @(self.overlay),@(self.imageControls)];
+}
+- (NSString *)selectionSizeTip {
+    NSRect s = NSIsEmptyRect(self.selection) ? self.full : self.selection;
+    return [NSString stringWithFormat:rseBarText(@"(%.0f, %.0f) · %.0f × %.0f · 精确选区 ⌘K",
+        @"(%.0f, %.0f) · %.0f × %.0f · Edit position and size ⌘K"),NSMinX(s),NSMinY(s),NSWidth(s),NSHeight(s)];
+}
+- (void)applySizeInput:(NSRect)crop context:(NSArray *)context {
+    if (!self.source || !self.allowsSelectionSize || !self.canUseViewCommands ||
+        ![context isEqual:self.sizeInputContext] || NSIsEmptyRect(crop) ||
+        !NSContainsRect(self.full,crop) || NSEqualRects(crop,self.selection)) return;
+    // Do not reset the drawing tool or turn a crop into an annotation edit.
+    // commitRectangle already retires stale group scopes and clipboard state.
+    [self commitRectangle:crop];
+    [self refresh];
+}
 - (void)editSelectionSize:(id)sender {
-    if (![self allowsSelectionSize] || !self.window || self.window.attachedSheet) return;
-    NSRect baseline = self.selection;
+    RSEStrip *bar = self.captureBar;
+    if (!self.allowsSelectionSize || !self.canUseViewCommands || self.shortcutHelp || bar.moving ||
+        self.window.attachedSheet || (self.window && self.window.contentView != self)) return;
+    NSInteger tag = self.overlay ? RSEBarSize : RSEBarDimensions;
+    RSEBarButton *anchor = (RSEBarButton *)[self visibleCommand:tag];
+    BOOL click = [sender isKindOfClass:NSButton.class];
+    if (click && (sender != anchor || !anchor.enabled || anchor.hidden ||
+        ![[anchor.cell representedObject] isEqual:self.sizeInputContext])) return;
+    if (bar.flyout.propertyKind == RSEPopupSize) { [bar dismiss]; return; }
+    [bar dismiss];
+    self.finishClick = (RSEFinishClick){0};
+    if (anchor && !bar.hidden && !bar.legacy && !NSIsEmptyRect(self.selection)) {
+        NSPoint point = NSMakePoint(-1,-1);
+        NSEvent *event = NSApp.currentEvent;
+        if (click && event.window == self.window &&
+            (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp))
+            point = [self convertPoint:event.locationInWindow fromView:nil];
+        if ([self presentSizeInput:anchor trigger:point]) return;
+    }
+    // There is no visible anchor before the first crop, or when the
+    // toolbar is hidden. Keep the same validated form in a sheet.
     NSWindow *owner = self.window;
+    if (!owner) return;
     id source = self.source;
-    rustshot_edit_selection_size(owner, self.full.size, NSIsEmptyRect(baseline) ? self.full : baseline,
+    NSArray *context = self.sizeInputContext;
+    rustshot_edit_selection_size(owner,self.full.size,NSIsEmptyRect(self.selection) ? self.full : self.selection,
         ^(NSRect rect) {
-            if (self.window != owner || self.source != source || ![self allowsSelectionSize] ||
-                !NSEqualRects(self.selection, baseline) || !NSContainsRect(self.full, rect)) return;
-            self.picks = nil;
-            [self commitRectangle:rect];
-            [self refresh];
+            if (self.window == owner && owner.contentView == self && self.source == source)
+                [self applySizeInput:rect context:context];
         });
 }
 - (void)endShapeDraft {
@@ -8147,7 +8187,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if ([k isEqualToString:@"k"] && !(event.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagControl))) {
         if (event.modifierFlags & NSEventModifierFlagShift) {
             if (!event.isARepeat) [self editColour];
-        } else [self editSelectionSize:nil];
+        } else if (!event.isARepeat) [self editSelectionSize:nil];
     } else if ([k isEqualToString:@"a"]) {
         if (self.tool == RSEEdit && !NSIsEmptyRect(self.selection)) {
             if (!event.isARepeat && !(event.modifierFlags & (NSEventModifierFlagShift |
@@ -8541,6 +8581,18 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)keyDown:(NSEvent *)event {
     [self cancelGuideGesture];
+    if (self.captureBar.flyout.propertyKind == RSEPopupSize) {
+        // An unhandled field key must never reach the capture shortcuts.
+        // The form's field editor handles composition, Tab and Return.
+        BOOL plain = !(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|
+                                              NSEventModifierFlagOption|NSEventModifierFlagShift));
+        if (plain && !event.isARepeat && (!self.window || self.window.firstResponder == self)) {
+            RSESizeFields *form = (RSESizeFields *)self.captureBar.flyout.subviews.firstObject;
+            if (event.keyCode == 53) [form cancelOperation:nil];
+            else if (event.keyCode == 36 || event.keyCode == 76) [form confirm:nil];
+        }
+        return;
+    }
     if ([self routeHelp:event]) return;
     if ([self routeFinishKey:event]) return;
     if ([self routePropertyChoiceKey:event]) return;
@@ -14634,6 +14686,7 @@ static BOOL rseSmokeApplyPin(id source) {
 #import "macos_editor_stroke_smoke.h"
 #import "macos_editor_colour_popup_smoke.h"
 #import "macos_editor_property_popup_smoke.h"
+#import "macos_editor_size_smoke.h"
 #import "macos_editor_choice_smoke.h"
 #import "macos_editor_finish_picker_smoke.h"
 
@@ -15513,6 +15566,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (spots) return spots;
             int numeric = rseSmokeNumericPanel(source);
             if (numeric) return numeric;
+            int sizes = rseSmokeSizePopup(source);
+            if (sizes) return sizes;
             int propertyPanel = rseSmokePropertyPopup(source);
             if (propertyPanel) return propertyPanel;
             int choicePanels = rseSmokeChoicePanels(source);

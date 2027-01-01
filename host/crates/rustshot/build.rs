@@ -73,6 +73,8 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_spotlight_pin_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_angle.h");
         println!("cargo:rerun-if-changed=src/macos_editor_property_popup.h");
+    println!("cargo:rerun-if-changed=src/macos_selection_size.h");
+    println!("cargo:rerun-if-changed=src/macos_editor_size_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_choice_popup.h");
         println!("cargo:rerun-if-changed=src/macos_editor_choice_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_property_popup_smoke.h");

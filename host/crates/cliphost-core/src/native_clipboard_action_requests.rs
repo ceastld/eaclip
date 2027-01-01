@@ -13,6 +13,19 @@ pub struct NativeClipboardActionRequest {
     presentation_generation: u64,
     route: String,
     task: Option<ChromeTask>,
+    #[cfg(any(target_os = "macos", test))]
+    favorite_copy: FavoriteCopyStamp,
+}
+
+// Only an explicit copy from the favorites list uses this additional stamp.
+// A masked interval or a library replacement retires a queued click even
+// when the visible route has not changed.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone)]
+struct FavoriteCopyStamp {
+    store: std::sync::Weak<Mutex<AppStore>>,
+    mask_epoch: u64,
+    clicked: Instant,
 }
 
 impl HostState {
@@ -29,6 +42,12 @@ impl HostState {
             presentation_generation: inner.chrome_presentation_epochs[0],
             route: inner.ui.clipboard_route.clone(),
             task,
+            #[cfg(any(target_os = "macos", test))]
+            favorite_copy: FavoriteCopyStamp {
+                store: Arc::downgrade(&inner.store),
+                mask_epoch: inner.macos_mask_epoch,
+                clicked: Instant::now(),
+            },
         };
         self.verify_native_clipboard_action_locked(&inner, &request)?;
         Ok(request)
@@ -65,6 +84,31 @@ impl HostState {
             return Err(CLIPBOARD_ACTION_RETIRED.into());
         }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn macos_list_favorites_current_locked(
+        &self,
+        inner: &HostInner,
+        request: &NativeClipboardActionRequest,
+    ) -> bool {
+        let stamp = &request.favorite_copy;
+        // Only an explicit Copy command can publish an entire selection.
+        // A queued Enter may still use the ordinary single-item path.
+        request.task.is_none()
+            && stamp.clicked.elapsed() < Duration::from_secs(10)
+            && !inner.config.mask_sensitive_text
+            && inner.macos_mask_epoch == stamp.mask_epoch
+            && stamp.store.ptr_eq(&Arc::downgrade(&inner.store))
+            && request.route.strip_prefix("/favorites")
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+            && !inner.spa_overlay_open
+            && !inner.has_open_host_overlay
+            && !inner.super_menu.visible
+            && !inner.ole_drag_active
+            && inner.native_incoming_drag.is_none()
+            && inner.native_context_menu.is_none()
+            && self.verify_native_clipboard_action_locked(inner, request).is_ok()
     }
 
     fn verify_native_clipboard_action(

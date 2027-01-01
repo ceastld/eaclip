@@ -50,7 +50,7 @@ mod drag_ui;
 pub(crate) mod open_pages;
 use crate::smooth_wheel::SmoothWheelExt;
 use crate::favorite_drag::{self, ContentDrag, DragSource, DropTarget, Placement};
-use drag_ui::FavoriteDragUi;
+use drag_ui::{FavoriteBatch, FavoriteDragUi};
 use crate::favorites_tree::{self, OccurrencePath, ProjectionOptions, TreeGraph, TreeRow};
 use crate::favorites_view_state::{
     FavoriteDisplay, FavoritesViewState, FavoritesViewStore, LayoutMode, ScrollAnchor,
@@ -769,6 +769,15 @@ impl FavoriteTree {
             .collect()
     }
 
+    fn batch_move_choices(&self, batch: &FavoriteBatch) -> Vec<FolderRow> {
+        if !batch.movable { return Vec::new(); }
+        let mut excluded = favorites_tree::descendant_ids_for(self.graph(), batch.ids().cloned());
+        if let Some(parent) = batch.source_parent() { excluded.insert(parent); }
+        self.folder_rows(&self.items.keys().cloned().collect()).into_iter()
+            .filter(|row| !excluded.contains(&row.id))
+            .collect()
+    }
+
     fn matching_folders(&self, folder: Option<&str>, query: &str) -> Vec<FavorItemDto> {
         let query = cliphost_core::clip_fuzzy::normalize_for_search(query);
         self.items
@@ -805,6 +814,11 @@ pub(crate) fn step_counts(body: &str) -> Option<String> {
     ))
 }
 
+enum MoveSelection {
+    Item(String),
+    Batch(FavoriteBatch),
+}
+
 enum Dialog {
     CreateFolder,
     #[cfg(target_os = "macos")]
@@ -829,7 +843,7 @@ enum Dialog {
         descendants: usize,
     },
     Move {
-        id: String,
+        selection: MoveSelection,
     },
 }
 
@@ -2419,8 +2433,24 @@ impl NativeFavoritesView {
         cx.notify();
     }
 
+    fn list_command_ready(&self, cx: &gpui::App) -> bool {
+        self.active && !self.loading && !self.blocks_external_navigation() && !self.display_panel
+            && self.menu_lease.is_none() && !self.native_dragging && !self.scrollbar_drag_active()
+            && !self.is_composing(cx) && !cx.has_active_drag()
+    }
+
     fn execute_selected(&mut self, task: Option<ChromeTask>, cx: &mut Context<Self>) {
-        self.execute_item(self.selected.clone(), task, cx);
+        if !self.list_command_ready(cx) { return; }
+        if self.drag_ui.has_multiple_selection() {
+            self.error = Some(if cfg!(target_os = "macos") {
+                tr("请按 ⌘C 复制所选收藏，或右键选择移动。", "Press ⌘C to copy selected favorites, or right-click to move them.")
+            } else {
+                tr("请单选一条收藏后再执行。", "Select one favorite to activate.")
+            }.into());
+            cx.notify();
+        } else if let Some(id) = self.single_list_id().map(str::to_owned) {
+            self.execute_item(id, task, cx);
+        }
     }
 
     fn execute_item(&mut self, id: String, task: Option<ChromeTask>, cx: &mut Context<Self>) {
@@ -2470,11 +2500,63 @@ impl NativeFavoritesView {
             && self.sidebar.is_some() == sidebar.is_some()
             && !self.blocks_external_navigation() && !self.loading && !self.display_panel
             && self.menu_lease.is_none() && !self.is_composing(cx) && !self.drag_ui.active()
-            && self.presented_item(sidebar.unwrap_or(&self.selected)).is_some_and(|item| !item.is_folder)
+            && if let Some(id) = sidebar {
+                self.presented_item(id).is_some_and(|item| !item.is_folder)
+            } else if self.drag_ui.has_multiple_selection() {
+                cx.try_global::<gpui::TextPaintMask>().is_none()
+                    && self.selected_batch().is_some_and(|batch| batch.can_copy())
+            } else {
+                self.single_list_id().and_then(|id| self.presented_item(id)).is_some_and(|item| !item.is_folder)
+            }
     }
 
     pub(crate) fn copy_selected(&mut self, cx: &mut Context<Self>) {
-        self.copy_item(self.selected.clone(), None, cx);
+        if !self.list_command_ready(cx) { return; }
+        if self.drag_ui.has_multiple_selection() {
+            self.copy_selected_batch(cx);
+        } else if let Some(id) = self.single_list_id().map(str::to_owned) {
+            self.copy_item(id, None, cx);
+        }
+    }
+
+    fn copy_selected_batch(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.error = Some(tr("请单选一条收藏进行复制，或右键移动所选收藏。",
+                "Select one favorite to copy, or right-click to move the selection.").into());
+            cx.notify();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(batch) = self.selected_batch().filter(|batch| batch.can_copy()
+                && cx.try_global::<gpui::TextPaintMask>().is_none()) else {
+                self.error = Some(tr("请选择 2 至 50 条未遮挡的收藏，且不要包含收藏夹。",
+                    "Select 2–50 unmasked favorites without folders.").into());
+                cx.notify();
+                return;
+            };
+            let (Ok(request), Some(version)) = (
+                self.host.capture_native_clipboard_action(None), HostState::macos_quick_version(),
+            ) else {
+                self.error = Some(tr("收藏列表或剪贴板已变化，请重试。", "The list or clipboard changed. Try again.").into());
+                cx.notify();
+                return;
+            };
+            self.copy_macos_batch(batch, version, request, cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy_macos_batch(&mut self, batch: FavoriteBatch, version: i64,
+        request: cliphost_core::host::NativeClipboardActionRequest, cx: &mut Context<Self>,
+    ) {
+        if !self.list_command_ready(cx) || !batch.can_copy() || cx.try_global::<gpui::TextPaintMask>().is_some() {
+            return;
+        }
+        self.run(false, cx, move |host| {
+            host.macos_copy_list_favorites(&batch.paths, &batch.revision, version, &request)?;
+            Ok(json!({"ok":true}))
+        });
     }
 
     fn copy_item(&mut self, id: String, task: Option<ChromeTask>, cx: &mut Context<Self>) {
@@ -2506,12 +2588,14 @@ impl NativeFavoritesView {
         _index: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let list_row = _index.is_some();
+        if list_row && self.drag_ui.has_multiple_selection() { return div().into_any_element(); }
         let weak = cx.weak_entity();
         let generation = self.generation;
         let key = preview_key(item);
         let handler: HoverHandler = Rc::new(move |invocation, window, cx| {
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation
+                if this.generation != generation || (list_row && this.drag_ui.has_multiple_selection())
                     || !this
                         .presented_item(&invocation.item_id)
                         .is_some_and(|item| preview_key(item) == key)
@@ -2550,7 +2634,7 @@ impl NativeFavoritesView {
         {
             return None;
         }
-        let item = self.presented_item(&self.selected)?;
+        let item = self.presented_item(self.single_list_id()?)?;
         (!item.is_folder).then_some((item, self.generation))
     }
 
@@ -2689,7 +2773,7 @@ impl NativeFavoritesView {
         if self.sidebar.is_some() && self.presented_item(&id).is_some() && !self.busy {
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             if !self.active {
-                self.open_macos_favorites_menu(id, image, window, cx);
+                self.open_macos_favorites_menu(id, image, None, window, cx);
             }
             #[cfg(not(all(target_os = "macos", feature = "fusion")))]
             self.row_menu(id, window, cx);
@@ -3035,8 +3119,13 @@ impl NativeFavoritesView {
     }
 
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.selected.clone();
-        self.delete(id, window, cx);
+        if !self.list_command_ready(cx) { return; }
+        if self.drag_ui.has_multiple_selection() {
+            self.error = Some(tr("请单选一条收藏后再移除。", "Select one favorite to remove.").into());
+            cx.notify();
+        } else if let Some(id) = self.single_list_id().map(str::to_owned) {
+            self.delete(id, window, cx);
+        }
     }
 
     fn delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -3185,10 +3274,15 @@ impl NativeFavoritesView {
     }
 
     fn move_to(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dialog::Move { id }) = &self.dialog else {
-            return;
+        let id = match &self.dialog {
+            Some(Dialog::Move { selection: MoveSelection::Item(id) }) => id.clone(),
+            Some(Dialog::Move { selection: MoveSelection::Batch(batch) }) => {
+                let batch = batch.clone();
+                return self.move_batch(&batch, target, window, cx);
+            }
+            _ => return,
         };
-        let (id, host, generation) = (id.clone(), self.host.clone(), self.dialog_generation);
+        let (host, generation) = (self.host.clone(), self.dialog_generation);
         if self.busy {
             return;
         }
@@ -3232,7 +3326,7 @@ impl NativeFavoritesView {
         ContextMenuPopup::dismiss(&mut self.menu, cx);
     }
 
-    fn open_menu(&mut self, id: String, entries: Vec<MenuEntry>, cx: &mut Context<Self>) {
+    fn open_menu(&mut self, id: String, entries: Vec<MenuEntry>, batch: Option<FavoriteBatch>, cx: &mut Context<Self>) {
         if self.search.read(cx).is_composing() || self.dialog.is_some() {
             return;
         }
@@ -3254,7 +3348,7 @@ impl NativeFavoritesView {
         self.menu_lease = Some((lease, id));
         let view = cx.weak_entity();
         let on_select: SelectHandler = Rc::new(move |lease, key, cx| {
-            let _ = view.update(cx, |this, cx| this.menu_selected(lease, key, cx));
+            let _ = view.update(cx, |this, cx| this.menu_selected(lease, key, batch.as_ref(), cx));
         });
         let view = cx.weak_entity();
         let host = self.host.clone();
@@ -3299,6 +3393,34 @@ impl NativeFavoritesView {
         }));
     }
 
+    fn list_row_menu(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
+        if !self.list_command_ready(cx) { return; }
+        let Some(id) = self.visible.get(index).map(|item| item.id.clone()) else { return };
+        if !self.drag_selected(index) { self.collapse_drag_selection(index); }
+        self.select_occurrence(index);
+        cx.notify();
+        if !self.drag_ui.has_multiple_selection() {
+            self.row_menu(id, window, cx);
+            return;
+        }
+        let Some(batch) = self.selected_batch() else {
+            self.error = Some(tr("请选择同一收藏夹中的 2 至 500 项。", "Select 2–500 favorites in one folder.").into());
+            return;
+        };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        self.open_macos_favorites_menu(id, None, Some(batch), window, cx);
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        {
+            let entries: Vec<_> = batch.choices(false, self.has_drag_undo()).into_iter()
+                .map(|(key, label)| MenuAction::row(key, label)).collect();
+            if entries.is_empty() {
+                self.error = Some(tr("请在原收藏夹中选择要移动的项目。", "Select the items in their original folder to move them.").into());
+                return;
+            }
+            self.open_menu(id, entries, Some(batch), cx);
+        }
+    }
+
     fn row_menu(&mut self, id: String, _window: &Window, cx: &mut Context<Self>) {
         let Some(item) = self.action_tree().items.get(&id) else { return; };
         let is_folder = item.is_folder;
@@ -3310,7 +3432,7 @@ impl NativeFavoritesView {
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.actions_presented() {
-            self.open_macos_favorites_menu(id, None, _window, cx);
+            self.open_macos_favorites_menu(id, None, None, _window, cx);
             return;
         }
         let mut entries = Vec::new();
@@ -3351,14 +3473,14 @@ impl NativeFavoritesView {
         if self.active && self.has_drag_undo() {
             entries.push(MenuAction::row("undo-drag", tr("撤销拖拽", "Undo drag")));
         }
-        self.open_menu(id, entries, cx);
+        self.open_menu(id, entries, None, cx);
         cx.notify();
     }
 
     fn add_menu(&mut self, _window: &Window, cx: &mut Context<Self>) {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.active {
-            self.open_macos_favorites_menu(String::new(), None, _window, cx);
+            self.open_macos_favorites_menu(String::new(), None, None, _window, cx);
             return;
         }
         let mut entries =
@@ -3387,10 +3509,10 @@ impl NativeFavoritesView {
         if self.has_drag_undo() {
             entries.extend([MenuEntry::Separator, MenuAction::row("undo-drag", tr("撤销拖拽", "Undo drag"))]);
         }
-        self.open_menu(String::new(), entries, cx);
+        self.open_menu(String::new(), entries, None, cx);
     }
 
-    fn menu_selected(&mut self, lease: u64, key: &'static str, cx: &mut Context<Self>) {
+    fn menu_selected(&mut self, lease: u64, key: &'static str, batch: Option<&FavoriteBatch>, cx: &mut Context<Self>) {
         let Some((_, id)) = self.menu_lease.take_if(|(current, _)| *current == lease) else {
             return;
         };
@@ -3398,7 +3520,36 @@ impl NativeFavoritesView {
         if !self.host.release_native_context_menu(lease) || !self.actions_presented() {
             return;
         }
-        self.run_menu_action(id, key, cx);
+        if let Some(batch) = batch {
+            self.run_batch_command(batch, key, cx);
+        } else {
+            self.run_menu_action(id, key, cx);
+        }
+    }
+
+    fn run_batch_command(&mut self, batch: &FavoriteBatch, key: &'static str, cx: &mut Context<Self>) {
+        if !self.list_command_ready(cx) || self.selected_batch().as_ref() != Some(batch) { return; }
+        if key == "undo-drag" && self.has_drag_undo() {
+            self.undo_content_drag(cx);
+            return;
+        }
+        if key != "move-selected" || !batch.movable { return; }
+        let view = cx.weak_entity();
+        let owner = self.window;
+        let generation = self.dialog_generation;
+        let batch = batch.clone();
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |_, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if generation != this.dialog_generation || !this.list_command_ready(cx)
+                        || this.selected_batch().as_ref() != Some(&batch)
+                    {
+                        return;
+                    }
+                    this.open_dialog(Dialog::Move { selection: MoveSelection::Batch(batch) }, String::new(), window, cx);
+                });
+            });
+        });
     }
 
     fn run_menu_action(&mut self, id: String, key: &'static str, cx: &mut Context<Self>) {
@@ -3488,7 +3639,7 @@ impl NativeFavoritesView {
                                 "delete" => this.delete(id, window, cx),
                                 "rename" => this.rename(id, window, cx),
                                 "move" => {
-                                    this.open_dialog(Dialog::Move { id }, String::new(), window, cx)
+                                    this.open_dialog(Dialog::Move { selection: MoveSelection::Item(id) }, String::new(), window, cx)
                                 }
                                 "new-folder" => this.open_dialog(
                                     Dialog::CreateFolder,
@@ -4289,7 +4440,6 @@ impl NativeFavoritesView {
         let generation = self.generation;
         let actions = self.item_toolbar(&item, group.clone(), self.row_width, Some(index), cx);
         let drag_path = self.row_path(index);
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
         let menu_path = drag_path.clone();
         let target_path = drag_path.clone();
         let drop_path = drag_path.clone();
@@ -4461,6 +4611,13 @@ impl NativeFavoritesView {
                         return;
                     }
                     this.cancel_native_hover();
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if event.modifiers.control {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        if this.native_session == hover_session { this.list_row_menu(index, window, cx); }
+                        return;
+                    }
                     this.select_drag_occurrence(index, event.modifiers.control || event.modifiers.platform, event.modifiers.shift);
                     this.save_view_memory(cx);
                     this.focus.focus(window);
@@ -4523,15 +4680,13 @@ impl NativeFavoritesView {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    #[cfg(all(target_os = "macos", feature = "fusion"))]
                     if !this.active || this.generation != generation || this.native_session != hover_session
                         || !this.visible.get(index).is_some_and(|row| row.id == menu_id)
                         || this.row_path(index) != menu_path
                     {
                         return;
                     }
-                    this.select_occurrence(index);
-                    this.row_menu(menu_id.clone(), window, cx);
+                    this.list_row_menu(index, window, cx);
                 }),
             )
             .into_any_element();
@@ -4677,7 +4832,11 @@ impl NativeFavoritesView {
                 rsx! {
                     <div pl={px(2.0)} flex_1 min_w_0 overflow_hidden whitespace_nowrap
                         text_ellipsis>
-                        {cliphost_core::trf!("{} 项", "{} items", count)}
+                        {if self.drag_ui.has_multiple_selection() {
+                            cliphost_core::trf!("已选 {} 项", "{} selected", self.drag_ui.selection_count())
+                        } else {
+                            cliphost_core::trf!("{} 项", "{} items", count)
+                        }}
                     </div>
                 }
                     .when(self.loading && (!self.background_refresh || (cfg!(target_os = "macos") && cx.has_active_drag())), |e| {
@@ -4687,7 +4846,7 @@ impl NativeFavoritesView {
                             e.child(tr(" · 更新中…", " · Updating…"))
                         }
                     })
-                    .when(cfg!(target_os = "macos") && !self.loading && count > 0, |e| {
+                    .when(cfg!(target_os = "macos") && !self.loading && count > 0 && !self.drag_ui.has_multiple_selection(), |e| {
                         e.child(tr(" · 回车复制，⌘V 粘贴", " · Return to copy, ⌘V to paste"))
                     }),
             )
@@ -4781,6 +4940,8 @@ impl NativeFavoritesView {
             Dialog::Delete { name, .. } => {
                 format!("{}「{}」？", tr("删除收藏夹", "Delete folder"), name)
             }
+            Dialog::Move { selection: MoveSelection::Batch(batch) } =>
+                cliphost_core::trf!("移动 {} 项到收藏夹", "Move {} favorites to folder", batch.paths.len()),
             Dialog::Move { .. } => tr("移动到收藏夹", "Move to folder").to_string(),
         };
         let mut card = rsx! {
@@ -4910,8 +5071,12 @@ impl NativeFavoritesView {
                     </div>
                 })
             }
-            Dialog::Move { id } => {
-                let choices = self.action_tree().move_choices(id);
+            Dialog::Move { selection } => {
+                let choices = match selection {
+                    MoveSelection::Item(id) => self.action_tree().move_choices(id),
+                    MoveSelection::Batch(batch) => self.tree.batch_move_choices(batch),
+                };
+                let generation = self.dialog_generation;
                 if choices.is_empty() {
                     card = card.child(tr(
                         "没有可用的目标收藏夹",
@@ -4929,7 +5094,9 @@ impl NativeFavoritesView {
                             .hover(move |style| style.bg(hover))
                             .child(row.title)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.move_to(id.clone(), window, cx)
+                                if this.dialog_generation == generation {
+                                    this.move_to(id.clone(), window, cx);
+                                }
                             })),
                     );
                 }
@@ -5592,7 +5759,7 @@ mod tests {
         assert!(!load.blocks_navigation(generation, None, false));
     }
 
-    fn item(id: &str, parent: &str, folder: bool) -> FavorItemDto {
+    pub(super) fn item(id: &str, parent: &str, folder: bool) -> FavorItemDto {
         serde_json::from_value(json!({"id":id,"parentId":parent,"title":id,"summary":"", "kind":if folder{"Favorite"}else{"Text"},
             "isFolder":folder,"childrenCount":0,"createTime":"2026-10-12T00:00:00Z","updateTime":"2026-10-12T00:00:00Z",
             "sourceProcessName":"","fileCount":0,"filePaths":[],"textLength":null,"imRichOrigin":null,"imRichSegments":[]})).unwrap()
@@ -5699,7 +5866,7 @@ mod tests {
         assert!(!raishot_image(&row));
     }
 
-    fn tree(items: Vec<FavorItemDto>) -> FavoriteTree {
+    pub(super) fn tree(items: Vec<FavorItemDto>) -> FavoriteTree {
         FavoriteTree {
             drag_revision: String::new(),
             ordered_root_items: None,

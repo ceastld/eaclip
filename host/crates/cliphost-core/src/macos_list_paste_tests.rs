@@ -65,6 +65,168 @@ mod panel_copy {
         FavorRecord::from_clip(&ClipRecord::new_text(value, "panel"), parent.map(String::from))
     }
 
+    fn favorites_tab(host: &HostState) {
+        let mut inner = host.inner.lock();
+        inner.ui.clipboard_route = "/favorites?parentId=root".into();
+        inner.config.mask_sensitive_text = false;
+        inner.last_non_host_fg = 0;
+    }
+
+    #[test]
+    fn macos_list_favorites_copy_checks_visible_paths_shared_edges_and_order() {
+        let (_root, host) = fixture();
+        favorites_tab(&host);
+        let root = HostState::new_favor_folder("Root".into(), None);
+        let folder = HostState::new_favor_folder("Folder".into(), Some(root.id.clone()));
+        let other = HostState::new_favor_folder("Other".into(), None);
+        let first = text("甲", Some(&folder.id));
+        let shared = text("乙", Some(&other.id));
+        let outside = text("丙", Some(&other.id));
+        let mut action = text("never run", Some(&folder.id));
+        action.kind = ClipKind::CmdClipItem;
+        for row in [&root, &folder, &other, &first, &shared, &outside, &action] {
+            host.store().lock().insert_favor(row).unwrap();
+        }
+        // The shared edge is explicit, the other children use ParentId.
+        let mut saved = host.store().lock().get_favor(&folder.id).unwrap();
+        saved.children = vec![shared.id.clone()];
+        host.store().lock().save_favor(&saved).unwrap();
+        let revision = host.favorite_drag_revision().unwrap();
+        let path = |item: &FavorRecord| vec![root.id.clone(), folder.id.clone(), item.id.clone()];
+        let ticket = host.capture_native_clipboard_action(None).unwrap();
+        let read = |paths: &[Vec<String>]| Selection::list_favorites(&host, paths, &revision, &ticket);
+        let paths = [path(&shared), path(&first)];
+        let (selected, rows) = read(&paths).unwrap();
+        assert_eq!(rows[0].body_text.as_deref(), Some("乙"));
+        assert_eq!(rows[1].body_text.as_deref(), Some("甲"));
+        assert_eq!(selected.ids, [shared.id.clone(), first.id.clone()]);
+        selected.verify(&host).unwrap();
+        assert!(capture(&host, &selected.ids, true, false).is_err());
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 1);
+        drop(selected);
+        for invalid in [
+            path(&outside),
+            path(&action),
+            path(&first),
+            vec![shared.id.clone()],
+            vec![root.id.clone(), folder.id.clone()],
+            vec![other.id.clone(), shared.id.clone()],
+            vec![],
+        ] {
+            assert!(read(&[path(&first), invalid]).is_err());
+        }
+        assert!(read(&[vec![folder.id.clone(), first.id.clone()]]).is_err());
+        assert!(read(&[vec![root.id.clone(), folder.id.clone()]]).is_err());
+        assert!(read(&[vec![root.id.clone(), root.id.clone(), first.id.clone()]]).is_err());
+        assert!(read(&[]).is_err());
+        assert!(Selection::list_favorites(&host, &paths, "stale", &ticket).is_err());
+        let (live, _) = read(&paths).unwrap();
+        saved.children.clear();
+        host.store().lock().save_favor(&saved).unwrap();
+        assert!(live.verify(&host).is_err());
+        drop(live);
+        assert!(read(&paths).is_err());
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    }
+
+    #[test]
+    fn macos_list_favorites_copy_binds_tab_mask_and_complete_batch_limit() {
+        let (_root, host) = fixture();
+        let mut paths = Vec::new();
+        for i in 0..51 {
+            let row = text(&format!("Favorite {i}"), None);
+            host.store().lock().insert_favor(&row).unwrap();
+            paths.push(vec![row.id]);
+        }
+        let revision = host.favorite_drag_revision().unwrap();
+        let request = || host.capture_native_clipboard_action(None).unwrap();
+        let read = |ticket: &NativeClipboardActionRequest| {
+            Selection::list_favorites(&host, &paths[..50], &revision, ticket)
+        };
+        assert!(read(&request()).is_err()); // History cannot impersonate the tab.
+        favorites_tab(&host);
+        while host.take_chrome_task().is_some() {}
+        host.enqueue_chrome(ChromeCommand::ClipboardNavKey { key: "Enter", shift: false });
+        let queued = host.take_chrome_task().unwrap();
+        let enter = host.capture_native_clipboard_action(Some(queued)).unwrap();
+        assert!(read(&enter).is_err());
+        assert!(Selection::list_favorites(&host, &paths, &revision, &request()).is_err());
+        let initial = request();
+        let (live, rows) = read(&initial).unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[49].body_text.as_deref(), Some("Favorite 49"));
+        live.verify(&host).unwrap();
+        host.inner.lock().config.mask_sensitive_text = true;
+        assert!(!live.current(&host));
+        drop(live);
+        assert!(read(&request()).is_err());
+        {
+            let mut inner = host.inner.lock();
+            inner.config.mask_sensitive_text = false;
+            inner.macos_mask_epoch += 2;
+        }
+        assert!(read(&initial).is_err());
+        let before = request();
+        let (live, _) = read(&before).unwrap();
+        host.retire_native_clipboard_list_input();
+        assert!(!live.current(&host));
+        drop(live);
+        assert!(read(&before).is_err());
+        let (live, _) = read(&request()).unwrap();
+        host.inner.lock().window_visible = false;
+        assert!(!live.current(&host));
+        drop(live);
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_list_favorites_copy_private_board_rejects_paste_and_stale_writes() {
+        let (_root, host) = fixture();
+        favorites_tab(&host);
+        host.set_input_runner(|_| panic!("copy cannot activate or send input"));
+        let a = text("first", None);
+        let b = text("second", None);
+        for item in [&a, &b] {
+            host.store().lock().insert_favor(item).unwrap();
+        }
+        let paths = [vec![b.id.clone()], vec![a.id.clone()]];
+        let revision = host.favorite_drag_revision().unwrap();
+        let plan = || {
+            let ticket = host.capture_native_clipboard_action(None).unwrap();
+            let (selection, rows) =
+                Selection::list_favorites(&host, &paths, &revision, &ticket).unwrap();
+            MacListPaste::prepare(&host, selection, &rows).unwrap()
+        };
+        let copy = plan();
+        let version = copy.version;
+        copy.copy_favorites(&host, version).unwrap();
+        assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+        assert!(host.inner.lock().window_visible);
+        for item in [&a, &b] {
+            let key = crate::store::favor_usage_key(&item.id);
+            assert_eq!(host.store().lock().get_usage(&key).unwrap().usage_count, 0);
+        }
+        assert!(plan().deliver(
+            &host,
+            &AtomicBool::new(false),
+            || panic!("copy cannot acquire a paste destination"),
+            |_, _, _| panic!("copy cannot paste"),
+        ).is_err());
+        let stale = plan();
+        let version = stale.version + (1_i64 << 32);
+        assert!(stale.copy_favorites(&host, version).is_err());
+        let masked = plan();
+        let version = masked.version;
+        host.inner.lock().macos_mask_epoch += 2;
+        assert!(masked.copy_favorites(&host, version).is_err());
+        let moved = plan();
+        let version = moved.version;
+        host.retire_native_clipboard_list_input();
+        assert!(moved.copy_favorites(&host, version).is_err());
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+    }
+
     fn capture_page(
         host: &HostState,
         ids: &[String],
@@ -387,12 +549,12 @@ mod panel_copy {
         };
         let prepared = plan();
         let version = prepared.version;
-        prepared.copy_panel(&host, version).unwrap();
+        prepared.copy_favorites(&host, version).unwrap();
         assert_eq!(host.favorite_drag_revision().unwrap(), revision);
         assert!(host.panel_native_snapshot()["visible"].as_bool().unwrap());
         let bad = plan();
         let wrong = bad.version + (1_i64 << 32);
-        assert!(bad.copy_panel(&host, wrong).is_err());
+        assert!(bad.copy_favorites(&host, wrong).is_err());
         assert!(plan()
             .deliver(
                 &host,
@@ -404,11 +566,11 @@ mod panel_copy {
         let changed = plan();
         let version = changed.version;
         host.inner.lock().macos_mask_epoch += 2;
-        assert!(changed.copy_panel(&host, version).is_err());
+        assert!(changed.copy_favorites(&host, version).is_err());
         let closed = plan();
         let version = closed.version;
         host.apply_panel_hide();
-        assert!(closed.copy_panel(&host, version).is_err());
+        assert!(closed.copy_favorites(&host, version).is_err());
     }
 
     #[cfg(target_os = "macos")]
@@ -445,16 +607,16 @@ mod panel_copy {
         };
         let ok = plan().unwrap();
         let version = ok.version;
-        ok.copy_panel(&host, version).unwrap();
+        ok.copy_favorites(&host, version).unwrap();
         let stale = plan().unwrap();
         let version = stale.version;
         fs::rename(&path, root.path().join("old.txt")).unwrap();
         fs::write(&path, "file").unwrap();
-        assert!(stale.copy_panel(&host, version).is_err());
+        assert!(stale.copy_favorites(&host, version).is_err());
         let changed = plan().unwrap();
         let version = changed.version;
         fs::write(&asset, "replacement").unwrap();
-        assert!(changed.copy_panel(&host, version).is_err());
+        assert!(changed.copy_favorites(&host, version).is_err());
         assert!(plan().is_err());
     }
 }

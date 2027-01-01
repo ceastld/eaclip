@@ -77,9 +77,34 @@ struct ScrollEdge {
 }
 
 impl FavoriteDragUi {
-    #[cfg(all(target_os = "macos", feature = "fusion"))]
     pub(super) fn has_multiple_selection(&self) -> bool {
-        self.selected.len() > 1
+        self.anchor.is_some() && self.selected.len() > 1
+    }
+
+    pub(super) fn selection_count(&self) -> usize {
+        if self.anchor.is_some() { self.selected.len() } else { 0 }
+    }
+
+    // While an explicit selection exists, focus can be on a row just
+    // deselected with Command/Ctrl. An empty set is intentional.
+    fn single_path<'a>(&'a self, focus: &'a OccurrencePath) -> Option<&'a OccurrencePath> {
+        if self.anchor.is_none() { return Some(focus); }
+        if self.selected.len() != 1 { return None; }
+        self.selected.iter().next()
+    }
+
+    pub(super) fn reconcile_selection(&mut self, rows: &[FavoriteRowIdentity], changed_scope: bool) {
+        if self.anchor.is_none() { return; }
+        if changed_scope {
+            self.anchor = None;
+            self.selected.clear();
+            return;
+        }
+        let visible: HashSet<_> = rows.iter().map(|row| &row.path).collect();
+        self.selected.retain(|path| visible.contains(path));
+        if self.anchor.as_ref().is_some_and(|path| !visible.contains(path)) {
+            self.anchor = rows.iter().find(|row| self.selected.contains(&row.path)).map(|row| row.path.clone());
+        }
     }
 
     pub(super) fn active(&self) -> bool {
@@ -97,6 +122,72 @@ fn parent(path: &[String]) -> Option<String> {
 
 fn same_parent(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.get(..a.len().saturating_sub(1)) == b.get(..b.len().saturating_sub(1))
+}
+
+// A menu and the subsequent destination dialog are tied to the same
+// ordered occurrences, not just the last row that received focus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FavoriteBatch {
+    pub(super) paths: Vec<OccurrencePath>,
+    pub(super) revision: String,
+    generation: u64,
+    session: u64,
+    pub(super) has_folder: bool,
+    pub(super) movable: bool,
+}
+
+impl FavoriteBatch {
+    pub(super) fn can_copy(&self) -> bool {
+        !self.has_folder && (2..=50).contains(&self.paths.len())
+    }
+
+    pub(super) fn choices(&self, allow_copy: bool, undo: bool) -> Vec<(&'static str, &'static str)> {
+        let mut items = Vec::new();
+        if allow_copy && self.can_copy() {
+            items.push(("copy-selected", tr("复制所选", "Copy selected")));
+        }
+        if self.movable {
+            items.push(("move-selected", tr("移动所选到…", "Move selected to…")));
+        }
+        if undo && !items.is_empty() {
+            items.push(("undo-drag", tr("撤销上次整理", "Undo reorder")));
+        }
+        items
+    }
+
+    pub(super) fn ids(&self) -> impl Iterator<Item = &String> {
+        self.paths.iter().filter_map(|path| path.last())
+    }
+
+    pub(super) fn source_parent(&self) -> Option<String> {
+        self.paths.first().and_then(|path| parent(path))
+    }
+
+    fn move_source(&self) -> ContentDrag {
+        ContentDrag::favorite(
+            self.source_parent(), self.ids().cloned().collect(), self.paths.clone(),
+            self.revision.clone(), self.generation, self.session, String::new(),
+        )
+    }
+}
+
+fn ordered_batch(
+    selected: &HashSet<OccurrencePath>, rows: &[FavoriteRowIdentity], items: &[FavorItemDto],
+) -> Option<Vec<OccurrencePath>> {
+    if !(2..=500).contains(&selected.len()) || rows.len() != items.len() { return None; }
+    let first = selected.iter().next()?;
+    let mut ids = HashSet::new();
+    let mut paths = Vec::with_capacity(selected.len());
+    for (row, item) in rows.iter().zip(items) {
+        if !selected.contains(&row.path) { continue; }
+        if !same_parent(first, &row.path) || row.path.last() != Some(&item.id)
+            || item.id.trim().is_empty() || !ids.insert(&item.id)
+        {
+            return None;
+        }
+        paths.push(row.path.clone());
+    }
+    (paths.len() == selected.len()).then_some(paths)
 }
 
 fn drag_scroll_delta(y: f32, top: f32, bottom: f32, sidebar: bool) -> Option<f32> {
@@ -431,6 +522,8 @@ impl NativeFavoritesView {
                 match result {
                     Ok(response) => {
                         this.drag_ui.undo = None;
+                        this.drag_ui.selected.clear();
+                        this.drag_ui.anchor = None;
                         if let Some(id) = response["selectedIds"]
                             .as_array()
                             .and_then(|ids| ids.first())
@@ -448,6 +541,43 @@ impl NativeFavoritesView {
             });
         }));
         cx.notify();
+    }
+
+    pub(super) fn single_list_id(&self) -> Option<&str> {
+        if !self.active || self.loading || self.sidebar.is_some() { return None; }
+        let path = self.drag_ui.single_path(&self.selected_path)?;
+        let id = path.last()?;
+        let index = self.rendered_rows.iter().position(|row| row.path == *path)?;
+        if self.visible.get(index)?.id != *id || !self.tree.items.contains_key(id)
+            || (self.memory.layout.is_tree() && self.tree_rows.get(index).is_none_or(|row| row.is_missing || row.is_cycle))
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    pub(super) fn selected_batch(&self) -> Option<FavoriteBatch> {
+        if !self.active || self.sidebar.is_some() || self.loading || !self.drag_ui.has_multiple_selection()
+            || self.tree.drag_revision.is_empty() || self.rendered_scope.as_ref() != Some(&self.favorite_scope())
+        {
+            return None;
+        }
+        let paths = ordered_batch(&self.drag_ui.selected, &self.rendered_rows, &self.visible)?;
+        let mut has_folder = false;
+        for path in &paths {
+            let mut seen = HashSet::new();
+            if path.iter().any(|id| !seen.insert(id) || !self.tree.items.contains_key(id)) { return None; }
+            has_folder |= self.tree.items.get(path.last()?)?.is_folder;
+        }
+        // Flat search projects canonical paths. A shared row there doesn't
+        // identify the relationship to remove from its original folder.
+        let source = parent(&paths[0]);
+        let movable = source.as_ref().is_none_or(|id| self.tree.items.get(id).is_some_and(|item| item.is_folder))
+            && (self.memory.layout.is_tree() || self.query.is_empty());
+        Some(FavoriteBatch {
+            paths, revision: self.tree.drag_revision.clone(), generation: self.generation,
+            session: self.native_session, has_folder, movable,
+        })
     }
 
     pub(super) fn drag_selected(&self, index: usize) -> bool {
@@ -599,7 +729,14 @@ impl NativeFavoritesView {
             }
             self.drag_ui.anchor = Some(path.clone());
         }
-        self.select_occurrence(index);
+        if self.drag_ui.selected.contains(&self.row_path(index)) {
+            self.select_occurrence(index);
+        } else {
+            self.selected_path = self.rendered_rows.iter().rev()
+                .find(|row| self.drag_ui.selected.contains(&row.path))
+                .map(|row| row.path.clone()).unwrap_or_default();
+            self.selected = self.selected_path.last().cloned().unwrap_or_default();
+        }
     }
 
     pub(super) fn collapse_drag_selection(&mut self, index: usize) {
@@ -896,6 +1033,40 @@ impl NativeFavoritesView {
         if !self.accepts_content_target(drag, &target, modifier) || !drag.claim() {
             return;
         }
+        self.drag_ui.source = None;
+        self.drag_ui.suppress_release = true;
+        self.drag_ui.target = None;
+        self.drag_ui.candidate = None;
+        self.drag_ui.hint = None;
+        self.drag_ui.hover = None;
+        self.drag_ui.hover_task = None;
+        self.native_suppress_click = Some(Instant::now() + Duration::from_millis(250));
+        self.submit_content_write(drag, target, modifier, cx);
+    }
+
+    pub(super) fn move_batch(
+        &mut self, batch: &FavoriteBatch, folder: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.menu_lease.is_some() || self.drag_ui.active() || self.native_dragging
+            || self.is_composing(cx) || cx.has_active_drag() { return; }
+        if self.selected_batch().as_ref() != Some(batch) || !batch.movable
+            || !self.tree.batch_move_choices(batch).iter().any(|row| row.id == folder)
+        {
+            self.close_dialog(window, cx);
+            self.error = Some(tr("所选收藏或目标已变化，请重新选择。", "The selection or destination changed. Select again.").into());
+            cx.notify();
+            return;
+        }
+        let target = DropTarget { parent_id: Some(folder), anchor_id: None, placement: Placement::Into };
+        self.close_dialog(window, cx);
+        self.submit_content_write(&batch.move_source(), target, false, cx);
+    }
+
+    // Pointer admission belongs to apply_content_drop. A reviewed Move To
+    // command uses the same atomic write, revision check and undo receipt.
+    fn submit_content_write(
+        &mut self, drag: &ContentDrag, target: DropTarget, modifier: bool, cx: &mut Context<Self>,
+    ) {
         let accepted = match crate::native_interactions::accept_content_write() {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -911,14 +1082,6 @@ impl NativeFavoritesView {
         } else {
             drag.item_ids.iter().cloned().collect()
         };
-        self.drag_ui.source = None;
-        self.drag_ui.suppress_release = true;
-        self.drag_ui.target = None;
-        self.drag_ui.candidate = None;
-        self.drag_ui.hint = None;
-        self.drag_ui.hover = None;
-        self.drag_ui.hover_task = None;
-        self.native_suppress_click = Some(Instant::now() + Duration::from_millis(250));
         self.cancel_native_hover();
         self.busy = true;
         let stamp = self.begin_content_mutation();
@@ -962,6 +1125,7 @@ impl NativeFavoritesView {
                             path.push(id.clone());
                             this.drag_ui.selected.insert(path);
                         }
+                        this.drag_ui.anchor = this.drag_ui.selected.iter().find(|path| path.last() == ids.first()).cloned();
                         if let Some(id) = ids.first() {
                             this.selected = id.clone();
                             this.pending_reveal = Some(id.clone());
@@ -1117,6 +1281,103 @@ mod tests {
     use super::*;
     fn path(ids: &[&str]) -> OccurrencePath {
         ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn identity(ids: &[&str]) -> FavoriteRowIdentity {
+        FavoriteRowIdentity { path: path(ids), fingerprint: String::new() }
+    }
+
+    #[test]
+    fn favorites_selection_never_acts_on_a_deselected_focus() {
+        let a = path(&["folder", "a"]);
+        let b = path(&["folder", "b"]);
+        let mut ui = FavoriteDragUi::default();
+        assert_eq!(ui.single_path(&b), Some(&b));
+        ui.anchor = Some(b.clone());
+        ui.selected.extend([a.clone(), b.clone()]);
+        assert_eq!(ui.single_path(&b), None);
+        ui.selected.remove(&b);
+        assert_eq!(ui.single_path(&b), Some(&a));
+        ui.selected.clear();
+        assert_eq!(ui.single_path(&b), None);
+        ui.reconcile_selection(&[identity(&["folder", "b"])], false);
+        assert_eq!(ui.single_path(&b), None);
+        ui.reconcile_selection(&[identity(&["other", "b"])], true);
+        assert!(ui.anchor.is_none());
+    }
+
+    #[test]
+    fn favorites_batch_requires_complete_visible_siblings_in_display_order() {
+        use super::super::tests::item;
+        let a = identity(&["left", "a"]);
+        let b = identity(&["left", "b"]);
+        let shared = identity(&["right", "a"]);
+        let mut selected = HashSet::from([a.path.clone(), b.path.clone()]);
+        let items = vec![item("b", "left", false), item("a", "right", false), item("a", "right", false)];
+        let rows = vec![b.clone(), shared.clone(), a.clone()];
+        assert_eq!(ordered_batch(&selected, &rows, &items), Some(vec![b.path.clone(), a.path.clone()]));
+        assert!(ordered_batch(&selected, &rows[..2], &items[..2]).is_none());
+        assert!(ordered_batch(&selected, &[b.clone(), b.clone(), a.clone()], &items).is_none());
+        assert!(ordered_batch(&selected, &[a.clone(), b.clone()], &items[..2]).is_none());
+        selected.remove(&a.path);
+        selected.insert(shared.path);
+        assert!(ordered_batch(&selected, &rows, &items).is_none());
+    }
+
+    #[test]
+    fn favorites_batch_move_uses_one_revision_and_excludes_every_selected_subtree() {
+        use super::super::tests::{item, tree};
+        let mut tree = tree(vec![
+            item("source", "", true), item("a", "source", true), item("b", "source", true),
+            item("child", "a", true), item("shared", "", true), item("dest", "", true),
+        ]);
+        tree.children_by_id.insert("b".into(), vec!["shared".into()]);
+        let batch = FavoriteBatch {
+            paths: vec![path(&["source", "b"]), path(&["source", "a"])],
+            revision: "tree-v3".into(), generation: 4, session: 7, has_folder: true, movable: true,
+        };
+        let offered: Vec<_> = tree.batch_move_choices(&batch).into_iter().map(|row| row.id).collect();
+        assert_eq!(offered, ["dest"]);
+        assert!(!batch.can_copy());
+        let source = batch.move_source();
+        assert_eq!(source.source_paths, batch.paths);
+        let target = DropTarget { parent_id: Some("dest".into()), anchor_id: None, placement: Placement::Into };
+        let request = source.request(&target, false);
+        assert_eq!(request["sourceParentId"], "source");
+        assert_eq!(request["targetParentId"], "dest");
+        assert_eq!(request["itemIds"], json!(["b", "a"]));
+        assert_eq!(request["expectedRevision"], "tree-v3");
+        assert_eq!(request["placement"], "into");
+        assert_eq!(request["copy"], false);
+        assert_eq!(request, source.request(&target, false));
+        assert!(request["operationId"].as_str().is_some_and(|id| !id.is_empty()));
+        for stale in [
+            FavoriteBatch { revision: "tree-v4".into(), ..batch.clone() },
+            FavoriteBatch { session: 8, ..batch.clone() },
+            FavoriteBatch { generation: 5, ..batch.clone() },
+            FavoriteBatch { paths: vec![path(&["source","c"]), path(&["source","a"])], ..batch.clone() },
+        ] {
+            assert_ne!(batch, stale);
+        }
+    }
+
+    #[test]
+    fn macos_favorites_batch_menu_only_offers_explicit_complete_operations() {
+        let mut batch = FavoriteBatch {
+            paths: (0..50).map(|i| vec![i.to_string()]).collect(), revision: "rev".into(),
+            generation: 2, session: 4, has_folder: false, movable: true,
+        };
+        let keys = |batch: &FavoriteBatch, copy| batch.choices(copy, true)
+            .into_iter().map(|item| item.0).collect::<Vec<_>>();
+        assert_eq!(keys(&batch, true), ["copy-selected", "move-selected", "undo-drag"]);
+        assert_eq!(keys(&batch, false), ["move-selected", "undo-drag"]);
+        batch.paths.push(path(&["extra"]));
+        assert_eq!(keys(&batch, true), ["move-selected", "undo-drag"]);
+        batch.paths.pop();
+        batch.has_folder = true;
+        assert_eq!(keys(&batch, true), ["move-selected", "undo-drag"]);
+        batch.movable = false;
+        assert!(keys(&batch, true).is_empty());
     }
 
     #[test]
