@@ -85,6 +85,65 @@ fn native_choice_index(enabled: &[bool], index: i32) -> Option<usize> {
 pub(crate) type Choice = (&'static str, &'static str);
 const SEPARATOR: Choice = ("", "");
 
+/// A menu may describe a reference, never supply its path to Finder. Both
+/// renderers use this same projection, including the accessibility fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FinderChoices {
+    pub(crate) epoch: u64,
+    kind: &'static str,
+    allow_folder: bool,
+}
+
+impl FinderChoices {
+    pub(crate) fn new(
+        kind: &str,
+        folder: bool,
+        count: i32,
+        paths: usize,
+        epoch: Option<u64>,
+    ) -> Option<Self> {
+        if folder || usize::try_from(count).ok()? != paths {
+            return None;
+        }
+        let kind = match (kind, paths) {
+            ("Image", 0) => "Image",
+            ("File", 1..=128) => "File",
+            ("Directory", 1..=128) => "Directory",
+            _ => return None,
+        };
+        Some(Self { epoch: epoch?, kind, allow_folder: paths <= 1 })
+    }
+
+    pub(crate) fn local_reference(path: &str) -> bool {
+        cliphost_core::macos_file_preview::can_reveal_member(path.trim_end_matches('/'))
+    }
+
+    pub(crate) fn actions(self) -> impl Iterator<Item = Choice> {
+        let label = if self.kind == "Directory" {
+            tr("打开文件夹", "Open Folder")
+        } else {
+            tr("打开所在文件夹", "Open Containing Folder")
+        };
+        std::iter::once(("reveal-file", tr("在 Finder 中显示", "Show in Finder")))
+            .chain(self.allow_folder.then_some(("reveal-folder", label)))
+    }
+
+    pub(crate) fn accepts(self, key: &str, host: &HostState, cx: &gpui::App) -> bool {
+        !macos_menu_url::masked(cx) && host.macos_finder_epoch() == Some(self.epoch)
+            && self.actions().any(|(offered, _)| offered == key)
+    }
+
+    pub(crate) fn folder_for(self, key: &str) -> Option<&'static str> {
+        (key == "reveal-folder").then_some(self.kind)
+    }
+
+    pub(crate) fn project(items: &mut Vec<Choice>, offer: Option<Self>) {
+        if let Some(index) = items.iter().position(|entry| entry.0 == "reveal-file") {
+            items.splice(index..=index, offer.into_iter().flat_map(Self::actions));
+        }
+    }
+}
+
 /// A right-click in the phrase column owns a favorite, never the selected
 /// history item. The column retires its token even on an A → B → A switch.
 #[derive(Clone, Debug)]
@@ -886,6 +945,18 @@ impl NativeFavoritesView {
             self.has_drag_undo(),
             scope.file_preview.as_ref().map(|source| source.offer),
         );
+        let finder = self.action_tree().items.get(&id)
+            .filter(|_| !masked && !scope.revision.is_empty())
+            .and_then(|item| {
+                let mut offer = FinderChoices::new(
+                    &item.kind, item.is_folder, item.file_count, item.file_paths.len(),
+                    self.host.macos_finder_epoch(),
+                )?;
+                // Preserve the existing select-only action for bundles.
+                offer.allow_folder &= item.file_paths.first().is_none_or(|s| FinderChoices::local_reference(s));
+                Some(offer)
+            });
+        FinderChoices::project(&mut items, finder);
         if !scope.full_page && !sidebar.as_ref().is_some_and(|source| {
             source.id == id && source.current(self, cx)
         }) {
@@ -1243,12 +1314,19 @@ impl NativeFavoritesView {
                     "copy-as-gif" => this.run(false, cx, move |host| {
                         host.copy_macos_gif_native(&id, true, &ticket)
                     }),
-                    "reveal-file" => match host.capture_macos_favorite_reveal(ticket) {
-                        Ok(request) => this.run(false, cx, move |host| {
-                            host.reveal_favorite_native(&id, &request)
-                        }),
-                        Err(error) => this.error = Some(error),
-                    },
+                    "reveal-file" | "reveal-folder" => {
+                        let Some(choice) = finder.filter(|f| f.accepts(key, &host, cx)) else {
+                            return;
+                        };
+                        match host.capture_macos_favorite_reveal(ticket) {
+                            Ok(request) => this.run(false, cx, move |host| {
+                                host.macos_reveal_favorite(
+                                    &id, &scope.revision, choice.epoch, choice.folder_for(key), &request,
+                                )
+                            }),
+                            Err(error) => this.error = Some(error),
+                        }
+                    }
                     "add-files" | "add-directories" => match picked {
                         Some(Ok(paths)) if !paths.is_empty() => {
                             this.add_macos_paths(paths, key == "add-directories", scope, ticket, cx)

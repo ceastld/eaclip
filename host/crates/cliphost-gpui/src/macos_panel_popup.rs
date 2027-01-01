@@ -1,6 +1,7 @@
 //! Detached favorites panels use the same no-activate card as the history
 //! list. The host's "panel" lease remains authoritative throughout.
 use super::*;
+use crate::menu::SelectHandler;
 
 fn panel_groups(entries: Vec<MenuEntry>) -> Groups {
     let mut groups = Groups::new(entries);
@@ -134,8 +135,9 @@ impl ContextMenuPopup {
             assert!(host.release_native_context_menu(next));
         }).unwrap();
         println!("Shared GPUI panel menu routed a multi-selection, dismissed safely and rejected retired commands on Metal.");
-        for expected in ["add-clipboard-text", "add-clipboard-media"] {
-            use crate::panel::macos_menu::{shell_entries, versioned_select};
+        for expected in ["add-clipboard-text", "add-clipboard-media", "reveal-file", "reveal-folder"] {
+            use crate::panel::macos_menu::{shell_entries, versioned_select, PanelFinder};
+            let finder = expected.starts_with("reveal-");
             let (handle, lease, mut rx) = cx.update(|app| {
                 let lease = crate::menu::next_lease();
                 assert!(host.acquire_native_context_menu(lease, "panel"));
@@ -155,8 +157,18 @@ impl ContextMenuPopup {
                     },
                     move || Some(sample.replace(42)),
                 );
+                let entries = if finder {
+                    let tree = serde_json::json!({"dragRevision":"fixture","items":{
+                        "a":{"id":"a","kind":"File","fileCount":1,"filePaths":["/synthetic/one"],"isFolder":false}
+                    }});
+                    let mut entries = item_entries(1, false);
+                    PanelFinder::from_tree(&tree, "p", &["a".into()], Some(1)).unwrap().offer(&mut entries);
+                    entries
+                } else {
+                    shell_entries(false)
+                };
                 let handle = Self::show_mac_panel(
-                    host, lease, None, snapshot, shell_entries(false), 0,
+                    host, lease, None, snapshot, entries, usize::from(finder),
                     tokens.clone(), false, select, app,
                 ).unwrap();
                 gpui::AnyWindowHandle::from(handle).update(app, |_, window, cx| {
@@ -173,16 +185,17 @@ impl ContextMenuPopup {
                     assert_eq!(view.history.as_ref().unwrap().active, Some(Target::Action(expected)));
                     assert_eq!(version.get(), 41);
                     assert!(view.history_key("enter", window, cx));
-                    assert_eq!(version.replace(99), 42, "bind the click before deferring");
+                    assert_eq!(version.replace(99), if finder { 41 } else { 42 });
                 }).unwrap();
                 (handle, lease, rx)
             }).unwrap();
             Timer::after(Duration::from_millis(30)).await;
-            assert_eq!(rx.try_recv().unwrap(), (expected, 41));
+            assert_eq!(rx.try_recv().unwrap(), (expected, if finder { -1 } else { 41 }));
             assert!(host.release_native_context_menu(lease));
             cx.update(|app| Self::hide(handle, app)).unwrap();
         }
         println!("Shared GPUI panel menu routed both clipboard import commands without reading the system clipboard.");
+        println!("Shared GPUI panel menu routed Finder selection and folder commands without launching Finder.");
     }
 }
 

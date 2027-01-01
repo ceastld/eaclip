@@ -2,7 +2,7 @@
 //! the GPUI card nor the accessibility fallback sees any favorite content.
 use super::*;
 use crate::favorites::macos_favorites::{
-    clipboard_choices, clipboard_slots, interactive, popup_with_version,
+    clipboard_choices, clipboard_slots, interactive, popup_with_version, FinderChoices,
 };
 use crate::platform::popup::ContextAnchor;
 
@@ -61,6 +61,73 @@ pub(crate) fn item_entries(count: usize, has_folder: bool) -> Vec<MenuEntry> {
     entries.push(MenuAction::row("move", tr("移动到…", "Move to…")));
     entries.push(MenuAction::danger_tile("delete", tr("移除", "Remove")));
     entries
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PanelFinder {
+    id: String,
+    folder: String,
+    revision: String,
+    choices: FinderChoices,
+}
+
+impl PanelFinder {
+    pub(crate) fn from_tree(
+        tree: &Value,
+        folder: &str,
+        ids: &[String],
+        epoch: Option<u64>,
+    ) -> Option<Self> {
+        let [id] = ids else { return None };
+        let row = &tree["items"][id];
+        let revision = tree["dragRevision"].as_str()?;
+        if id.is_empty() || row["id"].as_str()? != id.as_str() || folder.is_empty() || revision.is_empty() {
+            return None;
+        }
+        let files = row["filePaths"].as_array()?;
+        let choices = FinderChoices::new(
+            row["kind"].as_str()?,
+            row["isFolder"].as_bool()?,
+            i32::try_from(row["fileCount"].as_i64()?).ok()?,
+            files.len(),
+            epoch,
+        )?;
+        if !files.iter().all(|path| path.as_str().is_some_and(FinderChoices::local_reference)) {
+            return None;
+        }
+        Some(Self { id: id.clone(), folder: folder.into(), revision: revision.into(), choices })
+    }
+
+    pub(crate) fn offer(&self, entries: &mut Vec<MenuEntry>) {
+        entries.extend(self.choices.actions().map(|(key, label)| MenuAction::row(key, label)));
+    }
+
+    fn dispatch(&self, panel: &mut PanelWindow, key: &'static str, ids: &[String], cx: &mut Context<PanelWindow>) {
+        if !self.choices.accepts(key, &panel.host, cx)
+            || panel.selected.len() != 1 || !panel.selected.contains(&self.id)
+            || Self::from_tree(&panel.tree, &text(&panel.page, "currentFavorId"), ids, Some(self.choices.epoch))
+                .as_ref() != Some(self)
+        {
+            return;
+        }
+        // This ticket can only be issued after the menu lease was released.
+        // It belongs to the panel, even if the clipboard window is hidden.
+        match panel.host.capture_native_panel_action(None) {
+            Ok(request) => {
+                let binding = self.clone();
+                panel.run(false, cx, move |host| {
+                    host.macos_reveal_panel_favorite(
+                        &binding.id, &binding.folder, &binding.revision, binding.choices.epoch,
+                        binding.choices.folder_for(key), &request,
+                    )
+                });
+            }
+            Err(_) => {
+                panel.error = Some(tr("面板已失效，请重新选择。", "Panel expired. Select again.").into());
+                cx.notify();
+            }
+        }
+    }
 }
 
 fn selected_items(
@@ -125,7 +192,7 @@ impl PanelWindow {
     pub(super) fn open_menu(
         &mut self,
         ids: Vec<String>,
-        entries: Vec<MenuEntry>,
+        mut entries: Vec<MenuEntry>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -139,6 +206,18 @@ impl PanelWindow {
         }
         self.cancel_native_hover();
         let count = ids.len();
+        let finder = if count == 1 && !crate::macos_menu_url::masked(cx)
+            && entries.iter().any(|entry| matches!(entry, MenuEntry::Action(a) if a.key == "copy-only"))
+        {
+            PanelFinder::from_tree(
+                &self.tree, &text(&self.page, "currentFavorId"), &ids, self.host.macos_finder_epoch(),
+            )
+        } else {
+            None
+        };
+        if let Some(binding) = &finder {
+            binding.offer(&mut entries);
+        }
         self.menu_lease = Some((lease, ids));
         let selected = self.selected.clone();
         let generation = self.lifetime();
@@ -166,6 +245,10 @@ impl PanelWindow {
                     if let Some(text) = clipboard::is_text_import(key) {
                         if panel.take_menu_selection(lease, cx).is_some_and(|ids| ids.is_empty()) {
                             panel.import_panel_clipboard(text, version, window, cx);
+                        }
+                    } else if matches!(key, "reveal-file" | "reveal-folder") {
+                        if let (Some(binding), Some(ids)) = (&finder, panel.take_menu_selection(lease, cx)) {
+                            binding.dispatch(panel, key, &ids, cx);
                         }
                     } else {
                         panel.menu_selected(lease, key, cx);
@@ -216,6 +299,42 @@ impl PanelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_panel_menu_finder_binds_one_unmasked_reference_and_folder() {
+        let tree = json!({"dragRevision":"one","items":{
+            "a":{"id":"a","kind":"File","fileCount":1,"filePaths":["/synthetic/one"],"isFolder":false},
+            "b":{"id":"b","kind":"Directory","fileCount":2,"filePaths":["/a","/b"],"isFolder":false},
+            "c":{"id":"c","kind":"Image","fileCount":0,"filePaths":[],"isFolder":false},
+            "d":{"id":"d","kind":"Link","fileCount":1,"filePaths":["/a"],"isFolder":false},
+            "e":{"id":"e","kind":"Directory","fileCount":1,"filePaths":["/b"],"isFolder":true},
+            "f":{"id":"f","kind":"File","fileCount":1,"filePaths":["/a/credentials.txt"],"isFolder":false},
+            "g":{"id":"g","kind":"File","fileCount":2,"filePaths":["/a","https://example.invalid"],"isFolder":false},
+        }});
+        let binding = |id: &str| PanelFinder::from_tree(&tree, "p", &[id.into()], Some(2));
+        let keys = |id| {
+            let mut entries = item_entries(1, false);
+            binding(id).unwrap().offer(&mut entries);
+            entries.iter().filter_map(|entry| match entry {
+                MenuEntry::Action(a) if a.key.starts_with("reveal-") => Some(a.key),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(keys("a"), ["reveal-file", "reveal-folder"]);
+        assert_eq!(keys("b"), ["reveal-file"]);
+        assert_eq!(keys("c"), ["reveal-file", "reveal-folder"]);
+        for id in ["d", "e", "f", "g", "missing"] {
+            assert!(binding(id).is_none());
+        }
+        let ids = ["a".to_owned()];
+        assert!(PanelFinder::from_tree(&tree, "p", &ids, None).is_none());
+        assert!(PanelFinder::from_tree(&tree, "p", &["a".into(), "b".into()], Some(2)).is_none());
+        assert_ne!(binding("a"), PanelFinder::from_tree(&tree, "p", &ids, Some(4)));
+        assert_ne!(binding("a"), PanelFinder::from_tree(&tree, "q", &ids, Some(2)));
+        let mut updated = tree.clone();
+        updated["dragRevision"] = json!("two");
+        assert_ne!(binding("a"), PanelFinder::from_tree(&updated, "p", &ids, Some(2)));
+    }
 
     #[test]
     fn macos_panel_menu_clipboard_slots_are_explicit_and_keep_fallback_indices() {

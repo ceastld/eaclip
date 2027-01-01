@@ -134,6 +134,32 @@ extern "C" fn rustshot_editor_crop(
     }
 }
 
+// Local AppKit virtual keys. The canvas owns these only while focused;
+// dedicated drafts and polyline vertices keep their existing Delete keys.
+// 0 = pass through, 1 = request clear, 2 = edit text, 3 = consume repeat.
+#[no_mangle]
+extern "C" fn rustshot_editor_annotation_shortcut(
+    key: u16,
+    shift: bool,
+    modified: bool,
+    repeat: bool,
+    vertex: bool,
+) -> u32 {
+    if modified {
+        return 0;
+    }
+    let action = match (key, shift) {
+        (51 | 117, true) if !vertex => 1,
+        (120, false) => 2,
+        _ => return 0,
+    };
+    if repeat {
+        3
+    } else {
+        action
+    }
+}
+
 // The gesture's position is in points but the crop and steps are original
 // pixels. Reject fractional or stale rectangles instead of snapping them.
 #[no_mangle]
@@ -965,6 +991,23 @@ mod tests {
             rustshot_editor_snap(crop, start, Endpoint { x: 999., y: 72. }, 3),
             Endpoint { x: 170., y: 110. }
         );
+    }
+
+    #[test]
+    fn macos_annotation_shortcuts_respect_delete_vertices_modifiers_and_repeats() {
+        let route = rustshot_editor_annotation_shortcut;
+        for key in [51, 117] {
+            assert_eq!(route(key, true, false, false, false), 1);
+            assert_eq!(route(key, false, false, false, false), 0);
+            assert_eq!(route(key, true, false, false, true), 0);
+            assert_eq!(route(key, true, true, false, false), 0);
+            assert_eq!(route(key, true, false, true, false), 3);
+        }
+        assert_eq!(route(120, false, false, false, false), 2);
+        assert_eq!(route(120, false, false, true, false), 3);
+        assert_eq!(route(120, false, true, false, false), 0);
+        assert_eq!(route(120, true, false, false, false), 0);
+        assert_eq!(route(53, false, false, true, false), 0);
     }
 
     #[test]

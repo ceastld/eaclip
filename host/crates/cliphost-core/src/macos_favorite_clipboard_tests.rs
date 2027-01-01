@@ -968,6 +968,146 @@ fn macos_history_image_preserves_png_jpeg_and_animated_gif_without_replacing_the
     assert!(host.inner.lock().cleanup_pending);
 }
 
+fn history_group() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    HostState,
+    Board,
+    ClipRecord,
+) {
+    let (data, host, board) = fixture();
+    host.inner.lock().ui.clipboard_route = "/clipboard".into();
+    assert!(host.acquire_native_context_menu(86, "clipboard"));
+    // The synthetic source must live outside the isolated hidden data root.
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("target");
+    fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("history-group-")
+        .tempdir_in(base)
+        .unwrap();
+    let mut paths = (0..12)
+        .map(|i| {
+            root.path()
+                .join(format!("{i}.txt"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    for (i, file) in [(1, "a.png"), (11, "b.gif")] {
+        paths[i] = root.path().join(file).to_string_lossy().into_owned();
+    }
+    let row = crate::clipboard::file_drop_record(&paths, "Finder");
+    host.store().lock().insert_clip(&row, true).unwrap();
+    (data, root, host, board, row)
+}
+
+fn group_offer(host: &HostState, row: &ClipRecord) -> Result<MacHistoryImageOffer, String> {
+    MacHistoryImageOffer::capture_group(
+        host,
+        &row.id,
+        &row.file_paths,
+        86,
+        &host.capture_native_clipboard_action(None)?,
+    )
+}
+
+#[test]
+fn macos_history_image_group_requires_explicit_indices_and_reads_only_the_choice() {
+    let (_data, _root, host, _board, row) = history_group();
+    let offer = || group_offer(&host, &row).unwrap();
+    let snapshot = offer();
+    let (paths, choices, batch) = snapshot.group_choices().unwrap();
+    assert_eq!(paths, row.file_paths);
+    assert_eq!(choices, [1, 11]);
+    assert!(batch);
+    let mut truncated = row.clone();
+    truncated.file_paths.truncate(10);
+    assert!(group_offer(&host, &truncated).is_err());
+    assert!(snapshot.load(&host, Instant::now()).is_err());
+    let data = animation();
+    fs::write(&row.file_paths[11], &data).unwrap();
+    for bad in [&[][..], &[0], &[12], &[11, 11], &[11, 1], &[1, 11]] {
+        assert!(offer().load_selection(&host, Instant::now(), bad).is_err());
+    }
+    // The earlier image is still absent. A single explicit choice must work.
+    let plan = offer()
+        .load_selection(&host, Instant::now(), &[11])
+        .unwrap();
+    assert_eq!(plan.image_count(), 1);
+    assert_eq!(plan.preview().1, "gif");
+    plan.save(&host, || {}).unwrap();
+    assert_eq!(host.store().lock().counts().unwrap(), (2, 0));
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
+fn macos_history_image_group_reviews_in_order_and_saves_exact_originals() {
+    let (_data, _root, host, _board, row) = history_group();
+    let original = [png(42), animation()];
+    for (i, data) in [1, 11].into_iter().zip(&original) {
+        fs::write(&row.file_paths[i], data).unwrap();
+    }
+    let plan = group_offer(&host, &row)
+        .unwrap()
+        .load_selection(&host, Instant::now(), &[1, 11])
+        .unwrap();
+    assert_eq!(plan.image_count(), 2);
+    let (sheet, _, width, height, bytes) = plan.preview();
+    assert_eq!((width, height), (640, 420));
+    assert_eq!(bytes, original[0].len() + original[1].len());
+    assert!(sheet.len() < 2 * 1024 * 1024);
+    let pixels = image::load_from_memory(sheet).unwrap().into_rgba8();
+    assert_eq!(pixels.get_pixel(160, 210)[0], 42);
+    assert_eq!(pixels.get_pixel(480, 210)[3], 255);
+    plan.save(&host, || {}).unwrap();
+    let mut rows = host.store().lock().list_clips().unwrap();
+    assert_eq!(rows.len(), 3);
+    rows.retain(|item| item.kind == ClipKind::ImageClipItem);
+    assert_eq!(rows.len(), 2);
+    for (item, data) in rows.iter().zip(original) {
+        assert_eq!(host.read_macos_managed_image(item, None).unwrap(), data);
+    }
+    assert_eq!(
+        host.store().lock().get_clip(&row.id).unwrap().file_paths,
+        row.file_paths
+    );
+}
+
+#[test]
+fn macos_history_image_group_rolls_back_every_asset_on_replacement_or_retirement() {
+    let (_data, _root, host, _board, row) = history_group();
+    let library = host.inner.lock().paths.image_temp.clone();
+    fs::write(&row.file_paths[1], png(9)).unwrap();
+    fs::write(&row.file_paths[11], animation()).unwrap();
+    let plan = || {
+        group_offer(&host, &row)
+            .unwrap()
+            .load_selection(&host, Instant::now(), &[1, 11])
+    };
+    let limit = host.inner.lock().config.max_item_size;
+    host.inner.lock().config.max_item_size = 2;
+    assert!(plan().is_err());
+    host.inner.lock().config.max_item_size = limit;
+    assert!(plan()
+        .unwrap()
+        .save(&host, || {
+            assert_eq!(fs::read_dir(&library).unwrap().count(), 2);
+            fs::write(&row.file_paths[1], png(52)).unwrap();
+        })
+        .is_err());
+    assert!(plan()
+        .unwrap()
+        .save(&host, || host.retire_native_clipboard_list_input())
+        .is_err());
+    assert_eq!(host.store().lock().counts().unwrap(), (1, 0));
+    assert_eq!(fs::read_dir(&library).unwrap().count(), 0);
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
 fn history_image_row(host: &HostState, file: &Path) -> ClipRecord {
     let row = crate::clipboard::file_drop_record(&[file.to_string_lossy().into_owned()], "Finder");
     host.store().lock().insert_clip(&row, true).unwrap();

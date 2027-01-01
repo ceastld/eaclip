@@ -18,6 +18,19 @@ pub(crate) fn passive_options() -> WindowOptions {
     }
 }
 
+/// Move the hidden window to its monitor before converting the DIP hit
+/// regions. Only show it after those regions have been installed.
+pub(crate) fn present_desktop(
+    window: &mut Window,
+    owner: isize,
+    rect: (i32, i32, i32, i32),
+    regions: Vec<(f32, f32, f32, f32)>,
+) -> Result<(), String> {
+    super::set_geometry(window, Some((rect.0, rect.1)), None)?;
+    super::overlay_set_regions(window, regions)?;
+    super::overlay_show(window, owner, rect)
+}
+
 /// A detached AppKit child is removed when it closes. A desktop popup
 /// keeps its window for the next presentation. Retire the owner's slot
 /// before touching native UI so a callback cannot clear a replacement.

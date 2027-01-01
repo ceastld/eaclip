@@ -65,6 +65,8 @@ mod macos_pin_title;
 #[cfg(any(windows, target_os = "macos"))]
 mod pin_title_rules;
 #[cfg(any(windows, target_os = "macos"))]
+mod pin_fit;
+#[cfg(any(windows, target_os = "macos"))]
 mod pin_group_visibility;
 
 #[cfg(any(windows, target_os = "macos"))]

@@ -274,6 +274,45 @@ mod tests {
     }
 
     #[test]
+    fn macos_finder_favorites_menu_matches_sidebar_card_and_native_indices() {
+        use crate::favorites::macos_favorites::FinderChoices;
+        for full in [true, false] {
+            for (kind, count, epoch, expected) in [
+                ("File", 1, Some(12), 2),
+                ("Directory", 1, Some(12), 2),
+                ("Image", 0, Some(12), 2),
+                ("File", 2, Some(12), 1),
+                ("Directory", 128, Some(12), 1),
+                ("File", 0, Some(12), 0),
+                ("File", 129, Some(12), 0),
+                ("Image", 0, None, 0),
+                ("File", 1, None, 0),
+                ("Link", 1, Some(12), 0),
+            ] {
+                let mut items = choices(Some((kind, false)), full, false, None);
+                let offer = FinderChoices::new(kind, false, count, count as usize, epoch);
+                FinderChoices::project(&mut items, offer);
+                let FavoriteOffer { groups, indices } = project(&items);
+                assert!(!indices.contains_key("open-file"));
+                for (i, key) in ["reveal-file", "reveal-folder"].into_iter().enumerate() {
+                    let chosen = choose(&indices, [-1; 2], MenuSelection::Action(key), || {
+                        panic!("Finder must never sample the clipboard")
+                    });
+                    assert_eq!(chosen.is_some(), i < expected);
+                    if let Some((index, stamp, _)) = chosen {
+                        assert_eq!(items[index].0, key);
+                        assert_eq!(stamp, -1);
+                        assert_eq!(offer.unwrap().folder_for(key), (i == 1).then_some(kind));
+                        assert!(groups.actions().any(|action| action.key == key && action.label == items[index].1));
+                    }
+                }
+            }
+        }
+        assert!(FinderChoices::new("File", false, 2, 1, Some(3)).is_none());
+        assert!(FinderChoices::new("Directory", true, 1, 1, Some(3)).is_none());
+    }
+
+    #[test]
     fn macos_favorites_menu_preserves_authorized_actions_and_original_indices() {
         for row in [
             Some(("Image", false)),

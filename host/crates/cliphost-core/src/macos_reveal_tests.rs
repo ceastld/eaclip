@@ -45,6 +45,203 @@ fn reject(_: Command) -> Result<(), String> {
     panic!("invalid requests must not reach Finder")
 }
 
+fn favorite_ref(host: &HostState, paths: Vec<String>, parent: Option<&str>) -> String {
+    let row = FavorRecord::from_clip(&files(host, paths), parent.map(str::to_owned));
+    host.store().lock().insert_favor(&row).unwrap();
+    row.id
+}
+
+#[test]
+fn macos_finder_favorites_select_files_or_open_one_checked_directory() {
+    let (root, host) = fixture();
+    host.inner.lock().config.mask_sensitive_text = false;
+    let folder = root.path().join("项目 # $x");
+    let file = folder.join("-a.command");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, "data").unwrap();
+    let one = favorite_ref(&host, vec![path_str(&file)], None);
+    let directory = favorite_ref(&host, vec![path_str(&folder)], None);
+    let many = favorite_ref(&host, vec![path_str(&folder), path_str(&file)], None);
+    let library = host.inner.lock().paths.image_library.clone();
+    fs::create_dir_all(&library).unwrap();
+    let image = library.join("fixture.png");
+    fs::write(&image, "metadata only").unwrap();
+    let mut saved = FavorRecord::from_clip(&ClipRecord::new_text("", "fixture"), None);
+    saved.kind = ClipKind::ImageClipItem;
+    saved.image_path = Some(path_str(&image));
+    host.store().lock().insert_favor(&saved).unwrap();
+    let revision = host.favorite_drag_revision().unwrap();
+    let mask = host.macos_finder_epoch().unwrap();
+    let request = host.capture_native_reveal().unwrap();
+    let origin = |folder_for| FinderOrigin::Favorite(
+        &request, FavoriteMenu { revision: &revision, mask, folder_for },
+    );
+    let select = OsStr::new("-R");
+    let bundle = OsStr::new("-b");
+    let finder = OsStr::new("com.apple.finder");
+    for (id, kind, args) in [
+        (&one, None, vec![select, file.as_os_str()]),
+        (&one, Some("File"), vec![bundle, finder, folder.as_os_str()]),
+        (&directory, None, vec![select, folder.as_os_str()]),
+        (&directory, Some("Directory"), vec![bundle, finder, folder.as_os_str()]),
+        (&many, None, vec![select, folder.as_os_str(), file.as_os_str()]),
+        (&saved.id, None, vec![select, image.as_os_str()]),
+        (&saved.id, Some("Image"), vec![bundle, finder, library.as_os_str()]),
+    ] {
+        let mut called = false;
+        host.dispatch_finder(Source::Favorite(id), origin(kind), || {}, |command| {
+            called = true;
+            assert_eq!(command.get_program(), OsStr::new("/usr/bin/open"));
+            assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+            Ok(())
+        }).unwrap();
+        assert!(called);
+    }
+    for (id, kind) in [(&many, "Directory"), (&one, "Directory"), (&directory, "File"), (&saved.id, "File")] {
+        assert!(host.dispatch_finder(Source::Favorite(id), origin(Some(kind)), || {}, reject).is_err());
+    }
+    assert!(host.macos_reveal_favorite(&one, &revision, mask, None, &request).is_err());
+}
+
+#[test]
+fn macos_finder_favorites_reject_unsafe_references_and_partial_groups() {
+    let (root, host) = fixture();
+    host.inner.lock().config.mask_sensitive_text = false;
+    let file = root.path().join("item");
+    fs::write(&file, "local").unwrap();
+    let alias = root.path().join("alias");
+    symlink(&file, &alias).unwrap();
+    let app = root.path().join("Fixture.APP");
+    let inside = app.join("document");
+    fs::create_dir(&app).unwrap();
+    fs::write(&inside, "private").unwrap();
+    let cloud = root.path().join("CloudStorage");
+    fs::create_dir(&cloud).unwrap();
+    let request = host.capture_native_reveal().unwrap();
+    for (paths, folder_for) in [
+        (vec![path_str(&file), path_str(&alias)], None),
+        (vec![path_str(&file), path_str(&file)], None),
+        (vec![path_str(&file), "https://example.invalid".into()], None),
+        (vec![path_str(&file), path_str(&root.path().join("missing"))], None),
+        (vec![path_str(&cloud)], Some("Directory")),
+        (vec![format!("{}/", app.display())], Some("Directory")),
+        (vec![path_str(&inside)], Some("File")),
+        (vec![format!("file://{}", file.display())], Some("File")),
+    ] {
+        let id = favorite_ref(&host, paths, None);
+        let menu = FavoriteMenu {
+            revision: &host.favorite_drag_revision().unwrap(),
+            mask: host.macos_finder_epoch().unwrap(),
+            folder_for,
+        };
+        assert!(host.dispatch_finder(
+            Source::Favorite(&id), FinderOrigin::Favorite(&request, menu), || {}, reject,
+        ).is_err());
+    }
+}
+
+#[test]
+fn macos_finder_favorites_recheck_page_mask_tree_and_file_identity() {
+    let (root, host) = fixture();
+    host.inner.lock().config.mask_sensitive_text = false;
+    let file = root.path().join("item");
+    let next = root.path().join("replacement");
+    fs::write(&file, "old").unwrap();
+    fs::write(&next, "new").unwrap();
+    let id = favorite_ref(&host, vec![path_str(&file)], None);
+    let revision = host.favorite_drag_revision().unwrap();
+    let request = host.capture_native_reveal().unwrap();
+    let origin = FinderOrigin::Favorite(&request, FavoriteMenu {
+        revision: &revision, mask: host.macos_finder_epoch().unwrap(), folder_for: Some("File"),
+    });
+    assert!(host.dispatch_finder(Source::Favorite(&id), origin, || {
+        fs::rename(&next, &file).unwrap();
+    }, reject).is_err());
+    assert!(host.dispatch_finder(Source::Favorite(&id), origin, || {
+        fs::write(&file, "modified").unwrap();
+    }, reject).is_err());
+    assert!(host.dispatch_finder(Source::Favorite(&id), origin, || {
+        host.inner.lock().macos_mask_epoch += 2;
+    }, reject).is_err());
+    let menu = FavoriteMenu {
+        revision: &revision, mask: host.macos_finder_epoch().unwrap(), folder_for: None,
+    };
+    let origin = FinderOrigin::Favorite(&request, menu);
+    assert!(host.dispatch_finder(Source::Favorite(&id), origin, || {
+        host.favor_folder_create(&json!({"title":"another"})).unwrap();
+    }, reject).is_err());
+    assert!(host.dispatch_finder(
+        Source::Favorite(&id), origin, || panic!("stale menu read a file"), reject,
+    ).is_err());
+    let updated = host.favorite_drag_revision().unwrap();
+    let origin = FinderOrigin::Favorite(&request, FavoriteMenu { revision: &updated, ..menu });
+    assert!(host.dispatch_finder(Source::Favorite(&id), origin, || {
+        host.inner.lock().ui.clipboard_route = "/another".into();
+    }, reject).is_err());
+}
+
+#[test]
+fn macos_finder_favorites_panel_binds_visible_folder_and_own_window() {
+    let (root, host) = fixture();
+    let panel = host.favor_folder_create(&json!({"title":"project"})).unwrap();
+    let folder = panel["id"].as_str().unwrap();
+    let file = root.path().join("document");
+    fs::write(&file, "local").unwrap();
+    let id = favorite_ref(&host, vec![path_str(&file)], Some(folder));
+    let elsewhere = favorite_ref(&host, vec![path_str(&file)], None);
+    {
+        let mut inner = host.inner.lock();
+        inner.panel_hwnd = 202;
+        inner.panel_web_view_ready = true;
+        inner.ui.panel_visible = true;
+        inner.ui.panel_folder_id = Some(folder.into());
+        inner.ui.panel_spa_overlay_open = false;
+        inner.window_visible = false;
+        inner.clipboard_web_view_ready = false;
+        inner.config.mask_sensitive_text = false;
+        inner.last_non_host_fg = 0;
+    }
+    let revision = host.favorite_drag_revision().unwrap();
+    let mask = host.macos_finder_epoch().unwrap();
+    let menu = FavoriteMenu { revision: &revision, mask, folder_for: Some("File") };
+    let ticket = host.capture_native_panel_action(None).unwrap();
+    let origin = FinderOrigin::Panel(&ticket, folder, menu);
+    let mut ran = false;
+    host.dispatch_finder(Source::Favorite(&id), origin, || {}, |cmd| {
+        ran = true;
+        assert_eq!(cmd.get_program(), OsStr::new("/usr/bin/open"));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [
+            OsStr::new("-b"), OsStr::new("com.apple.finder"), root.path().as_os_str(),
+        ]);
+        Ok(())
+    }).unwrap();
+    assert!(ran);
+    assert!(host.macos_reveal_panel_favorite(&id, folder, &revision, mask, None, &ticket).is_err());
+    assert!(host.dispatch_finder(Source::Favorite(&elsewhere), origin, || {}, reject).is_err());
+    assert!(host.dispatch_finder(
+        Source::Favorite(&id), FinderOrigin::Panel(&ticket, "other", menu), || {}, reject,
+    ).is_err());
+    for retired in ["mask", "display", "folder", "hide"] {
+        let ticket = host.capture_native_panel_action(None).unwrap();
+        let origin = FinderOrigin::Panel(&ticket, folder, menu);
+        let mut checked = false;
+        assert!(host.dispatch_finder(Source::Favorite(&id), origin, || {
+            checked = true;
+            let mut inner = host.inner.lock();
+            match retired {
+                "mask" => inner.config.mask_sensitive_text = true,
+                "display" => inner.chrome_presentation_epochs[1] += 1,
+                "folder" => inner.ui.panel_folder_id = Some("gone".into()),
+                _ => inner.ui.panel_visible = false,
+            }
+        }, reject).is_err());
+        assert!(checked, "{retired}");
+        let mut inner = host.inner.lock();
+        inner.ui.panel_folder_id = Some(folder.into());
+        inner.config.mask_sensitive_text = false;
+    }
+}
+
 #[test]
 fn macos_file_preview_menu_rejects_a_filtered_group_without_touching_files() {
     let (_root, host) = fixture();

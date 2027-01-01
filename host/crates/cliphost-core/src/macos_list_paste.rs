@@ -160,7 +160,7 @@ impl HostState {
 
 // The panel has its own lifetime and adjacency. Never acquire a clipboard
 // window hold, a target or a replacement folder for a panel click.
-struct PanelSource {
+pub(in crate::host) struct PanelSource {
     request: NativePanelPasteRequest,
     paths: AppPaths,
     roots: Vec<String>,
@@ -178,7 +178,7 @@ impl PanelSource {
         Ok(config.root_children)
     }
 
-    fn contains(rows: &[FavorRecord], folder: &str, ids: &[String]) -> bool {
+    pub(in crate::host) fn contains(rows: &[FavorRecord], folder: &str, ids: &[String]) -> bool {
         let by_id: HashMap<_, _> = rows.iter().map(|f| (f.id.as_str(), f)).collect();
         if by_id.len() != rows.len()
             || ids.iter().any(|id| by_id.get(id.as_str()).is_none_or(|row| row.is_folder))

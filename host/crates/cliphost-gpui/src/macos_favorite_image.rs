@@ -98,10 +98,18 @@ impl HistoryConfirmation {
         plan: &cliphost_core::host::MacHistoryImage,
     ) -> Option<Self> {
         let (png, ext, w, h, size) = plan.preview();
-        let info = dimensions(ext, w, h, size);
+        let info = if plan.image_count() == 1 {
+            dimensions(ext, w, h, size)
+        } else {
+            tr(
+                "{} 张图片 · 按文件顺序逐条保存 · GIF 预览首帧",
+                "{} images · Saved separately in file order · GIF previews show the first frame",
+            )
+            .replace("{}", &plan.image_count().to_string())
+        };
         let warning = tr(
             "另存原图到剪贴板历史，保留原文件记录，不更改系统剪贴板。原图可能含位置等元数据。副本也受历史清理设置影响。",
-            "The original file entry stays in History. The copy may include metadata such as location and is subject to history cleanup. The clipboard stays unchanged.",
+            "The original file entry stays in History. Copies may include location metadata and are subject to history cleanup. The clipboard stays unchanged.",
         );
         let token = crate::menu::next_lease();
         let answer = begin_sheet(window, token, png, &format!("{info}\n\n{warning}"))?;

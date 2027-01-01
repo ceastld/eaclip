@@ -227,10 +227,24 @@ async fn save_history_image(
         return Ok(false);
     }
     let worker = host.clone();
-    let plan = cx
-        .background_executor()
-        .spawn(async move { offer.prepare(&worker, clicked) })
-        .await?;
+    let plan = if let Some((paths, eligible, batch)) = offer.group_choices() {
+        let _hold = offer.hold_menu(host)?;
+        let Some((indices, picked)) =
+            crate::macos_file_preview::choose_history_images(paths, eligible, batch).await
+        else {
+            return Ok(false);
+        };
+        if !current(cx) {
+            return Ok(false);
+        }
+        cx.background_executor()
+            .spawn(async move { offer.prepare_selection(&worker, picked, &indices) })
+            .await?
+    } else {
+        cx.background_executor()
+            .spawn(async move { offer.prepare(&worker, clicked) })
+            .await?
+    };
     if !current(cx) || !plan.current(host) {
         return Ok(false);
     }
@@ -1005,21 +1019,23 @@ impl ClipboardPreview {
                 if prepared.is_none() {
                     actions.retain(|entry| *entry != action);
                 } else if !masked {
-                    if let Some(path) = item
-                        .file_preview
-                        .as_ref()
-                        .and_then(Candidate::history_image_path)
-                    {
-                        let (worker, id, path, ticket) = (
-                            host.clone(),
-                            item.id.clone(),
-                            path.to_owned(),
-                            request.clone(),
-                        );
+                    let single = item.file_preview.as_ref()
+                        .and_then(Candidate::history_image_path).map(str::to_owned);
+                    let group = prepared.as_ref().and_then(|p| p.group_paths()).map(<[_]>::to_vec);
+                    if single.is_some() || group.is_some() {
+                        let (worker, id, ticket) = (host.clone(), item.id.clone(), request.clone());
                         save_image = cx
                             .background_executor()
                             .spawn(async move {
-                                worker.macos_history_image_offer(&id, &path, lease, &ticket)
+                                match (single, group) {
+                                    (Some(path), None) => worker.macos_history_image_offer(
+                                        &id, &path, lease, &ticket,
+                                    ),
+                                    (None, Some(paths)) => worker.macos_history_image_group_offer(
+                                        &id, &paths, lease, &ticket,
+                                    ),
+                                    _ => None,
+                                }
                             })
                             .await;
                         if save_image.is_some() {

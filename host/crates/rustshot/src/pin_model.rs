@@ -499,9 +499,10 @@ pub fn size(image: (u32, u32), zoom: f32) -> (u32, u32) {
     )
 }
 pub fn fit(image: (u32, u32), work: Placement) -> f32 {
-    (work.width.saturating_sub(32) as f32 / image.0.max(1) as f32)
-        .min(work.height.saturating_sub(32) as f32 / image.1.max(1) as f32)
-        .clamp(0.0001, 1.)
+    crate::pin_fit::fit(
+        (image.0.into(), image.1.into()),
+        (work.width.into(), work.height.into()),
+    )
 }
 /// 长截图贴图的窗口左上角：倍率与普通贴图同样适应工作区，滚动方向在工作区居中，
 /// 另一方向对齐原选区中线（未缩小时即原选区位置），再收进工作区。

@@ -29,6 +29,53 @@ enum Source<'a> {
     Favorite(&'a str),
 }
 
+#[derive(Clone, Copy)]
+struct FavoriteMenu<'a> {
+    revision: &'a str,
+    mask: u64,
+    // None selects all stored references. Opening a folder additionally
+    // binds the displayed row type, never an arbitrary path from the UI.
+    folder_for: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum FinderOrigin<'a> {
+    Record(&'a NativeRevealRequest),
+    Hover(&'a NativeRevealRequest, &'a FileGroup, usize),
+    Favorite(&'a NativeRevealRequest, FavoriteMenu<'a>),
+    Panel(&'a NativePanelPasteRequest, &'a str, FavoriteMenu<'a>),
+}
+
+impl FavoriteMenu<'_> {
+    fn snapshot(
+        self,
+        db: &AppStore,
+        paths: &AppPaths,
+        id: &str,
+        panel: Option<&str>,
+    ) -> Result<((u64, i64), Vec<String>), String> {
+        if id.is_empty() || self.revision.is_empty() || db.is_core_store()
+            || favorites_drag::has_pending_recovery(paths)
+        {
+            return Err(unavailable());
+        }
+        let changes = db.change_stamp().map_err(|_| unavailable())?;
+        let roots = macos_favorite_clipboard::root_order(paths).map_err(|_| unavailable())?;
+        let rows = db.list_favors().map_err(|_| unavailable())?;
+        // Keep shared folder edges, the unfiled page and root semantics
+        // identical to panel copy. The main page may show search results.
+        if favorites_drag::snapshot_revision(&rows, &roots).map_err(|_| unavailable())? != self.revision
+            || panel.is_some_and(|folder| {
+                !macos_list_paste::PanelSource::contains(&rows, folder, &[id.to_owned()])
+            })
+            || db.change_stamp().map_err(|_| unavailable())? != changes
+        {
+            return Err(unavailable());
+        }
+        Ok((changes, roots))
+    }
+}
+
 impl<'a> Source<'a> {
     fn history(params: &'a Value) -> Result<Self, String> {
         if params.as_object().map(|obj| obj.len()) != Some(2) {
@@ -546,6 +593,45 @@ impl HostState {
         self.reveal_in_finder(Source::Favorite(id), request)
     }
 
+    /// Capture while constructing the menu. Masking and unmasking again
+    /// must not re-enable a choice made against an earlier presentation.
+    pub fn macos_finder_epoch(&self) -> Option<u64> {
+        let inner = self.inner.lock();
+        (!inner.macos_isolated_core && !inner.config.mask_sensitive_text)
+            .then_some(inner.macos_mask_epoch)
+    }
+
+    pub fn macos_reveal_favorite(
+        &self,
+        id: &str,
+        revision: &str,
+        mask: u64,
+        folder_for: Option<&str>,
+        request: &NativeRevealRequest,
+    ) -> Result<Value, String> {
+        self.allow_finder()?;
+        let menu = FavoriteMenu { revision, mask, folder_for };
+        self.dispatch_finder(
+            Source::Favorite(id), FinderOrigin::Favorite(request, menu), || {}, Self::run_finder,
+        )
+    }
+
+    pub fn macos_reveal_panel_favorite(
+        &self,
+        id: &str,
+        folder: &str,
+        revision: &str,
+        mask: u64,
+        folder_for: Option<&str>,
+        request: &NativePanelPasteRequest,
+    ) -> Result<Value, String> {
+        self.allow_finder()?;
+        let menu = FavoriteMenu { revision, mask, folder_for };
+        self.dispatch_finder(
+            Source::Favorite(id), FinderOrigin::Panel(request, folder, menu), || {}, Self::run_finder,
+        )
+    }
+
     pub(in crate::host) fn allow_finder(&self) -> Result<(), String> {
         self.require_external_effects("reveal files in Finder")?;
         if cfg!(test)
@@ -592,9 +678,15 @@ impl HostState {
             .parent()
             .and_then(Path::to_str)
             .ok_or_else(unavailable)?;
+        Self::pin_finder_directory(folder)
+    }
+
+    fn pin_finder_directory(folder: &str) -> Result<(&str, File), String> {
         // A directory named *.app is launchable, even if the source was a
         // plain file. Never ask Launch Services to open that directory.
-        if folder.to_ascii_lowercase().ends_with(".app") {
+        if Path::new(folder).file_name().and_then(|s| s.to_str())
+            .is_none_or(|leaf| leaf.to_ascii_lowercase().ends_with(".app"))
+        {
             return Err(unavailable());
         }
         let handle = macos_local_paths::pin_paths(&[folder.to_owned()], Some(true))?
@@ -642,7 +734,7 @@ impl HostState {
             Source::History(&group.id)
         };
         let request = self.hold_native_reveal(group.request.clone(), None)?;
-        self.dispatch_finder(source, &request, Some((group, index)), after_read, run)
+        self.dispatch_finder(source, FinderOrigin::Hover(&request, group, index), after_read, run)
             .map(|_| ())
     }
 
@@ -662,19 +754,50 @@ impl HostState {
         after_read: impl FnOnce(),
         run: impl FnOnce(Command) -> Result<(), String>,
     ) -> Result<Value, String> {
-        self.dispatch_finder(source, request, None, after_read, run)
+        self.dispatch_finder(source, FinderOrigin::Record(request), after_read, run)
     }
 
     fn dispatch_finder(
         &self,
         source: Source<'_>,
-        request: &NativeRevealRequest,
-        member: Option<(&FileGroup, usize)>,
+        origin: FinderOrigin<'_>,
         after_read: impl FnOnce(),
         run: impl FnOnce(Command) -> Result<(), String>,
     ) -> Result<Value, String> {
+        let (member, menu, panel) = match origin {
+            FinderOrigin::Record(_) => (None, None, None),
+            FinderOrigin::Hover(_, group, index) => (Some((group, index)), None, None),
+            FinderOrigin::Favorite(_, menu) => (None, Some(menu), None),
+            FinderOrigin::Panel(_, folder, menu) => (None, Some(menu), Some(folder)),
+        };
+        let started = Instant::now();
+        let (store, paths) = {
+            let inner = self.inner.lock();
+            (inner.store.clone(), inner.paths.clone())
+        };
         let verify = || {
-            self.verify_native_reveal(request)?;
+            match origin {
+                FinderOrigin::Panel(request, folder, _) => {
+                    let inner = self.inner.lock();
+                    if self.macos_panel_copy_folder_locked(&inner, request) != Some(folder)
+                        || inner.native_reveal_in_flight != 0
+                    {
+                        return Err(unavailable());
+                    }
+                }
+                FinderOrigin::Record(request) | FinderOrigin::Hover(request, ..)
+                | FinderOrigin::Favorite(request, _) => self.verify_native_reveal(request)?,
+            }
+            if let Some(menu) = menu {
+                let inner = self.inner.lock();
+                if inner.config.mask_sensitive_text || inner.macos_isolated_core
+                    || inner.macos_mask_epoch != menu.mask || inner.native_context_menu.is_some()
+                    || inner.ole_drag_active || inner.native_incoming_drag.is_some()
+                    || !Arc::ptr_eq(&store, &inner.store) || started.elapsed() >= Duration::from_secs(10)
+                {
+                    return Err(unavailable());
+                }
+            }
             if member.is_some_and(|(group, _)| !owns_preview(&group.origin, &self.inner.lock())) {
                 return Err(unavailable());
             }
@@ -686,12 +809,24 @@ impl HostState {
             Ok(())
         };
         verify()?;
-        let (store, paths) = {
-            let inner = self.inner.lock();
-            (inner.store.clone(), inner.paths.clone())
-        };
         let image_paths = member.is_none().then_some(&paths);
-        let selected = source.read(&store.lock(), image_paths)?;
+        let snapshot = if let Some(menu) = menu {
+            let Source::Favorite(id) = &source else { return Err(unavailable()) };
+            let _settings = self.settings_operation.try_lock().ok_or_else(unavailable)?;
+            Some(menu.snapshot(&store.lock(), &paths, id, panel)?)
+        } else {
+            None
+        };
+        let read = || {
+            let db = store.lock();
+            if let Some((changes, _)) = &snapshot {
+                if db.change_stamp().map_err(|_| unavailable())? != *changes {
+                    return Err(unavailable());
+                }
+            }
+            source.read(&db, image_paths)
+        };
+        let selected = read()?;
         verify()?;
         // Pin the whole selection until dispatch. Bound descriptor use and
         // never silently reveal just the first few paths of a longer record.
@@ -718,38 +853,73 @@ impl HostState {
             Some((group, index)) => std::slice::from_ref(selected.member(group, index)?),
             None => selected.files.as_slice(),
         };
+        let folder_for = menu.and_then(|menu| menu.folder_for);
+        if (folder_for.is_some() && files.len() != 1)
+            || (menu.is_some() && files.iter().collect::<HashSet<_>>().len() != files.len())
+        {
+            return Err(unavailable());
+        }
+        // A legacy selection (-R) can locate a bundle without launching it.
+        // New panel/file navigation follows the same private-name restrictions
+        // as explicit file previews. Managed images already passed the library guard.
+        if (panel.is_some() || folder_for.is_some()) && selected.kind == ClipKind::FileClipItem
+            && files.iter().any(|path| !can_reveal_member(path.trim_end_matches('/')))
+        {
+            return Err(unavailable());
+        }
         let pinned = files
             .iter()
             .map(|raw| open(raw))
             .collect::<Result<Vec<_>, _>>()?;
-        let stamp = || -> Result<_, String> {
-            let m = pinned[0].metadata().map_err(|_| unavailable())?;
-            Ok((m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+        let stamps = || {
+            pinned.iter().map(macos_local_paths::Stamp::read).collect::<Result<Vec<_>, _>>()
         };
-        let before = member.map(|_| stamp()).transpose()?;
-        // Match the desktop history command: use the first path in the
-        // first selected record. Never accept a parent supplied by the UI.
+        let before = (member.is_some() || menu.is_some()).then(stamps).transpose()?;
+        // Only history intentionally chooses the first parent of a group.
+        // A single directory reference opens that directory, not its parent.
         let parent = if matches!(&source, Source::ContainingFolder(_)) {
             Some(Self::pin_finder_folder(
                 selected.files.first().ok_or_else(unavailable)?,
             )?)
+        } else if let Some(kind) = folder_for {
+            let directory = pinned[0].metadata().map_err(|_| unavailable())?.is_dir();
+            Some(match (kind, selected.kind, directory) {
+                ("Directory", ClipKind::FileClipItem, true) => Self::pin_finder_directory(&files[0])?,
+                ("File", ClipKind::FileClipItem, false) | ("Image", ClipKind::ImageClipItem, false) => {
+                    Self::pin_finder_folder(&files[0])?
+                }
+                _ => return Err(unavailable()),
+            })
         } else {
             None
         };
         after_read();
         verify()?;
-        if selected != source.read(&store.lock(), image_paths)? {
+        if selected != read()? {
             return Err(unavailable());
+        }
+        if let Some((changes, roots)) = &snapshot {
+            let _settings = self.settings_operation.try_lock().ok_or_else(unavailable)?;
+            if favorites_drag::has_pending_recovery(&paths)
+                || macos_favorite_clipboard::root_order(&paths).map_err(|_| unavailable())? != *roots
+                || store.lock().change_stamp().map_err(|_| unavailable())? != *changes
+            {
+                return Err(unavailable());
+            }
         }
         for (path, original) in files.iter().zip(&pinned) {
             let a = original.metadata().map_err(|_| unavailable())?;
             let b = open(path)?.metadata().map_err(|_| unavailable())?;
-            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            if (a.dev(), a.ino()) != (b.dev(), b.ino())
+                || (menu.is_some() && path.ends_with('/') && !a.is_dir())
+            {
                 return Err(unavailable());
             }
         }
-        if member.map(|_| stamp()).transpose()? != before {
-            return Err(unavailable());
+        if let Some(before) = before {
+            if stamps()? != before {
+                return Err(unavailable());
+            }
         }
         // Every argument is a validated absolute path, never a URL, option
         // or shell expression. -R asks Finder to select, even for .app files.

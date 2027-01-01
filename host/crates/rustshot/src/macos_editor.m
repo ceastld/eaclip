@@ -39,6 +39,7 @@ static int rsePresent(id source, uint32_t display, RSERegionAction *region,
 typedef struct { double x, y, width, height; } RSEFrame;
 extern RSEFrame rustshot_editor_fit(RSEFrame, uint32_t, uint32_t);
 extern RSEFrame rustshot_editor_crop(double, double, double, double, uint32_t, uint32_t);
+extern uint32_t rustshot_editor_annotation_shortcut(uint16_t, bool, bool, bool, bool);
 extern uint32_t rustshot_editor_crop_edges(RSEFrame, CGPoint, uint32_t, uint32_t, double);
 extern RSEFrame rustshot_editor_resize_crop(RSEFrame, uint32_t, CGPoint, CGPoint, uint32_t, uint32_t, bool);
 extern RSEFrame rustshot_editor_wheel_crop(RSEFrame, uint32_t, uint32_t, int32_t);
@@ -395,6 +396,7 @@ typedef struct {
 // 256 pointers and preserves exact z-order, even for a discontiguous selection.
 @interface RSEChange : NSObject
 @property(copy) NSArray<RSEMark *> *before, *after, *oldPicks, *nextPicks;
+@property(copy) NSArray<NSNumber *> *clearedScope;
 @property(strong) RSWatermark *oldWatermark, *nextWatermark;
 @property BOOL finishChange;
 @property RSFStyle oldFinish, nextFinish;
@@ -3182,8 +3184,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         @[@"circle", rseBarText(@"圆形",@"Ellipse"),
           rseBarText(@"椭圆 · ⇧ 画正圆",@"Ellipse · Hold ⇧ to draw a circle")],
         @[@"textformat", rseBarText(@"文字",@"Text"),
-          rseBarText(@"文字 X · ⇧↩ 换行，V 双击修改文字、字号和样式",
-              @"Text X · ⇧↩ adds a line. Press V and double-click to edit text, size and style")],
+          rseBarText(@"文字 X · ⇧↩ 换行，V 双击或单选后按 F2 修改文字、字号和样式",
+              @"Text X · ⇧↩ adds a line. In V, double-click or select a label and press F2 to edit.")],
         @[@"1.circle", rseBarText(@"序号",@"Number"),
           rseBarText(@"连续编号 N · 可设置字体、字号和粗体",@"Number N · Set font, size and bold for sequential numbers")],
         @[@"square.grid.3x3.fill", rseBarText(@"马赛克",@"Mosaic"),
@@ -4119,6 +4121,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         return;
     }
     self.marks = forward ? change.after : change.before;
+    if (!forward && change.clearedScope.count && self.tool == RSEEdit)
+        self.groupScope = change.clearedScope;
     rseRepairGroupScope(self);
     self.picks = self.tool == RSEEdit ? rseGroupSelection(self,forward ? change.nextPicks : change.oldPicks) : nil;
     if (!rseTextSelectionSafe(self.picks,self.marks)) self.picks = nil;
@@ -4232,6 +4236,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self updateMarks:marks picks:picks wheel:nil];
 }
 - (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks wheel:(RSEWheelBurst *)wheel {
+    [self updateMarks:marks picks:picks wheel:wheel clearedScope:nil];
+}
+- (void)updateMarks:(NSArray<RSEMark *> *)marks picks:(NSArray<RSEMark *> *)picks
+              wheel:(RSEWheelBurst *)wheel clearedScope:(NSArray<NSNumber *> *)scope {
     if (!marks || [marks isEqualToArray:self.marks]) return;
     if (!rseGroupedPositions(self,picks)) {
         [self refresh];
@@ -4257,6 +4265,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     change.after = marks;
     change.oldPicks = self.picks;
     change.nextPicks = picks;
+    change.clearedScope = scope;
     wheel.change = change;
     [self recordChange:change];
 }
@@ -4892,10 +4901,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
 }
 - (void)confirmStitch:(NSString *)message button:(NSString *)button then:(dispatch_block_t)accepted {
+    [self confirmCanvasAction:rseBarText(@"拼接成品",@"Stitched Image") message:message button:button then:accepted];
+}
+- (void)confirmCanvasAction:(NSString *)title message:(NSString *)message
+                     button:(NSString *)button then:(dispatch_block_t)accepted {
     RSEWindow *owner = (RSEWindow *)self.window;
     if (!owner || owner.attachedSheet || owner.contentView != self) return;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = rseBarText(@"拼接成品",@"Stitched Image");
+    alert.messageText = title;
     alert.informativeText = message;
     [alert addButtonWithTitle:rseBarText(@"取消",@"Cancel")];
     [alert addButtonWithTitle:button];
@@ -7350,6 +7363,80 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         self.copiedScope = self.groupScope;
     }
 }
+- (BOOL)canChangeAnnotations {
+    return self.source && self.canArrangeTools && !NSIsEmptyRect(self.selection) &&
+        !self.bar.hidden && !self.pinAccess.revoked && !self.regionAction && !self.automatic &&
+        !self.marquee && !self.textPress && !self.stitchJob && !self.rendering;
+}
+- (BOOL)canReopenText {
+    return self.canChangeAnnotations && self.tool == RSEEdit && self.picks.count == 1 &&
+        rseTextCoreSafe(self,self.picked) && rseTextAccessible(self.picked,self.marks);
+}
+- (NSArray *)annotationContext {
+    // The crop and group can change independently of annotation history.
+    return @[@(self.editRevision),@(self.tool),[NSValue valueWithRect:self.selection],
+             (id)self.shape ?: NSNull.null,self.groupScope ?: @[],self.picks ?: @[]];
+}
+- (NSArray<RSEMark *> *)marksAfterClear {
+    if (!self.canChangeAnnotations || !self.marks.count) return nil;
+    NSMutableArray *keep = [NSMutableArray array];
+    for (RSEMark *mark in self.marks) {
+        // Clear also covers clipped objects and effects. Select All deliberately
+        // skips them. Keep all protection layers, in their original order.
+        if (rseProtected(mark) || !rseInGroup(mark,self.groupScope)) [keep addObject:mark];
+    }
+    return keep.count == self.marks.count ? nil : keep.copy;
+}
+- (void)performAnnotationCommand:(NSInteger)tag {
+    if (!self.canChangeAnnotations) return;
+    if (tag == RSEBarEditText) {
+        if (self.canReopenText) [self editText:self.picked replacing:YES];
+        else self.hint.stringValue = rseBarText(@"请按 V 单选一条完整可见且未被遮挡的文字。组内文字请先进入组合。",
+            @"Press V and select one visible, unprotected label. Enter its group first if needed.");
+        return;
+    }
+    if (tag != RSEBarClearMarks) return;
+    NSArray *next = self.marksAfterClear;
+    if (!next) {
+        self.hint.stringValue = rseBarText(@"当前范围没有可清空的普通标注，保护层已保留。",
+            @"No annotations to clear here. Redactions are preserved.");
+        return;
+    }
+    NSArray *context = self.annotationContext, *before = self.marks;
+    NSString *title = self.groupScope.count ?
+        rseBarText(@"清空当前组和子组的普通标注？",@"Clear annotations in this group and its subgroups?") :
+        rseBarText(@"清空整个画布的普通标注？",@"Clear annotations across the entire canvas?");
+    NSString *message = [NSString stringWithFormat:rseBarText(
+        @"将移除 %lu 项标注，包括普通填充形状、放大镜、聚光灯和选区外的标注。保留实心遮盖、马赛克、模糊、局部填充、水印和裁剪。可按 ⌘Z 撤销。",
+        @"This removes %lu annotations, including filled shapes, magnifiers, spotlights and annotations outside the crop. Solid covers, mosaics, blurs, local fills, watermarks and the crop stay in place. Press ⌘Z to undo."),
+        (unsigned long)(before.count-next.count)];
+    __weak RSECanvas *weak = self;
+    [self confirmCanvasAction:title message:message button:rseBarText(@"清空普通标注",@"Clear Annotations") then:^{
+        RSECanvas *view = weak;
+        if (!view.canChangeAnnotations || view.marks != before || ![context isEqual:view.annotationContext] ||
+            ![next isEqualToArray:view.marksAfterClear]) return;
+        view.parameterWheel = nil;
+        view.finishClick = (RSEFinishClick){0};
+        [view updateMarks:next picks:nil wheel:nil clearedScope:view.groupScope];
+    }];
+}
+- (void)chooseAnnotationCommand:(NSMenuItem *)item {
+    if (item.enabled && [item.representedObject isEqual:self.annotationContext])
+        [self performAnnotationCommand:item.tag];
+}
+- (NSMenuItem *)annotationItem:(NSInteger)tag {
+    BOOL edit = tag == RSEBarEditText;
+    NSString *title = edit ? rseBarText(@"编辑文字…    F2",@"Edit Text…    F2") :
+        self.groupScope.count ? rseBarText(@"清空组内标注（保留遮挡）…    ⇧⌫",@"Clear Group Annotations (Keep Redactions)…    ⇧⌫") :
+        rseBarText(@"清空画布标注（保留遮挡）…    ⇧⌫",@"Clear Canvas Annotations (Keep Redactions)…    ⇧⌫");
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(chooseAnnotationCommand:) keyEquivalent:@""];
+    item.target = self;
+    item.tag = tag;
+    item.enabled = edit ? self.canReopenText : self.marksAfterClear != nil;
+    item.representedObject = self.annotationContext;
+    item.image = rseSharedIcon(@(tag));
+    return item;
+}
 - (void)chooseObjectAction:(NSMenuItem *)item {
     if (!item.enabled || ![item.representedObject isEqual:@[@(self.editRevision),self.groupScope ?: @[],
             self.picks ?: @[],self.copiedMarks ?: @[]]]) return;
@@ -7394,6 +7481,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     all.target = self;
     all.representedObject = snapshot;
     all.enabled = self.marks.count > 0;
+    if (self.picked.tool == RSEText) [menu addItem:[self annotationItem:RSEBarEditText]];
     [menu addItem:NSMenuItem.separatorItem];
     for (NSInteger i=0; i<(NSInteger)titles.count; ++i) {
         if (i == RSEObjectRaise || i == RSEObjectDelete || i == RSEObjectGroup || i == RSEObjectLeft15)
@@ -7411,6 +7499,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if (i >= RSEObjectRaise && i <= RSEObjectBack)
             item.enabled = rseOrdered(self.marks,self.picks,(RSEObjectAction)i) != nil;
     }
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[self annotationItem:RSEBarClearMarks]];
     return menu;
 }
 - (void)press:(NSButton *)sender {
@@ -7728,6 +7818,17 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                 if (!self.regionDragging) self.bar.hidden = self.hint.hidden = !self.bar.hidden;
                 return;
             default: [super keyDown:event]; return;
+        }
+    }
+    if (!self.draft) {
+        uint32_t shortcut = rustshot_editor_annotation_shortcut(event.keyCode,
+            (flags & NSEventModifierFlagShift) != 0,(flags & ~NSEventModifierFlagShift) != 0,
+            event.isARepeat,self.chosenVertex != nil);
+        if (shortcut) {
+            if (self.window && !self.window.isKeyWindow) return;
+            if (shortcut == 1) [self performAnnotationCommand:RSEBarClearMarks];
+            if (shortcut == 2) [self performAnnotationCommand:RSEBarEditText];
+            return;
         }
     }
     if (!(event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
@@ -12898,6 +12999,168 @@ static int rseSmokeRotation(id source) {
 
 // Drive the production V-tool, object menu and pin reconstruction on a real
 // offscreen canvas. The two lines cross an unrelated layer in the paint stack.
+// Keep production dispatch, text validation and undo. Only presentation of
+// the two sheets is intercepted so there is no window or clipboard traffic.
+@interface RSEAnnotationProbe : RSECanvas
+@property(copy) dispatch_block_t approval;
+@property(copy) NSString *notice;
+@property(strong) RSETextForm *form;
+@end
+@implementation RSEAnnotationProbe
+- (void)confirmCanvasAction:(NSString *)title message:(NSString *)message
+                     button:(NSString *)button then:(dispatch_block_t)accepted {
+    self.notice = message;
+    self.approval = accepted;
+}
+- (void)approveClear {
+    dispatch_block_t accepted = self.approval;
+    self.approval = nil;
+    if (accepted) accepted();
+}
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing press:(RSETextPress *)press {
+    self.form = editing ? [self textFormFor:mark replacing:YES press:press] : nil;
+}
+@end
+
+static NSEvent *rseAnnotationKey(unsigned short code, NSEventModifierFlags flags, BOOL repeat) {
+    unichar key = code == 120 ? NSF2FunctionKey : code == 117 ? NSDeleteFunctionKey : 0x7f;
+    NSString *chars = [NSString stringWithCharacters:&key length:1];
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:0 windowNumber:0 context:nil characters:chars charactersIgnoringModifiers:chars
+        isARepeat:repeat keyCode:code];
+}
+
+static int rseSmokeAnnotationShortcuts(id source) {
+    RSEAnnotationProbe *v = [[RSEAnnotationProbe alloc] initWithFrame:NSMakeRect(0,0,880,620)];
+    v.source = source;
+    [v configure];
+    [v invoke:RSEEdit];
+    RSEMark *one = rseEffectFixture(RSEText,NSMakePoint(80,80),NSMakePoint(80,80));
+    one.label = @"One";
+    RSEMark *two = rseEffectFixture(RSEText,NSMakePoint(240,130),NSMakePoint(240,130));
+    two.label = @"Two";
+    v.marks = @[one,two];
+    v.picks = @[one];
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    RSEBarButton *button = (RSEBarButton *)[v visibleCommand:RSEBarEditText];
+    NSMenuItem *stale = [v.objectMenu itemWithTag:RSEBarEditText];
+    if (!button.image || !button.enabled || !stale.enabled || ![button.toolTip containsString:@"F2"]) return 3400;
+    [v pressStripButton:button];
+    if (![v.form.input.string isEqual:@"One"] || [v.form result:NSModalResponseCancel] || v.history.count) return 3401;
+    v.form = nil;
+    v.picks = @[two];
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    [v pressStripButton:button];
+    [v chooseAnnotationCommand:stale];
+    [v keyDown:rseAnnotationKey(120,NSEventModifierFlagFunction,YES)];
+    if (v.form || v.history.count) return 3402;
+    NSEvent *f2 = rseAnnotationKey(120,NSEventModifierFlagFunction,NO);
+    [v keyDown:f2];
+    if (![v.form.input.string isEqual:@"Two"]) return 3403;
+    v.form.input.string = @"Three";
+    [v.form refreshDraft:nil];
+    [v applyText:[v.form result:NSModalResponseOK] replacing:two];
+    if (v.history.count != 1 || ![v.picked.label isEqual:@"Three"] || v.marks.firstObject != one) return 3404;
+    [v invoke:RSEUndo];
+    if (v.marks.lastObject != two) return 3405;
+    v.form = nil;
+    v.picks = @[one,two];
+    [v keyDown:f2];
+    if (v.form) return 3406;
+    v.picks = @[two];
+    [v commitRectangle:NSMakeRect(0,0,128,96)];
+    [v keyDown:f2];
+    if (v.form || v.canReopenText) return 3424;
+    [v commitRectangle:v.full];
+    RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(12,12),NSMakePoint(44,40));
+    RSEMark *masked = [one copy];
+    masked.start = masked.end = NSMakePoint(18,18);
+    v.marks = @[masked,cover];
+    v.picks = @[masked];
+    [v keyDown:f2];
+    if (v.form || [v.objectMenu itemWithTag:RSEBarEditText].enabled) return 3407;
+
+    RSEAnnotationProbe *w = [[RSEAnnotationProbe alloc] initWithFrame:NSMakeRect(0,0,420,360)];
+    w.overlay = YES;
+    w.source = source;
+    [w configure];
+    [w commitRectangle:w.full];
+    [w invoke:RSEEdit];
+    RSEMark *child = [one copy];
+    child.groupPath = @[@10,@20];
+    RSEMark *nested = [two copy];
+    nested.groupPath = @[@10,@20,@30];
+    RSEMark *sibling = rseEffectFixture(RSELine,NSMakePoint(130,210),NSMakePoint(300,210));
+    sibling.groupPath = @[@10];
+    RSEMark *lens = rseEffectFixture(RSELens,NSMakePoint(80,12),NSMakePoint(112,48));
+    RSEMark *light = rseEffectFixture(RSESpotlight,NSMakePoint(90,50),NSMakePoint(120,80));
+    NSArray *original = @[cover,child,sibling,nested,lens,light];
+    w.marks = original;
+    w.picks = @[child];
+    [w keyDown:f2];
+    if (w.form) return 3408; // cannot reach inside a closed group
+    w.groupScope = child.groupPath;
+    [w refresh];
+    [w layoutSubtreeIfNeeded];
+    [w chooseAnnotationCommand:[w.objectMenu itemWithTag:RSEBarEditText]];
+    if (![w.form.input.string isEqual:@"One"] || ![w visibleCommand:RSEBarEditText].enabled ||
+        !NSContainsRect(w.bounds,w.captureBar.properties.frame)) return 3409;
+    w.form = nil;
+    w.picks = @[child,nested];
+    NSEvent *clear = rseAnnotationKey(51,NSEventModifierFlagShift,NO);
+    [w keyDown:rseAnnotationKey(117,NSEventModifierFlagShift,YES)];
+    if (w.approval || w.history.count) return 3410;
+    [w keyDown:clear];
+    if (!w.approval || ![w.notice containsString:@"⌘Z"] || w.history.count) return 3411;
+    w.approval = nil; // cancel the confirmation
+    NSMenuItem *group = [w.objectMenu itemWithTag:RSEBarClearMarks];
+    [w chooseAnnotationCommand:group];
+    if (!w.approval) return 3412;
+    w.groupScope = @[@10];
+    [w approveClear];
+    [w chooseAnnotationCommand:group];
+    if (w.approval || w.history.count || ![w.marks isEqualToArray:original]) return 3413;
+    w.groupScope = child.groupPath;
+    [w keyDown:rseAnnotationKey(117,NSEventModifierFlagFunction|NSEventModifierFlagShift,NO)];
+    [w approveClear];
+    NSArray *outside = @[cover,sibling,lens,light];
+    if (![w.marks isEqualToArray:outside] || ![w.groupScope isEqual:@[@10]] ||
+        w.picked || w.history.count != 1) return 3414;
+    [w invoke:RSEUndo];
+    if (![w.marks isEqualToArray:original] || ![w.groupScope isEqual:child.groupPath] ||
+        ![w.picks isEqualToArray:@[child,nested]]) return 3415;
+    [w invoke:RSERedo];
+    if (![w.marks isEqualToArray:outside] || w.history.count != 1) return 3416;
+    [w invoke:RSEArrow];
+    [w commitRectangle:NSMakeRect(0,0,160,120)];
+    NSMenuItem *whole = [w.captureMoreMenu itemWithTag:RSEBarClearMarks];
+    if (!whole.enabled) return 3417;
+    [w chooseAnnotationCommand:whole];
+    [w commitRectangle:NSMakeRect(0,0,128,96)];
+    [w approveClear];
+    if (w.history.count != 1) return 3418;
+    [w chooseAnnotationCommand:[w.captureMoreMenu itemWithTag:RSEBarClearMarks]];
+    [w approveClear];
+    if (w.history.count != 2 || ![w.marks isEqualToArray:@[cover]] ||
+        [w.captureMoreMenu itemWithTag:RSEBarClearMarks].enabled) return 3419;
+    id output = rseFinalPixels((__bridge CGImageRef)source,w.selection,w.marks,nil,nil,(RSFStyle){0},RSESave);
+    NSData *pixels = rseFinishPixels(rseDecode(rseEncode(output)));
+    if (!rseEffectPixel(pixels,24,24,0,0,0) || !rseEffectPixel(pixels,104,64,255,255,255)) return 3420;
+    [w invoke:RSEUndo];
+    if (![w.marks isEqualToArray:outside] || !NSEqualRects(w.selection,NSMakeRect(0,0,128,96))) return 3421;
+    [w invoke:RSERedo];
+    if (![w.marks isEqualToArray:@[cover]]) return 3422;
+    for (NSNumber *tag in @[@(RSEMosaic),@(RSEMosaicBrush),@(RSEBlur),@(RSEBlurBrush),@(RSELocalFill),@(RSEFillBrush)]) {
+        RSEMark *mask = rseEffectFixture(tag.integerValue,NSMakePoint(22,46),NSMakePoint(45,72));
+        w.marks = @[mask,one,cover];
+        if (![w.marksAfterClear isEqualToArray:@[mask,cover]]) return 3423;
+    }
+    puts("Annotation shortcuts cleared scoped marks, preserved privacy layers and reopened single text with F2.");
+    return 0;
+}
+
 static int rseSmokeGroups(id source) {
     RSESaveProbe *v = [[RSESaveProbe alloc] initWithFrame:NSMakeRect(0,0,880,600)];
     v.source = source;
@@ -14114,6 +14377,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (pinStrokes) return pinStrokes;
             int groups = rseSmokeGroups(source);
             if (groups) return groups;
+            int annotationShortcuts = rseSmokeAnnotationShortcuts(source);
+            if (annotationShortcuts) return annotationShortcuts;
             int vertices = rseSmokePolylineVertices(source);
             if (vertices) return vertices;
             int rotation = rseSmokeRotation(source);
