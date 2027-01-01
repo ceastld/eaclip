@@ -126,6 +126,16 @@
         item.title = rseBarText(@"圆角",@"Corners");
         item.accessibilityLabel = item.toolTip = rseBarText(@"矩形圆角 · 四角联动或分离",
                                                            @"Rectangle corners · Link or separate");
+    } else if (tag == RSEWeight) {
+        item.image = nil;
+        __weak RSECanvas *weak = self;
+        item.secondaryClick = ^{
+            RSECanvas *v = weak;
+            if (!v || !v.canArrangeTools || ![v commandForTag:RSEWeight].enabled) return;
+            RSETool kind = v.picked ? v.picked.tool : v.tool;
+            if (kind == RSEHighlightBox || (v.picks.count && !rseGroupSafe(v,v.picks))) return;
+            [v invoke:RSEWeight];
+        };
     } else if (tag == RSEColour) {
         item.swatch = source.contentTintColor;
         item.image = nil;

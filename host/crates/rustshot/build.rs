@@ -6,6 +6,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_display_filter.h");
         println!("cargo:rerun-if-changed=src/macos_scroll_trim.h");
         println!("cargo:rerun-if-changed=src/macos_editor_wheel.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_parameter.h");
         println!("cargo:rerun-if-changed=src/macos_language.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_record_sync_test.h");

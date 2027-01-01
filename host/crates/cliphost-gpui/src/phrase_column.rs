@@ -780,6 +780,7 @@ impl ClipboardPreview {
                         menu_id.clone(),
                         #[cfg(all(target_os = "macos", feature = "fusion"))]
                         image,
+                        window,
                         cx,
                     );
                 });

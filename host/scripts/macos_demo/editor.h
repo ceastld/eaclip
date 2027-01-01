@@ -375,6 +375,29 @@ int rustshot_editor_demo(void) {
         CGPoint handles[4];
         if (![rect cornerHandles:handles marks:rect.picks]) return 35;
         ecDemoFrame(rect,@"corner",1,handles[0],NO);
+
+        // Exercise the same numeric control and commit as the property bar.
+        // The unconfirmed draft must not affect the selected rectangle.
+        RSEParameterForm *widthForm = rect.parameterForm;
+        BOOL (^setWeight)(RSEParameterForm *) = rect.parameterCommit;
+        if (!widthForm || !setWeight || rect.picked.weight != 5) return 36;
+        [radii removeFromSuperview];
+        host.frame = NSMakeRect(678,110,NSWidth(widthForm.frame)+4,NSHeight(widthForm.frame)+4);
+        [rect addSubview:host];
+        [host.contentView addSubview:widthForm];
+        [widthForm setFrameOrigin:NSMakePoint(1,1)];
+        widthForm.value.stringValue = @"17";
+        [widthForm refreshDraft:nil];
+        [rect layoutSubtreeIfNeeded];
+        if (widthForm.window != window || window.visible || rect.picked.weight != 5) return 37;
+        NSPoint input = [widthForm.value convertPoint:NSMakePoint(NSMidX(widthForm.value.bounds),
+                                                                 NSMidY(widthForm.value.bounds)) toView:rect];
+        ecDemoFrame(rect,@"parameter",0,input,NO);
+        [host removeFromSuperview];
+        if (!setWeight(widthForm) || rect.picked.weight != 17 ||
+            !rseSameCorners(rect.picked.corners,(RSEBoxCorners){{44,8,44,8},1})) return 38;
+        [rect layoutSubtreeIfNeeded];
+        ecDemoFrame(rect,@"parameter",1,NSMakePoint(671,232),NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

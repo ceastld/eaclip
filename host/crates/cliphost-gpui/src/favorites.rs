@@ -2605,15 +2605,16 @@ impl NativeFavoritesView {
         &mut self,
         id: String,
         #[cfg(all(target_os = "macos", feature = "fusion"))] image: Option<SidebarImage>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if self.sidebar.is_some() && self.presented_item(&id).is_some() && !self.busy {
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             if !self.active {
-                self.open_macos_favorites_menu(id, image, cx);
+                self.open_macos_favorites_menu(id, image, window, cx);
             }
             #[cfg(not(all(target_os = "macos", feature = "fusion")))]
-            self.row_menu(id, cx);
+            self.row_menu(id, window, cx);
         }
     }
 
@@ -3143,6 +3144,12 @@ impl NativeFavoritesView {
             self.host.release_native_context_menu(lease);
         }
         if let Some(menu) = self.menu {
+            // Attached panels are retired with their lease. Only the Windows
+            // popup can be presented again using the previous window handle.
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            {
+                self.menu = None;
+            }
             ContextMenuPopup::hide(menu, cx);
         }
     }
@@ -3214,7 +3221,7 @@ impl NativeFavoritesView {
         }));
     }
 
-    fn row_menu(&mut self, id: String, cx: &mut Context<Self>) {
+    fn row_menu(&mut self, id: String, _window: &Window, cx: &mut Context<Self>) {
         let Some(item) = self.action_tree().items.get(&id) else { return; };
         let is_folder = item.is_folder;
         let has_files = !item.file_paths.is_empty();
@@ -3225,7 +3232,7 @@ impl NativeFavoritesView {
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.actions_presented() {
-            self.open_macos_favorites_menu(id, None, cx);
+            self.open_macos_favorites_menu(id, None, _window, cx);
             return;
         }
         let mut entries = Vec::new();
@@ -3270,10 +3277,10 @@ impl NativeFavoritesView {
         cx.notify();
     }
 
-    fn add_menu(&mut self, cx: &mut Context<Self>) {
+    fn add_menu(&mut self, _window: &Window, cx: &mut Context<Self>) {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.active {
-            self.open_macos_favorites_menu(String::new(), None, cx);
+            self.open_macos_favorites_menu(String::new(), None, _window, cx);
             return;
         }
         let mut entries =
@@ -4190,6 +4197,8 @@ impl NativeFavoritesView {
         let generation = self.generation;
         let actions = self.item_toolbar(&item, group.clone(), self.row_width, Some(index), cx);
         let drag_path = self.row_path(index);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let menu_path = drag_path.clone();
         let target_path = drag_path.clone();
         let drop_path = drag_path.clone();
         let decoration = self.drop_decoration(&drag_path);
@@ -4419,10 +4428,17 @@ impl NativeFavoritesView {
             })
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if !this.active || this.generation != generation || this.native_session != hover_session
+                        || !this.visible.get(index).is_some_and(|row| row.id == menu_id)
+                        || this.row_path(index) != menu_path
+                    {
+                        return;
+                    }
                     this.select_occurrence(index);
-                    this.row_menu(menu_id.clone(), cx);
+                    this.row_menu(menu_id.clone(), window, cx);
                 }),
             )
             .into_any_element();
@@ -4534,7 +4550,7 @@ impl NativeFavoritesView {
             )
             .child(
                 button("favorite-add", "plus", false, tr("添加", "Add"))
-                    .on_click(cx.listener(|this, _, _, cx| this.add_menu(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.add_menu(window, cx))),
             )
             .when(cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) && self.host.capture_enabled(), |footer| {
                 #[cfg(all(windows, feature = "fusion"))]
@@ -5049,6 +5065,9 @@ impl Render for NativeFavoritesView {
             };
             let indent = (row.depth as f32 * 8.0 + 2.0).min(max_folder_indent);
             let (path, toggle_id, menu_id) = (row.path.clone(), row.path.clone(), row.id.clone());
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            let (menu_generation, menu_session, menu_path) =
+                (self.generation, self.native_session, row.path.clone());
             let selected = self.memory.active_folder == row.path;
             let has_folders = row.has_folders;
             let expanded = row.expanded;
@@ -5129,9 +5148,20 @@ impl Render for NativeFavoritesView {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.row_menu(menu_id.clone(), cx);
+                            #[cfg(all(target_os = "macos", feature = "fusion"))]
+                            {
+                                if !this.active || this.generation != menu_generation
+                                    || this.native_session != menu_session
+                                    || !this.tree.items.get(&menu_id).is_some_and(|item| item.is_folder)
+                                {
+                                    return;
+                                }
+                                // A shared folder can occur under more than one parent.
+                                this.selected_path = menu_path.clone();
+                            }
+                            this.row_menu(menu_id.clone(), window, cx);
                         }),
                     ),
             );

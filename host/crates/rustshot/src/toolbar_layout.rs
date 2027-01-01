@@ -127,15 +127,15 @@ impl ToolbarPanel {
 /// 截图与贴图使用同一个参数内容尺寸；外围阴影空间由各窗口布局处理。
 pub(crate) fn parameter_popup_size(panel: ToolbarPanel, tool: Tool) -> Option<(f32, f32)> {
     match panel {
-        ToolbarPanel::Radius if tool.supports_radius() => Some((300., 232.)),
+        ToolbarPanel::Radius if tool.supports_radius() => Some(crate::parameter_values::POPUP_SIZE),
         ToolbarPanel::Width | ToolbarPanel::Font | ToolbarPanel::Block | ToolbarPanel::Opacity => {
-            Some((300., 232.))
+            Some(crate::parameter_values::POPUP_SIZE)
         }
-        ToolbarPanel::TextOutline if tool.text() => Some((300., 232.)),
+        ToolbarPanel::TextOutline if tool.text() => Some(crate::parameter_values::POPUP_SIZE),
         ToolbarPanel::TextBackgroundAlpha | ToolbarPanel::TextBackgroundRadius
             if tool == Tool::Text =>
         {
-            Some((300., 232.))
+            Some(crate::parameter_values::POPUP_SIZE)
         }
         _ => None,
     }
