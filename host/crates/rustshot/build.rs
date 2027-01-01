@@ -29,6 +29,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_pin_title.h");
         println!("cargo:rerun-if-changed=src/macos_pin_title_smoke.h");
     println!("cargo:rerun-if-changed=src/macos_pin_loupe.h");
+        println!("cargo:rerun-if-changed=src/macos_pin_zoom.h");
         println!("cargo:rerun-if-changed=src/macos_pin_manager.h");
         println!("cargo:rerun-if-changed=src/macos_pin_embedded.h");
         println!("cargo:rerun-if-changed=src/macos_pin_document.h");

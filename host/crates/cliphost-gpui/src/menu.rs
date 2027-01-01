@@ -404,6 +404,66 @@ fn menu_icon_path<'a>(tokens: &'a DesignTokens, key: &'a str) -> Option<&'a str>
 }
 
 impl ContextMenuPopup {
+    // Both menu layouts use the same GPUI window lifecycle. A desktop menu
+    // can reuse its hidden window. An attached child gets a fresh slot.
+    #[allow(clippy::too_many_arguments)]
+    fn present_window(
+        slot: &mut Option<WindowHandle<Self>>,
+        options: gpui::WindowOptions,
+        host: Option<HostState>,
+        lease: u64,
+        tokens: DesignTokens,
+        dark: bool,
+        cx: &mut App,
+        present: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let handle = match *slot {
+            Some(handle) => handle,
+            None => {
+                let handle = cx.open_window(options, |window, cx| {
+                    window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
+                    cx.new(|_| Self {
+                        host: None,
+                        tokens: tokens.clone(),
+                        dark,
+                        lease: 0,
+                        blocks: Vec::new(),
+                        card_width: MIN_WIDTH,
+                        capped: false,
+                        on_select: Rc::new(|_, _, _| {}),
+                        history: None,
+                    })
+                }).map_err(|error| error.to_string())?;
+                *slot = Some(handle);
+                handle
+            }
+        };
+        handle.update(cx, |popup, window, cx| {
+            popup.retire();
+            popup.host = host;
+            popup.lease = lease;
+            popup.tokens = tokens;
+            popup.dark = dark;
+            present(popup, window, cx)
+        }).map_err(|error| error.to_string())?
+    }
+
+    // Retire the old lease before reusing a window, even when switching
+    // between two history menus. Hidden menus must not retain row callbacks.
+    fn retire(&mut self) -> bool {
+        let history = self.history.take().is_some();
+        if history {
+            if let Some(host) = self.host.as_ref() {
+                host.clear_native_context_menu_keyboard(self.lease);
+            }
+        }
+        self.host = None;
+        self.lease = 0;
+        self.blocks.clear();
+        self.on_select = Rc::new(|_, _, _| {});
+        history
+    }
+
     /// Open (or reuse) the popup at a screen point or button for an acquired lease.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -442,47 +502,15 @@ impl ContextMenuPopup {
             area.work.height.round() as i32,
         );
         let (rect, capped) = popup_bounds(anchor, work, area.dpi_scale_y, card);
-        let handle = match existing {
-            Some(handle) => *handle,
-            None => {
-                let handle = cx
-                    .open_window(
-                        crate::platform::popup::passive_options(),
-                        |window, cx| {
-                            window.set_window_title(tr(
-                                "EaClip · 菜单",
-                                "EaClip · Menu",
-                            ));
-                            cx.new(|_| Self {
-                                host: Some(host.clone()),
-                                tokens: tokens.clone(),
-                                dark,
-                                lease,
-                                blocks: Vec::new(),
-                                card_width: card.0,
-                                capped,
-                                on_select: on_select.clone(),
-                                history: None,
-                            })
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
-                *existing = Some(handle);
-                handle
-            }
-        };
-        handle
-            .update(cx, |popup, window, cx| {
-                if let Some(history) = popup.history.take() {
-                    if let Some(host) = popup.host.as_ref() {
-                        host.clear_native_context_menu_keyboard(popup.lease);
-                    }
-                    drop(history);
-                }
-                popup.host = Some(host.clone());
-                popup.tokens = tokens;
-                popup.dark = dark;
-                popup.lease = lease;
+        Self::present_window(
+            existing,
+            platform::popup::passive_options(),
+            Some(host.clone()),
+            lease,
+            tokens,
+            dark,
+            cx,
+            |popup, window, cx| {
                 popup.blocks = blocks;
                 popup.card_width = card.0;
                 popup.capped = capped;
@@ -492,18 +520,18 @@ impl ContextMenuPopup {
                 if !host.set_native_context_menu_hwnd(lease, platform::hwnd(window)?.0 as isize) {
                     return Err(tr("菜单已关闭。", "The menu has closed.").into());
                 }
-                platform::set_geometry(window, Some((rect.0, rect.1)), None)?;
-                platform::overlay_set_regions(
+                platform::popup::present_desktop(
                     window,
+                    owner_hwnd,
+                    rect,
                     vec![(
                         0.0, 0.0,
                         (f64::from(rect.2) / area.dpi_scale_y) as f32,
                         (f64::from(rect.3) / area.dpi_scale_y) as f32,
                     )],
-                )?;
-                platform::overlay_show(window, owner_hwnd, rect)
-            })
-            .map_err(|error| error.to_string())?
+                )
+            },
+        )
     }
 
     pub(crate) fn dismiss(slot: &mut Option<WindowHandle<Self>>, cx: &mut App) {
@@ -523,13 +551,7 @@ impl ContextMenuPopup {
             if expected.is_some_and(|lease| lease != popup.lease) {
                 return false;
             }
-            let history = popup.history.take().is_some();
-            if history {
-                if let Some(host) = popup.host.as_ref() {
-                    host.clear_native_context_menu_keyboard(popup.lease);
-                }
-            }
-            popup.lease = 0;
+            let history = popup.retire();
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             if history {
                 platform::popup::dismiss(window);

@@ -2611,6 +2611,7 @@ impl PanelWindow {
                 MenuEntry::Separator,
                 MenuAction::row("rename", tr("编辑", "Edit")),
             ]);
+            #[cfg(not(target_os = "macos"))]
             if self.tree["items"][&id]["filePaths"]
                 .as_array()
                 .is_some_and(|paths| !paths.is_empty())
@@ -2792,6 +2793,7 @@ impl PanelWindow {
                     })()
                 });
             }
+            #[cfg(not(target_os = "macos"))]
             "open-file" | "reveal-file" | "reveal-folder" => {
                 let Some(path) = ids
                     .first()
@@ -2804,7 +2806,6 @@ impl PanelWindow {
                     self.run(false, cx, move |host| host.shell_open_path(&json!({"path":path})));
                     return;
                 }
-                #[cfg(not(target_os = "macos"))]
                 match self.host.capture_native_panel_action(None) {
                     Ok(request) => self.run(false, cx, move |host| {
                         host.reveal_panel_path_native(&path, key == "reveal-folder", &request)
@@ -2814,16 +2815,6 @@ impl PanelWindow {
                         cx.notify();
                     }
                 }
-                #[cfg(target_os = "macos")]
-                self.run(false, cx, move |host| {
-                    let path = if key == "reveal-folder" {
-                        std::path::Path::new(&path).parent()
-                            .map(|parent| parent.to_string_lossy().to_string()).unwrap_or(path)
-                    } else {
-                        path
-                    };
-                    host.shell_reveal(&json!({"path":path}))
-                });
             }
             "rename" | "delete" | "move" | "new-folder" | "new-root-folder" | "add-text"
             | "add-batch-text" | "add-link" => {

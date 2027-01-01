@@ -55,6 +55,7 @@
                 if (item.tag == RSEEffect) item.submenu = self.effectMenu;
                 if (item.tag == RSEObjects) item.submenu = self.objectMenu;
             }
+            if (button.tag == RSEObjects) [menu addItem:[self annotationItem:RSEBarClearMarks]];
         }
     }
     return menu;
@@ -204,6 +205,10 @@
         if (item.tag == RSEBarBlend || item.tag == RSEBarStroke)
             [[self highlighterMenu:item.tag == RSEBarStroke] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
         else self.blendCommit(item.tag);
+    } else if (item.tag == RSEBarEditText) {
+        if (item.superview == bar.properties && !bar.properties.hidden &&
+            [[item.cell representedObject] isEqual:self.annotationContext])
+            [self performAnnotationCommand:RSEBarEditText];
     } else if (item.tag == RSEBarDeleteVertex) {
         if (item.superview == bar.properties && !bar.properties.hidden &&
             [item isKindOfClass:RSEVertexButton.class] && ((RSEVertexButton *)item).choice == self.chosenVertex)
@@ -296,6 +301,10 @@
         }
         item.accessibilityLabel = item.toolTip = state == NSControlStateValueMixed ?
             [label stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : label;
+    } else if (tag == RSEBarEditText) {
+        item.enabled = self.canReopenText;
+        [item.cell setRepresentedObject:self.annotationContext];
+        item.toolTip = item.accessibilityLabel = rseBarText(@"编辑文字    F2",@"Edit Text    F2");
     } else if (tag == RSEBarDeleteVertex) {
         ((RSEVertexButton *)item).choice = self.chosenVertex;
         item.enabled = rseCanDeleteVertex(self);
@@ -366,7 +375,8 @@
         }
         item.frame = NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
-        if (old && old.tag == tag && (tag != RSEBarDeleteVertex ||
+        if (old && old.tag == tag && (tag != RSEBarEditText ||
+            [[old.cell representedObject] isEqual:[item.cell representedObject]]) && (tag != RSEBarDeleteVertex ||
             ((RSEVertexButton *)old).choice == ((RSEVertexButton *)item).choice)) {
             old.frame = item.frame;
             old.title = item.title;
@@ -587,7 +597,9 @@
             }
         }
         if (self.textTargets) {
-            if (width >= 430) {
+            BOOL edit = self.tool == RSEEdit && self.picks.count == 1 && self.picked.tool == RSEText;
+            if (edit) [properties addObject:@(RSEBarEditText)];
+            if (width >= (edit ? 468 : 430)) {
                 for (NSInteger tag=RSEBarFamily;tag<=self.lastGlyph;tag++) [properties addObject:@(tag)];
             } else [properties addObject:@(RSEBarTypography)];
         }
@@ -605,7 +617,7 @@
             required += key == RSEBarFamily ? 114 :
                 key == RSEBarMultiply || key == RSEBarAlpha || key == RSEBarFreehand ||
                 key == RSEBarStraight || key == RSEColour ||
-                key == RSEObjects || key == RSEBarDeleteVertex ||
+                key == RSEObjects || key == RSEBarDeleteVertex || key == RSEBarEditText ||
                 (key >= RSEBarBold && key <= RSEBarSmooth) ? 38 : 56;
         }
         for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {

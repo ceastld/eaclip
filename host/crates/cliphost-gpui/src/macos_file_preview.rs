@@ -124,6 +124,42 @@ fn chooser_rows(paths: &[String]) -> Vec<(usize, String)> {
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) use ui::Loaded;
 
+fn image_rows(paths: &[String], eligible: &[usize], batch: bool) -> Vec<(Vec<usize>, String)> {
+    use cliphost_core::i18n::tr;
+    let mut rows: Vec<_> = chooser_rows(paths)
+        .into_iter()
+        .filter(|(i, _)| eligible.contains(i) && classify(&paths[*i]) == Some(Kind::Image))
+        .map(|(i, name)| (vec![i], name))
+        .collect();
+    // Every member of a batch must also have a visible individual choice.
+    if batch && rows.len() > 1 && rows.iter().map(|row| row.0[0]).eq(eligible.iter().copied()) {
+        let count = rows.len();
+        let label = tr("预览全部 {} 张支持的图片…", "Preview all {} supported images…")
+            .replace("{}", &count.to_string());
+        rows.insert(0, (eligible.to_vec(), label));
+    }
+    rows
+}
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) async fn pick_row<T>(
+    rows: Vec<(T, String)>,
+) -> Option<(T, std::time::Instant)> {
+    let (mut values, labels): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let (index, _, clicked) =
+        crate::favorites::macos_favorites::popup_with_version(&labels, [-1, -1]).await?;
+    (index < values.len()).then(|| (values.swap_remove(index), clicked))
+}
+
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+pub(crate) async fn choose_history_images(
+    paths: &[String],
+    eligible: &[usize],
+    batch: bool,
+) -> Option<(Vec<usize>, std::time::Instant)> {
+    pick_row(image_rows(paths, eligible, batch)).await
+}
+
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod ui {
     use super::*;
@@ -203,6 +239,13 @@ mod ui {
     }
 
     impl Prepared {
+        pub(crate) fn group_paths(&self) -> Option<&[String]> {
+            match &self.source {
+                Source::Group(group) => Some(group.paths()),
+                Source::Single(..) => None,
+            }
+        }
+
         pub(crate) async fn choose(
             self,
             cx: &mut gpui::AsyncApp,
@@ -245,17 +288,15 @@ mod ui {
                 ),
                 Source::Group(group) => {
                     let hold = host.capture_macos_menu_reveal(ticket.clone()).ok()?;
-                    let (indices, labels): (Vec<_>, Vec<_>) =
-                        chooser_rows(group.paths()).into_iter().unzip();
-                    if labels.is_empty() {
+                    let rows = chooser_rows(group.paths());
+                    if rows.is_empty() {
                         return Some(Err(tr(
                             "没有可预览的文件。",
                             "No files are available to preview.",
                         )
                         .to_owned()));
                     }
-                    let choice = crate::favorites::macos_favorites::popup(&labels).await?;
-                    let index = *indices.get(choice)?;
+                    let (index, _) = pick_row(rows).await?;
                     if !valid(cx) {
                         return None;
                     }
@@ -326,6 +367,25 @@ pub(crate) fn show_read_only_text(title: &str, text: String) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_file_preview_history_image_choices_preserve_full_indices_and_require_visible_members() {
+        let mut paths: Vec<_> = (0..11).map(|i| format!("/work/{i}.txt")).collect();
+        paths[2] = "/work/A/同名.png".into();
+        paths.push("/work/B/同名.png".into());
+        paths.push("/work/other.webp".into());
+        let rows = image_rows(&paths, &[2, 11], true);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].0, [2, 11]);
+        assert_eq!(rows[1].0, [2]);
+        assert_eq!(rows[2].0, [11]);
+        assert!(rows[1].1.contains("A") && rows[1].1.ends_with("3/13"));
+        assert!(rows[2].1.contains("B") && rows[2].1.ends_with("12/13"));
+        assert_eq!(image_rows(&paths, &[2, 11], false).len(), 2);
+        assert_eq!(image_rows(&paths, &[2, 7, 11], true).len(), 2);
+        assert_eq!(image_rows(&paths, &[11], true).len(), 1);
+        assert!(image_rows(&paths, &[0, 123], true).is_empty());
+    }
 
     #[test]
     fn macos_history_image_candidate_needs_one_complete_image_reference() {

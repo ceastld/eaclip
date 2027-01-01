@@ -3,7 +3,7 @@
 // Stable IDs are saved per user. AppKit tags, localized captions, grouping's
 // preferred tools and the active editor selection are all session-local.
 enum { RSEToolbarMore = 48000 };
-enum { RSEBarDeleteVertex = 48100 };
+enum { RSEBarDeleteVertex = 48100, RSEBarEditText, RSEBarClearMarks };
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
 static BOOL rseHighlighterCommand(NSInteger tag) {
@@ -130,6 +130,7 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEBarChevron):@"chevron-up", @(RSEApplyPin):@"confirm",
             @(RSEBarSmooth):@"smooth",
             @(RSEBarDeleteVertex):@"delete-vertex",
+            @(RSEBarEditText):@"pen", @(RSEBarClearMarks):@"eraser",
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),

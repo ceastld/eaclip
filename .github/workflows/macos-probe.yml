@@ -248,6 +248,9 @@ jobs:
           grep -F 'shared_crop_resize_keeps_inside_offset_and_shift_ratio_at_canvas_edge ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_group_mixed_visibility_hides_then_restores_in_place ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_pin_group_empty_or_inconsistent_snapshot_has_no_action ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_fit_keeps_windows_margin_and_long_image_ratio ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_pin_fit_caps_presets_and_rejects_invalid_geometry ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_annotation_shortcuts_respect_delete_vertices_modifiers_and_repeats ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'workspace_save_preview_uses_native_rules_without_installing_a_profile ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'workspace_save_replies_ignore_reentry_stale_and_duplicate_completions ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_embedded_gallery_abandoning_a_command_keeps_other_window_reads_valid ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -437,6 +440,8 @@ jobs:
           grep -F 'Shared toolbar hover passed dwell, gap crossing, group switch and stale timer checks.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Shared crop resize passed eight directions, Shift aspect, cancellation and selection safety.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Pin group visibility preserved layout, locks, privacy and other groups.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Pin screen fit and zoom presets checked placement, limits and shortcut guards.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Annotation shortcuts cleared scoped marks, preserved privacy layers and reopened single text with F2.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Copy and Save completed a failed Save and Pin without repeating the save or overwriting a newer copy.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Stitched and scrolling captures retired replay regions and rejected stale displays without affecting file edits.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Direct table and QR actions checked private pasteboard versions, ambiguous scans and explicit URL confirmation.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -653,6 +658,7 @@ jobs:
           grep -F 'Mac panel Option-drop copied to a separate folder without moving the original and undo restored both.' "$RUNNER_TEMP/panel-smoke.txt"
           grep -F 'Shared GPUI panel menu routed a multi-selection, dismissed safely and rejected retired commands on Metal.' "$RUNNER_TEMP/panel-smoke.txt"
           grep -F 'Shared GPUI panel menu routed both clipboard import commands without reading the system clipboard.' "$RUNNER_TEMP/panel-smoke.txt"
+          grep -F 'Shared GPUI panel menu routed Finder selection and folder commands without launching Finder.' "$RUNNER_TEMP/panel-smoke.txt"
           grep -F 'GPUI workspace retained the library, pins, capture and output pages and returned home.' "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'GPUI measured the gallery labels and full output path in the mounted workbench.' "$RUNNER_TEMP/workspace-resize.txt"
           grep -F 'Capture settings checked isolated drafts, filename preview, conflicts and cancellation.' "$RUNNER_TEMP/workspace-resize.txt"
@@ -729,6 +735,9 @@ jobs:
           grep -F 'macos_history_image_preserves_png_jpeg_and_animated_gif_without_replacing_the_file_row ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_image_rejects_stale_menu_masked_hidden_and_deleted_sources ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_history_image_confirmation_rechecks_file_identity_capacity_and_rollback ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_image_group_requires_explicit_indices_and_reads_only_the_choice ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_image_group_reviews_in_order_and_saves_exact_originals ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_history_image_group_rolls_back_every_asset_on_replacement_or_retirement ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_color_requires_complete_unmasked_plain_body ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_paste_binds_card_policy_revision_epoch_and_idle_output ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_notice_paste_private_board_checks_target_version_and_single_press ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -947,6 +956,10 @@ jobs:
           grep -F 'macos_finder_rejects_retired_ticket_changed_row_or_replaced_file ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_never_reveals_partial_or_nonlocal_records ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_finder_reveals_only_managed_image_files ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_favorites_select_files_or_open_one_checked_directory ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_favorites_reject_unsafe_references_and_partial_groups ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_favorites_recheck_page_mask_tree_and_file_identity ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_finder_favorites_panel_binds_visible_folder_and_own_window ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_gif_snapshot_keeps_transparency_and_refuses_incomplete_images ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_gif_snapshot_preserves_all_frames_and_rejects_a_truncated_tail ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_copy_as_gif_only_writes_a_complete_image_to_the_original_board ... ok' "$RUNNER_TEMP/core-tests.txt"
@@ -1114,7 +1127,7 @@ jobs:
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
             -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
-            macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_favorites_image_ \
+            macos_workspace_ macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
             language_refresh_keeps_optimistic_values_and_form_shape \
@@ -1178,6 +1191,7 @@ jobs:
           grep -F 'macos_panel_menu_control_click_cannot_activate_on_modifier_release ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_selection_keeps_visible_order_and_excludes_stale_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_clipboard_slots_are_explicit_and_keep_fallback_indices ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_panel_menu_finder_binds_one_unmasked_reference_and_folder ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_commands_are_scoped_to_rows_folders_and_empty_space ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_never_defaults_to_removal ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_panel_keeps_placement_and_styles_without_changing_windows_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
@@ -1253,8 +1267,10 @@ jobs:
           grep -F 'macos_transfer_preview_separates_rich_links_and_plain_fallbacks ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_file_preview_group_limits_and_typed_names_use_no_io ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_file_preview_group_preserves_original_indices_and_disambiguates_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_file_preview_history_image_choices_preserve_full_indices_and_require_visible_members ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_image_confirmation_cannot_be_a_picker_reply ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_only_reveals_file_and_image_rows ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_finder_favorites_menu_matches_sidebar_card_and_native_indices ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_shortcuts_bind_only_opted_in_history_invocations ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_single_click_keeps_the_pressed_target_row_and_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_return_enter_is_distinct_from_command_return_and_ignores_repeats ... ok' "$RUNNER_TEMP/mac-actions.txt"

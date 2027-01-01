@@ -1,5 +1,5 @@
 //! History-specific menu, retaining the generic popup's one no-activate HWND.
-use super::{color, ContextMenuPopup, MenuAction, MenuEntry, SelectHandler};
+use super::{color, ContextMenuPopup, MenuAction, MenuEntry};
 use crate::{
     motion, platform,
     preview::{DesignTokens, ThemeTokens},
@@ -252,10 +252,9 @@ impl HistoryOwner {
     fn present(&self, window: &mut Window, layout: Layout) -> Result<(), String> {
         match self {
             Self::Desktop(owner_hwnd) => {
-                // Select the hidden HWND's monitor before converting the DIP region.
-                platform::set_geometry(window, Some((layout.window.0, layout.window.1)), None)?;
-                platform::overlay_set_regions(window, vec![shadow(layout.root)])?;
-                platform::overlay_show(window, *owner_hwnd, layout.window)
+                platform::popup::present_desktop(
+                    window, *owner_hwnd, layout.window, vec![shadow(layout.root)],
+                )
             }
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             Self::Attached(display, anchor, _) => {
@@ -347,38 +346,15 @@ impl ContextMenuPopup {
         let _guard = platform::guard_condition_inherited(move || {
             guard_scope.current(&guarded_host, lease)
         });
-        let handle = if let Some(handle) = existing {
-            *handle
-        } else {
-            let handle = cx
-                .open_window(
-                    owner.options(layout),
-                    |window, cx| {
-                        window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
-                        cx.new(|_| Self {
-                            host: scope.keyboard_owner(host),
-                            tokens: tokens.clone(),
-                            dark,
-                            lease,
-                            blocks: Vec::new(),
-                            card_width: layout.root.2,
-                            capped: false,
-                            on_select: Rc::new(|_: u64, _: &'static str, _: &mut App| {})
-                                as SelectHandler,
-                            history: None,
-                        })
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-            *existing = Some(handle);
-            handle
-        };
-        handle
-            .update(cx, |this, window, cx| {
-                this.host = scope.keyboard_owner(host);
-                this.tokens = tokens;
-                this.dark = dark;
-                this.lease = lease;
+        Self::present_window(
+            existing,
+            owner.options(layout),
+            scope.keyboard_owner(host),
+            lease,
+            tokens,
+            dark,
+            cx,
+            |this, window, cx| {
                 let active = groups
                     .primary
                     .first()
@@ -437,8 +413,8 @@ impl ContextMenuPopup {
                 owner.present(window, layout)?;
                 this.watch_history(window, cx);
                 Ok(())
-            })
-            .map_err(|error| error.to_string())?
+            },
+        )
     }
 
     /// The owner drains the core's lease-bound no-activate keyboard queue.

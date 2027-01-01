@@ -691,6 +691,8 @@ static RSPinHistory *pinProtectHistory(RSPinHistory *history) {
 - (void)placeAt:(NSPoint)center screen:(NSScreen *)screen zoom:(CGFloat)zoom anchor:(const NSPoint *)point;
 - (void)zoomBy:(CGFloat)ratio;
 - (void)zoomBy:(CGFloat)ratio at:(NSPoint)point;
+- (NSRect)pinZoomWorkArea;
+- (void)choosePinPreset:(NSMenuItem *)item;
 - (void)toggleCompact:(id)sender;
 - (void)toggleLock:(id)sender;
 - (void)setPinThrough:(BOOL)through revealManager:(BOOL)reveal;
@@ -806,6 +808,7 @@ static int pinDuplicate(RSPinPanel *pin);
 #import "macos_pin_scan.h"
 #import "macos_pin_loupe.h"
 #import "macos_pin_title.h"
+#import "macos_pin_zoom.h"
 
 // No reload or reconstruction. The editor attaches a document only for
 // ordinary, fully contained ink on an independent rectangular crop.
@@ -1417,6 +1420,10 @@ static NSDictionary *textStyle(CGFloat size) {
             return;
         }
         if (event.keyCode == 53) { if (!event.isARepeat) [self cancelOperation:self]; return; }
+        if (!self.tool && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"f"]) {
+            if (!event.isARepeat) pinApplyPreset(pin,0,nil);
+            return;
+        }
         if (pin.picture && [event.charactersIgnoringModifiers.lowercaseString isEqual:@"h"]) {
             if (!event.isARepeat) [pin toggleComparison:self];
             return;
@@ -2342,7 +2349,12 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
     NSRect work = screen.visibleFrame;
     CGFloat maxScale = MIN(5, MIN(work.size.width / self.natural.width,
                                   work.size.height / self.natural.height));
-    self.zoom = MIN(maxScale, MAX(0.05, zoom));
+    // Restoring a compact long screenshot must not undo a sub-5% Fit.
+    CGFloat floorScale = .05;
+    if (zoom < floorScale)
+        floorScale = MIN(floorScale,rustshot_pin_screen_zoom(self.natural.width,self.natural.height,
+            NSWidth(work),NSHeight(work),0));
+    self.zoom = MIN(maxScale, MAX(floorScale, zoom));
     NSRect frame = pinFrame(self.natural, self.zoom, center, work, self.compact);
     if (pointer && self.picture && !self.input && !self.compact) {
         RSPinAnchor anchor = self.zoomAnchor;
@@ -2380,6 +2392,13 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
 - (void)zoomIn:(id)sender { [self zoomBy:1.2]; }
 - (void)zoomOut:(id)sender { [self zoomBy:1 / 1.2]; }
 - (void)resetZoom:(id)sender { [self zoomBy:1 / self.zoom]; }
+- (NSRect)pinZoomWorkArea {
+    NSScreen *screen = self.screen;
+    return screen ? screen.visibleFrame : NSZeroRect;
+}
+- (void)choosePinPreset:(NSMenuItem *)item {
+    if ([item isKindOfClass:NSMenuItem.class]) pinApplyPreset(self,item.tag,item);
+}
 - (void)toggleCompact:(id)sender {
     if (self.locked || self.working || self.finishingPin || ((RSPinCanvas *)self.contentView).tool) return;
     [self endComparison];
@@ -3218,11 +3237,8 @@ static NSRect pinEditorFrame(NSRect pin, NSRect work) {
                self, @selector(toggleCompact:)).enabled = !self.locked && !self.working;
     menuAction(menu, label(@"放大", @"Zoom In"), self, @selector(zoomIn:)).enabled = !self.locked;
     menuAction(menu, label(@"缩小", @"Zoom Out"), self, @selector(zoomOut:)).enabled = !self.locked;
-    NSString *scale = [NSString stringWithFormat:self.compact ?
-        label(@"原始大小（展开 %.0f%%）", @"Actual Size (expanded %.0f%%)") :
-        label(@"原始大小（当前 %.0f%%）", @"Actual Size (now %.0f%%)"),
-                                                self.zoom * 100];
-    menuAction(menu, scale, self, @selector(resetZoom:)).enabled = !self.locked;
+    menuAction(menu,label(@"原始大小  ⌘0",@"Actual Size  ⌘0"),self,@selector(resetZoom:)).enabled = !self.locked;
+    pinAddZoomMenu(self,menu);
     if (self.picture) {
         NSMenuItem *anchor = menuAction(menu,label(@"滚轮与捏合缩放中心",@"Scroll and Pinch Anchor"),nil,NULL);
         NSMenu *options = [[NSMenu alloc] initWithTitle:anchor.title];
@@ -5058,6 +5074,123 @@ static int pinLoupeSmoke(void) {
     }
 }
 
+// Keep AppKit's live responder and frame changes. Simulate a second monitor
+// below and left of the main display without ordering any window on screen.
+@interface RSPinScreenFixture : RSPinKeyFixture
+@property(nonatomic) NSRect work;
+@end
+@implementation RSPinScreenFixture
+- (NSRect)pinZoomWorkArea { return self.work; }
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen { return frame; }
+@end
+
+static NSMenuItem *pinPresetItem(RSPinPanel *pin, NSInteger percent) {
+    for (NSMenuItem *root in pin.pinMenu.itemArray)
+        for (NSMenuItem *item in root.submenu.itemArray)
+            if (item.target == pin && item.action == @selector(choosePinPreset:) && item.tag == percent)
+                return item;
+    return nil;
+}
+
+static int pinScreenZoomSmoke(void) {
+    RSPinShelf *previous = pinShelf;
+    RSPinShelf *owner = pinShelf = [RSPinShelf new];
+    RSPinScreenFixture *pin = nil;
+    @try {
+        CGContextRef ctx = pinBitmap(800,400,NULL);
+        if (!ctx) return 920;
+        CGContextSetRGBFillColor(ctx,.2,.4,.8,1);
+        CGContextFillRect(ctx,CGRectMake(0,0,800,400));
+        __attribute__((objc_precise_lifetime)) id pixels = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+        CGContextRelease(ctx);
+        if (!pixels) return 921;
+        CGImageRef image = (__bridge CGImageRef)pixels;
+        NSData *png = pngData(image);
+        NSRect start = NSMakeRect(-800,-520,100,50);
+        pin = [[RSPinScreenFixture alloc] initWithContentRect:start
+            styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        if (!pin) return 922;
+        pin.releasedWhenClosed = NO;
+        [pin setFrame:start display:NO];
+        RSPinCanvas *view = [[RSPinCanvas alloc] initWithFrame:pin.contentView.bounds];
+        pin.contentView = view;
+        pin.work = NSMakeRect(-900,-600,232,232);
+        pin.natural = NSMakeSize(400,200);
+        pin.picture = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(800,400)];
+        pin.png = png;
+        pin.cost = pinReplacementCost(image,png.length);
+        pin.zoom = .5;
+        pin.zoomMode = RSPinCenter;
+        pin.simulatedVisible = pin.compact = YES;
+        [owner.pins addObject:pin];
+        if (!pin.picture || !png || !NSEqualRects(pin.frame,start)) return 922;
+        NSEvent *(^fit)(BOOL) = ^NSEvent *(BOOL repeat) {
+            return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"f"
+                charactersIgnoringModifiers:@"f" isARepeat:repeat keyCode:3];
+        };
+        [view keyDown:fit(YES)];
+        pin.locked = YES;
+        [view keyDown:fit(NO)];
+        if (pinPresetItem(pin,0).enabled || !pin.compact || !NSEqualRects(pin.frame,start)) return 923;
+        pin.locked = NO;
+        [view keyDown:fit(NO)];
+        NSRect fitted = NSMakeRect(-884,-534,200,100);
+        if (pin.compact || pin.zoom != .5 || !NSEqualRects(pin.frame,fitted)) return 924;
+        NSMenuItem *quarter = pinPresetItem(pin,25);
+        if (!quarter.enabled || pinPresetItem(pin,50).state != NSControlStateValueOn) return 925;
+        [pin choosePinPreset:quarter];
+        if (pin.zoom != .25 || !NSEqualRects(pin.frame,NSMakeRect(-884,-484,100,50))) return 926;
+        NSMenuItem *limit = pinPresetItem(pin,400);
+        if (!limit.enabled || ![limit.title containsString:@"58%"]) return 927;
+        [pin choosePinPreset:limit];
+        if (fabs(pin.zoom-.58) > 1e-8 || !NSContainsRect(pin.work,pin.frame) ||
+            NSWidth(pin.frame) != 232 || NSHeight(pin.frame) != 116) return 928;
+        NSRect bounded = pin.frame;
+        NSMenuItem *stale = pinPresetItem(pin,0);
+        ++pin.contentEpoch;
+        [pin choosePinPreset:stale];
+        pin.working = YES;
+        [view keyDown:fit(NO)];
+        pin.working = NO;
+        pin.history = pinProtectHistory(nil);
+        [view keyDown:fit(NO)];
+        pin.history = nil;
+        view.tool = RSCrop;
+        pinApplyPreset(pin,0,nil);
+        view.tool = RSNone;
+        if (!NSEqualRects(pin.frame,bounded)) return 929;
+        stale = pinPresetItem(pin,0);
+        pin.work = NSMakeRect(-1400,-800,1200,700);
+        [pin choosePinPreset:stale];
+        if (!NSEqualRects(pin.frame,bounded)) return 930;
+        [pin choosePinPreset:pinPresetItem(pin,0)];
+        if (pin.zoom != 1 || !NSEqualRects(pin.frame,NSMakeRect(-1000,-550,400,200))) return 931;
+        for (NSNumber *value in @[@150,@200,@100]) {
+            [pin choosePinPreset:pinPresetItem(pin,value.integerValue)];
+            if (pin.zoom != value.doubleValue/100 || !NSContainsRect(pin.work,pin.frame)) return 932;
+        }
+        if (pin.zoomMode != RSPinCenter || pin.png != png || pin.history || pin.result ||
+            !NSEqualSizes(pin.picture.size,NSMakeSize(800,400))) return 933;
+        // 50 x 25 nominal points cannot fit the controls. The minimum panel
+        // is 86 x 44, so the visible 2:1 image occupies 86 x 43 at 43%.
+        pin.natural = NSMakeSize(200,100);
+        quarter = pinPresetItem(pin,25);
+        if (![quarter.title containsString:@"43%"]) return 934;
+        [pin choosePinPreset:quarter];
+        if (fabs(pinRenderedZoom(pin.natural,pin.frame)-.43) > 1e-8 ||
+            pinPresetItem(pin,25).state == NSControlStateValueOn) return 935;
+        puts("Pin screen fit and zoom presets checked placement, limits and shortcut guards.");
+        return 0;
+    } @finally {
+        [owner.pins removeAllObjects];
+        pin.simulatedVisible = NO;
+        [pin close];
+        pinShelf = previous;
+    }
+}
+
 static int pinZoomSmoke(RSPinPanel *pin) {
     NSRect work = NSMakeRect(-1200,-300,1200,1000);
     NSRect old = NSMakeRect(-850,110,200,100);
@@ -6223,6 +6356,10 @@ static int pinInlineSmoke(RSPinKeyFixture *pin) {
         [input setSelectedRange:NSMakeRange(0,1)];
         [input setMarkedText:@"zhong" selectedRange:NSMakeRange(5,0) replacementRange:NSMakeRange(0,1)];
         if (!input.hasMarkedText) return 34;
+        NSRect typing = pin.frame;
+        pinApplyPreset(pin,0,nil);
+        if (pinCanUsePreset(pin) || pinPresetItem(pin,0) || !NSEqualRects(typing,pin.frame) ||
+            !input.hasMarkedText) return 936;
         [pin applyText:input];
         [pin cancelText:input];
         if (pin.input != input || ![pin.text isEqual:source]) return 35;
@@ -6259,6 +6396,7 @@ static int pinInlineSmoke(RSPinKeyFixture *pin) {
 static int pinFindSmoke(RSPinKeyFixture *pin, RSPinCanvas *view) {
     NSData *original = pin.png;
     NSUInteger pending = pendingPinEdits;
+    NSRect beforeFind = pin.frame;
     pin.result = 0;
     NSEvent *find = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
         modifierFlags:NSEventModifierFlagCommand timestamp:2 windowNumber:0 context:nil
@@ -6266,7 +6404,8 @@ static int pinFindSmoke(RSPinKeyFixture *pin, RSPinCanvas *view) {
     RSPinDirect *ticket = pinDirectTicket(pin);
     ticket.request = pinReadRequest(); // never performed
     view.direct = ticket;
-    if (![view performKeyEquivalent:find] || !view.find.waiting || view.readingRequest ||
+    if (![view performKeyEquivalent:find] || !NSEqualRects(beforeFind,pin.frame) ||
+        !view.find.waiting || view.readingRequest ||
         view.find.visible || view.direct != ticket || sessionCaptureOne(pin)) return 101;
     RSPinFind *panel = view.find;
     panel.field.stringValue = @"a";
@@ -6852,6 +6991,8 @@ int rustshot_pin_shortcuts_smoke(void) {
             if (management) return management;
             int groups = pinGroupSmoke();
             if (groups) return groups;
+            int presets = pinScreenZoomSmoke();
+            if (presets) return presets;
             RSPinKeyFixture *pin = [[RSPinKeyFixture alloc] initWithContentRect:NSMakeRect(0,0,400,200)
                 styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
                 backing:NSBackingStoreBuffered defer:NO];
