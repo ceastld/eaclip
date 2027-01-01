@@ -16,6 +16,18 @@ pub struct ActionList {
     pub width: f32,
 }
 
+impl ActionList {
+    /// Search results and clipboard-only mode can render these controls before
+    /// a Workspace exists. They must not inherit the worker's OS defaults.
+    pub fn prepare_controls<T>(tokens: &T, dark: bool, english: bool, cx: &mut App)
+    where
+        T: serde::Serialize + Clone + PartialEq + 'static,
+    {
+        crate::theme::update_host_theme(tokens, cx);
+        crate::theme::apply_embedded(dark, english, cx);
+    }
+}
+
 pub(crate) struct ActionListHost {
     owner: gpui::EntityId,
     pub render: Box<dyn Fn(ActionList, &mut Window, &mut App) -> AnyElement>,
@@ -182,6 +194,17 @@ impl Workspace {
                 cx.notify();
             }
         });
+    }
+
+    /// 在 panel 之前传入宿主当前 ThemeTokens（含自定义颜色）。
+    /// 仅改变嵌入界面，不覆盖截图、贴图工作进程的外观偏好。
+    pub fn set_theme<T>(&self, tokens: &T, cx: &mut App)
+    where
+        T: serde::Serialize + Clone + PartialEq + 'static,
+    {
+        if crate::theme::update_host_theme(tokens, cx) {
+            self.view.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// 嵌入窗口右侧的内容区，宿主只分配宽高，不额外包裹滚动区。

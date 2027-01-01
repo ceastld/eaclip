@@ -2377,7 +2377,9 @@ impl LongCaptureView {
             Control::Fixed(_) => unreachable!("参数使用值按钮"),
         };
         let primary = matches!(action, Control::Output(LongOutput::Copy));
-        let foreground = if primary || selected {
+        let foreground = if primary {
+            p.on_accent
+        } else if selected {
             p.accent
         } else if matches!(action, Control::Close) {
             p.muted
@@ -2397,7 +2399,9 @@ impl LongCaptureView {
             .opacity(if enabled { 1. } else { 0.3 })
             .text_size(px(12.))
             .text_color(rgb(foreground))
-            .bg(if selected && !primary {
+            .bg(if primary {
+                rgb(p.accent)
+            } else if selected {
                 rgb(p.selected)
             } else {
                 rgba(0)
@@ -2406,6 +2410,8 @@ impl LongCaptureView {
                 el.cursor_pointer().hover(move |s| {
                     if matches!(action, Control::Close) {
                         s.bg(rgba(p.danger_bg))
+                    } else if primary {
+                        s.bg(rgb(p.accent_hover))
                     } else if selected {
                         s.bg(rgb(p.selected))
                     } else {
@@ -2867,7 +2873,7 @@ impl LongCaptureView {
             .gap(px(6.))
             .flex_shrink_0()
             .p(px(8.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.background));
@@ -2957,11 +2963,7 @@ impl Render for LongCaptureView {
         let state_color = if failed || self.key_owner_error.is_some() {
             p.danger
         } else if warning {
-            if crate::theme::is_light(cx) {
-                0x997126
-            } else {
-                0xddbb7c
-            }
+            p.warning
         } else if self.meta.phase == LongPhase::Running {
             p.accent
         } else {
@@ -3016,7 +3018,7 @@ impl Render for LongCaptureView {
             .flex_col()
             .flex_shrink_0()
             .bg(rgb(p.background))
-            .rounded(px(9.))
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(p.border))
             .child(primary)

@@ -1202,7 +1202,7 @@ mod fixture {
             host.lan_set_running(true);
         }
         if options.page == "onboarding" {
-            // Exercise the real first -> second step inside the isolated GPUI window.
+            // Exercise all three steps without applying the disposable preferences.
             let output = report.clone();
             Application::new().with_assets(DesignAssets).run(move |cx| {
                 let handle = cliphost_gpui::settings::show_onboarding_visual(host, cx);
@@ -1233,7 +1233,15 @@ mod fixture {
                         (hwnd, native_report(window).unwrap())
                     }).unwrap();
                     let screenshot = capture(hwnd, &output.with_extension("png")).unwrap();
-                    let result = json!({"page":"onboarding", "native":native, "screenshot":screenshot});
+                    handle.update(cx, |_, window, cx| {
+                        window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke { key: "right".into(), ..Default::default() },
+                            is_held: false,
+                        }), cx);
+                    }).unwrap();
+                    Timer::after(Duration::from_millis(450)).await;
+                    let practice = capture(hwnd, &output.with_extension("practice.png")).unwrap();
+                    let result = json!({"page":"onboarding", "native":native, "screenshot":screenshot, "practice":practice});
                     fs::write(output, result.to_string()).unwrap();
                     cx.update(|cx| cx.quit()).ok();
                 }).detach();
@@ -1242,7 +1250,7 @@ mod fixture {
             {
                 let result: Value = serde_json::from_slice(&fs::read(report)?)?;
                 ensure!(result["native"]["isForeground"] == false && result["native"]["noActivate"] == true
-                    && result["screenshot"]["nonuniform"] == true, "Setup fixture must render without activation");
+                    && result["screenshot"]["nonuniform"] == true && result["practice"]["nonuniform"] == true, "Setup fixture must render without activation");
             }
             return Ok(());
         }
@@ -1410,6 +1418,18 @@ mod fixture {
                                 let png = report.with_extension(format!("{fusion_step}-{expected}.png"));
                                 let frame = capture(value["hwnd"].as_i64().unwrap_or_default() as isize, &png)?;
                                 ensure!(frame["nonuniform"] == true, "blank {expected} frame");
+                                if fusion_step == 0 {
+                                    let moved = AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                                        let before = window.focused(cx);
+                                        window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                                            keystroke: gpui::Keystroke::parse("ctrl-f").unwrap(),
+                                            is_held: false,
+                                        }), cx);
+                                        let after = window.focused(cx);
+                                        after.is_some() && after != before
+                                    })?;
+                                    ensure!(moved, "Ctrl+F must focus search even before clicking a field");
+                                }
                                 if let Some(&(page, click)) = FUSION_STEPS.get(fusion_step+1) {
                                     if let Some(at) = click {
                                         let modifier = page.split_once('#').map(|(_, mode)| mode);
@@ -1449,6 +1469,7 @@ mod fixture {
                         value["superMenuScenario"] = menu_scenario.report();
                     }
                     if screenshot_result.is_none()
+                        && (options.query.is_none() || value["settings"]["schemaLoading"] == false)
                         && (!options.lan_running_fixture || pairing_code_changed_on_open)
                         && (geometry_before_scroll.is_some()
                             || (options.choice.is_none()

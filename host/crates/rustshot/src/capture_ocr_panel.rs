@@ -420,7 +420,7 @@ fn panel_shell(id: &'static str, layout: PanelLayout, p: Palette) -> gpui::State
         .h(px(r.height))
         .flex()
         .flex_col()
-        .rounded_lg()
+        .rounded(px(crate::ui_palette::metrics().card_radius))
         .bg(rgb(p.background))
         .border_1()
         .border_color(rgb(p.border))
@@ -649,22 +649,7 @@ impl CaptureView {
 }
 
 pub(super) fn mini_switch(on: bool, p: Palette) -> gpui::Div {
-    div()
-        .relative()
-        .w(px(28.))
-        .h(px(16.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(rgb(if on { p.accent } else { p.border }))
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(px(if on { 14. } else { 2. }))
-                .size(px(12.))
-                .rounded_full()
-                .bg(rgb(p.background)),
-        )
+    crate::toolbar_widgets::switch(on, p)
 }
 
 fn primary_button(id: &'static str, p: Palette) -> gpui::Stateful<gpui::Div> {
@@ -678,7 +663,7 @@ fn primary_button(id: &'static str, p: Palette) -> gpui::Stateful<gpui::Div> {
         .gap(px(6.))
         .rounded_md()
         .bg(rgb(p.accent))
-        .text_color(rgb(p.background))
+        .text_color(rgb(p.on_accent))
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
@@ -2135,7 +2120,7 @@ impl CaptureView {
             let done = self.translation_copy_ticket();
             let ticket = done.clone();
             let mut button = primary_button("ocr-panel-copy-translation", p)
-                .child(toolbar_icons::action(Icon::Copy, p.background).size(px(15.)))
+                .child(toolbar_icons::action(Icon::Copy, p.on_accent).size(px(15.)))
                 .child(tr!("复制译文", "Copy translation"));
             button = if done.is_some() {
                 button
@@ -2160,7 +2145,7 @@ impl CaptureView {
             // 表格复制沿用既有按下／松开回执，外层只提供主按钮外观。
             return footer.child(
                 primary_button("ocr-panel-copy-table", p)
-                    .child(toolbar_icons::action(Icon::Copy, p.background).size(px(15.)))
+                    .child(toolbar_icons::action(Icon::Copy, p.on_accent).size(px(15.)))
                     .child(self.render_table_copy_button(self.result_output_frame(), true, cx)),
             );
         }
@@ -2204,7 +2189,7 @@ impl CaptureView {
                 .min_w(px(0.))
                 .overflow_hidden()
                 .child(
-                    toolbar_icons::action(Icon::Copy, p.background)
+                    toolbar_icons::action(Icon::Copy, p.on_accent)
                         .size(px(15.))
                         .flex_shrink_0(),
                 )
@@ -2506,7 +2491,7 @@ impl CaptureView {
             .flex()
             .items_center()
             .gap(px(2.))
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .bg(rgb(p.background))
             .border_1()
             .border_color(rgb(p.border))

@@ -27,7 +27,7 @@ pub(crate) const GUTTER_GAP: f32 = 6.;
 const SIDE_PAD: f32 = 14.;
 const SIDE_HEADING: f32 = 37.;
 
-/// 前端稿的颜色变量，深浅两套与原型 `:root` 一致。
+/// 窗口、文字和控件沿用截图主题，删除区使用单独的警示色。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipTheme {
     pub(crate) panel: u32,
@@ -42,7 +42,6 @@ pub(crate) struct ClipTheme {
     pub(crate) accent: u32,
     pub(crate) accent_soft: u32,
     pub(crate) on_accent: u32,
-    pub(crate) blue: u32,
     pub(crate) cut: u32,
     pub(crate) cut_soft: u32,
     /// 删除色与边框色 45% 混合，用于有删除时的芯片与数值框描边。
@@ -51,44 +50,24 @@ pub(crate) struct ClipTheme {
 
 impl ClipTheme {
     pub(crate) fn new(light: bool) -> Self {
-        if light {
-            Self {
-                panel: 0xffffff,
-                well: 0xe9edf1,
-                canvas: 0xdce2e7,
-                gutter: 0xe3e8ed,
-                hover: 0xedf1f5,
-                border: 0xd8dfe6,
-                fg: 0x293744,
-                muted: 0x647381,
-                faint: 0x84919d,
-                accent: 0x177653,
-                accent_soft: 0xe2f3ea,
-                on_accent: 0xffffff,
-                blue: 0x247fc4,
-                cut: 0xd4424e,
-                cut_soft: 0xfbe3e5,
-                cut_border: 0xd698a2,
-            }
-        } else {
-            Self {
-                panel: 0x1e242c,
-                well: 0x14181d,
-                canvas: 0x101419,
-                gutter: 0x191e25,
-                hover: 0x2b333d,
-                border: 0x303943,
-                fg: 0xdce5ed,
-                muted: 0x8b9aa9,
-                faint: 0x647381,
-                accent: 0x53d5a6,
-                accent_soft: 0x203c35,
-                on_accent: 0x10281f,
-                blue: 0x81b7ee,
-                cut: 0xf27c81,
-                cut_soft: 0x3a2328,
-                cut_border: 0x87575f,
-            }
+        use crate::ui_palette::{blend, Palette};
+        let p = Palette::new(light);
+        Self {
+            panel: p.background,
+            well: p.page,
+            canvas: p.canvas,
+            gutter: blend(p.page, p.canvas, 50),
+            hover: p.hover,
+            border: p.border,
+            fg: p.foreground,
+            muted: p.muted,
+            faint: p.muted,
+            accent: p.accent,
+            accent_soft: p.selected,
+            on_accent: p.on_accent,
+            cut: p.danger,
+            cut_soft: blend(p.background, p.danger, 12),
+            cut_border: blend(p.border, p.danger, 45),
         }
     }
 }
@@ -1046,7 +1025,7 @@ impl CaptureView {
                 x0 + w,
                 5.,
                 4.,
-                rgb(t.blue),
+                rgb(t.accent),
                 1.,
             ));
         }
@@ -1200,7 +1179,7 @@ impl CaptureView {
             if !in_main(chip_y) {
                 continue;
             }
-            let fg = if open { 0xffffff } else { t.cut };
+            let fg = if open { t.on_accent } else { t.cut };
             let lead: AnyElement = if head || tail {
                 div()
                     .text_size(px(11.))
@@ -1227,7 +1206,7 @@ impl CaptureView {
                 .font_weight(FontWeight::SEMIBOLD)
                 .shadow_sm()
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(t.cut)).text_color(rgb(0xffffff)))
+                .hover(move |s| s.bg(rgb(t.cut)).text_color(rgb(t.on_accent)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -1321,7 +1300,7 @@ impl CaptureView {
                 .py(px(2.))
                 .rounded(px(4.))
                 .bg(rgb(t.cut))
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(t.on_accent))
                 .text_size(px(11.))
                 .line_height(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1346,7 +1325,7 @@ impl CaptureView {
                     (ya - 46.).max(m_l0 + 8.)
                 }
                 .clamp(m_l0 + 8., (m_l1 - 46.).max(m_l0 + 8.));
-                let border = alpha(0xffffff, 0.4);
+                let border = alpha(t.on_accent, 0.4);
                 let bar = card("long-clip-selection", t)
                     .p(px(3.))
                     .flex()
@@ -1360,11 +1339,11 @@ impl CaptureView {
                             .rounded(px(6.))
                             .bg(rgb(t.cut))
                             .hover(move |s| s.bg(rgb(t.cut)))
-                            .text_color(rgb(0xffffff))
+                            .text_color(rgb(t.on_accent))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(icon(Icon::Trash, 0xffffff, 18.))
+                            .child(icon(Icon::Trash, t.on_accent, 18.))
                             .child(verb)
-                            .child(kbd("Del", 0xffffff, border)),
+                            .child(kbd("Del", t.on_accent, border)),
                     )
                     .child(
                         clickable(21, ChromeAction::Keep, true, t, cx)
@@ -1399,8 +1378,8 @@ impl CaptureView {
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(4.))
-                    .bg(rgb(t.blue))
-                    .text_color(rgb(0x0d1b2a))
+                    .bg(rgb(t.accent))
+                    .text_color(rgb(t.on_accent))
                     .text_size(px(11.))
                     .line_height(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1468,7 +1447,7 @@ impl CaptureView {
                 .py(px(3.))
                 .rounded(px(5.))
                 .bg(rgb(t.cut))
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(t.on_accent))
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .shadow_md()

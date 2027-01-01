@@ -1259,10 +1259,10 @@ impl SettingsView {
                         .gap_2()
                         .rounded_full()
                         .border_1()
-                        .border_color(rgb(0xe6b450))
+                        .border_color(rgb(palette.warning))
                         .bg(rgb(surface.raised))
                         .text_size(px(11.))
-                        .text_color(rgb(0xe6b450))
+                        .text_color(rgb(palette.warning))
                         .child(crate::trf!("{title} 在屏幕外", "{title} is off screen"))
                         .child(
                             div()
@@ -1479,10 +1479,10 @@ impl SettingsView {
                 .child(text)
         };
         if state == PinState::Idle {
-            meta = meta.child(badge(crate::tr!("未打开", "Not open"), 0xe6b450));
+            meta = meta.child(badge(crate::tr!("未打开", "Not open"), palette.warning));
         }
         if off {
-            meta = meta.child(badge(crate::tr!("在屏幕外", "Off screen"), 0xe6b450));
+            meta = meta.child(badge(crate::tr!("在屏幕外", "Off screen"), palette.warning));
         }
         if pin.hidden {
             meta = meta.child(badge(crate::tr!("已隐藏", "Hidden"), palette.muted));
@@ -1500,7 +1500,7 @@ impl SettingsView {
                 let color = if !enabled {
                     palette.border
                 } else if on && warn {
-                    0xe6b450
+                    palette.warning
                 } else if on {
                     palette.accent
                 } else {

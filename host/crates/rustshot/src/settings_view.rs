@@ -539,11 +539,15 @@ impl SettingsView {
         f32::from(window.viewport_size().width) - sidebar_width(window)
     }
     fn host_inset(&self, available: f32) -> f32 {
-        let padding = if available < 480. { 12. } else { 20. };
+        let padding = if available <= 540. {
+            14.
+        } else {
+            crate::ui_palette::metrics().padding
+        };
         if matches!(self.page, MainPage::History | MainPage::Pins) {
             padding
         } else {
-            padding.max(((available - 920.) / 2.).floor())
+            padding.max(((available - 856.) / 2.).floor())
         }
     }
     pub(crate) fn panel_route(&self, route: &str) -> bool {
@@ -1205,7 +1209,12 @@ impl SettingsView {
     fn tab_content(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let palette = widgets::palette(cx);
         let surface = widgets::surface(cx);
-        let column = div().w_full().flex_shrink_0().flex().flex_col().gap_6();
+        let column = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(20.));
         match self.tab {
             SettingsTab::General => {
                 let stacked = width < 640.;
@@ -1673,11 +1682,9 @@ impl Render for SettingsView {
                                                         div()
                                                             .flex_1()
                                                             .min_w(px(0.))
-                                                            .text_size(px(if embedded {
-                                                                19.
-                                                            } else {
-                                                                24.
-                                                            }))
+                                                            .text_size(px(
+                                                                crate::ui_palette::metrics().title,
+                                                            ))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_ellipsis()
                                                             .child(page_title),
@@ -1726,7 +1733,8 @@ impl Render for SettingsView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(surface.page))
+            // 嵌入面板底色与壁纸由宿主提供，卡片和弹出菜单仍然不透明。
+            .when(!embedded, |root| root.bg(rgb(surface.page)))
             .text_color(rgb(palette.foreground))
             .font_family("Microsoft YaHei UI")
             .text_size(px(14.))

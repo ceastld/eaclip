@@ -312,8 +312,6 @@ mod navigation {
             let compact = width < 650.;
             let narrow = width < 420.;
             let border = palette.focus_border;
-            let text = color(&t.text);
-            let muted = color(&t.text_secondary);
             Some(
                 div()
                     .id("trigger-tabs")
@@ -339,36 +337,14 @@ mod navigation {
                     }))
                     .children(routes.iter().enumerate().map(|(index, &route)| {
                         let name = label(route, compact);
-                        div()
-                            .id(SharedString::from(format!(
-                                "trigger-tab-{}",
-                                route.trim_start_matches("trigger/")
-                            )))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(31.))
-                            .px(px(if narrow {
-                                4.
-                            } else if compact {
-                                7.
-                            } else {
-                                10.
-                            }))
+                        widgets::tab(
+                            format!("trigger-tab-{}", route.trim_start_matches("trigger/")).into(),
+                            index == active,
+                            t,
+                            palette,
+                        )
+                            .px(px(if narrow { 4. } else if compact { 7. } else { 10. }))
                             .text_size(px(if narrow { 12. } else { 13. }))
-                            .whitespace_nowrap()
-                            .rounded(px(7.))
-                            .text_color(muted)
-                            .when(index == active, |s| {
-                                s.bg(palette.selected)
-                                    .text_color(text)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(index != active, |s| {
-                                s.cursor_pointer()
-                                    .hover(move |s| s.bg(palette.control_hover))
-                            })
                             .when(compact, |s| {
                                 s.tooltip(settings_help(label(route, false).into(), t.clone()))
                             })

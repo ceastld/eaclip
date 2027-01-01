@@ -9,6 +9,7 @@ export function GpuiUpdateSettingsPreview({ language, initialAvailable = false }
   const copy = (value: Copy) => value[language === "en" ? 1 : 0];
   const [phase, setPhase] = useState<Phase>(initialAvailable ? "available" : "idle");
   const [showHistory, setShowHistory] = useState(false);
+  const [autoCheck, setAutoCheck] = useState(true);
   const [progress, setProgress] = useState(0);
   useEffect(() => {
     if (phase === "checking") {
@@ -60,7 +61,13 @@ export function GpuiUpdateSettingsPreview({ language, initialAvailable = false }
         <p>{copy(["修复便捷粘贴的键盘响应与退出行为，提升日常使用稳定性。", "Fixes quick paste keyboard handling and exit behavior for more reliable everyday use."])}</p>
       </div>}
       <p className="update-preview-hint">{copy(["更新后自动重新打开，历史与设置会保留。", "The app reopens after updating. Your history and settings are kept."])}</p>
-      <p className="update-preview-hint">{copy(["启动后与运行期间每 5 小时自动检查，也可手动检查；下载与安装需点击更新按钮。", "Checks run after startup and every 5 hours. Manual checks remain available; downloading and installing require clicking update."])}</p>
+      <label className="update-preview-action">
+        {copy(["自动检查更新", "Automatically check for updates"])}
+        <input type="checkbox" role="switch" checked={autoCheck} onChange={event => setAutoCheck(event.currentTarget.checked)} />
+      </label>
+      <p className="update-preview-hint">{copy(autoCheck
+        ? ["启动约 1 分钟后检查，之后每 24 小时检查一次。", "Checks about a minute after startup and every 24 hours after that."]
+        : ["已关闭自动检查。仍可手动检查更新。", "Only checks when you click Check for updates."])}</p>
     </div>
     <dl className="update-preview-paths">
       <div><dt>{copy(["安装位置", "Installed in"])}</dt><dd>{"C:\\Users\\Example\\AppData\\Local\\Programs\\ClipHostRust"}</dd></div>

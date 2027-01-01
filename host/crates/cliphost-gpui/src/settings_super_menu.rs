@@ -396,8 +396,7 @@ impl SettingsWindow {
         };
         let theme = self.tokens.theme(self.dark);
         let accent = color(&theme.accent);
-        let text = color(&theme.text);
-        let muted = color(&theme.text_muted);
+        let palette = self.palette(theme);
         let mut tabs = div()
             .id("settings-super-menu-tabs")
             .h(px(NAV_HEIGHT))
@@ -407,7 +406,8 @@ impl SettingsWindow {
             .gap(px(NAV_GAP))
             .px(px(NAV_PADDING))
             .border_b_1()
-            .border_color(color(&theme.border))
+            .border_color(palette.row_border)
+            .items_center()
             .overflow_x_scroll()
             .track_scroll(&scroll);
         for (index, id) in SUPER_MENU_SECTION_IDS.iter().copied().enumerate() {
@@ -417,26 +417,9 @@ impl SettingsWindow {
             let click_focus = focus[index].clone();
             let key_focus = focus.clone();
             tabs = tabs.child(
-                div()
-                    .id(SharedString::from(format!("settings-super-menu-tab-{id}")))
-                    .relative()
+                widgets::tab(format!("settings-super-menu-tab-{id}").into(), active, theme, palette)
                     .track_focus(&focus[index])
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
                     .px(px(TAB_PADDING))
-                    .text_size(px(12.0))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .border_b_2()
-                    .border_color(if active {
-                        accent
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if active { accent } else { muted })
-                    .hover(move |style| style.text_color(text))
                     .when(focused, |tab| {
                         tab.child(
                             div()

@@ -1310,11 +1310,7 @@ impl SettingsView {
     }
     fn service_menu(&self, feature: Feature, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
-        let menu_bg = if crate::theme::is_light(cx) {
-            0xffffff
-        } else {
-            0x262d36
-        };
+        let menu_bg = palette.background;
         let current = feature.selected(&self.preferences).to_owned();
         let mut options: Vec<(String, SharedString, Option<String>)> = self
             .preferences
@@ -1340,7 +1336,7 @@ impl SettingsView {
             .p_1()
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(palette.border))
             .bg(rgb(menu_bg))
@@ -1887,11 +1883,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
-        let menu_bg = if crate::theme::is_light(cx) {
-            0xffffff
-        } else {
-            0x262d36
-        };
+        let menu_bg = palette.background;
         // (写入值, 显示名, 附注)；写入空串即使用内置默认模型。
         let mut options: Vec<(String, String, Option<&'static str>)> = Vec::new();
         if let Some(builtin) = builtin {
@@ -1925,7 +1917,7 @@ impl SettingsView {
             .p_1()
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(palette.border))
             .bg(rgb(menu_bg))
@@ -2215,11 +2207,7 @@ impl SettingsView {
     fn target_menu(&self, target: Target<'_>, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
         let surface = widgets::surface(cx);
-        let menu_bg = if crate::theme::is_light(cx) {
-            0xffffff
-        } else {
-            0x262d36
-        };
+        let menu_bg = palette.background;
         let check = |selected: bool| {
             div().size(px(14.)).flex_shrink_0().when(selected, |slot| {
                 slot.child(toolbar_icons::action(Icon::Confirm, palette.accent).size(px(14.)))
@@ -2281,7 +2269,7 @@ impl SettingsView {
             .p_1()
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(palette.border))
             .bg(rgb(menu_bg))

@@ -4705,7 +4705,7 @@ impl PinView {
             .items_center()
             .justify_center()
             .gap(px(if compact { 4. } else { 2. }))
-            .rounded_lg()
+            .rounded(px(crate::ui_palette::metrics().card_radius))
             .border_1()
             .border_color(rgb(palette.border))
             .bg(rgb(palette.background))

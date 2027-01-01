@@ -848,7 +848,8 @@ fn cursor() -> (i32, i32) {
     (point.x, point.y)
 }
 fn fill(hdc: HDC, bounds: RECT, light: bool) {
-    let brush = unsafe { CreateSolidBrush(COLORREF(if light { 0xf5f5f5 } else { 0x242424 })) };
+    let p = crate::ui_palette::Palette::new(light);
+    let brush = unsafe { CreateSolidBrush(crate::gdi_surface::colorref(p.background)) };
     unsafe {
         FillRect(hdc, &bounds, brush);
         let _ = DeleteObject(brush.into());
@@ -858,7 +859,10 @@ fn text(hdc: HDC, value: &str, mut bounds: RECT, light: bool) {
     let mut value: Vec<u16> = value.encode_utf16().collect();
     unsafe {
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(if light { 0x202020 } else { 0xe8e8e8 }));
+        SetTextColor(
+            hdc,
+            crate::gdi_surface::colorref(crate::ui_palette::Palette::new(light).foreground),
+        );
         DrawTextW(
             hdc,
             &mut value,

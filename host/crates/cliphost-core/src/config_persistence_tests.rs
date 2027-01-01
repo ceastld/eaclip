@@ -438,6 +438,32 @@ fn ui_preferences_failure_preserves_saved_behavior_and_publishes_correction_then
 }
 
 #[test]
+fn ui_preferences_automatic_updates_follow_only_saved_changes_and_survive_restart() {
+    let (_dir, host) = fixture();
+    let paths = host.inner.lock().paths.clone();
+    let mut changes = host.subscribe_auto_check_updates();
+    assert!(host.auto_check_updates());
+    host.set_auto_check_updates(false).unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert!(!*changes.borrow_and_update());
+    host.set_show_tray_icon(false).unwrap();
+    host.push_recent_color("#FF0078D4").unwrap();
+    assert!(!changes.has_changed().unwrap());
+    while_blocked(&paths.data_root.join(UI_PREFERENCES_FILE), || {
+        assert!(host.set_auto_check_updates(true).is_err());
+        assert!(!host.auto_check_updates());
+        assert!(!changes.has_changed().unwrap());
+    });
+    drop(host);
+    let reopened = HostState::open(paths, 28965).unwrap();
+    assert!(!reopened.auto_check_updates());
+    reopened.set_auto_check_updates(true).unwrap();
+    assert!(reopened.auto_check_updates());
+    assert!(!reopened.show_tray_icon());
+    assert_eq!(reopened.recent_colors(), vec!["#FF0078D4"]);
+}
+
+#[test]
 fn ui_preferences_concurrent_patches_survive_reopen_without_losing_either_choice() {
     let (_dir, host) = fixture();
     let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -587,6 +613,7 @@ fn recent_colors_old_file_without_field_loads_empty_and_keeps_other_fields() {
     .unwrap();
     let host = HostState::open(AppPaths::from_data_root(root.clone()), 28965).unwrap();
     assert!(host.recent_colors().is_empty());
+    assert!(host.auto_check_updates());
     host.push_recent_color("#ff0078d4").unwrap();
     let saved: Value =
         serde_json::from_slice(&fs::read(root.join("clip-host-ui-preferences.json")).unwrap()).unwrap();

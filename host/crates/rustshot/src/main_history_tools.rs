@@ -114,20 +114,15 @@ fn image_paths(items: &[Item]) -> Result<Vec<PathBuf>, String> {
 /// 下拉菜单的外框；“工具”和“新建”共用。
 pub(super) fn menu_panel(id: &'static str, cx: &gpui::App) -> Stateful<Div> {
     let surface = widgets::surface(cx);
-    let background = if crate::theme::is_light(cx) {
-        0xffffff
-    } else {
-        0x262d36
-    };
     div()
         .id(id)
         .occlude()
         .w(px(300.))
         .p(px(6.))
-        .rounded_lg()
+        .rounded(px(crate::ui_palette::metrics().card_radius))
         .border_1()
         .border_color(rgb(surface.line))
-        .bg(rgb(background))
+        .bg(rgb(surface.raised))
         .shadow_lg()
         .flex()
         .flex_col()

@@ -92,38 +92,46 @@ pub(crate) fn change_identity(cx: &App) -> Option<Arc<()>> {
         .map(|state| Arc::clone(&state.change_identity))
 }
 pub(crate) fn palette(cx: &App) -> Palette {
-    let light = is_light(cx);
-    let base = Palette::new(light);
-    if in_host(cx) {
-        return Palette {
-            foreground: if light { 0x181e2a } else { 0xf1f1f1 },
-            muted: if light { 0x516187 } else { 0xbdbdbd },
-            accent: if light { 0x336cef } else { 0x6ca2ff },
-            accent_hover: if light { 0x265dd8 } else { 0x8ab6ff },
-            selected: if light { 0xebf2ff } else { 0x2b333f },
-            hover: if light { 0xf0f4fb } else { 0x303030 },
-            on_accent: if light { 0xffffff } else { 0x132139 },
-            ..base
-        };
+    #[cfg(feature = "embedded-host")]
+    if let Some(p) = cx
+        .try_global::<HostAppearance>()
+        .and_then(|host| host.palette)
+    {
+        return p;
     }
-    base
+    Palette::new(is_light(cx))
 }
 
 #[cfg(feature = "embedded-host")]
-struct HostAppearance;
+struct HostAppearance {
+    tokens: Box<dyn std::any::Any>,
+    palette: Option<Palette>,
+}
 #[cfg(feature = "embedded-host")]
 impl Global for HostAppearance {}
 
-pub(crate) fn in_host(cx: &App) -> bool {
-    #[cfg(feature = "embedded-host")]
+/// The host and the engine share the token schema, but not the GPUI host crate.
+/// Cache the host value so pointer motion never triggers a JSON conversion.
+#[cfg(feature = "embedded-host")]
+pub(crate) fn update_host_theme<T>(tokens: &T, cx: &mut App) -> bool
+where
+    T: serde::Serialize + Clone + PartialEq + 'static,
+{
+    if cx
+        .try_global::<HostAppearance>()
+        .and_then(|host| host.tokens.downcast_ref::<T>())
+        == Some(tokens)
     {
-        cx.has_global::<HostAppearance>()
+        return false;
     }
-    #[cfg(not(feature = "embedded-host"))]
-    {
-        let _ = cx;
-        false
-    }
+    let palette = serde_json::to_value(tokens)
+        .ok()
+        .and_then(|value| Palette::from_tokens(&value));
+    cx.set_global(HostAppearance {
+        tokens: Box::new(tokens.clone()),
+        palette,
+    });
+    true
 }
 
 #[cfg(feature = "embedded-host")]
@@ -133,14 +141,9 @@ pub(crate) fn apply_embedded(dark: bool, english: bool, cx: &mut App) -> bool {
     } else {
         ThemeMode::Light
     };
-    let mut changed = false;
-    if !in_host(cx) {
-        cx.set_global(HostAppearance);
-        changed = true;
-    }
-    if mode(cx) != target {
+    let changed = mode(cx) != target;
+    if changed {
         set_mode(target, cx);
-        changed = true;
     }
     let language = if english {
         crate::i18n::LanguageMode::English

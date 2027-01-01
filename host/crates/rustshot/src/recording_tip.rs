@@ -21,9 +21,6 @@ const ICON_DIP: f32 = 14.;
 const RADIUS_DIP: f64 = 6.;
 /// 说明气泡最宽多少（DIP）；路径之类的长文字按路径省略。
 const TIP_MAX_DIP: f32 = 420.;
-/// 警告色：浅色主题用深琥珀，深色主题用亮琥珀，保证与底色对比。
-const WARN_LIGHT: u32 = 0x9a6200;
-const WARN_DARK: u32 = 0xf2b441;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
@@ -47,13 +44,6 @@ pub(super) struct Look {
     pub light: bool,
 }
 
-fn blend(a: u32, b: u32, t: f32) -> u32 {
-    let mix = |shift: u32| {
-        let (x, y) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
-        ((x + (y - x) * t).round() as u32) << shift
-    };
-    mix(16) | mix(8) | mix(0)
-}
 /// 量好版面后建一次性离屏位图，画出说明、尺寸标签或消息条。
 fn render(look: &Look) -> Result<Surface> {
     let scale = look.scale.max(0.5);
@@ -67,7 +57,7 @@ fn render(look: &Look) -> Result<Surface> {
     let mut s = Surface::new(px(FONT_DIP), face)?;
     let (pad_x, pad_y, gap) = (px(PAD_X_DIP), px(PAD_Y_DIP), px(GAP_DIP));
     let tone = match look.tone {
-        Tone::Warning => Some(if look.light { WARN_LIGHT } else { WARN_DARK }),
+        Tone::Warning => Some(p.warning),
         Tone::Error => Some(p.danger),
         Tone::Plain | Tone::Info => None,
     };
@@ -154,7 +144,9 @@ fn render(look: &Look) -> Result<Surface> {
         )
     };
     let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-    let background = tone.map_or(p.background, |c| blend(p.background, c, 0.12));
+    let background = tone.map_or(p.background, |c| {
+        crate::ui_palette::blend(p.background, c, 12)
+    });
     s.allocate(width, height, background)?;
     // 警告／错误图标：实心圆（抗锯齿），稍后在上面写“!”。
     let icon_box = tone.map(|color| {

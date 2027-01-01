@@ -53,6 +53,9 @@ pub use toolbar_icons::{icon_asset, ICON_ASSET_PATHS};
 mod toolbar_popup;
 #[cfg(any(windows, target_os = "macos"))]
 mod toolbar_primary;
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod ui_palette;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod ocr_sensitive_formats;

@@ -168,6 +168,7 @@ impl SettingsWindow {
         self.ensure_workspace(window, cx);
         let workspace = self.shot.as_mut().unwrap();
         workspace.set_action_list(self.form.clone(), SettingsForm::render_action_list, cx);
+        workspace.set_theme(self.tokens.theme(self.dark), cx);
         let body = workspace.panel(
             "quick-actions",
             self.dark,
@@ -193,8 +194,6 @@ impl SettingsWindow {
     ) -> AnyElement {
         let theme = self.tokens.theme(self.dark);
         let palette = self.palette(theme);
-        let title = color(&theme.text);
-        let muted = color(&theme.text_secondary);
         let accent = color(&theme.accent);
         let mut column = div()
             .size_full()
@@ -204,26 +203,7 @@ impl SettingsWindow {
             .flex_col()
             .overflow_hidden();
         let tab = |key: &'static str, label: &'static str| {
-            let active = page.id == key;
-            div()
-                .id(SharedString::from(format!("section-{key}")))
-                .flex_none()
-                .min_h(px(31.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(7.))
-                .text_size(px(13.))
-                .text_color(muted)
-                .when(active, |d| {
-                    d.bg(palette.selected)
-                        .text_color(title)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!active, |d| {
-                    d.cursor_pointer()
-                        .hover(move |d| d.bg(palette.control_hover))
-                })
+            widgets::tab(format!("section-{key}").into(), page.id == key, theme, palette)
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(key, window, cx)))
         };
@@ -307,18 +287,18 @@ impl SettingsWindow {
             )
         };
         #[cfg(windows)]
-        let page_view = self
-            .shot
-            .as_mut()
-            .expect("initialized capture workspace")
-            .panel(
+        let page_view = {
+            let workspace = self.shot.as_ref().expect("initialized capture workspace");
+            workspace.set_theme(theme, cx);
+            workspace.panel(
                 page.route(),
                 self.dark,
                 cliphost_core::i18n::is_english(),
                 width,
                 window,
                 cx,
-            );
+            )
+        };
         #[cfg(windows)]
         if page.id == "shot-hotkeys" {
             if let Some(form) = self.forms.get("trigger") {
