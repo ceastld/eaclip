@@ -8,7 +8,7 @@ use serde_json::Value;
 const MAX_RULES: usize = 4096;
 const MAX_LABEL_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Rule {
     #[serde(skip)]
     id: String,
@@ -96,6 +96,40 @@ fn labels(items: &[Rule]) -> Option<Vec<u8>> {
     (!items.is_empty() && items.len() <= MAX_RULES && data.len() <= MAX_LABEL_BYTES).then_some(data)
 }
 
+fn unavailable() -> String {
+    tr(
+        "窗口、记录或规则已变化，请重新选择文本操作。",
+        "The window, selection or rule changed. Choose Text Actions again.",
+    )
+    .into()
+}
+
+// Send the same absolute value and version as the GPUI manager. A star is
+// independent of the rule token, but can move the row across several groups.
+fn toggle_common(
+    rule: &Rule,
+    save_and_reload: impl FnOnce(&Value) -> Result<Value, String>,
+) -> Result<(Vec<Rule>, usize, Vec<u8>), String> {
+    if rule.builtin || rule.id.parse::<usize>().is_err() || rule.token.is_empty() {
+        return Err(unavailable());
+    }
+    let list = save_and_reload(&serde_json::json!({
+        "id": rule.id, "expectedRuleToken": rule.token, "common": !rule.common,
+    }))?;
+    let next = rules(&list)?;
+    let selected = next
+        .iter()
+        .position(|item| {
+            !item.builtin
+                && item.id == rule.id
+                && item.token == rule.token
+                && item.common != rule.common
+        })
+        .ok_or_else(unavailable)?;
+    let data = labels(&next).ok_or_else(unavailable)?;
+    Ok((next, selected, data))
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 struct Pick {
     row: usize,
@@ -154,6 +188,15 @@ mod native {
             ok: bool,
         ) -> bool;
         fn ec_rules_confirmed(lease: u64, row: usize, serial: u64) -> bool;
+        fn ec_rules_starring(lease: u64, row: usize, serial: u64) -> bool;
+        fn ec_rules_updated(
+            lease: u64,
+            row: usize,
+            serial: u64,
+            json: *const u8,
+            len: usize,
+            selected: usize,
+        ) -> bool;
         fn ec_rules_disable_paste(lease: u64);
         fn ec_rules_paste_confirmed(
             lease: u64,
@@ -182,6 +225,7 @@ mod native {
         Preview(Pick),
         Copy(Pick),
         Paste(Pick),
+        ToggleCommon(Pick),
     }
 
     thread_local! {
@@ -209,18 +253,11 @@ mod native {
                 2 if index >= 0 && serial != 0 => Event::Copy(pick),
                 3 => Event::Manage,
                 4 if index >= 0 && serial != 0 => Event::Paste(pick),
+                5 if index >= 0 && serial != 0 => Event::ToggleCommon(pick),
                 _ => Event::Cancel,
             };
             let _ = tx.send(event);
         });
-    }
-
-    fn unavailable() -> String {
-        tr(
-            "窗口或记录已变化，请重新选择文本操作。",
-            "The window or selection changed. Choose Text Actions again.",
-        )
-        .into()
     }
 
     fn paste_expired() -> String {
@@ -281,7 +318,7 @@ mod native {
             // Observe changeCount only after the user actually chose Text Actions.
             let version = HostState::macos_quick_version().ok_or_else(unavailable)?;
             let worker = host.clone();
-            let options = cx
+            let mut options = cx
                 .background_executor()
                 .spawn(async move { rules(&worker.macos_text_action_list()) })
                 .await?;
@@ -336,6 +373,53 @@ mod native {
                     Event::Cancel => return Ok(Outcome::Cancelled),
                     Event::Manage => return Ok(Outcome::Manage),
                     Event::NoSelection => ready = None,
+                    Event::ToggleCommon(pick) => {
+                        // Retire the exact approved preview even when the same
+                        // rule remains selected after the list is reordered.
+                        ready = None;
+                        if !unsafe { ec_rules_starring(lease, pick.row, pick.serial) } {
+                            return Ok(Outcome::Cancelled);
+                        }
+                        let rule = options.get(pick.row).cloned().ok_or_else(unavailable)?;
+                        let worker = host.clone();
+                        let request = ticket.clone();
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                toggle_common(&rule, |params| {
+                                    if !worker.native_context_menu_is_current(lease)
+                                        || !worker.is_native_clipboard_action_current(&request)
+                                    {
+                                        return Err(unavailable());
+                                    }
+                                    worker.macos_text_action_set_common(params)?;
+                                    Ok(worker.macos_text_action_list())
+                                })
+                            })
+                            .await;
+                        if !valid(cx) || rx.has_changed().unwrap_or(true) {
+                            return Ok(Outcome::Cancelled);
+                        }
+                        let (next, selected, data) = result?;
+                        if target.is_some() && !return_current() {
+                            target = None;
+                            unsafe { ec_rules_disable_paste(lease) };
+                        }
+                        options = next;
+                        // Refiltering requests a fresh preview with a new serial.
+                        if !unsafe {
+                            ec_rules_updated(
+                                lease,
+                                pick.row,
+                                pick.serial,
+                                data.as_ptr(),
+                                data.len(),
+                                selected,
+                            )
+                        } {
+                            return Ok(Outcome::Cancelled);
+                        }
+                    }
                     Event::Preview(pick) => {
                         ready = None;
                         let rule = options.get(pick.row).ok_or_else(unavailable)?;
@@ -498,6 +582,102 @@ mod tests {
         let json = String::from_utf8(labels(&options).unwrap()).unwrap();
         assert!(json.contains(tr("本地表达式", "Local expression")));
         assert!(!json.contains("private") && !json.contains("unsupported"));
+    }
+
+    #[test]
+    fn macos_text_tools_star_follows_rule_tokens_after_sorting_without_exposing_content() {
+        let mut list = json!({"actions":[
+            {"id":"1","ruleToken":"other","type":"Pair","title":"同名","supported":true},
+            {"id":"6","ruleToken":"private-token","type":"Send","title":"同名",
+                "supported":true,"data":{"Text":"private-body"}},
+            {"id":"7","ruleToken":"hidden","type":"QuickerAction","supported":false}
+        ]});
+        let initial = rules(&list).unwrap();
+        let (starred, selected, data) = toggle_common(&initial[1], |params| {
+            assert_eq!(
+                params,
+                &json!({"id":"6","expectedRuleToken":"private-token","common":true})
+            );
+            list["actions"][1]["common"] = true.into();
+            Ok(list.clone())
+        })
+        .unwrap();
+        assert_eq!(selected, 0);
+        assert_eq!(starred[selected].id, "6");
+        let labels = String::from_utf8(data).unwrap();
+        for secret in [
+            "private-token",
+            "private-body",
+            "hidden",
+            "ruleToken",
+            "expectedRuleToken",
+        ] {
+            assert!(!labels.contains(secret));
+        }
+        let (unstarred, selected, _) = toggle_common(&starred[selected], |params| {
+            assert_eq!(
+                params,
+                &json!({"id":"6","expectedRuleToken":"private-token","common":false})
+            );
+            list["actions"][1]["common"] = false.into();
+            Ok(list)
+        })
+        .unwrap();
+        assert_eq!(selected, 1);
+        assert_eq!(unstarred[selected].id, "6");
+        assert!(!unstarred[selected].common);
+    }
+
+    #[test]
+    fn macos_text_tools_star_rejects_builtin_failed_and_replaced_rules() {
+        let row = json!({"id":"0","ruleToken":"v1","type":"Pair","supported":true});
+        let rule = rules(&json!({"actions":[row]})).unwrap().remove(0);
+        let mut builtin = rule.clone();
+        builtin.builtin = true;
+        assert!(toggle_common(&builtin, |_| panic!("a built-in cannot be changed")).is_err());
+        assert!(toggle_common(&rule, |_| Err("save failed".into())).is_err());
+        for (key, value) in [
+            ("ruleToken", json!("replacement")),
+            ("id", json!("1")),
+            ("supported", json!(false)),
+            ("common", json!(false)),
+            ("builtin", json!(true)),
+        ] {
+            let mut updated = row.clone();
+            updated["common"] = json!(true);
+            updated[key] = value;
+            assert!(toggle_common(&rule, |_| Ok(json!({"actions":[updated]}))).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_text_tools_star_persists_through_the_manager_and_blocks_stale_writes() {
+        cliphost_core::force_headless(true);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = cliphost_core::AppPaths::from_data_root(dir.path().join("text-stars"));
+        let host = cliphost_core::HostState::open(paths, 28965).unwrap();
+        let saved = host
+            .macos_text_action_upsert(&json!({
+                "id":null, "type":"Pair", "group":"sample", "simulate":false,
+                "data":{"Prefix":"<","Suffix":">"}
+            }))
+            .unwrap();
+        let original = rules(&host.macos_text_action_list()).unwrap();
+        let rule = original.iter().find(|rule| saved["id"] == rule.id).unwrap();
+        let commit = |params: &Value| {
+            host.macos_text_action_set_common(params)?;
+            Ok(host.macos_text_action_list())
+        };
+        let (updated, index, _) = toggle_common(rule, commit).unwrap();
+        assert!(updated[index].common);
+        host.macos_text_action_upsert(&json!({
+            "id":saved["id"],"expectedRuleToken":saved["ruleToken"],
+            "type":"Send","data":{"Text":"replacement"}
+        }))
+        .unwrap();
+        assert!(toggle_common(&updated[index], commit).is_err());
+        assert_eq!(host.macos_text_action_list()["actions"][0]["common"], true);
     }
 
     #[test]

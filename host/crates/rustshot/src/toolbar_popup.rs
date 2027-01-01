@@ -152,6 +152,7 @@ extern "C" fn rustshot_popup_hover(
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanelRect {
     pub x: f32,

@@ -168,6 +168,7 @@ jobs:
             crates/cliphost-gpui/src/macos_text_tools.m -framework AppKit -o "$RUNNER_TEMP/text-tools"
           "$RUNNER_TEMP/text-tools" | tee "$RUNNER_TEMP/text-tools.txt"
           grep -F 'Text action search matched all terms across visible labels and retired stale previews.' "$RUNNER_TEMP/text-tools.txt"
+          grep -F 'Text action stars kept the selected rule through sorting and retired stale previews.' "$RUNNER_TEMP/text-tools.txt"
 
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
@@ -277,6 +278,11 @@ jobs:
           grep -F 'shared_toolbar_popup_choice_rows_match_the_two_desktop_options ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_toolbar_popup_segments_match_arrow_and_stroke_groups ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_finish_looks_keep_separate_slots_and_plain_start ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_finish_picker_wheel_accumulates_reverses_and_stops_at_endpoints ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_finish_picker_thumbnails_reflect_each_saved_style ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'shared_finish_picker_places_rows_and_previews_around_the_primary_bar ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_finish_edges_match_shared_layers_and_skip_the_center ... ok' "$RUNNER_TEMP/rustshot.txt"
+          grep -F 'macos_finish_edges_reject_bad_frames_and_stop_at_failed_tiles ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_finish_looks_reject_invalid_profiles_without_partial_updates ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'shared_toolbar_popup_arrow_rows_fit_the_six_preview_slots ... ok' "$RUNNER_TEMP/rustshot.txt"
           grep -F 'macos_arrow_previews_are_distinct_and_reject_stale_buffers ... ok' "$RUNNER_TEMP/rustshot.txt"
@@ -493,6 +499,8 @@ jobs:
           grep -F 'Toolbar choices kept shared row geometry, mixed styles, keyboard actions and stale clicks on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Arrow presets used shared previews, segments, keyboard selection and undo on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'The five screenshot appearance presets kept their individual settings.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'Screenshot preview edges matched the shared finish renderer.' "$RUNNER_TEMP/workspace-smoke.txt"
+          grep -F 'The appearance picker previewed without exporting, applied the chosen look and preserved undo and wheel bounds.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Right-click kept drawings intact and restored the hidden capture toolbar without resetting the crop.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'Ink opacity moved between toolbar and palette without changing colors, size or redaction coverage.' "$RUNNER_TEMP/workspace-smoke.txt"
           grep -F 'The shared ink and watermark control kept eight complete swatches or one compact color field on both canvases.' "$RUNNER_TEMP/workspace-smoke.txt"
@@ -609,7 +617,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, shutil
           folder = pathlib.Path(os.environ["EACLIP_DEMO_FRAMES"])
-          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 3), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2), ("radius", 2), ("palette", 1), ("choice", 6), ("property", 144)):
+          for name, total in (("quick", 144), ("editor", 228), ("pins", 168), ("compare", 144), ("save", 2), ("preview", 2), ("style", 5), ("flyout", 1), ("image", 3), ("loupe", 1), ("queue", 2), ("corner", 2), ("action", 2), ("parameter", 2), ("smooth", 2), ("blend", 2), ("stroke", 2), ("help", 2), ("wrap", 1), ("adjust", 2), ("turn", 144), ("spot", 2), ("watermark", 2), ("dash", 2), ("radius", 2), ("palette", 1), ("choice", 6), ("property", 144)):
               frames = sorted(folder.glob(name + "-*.png"))
               print(f"{name} recorded {len(frames)} frames")
               assert [p.name for p in frames] == [f"{name}-{i:04}.png" for i in range(total)]
@@ -1366,6 +1374,11 @@ jobs:
           grep -F 'macos_panel_menu_open_has_no_path_fallback_or_clipboard_slot ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_finder_favorites_menu_opens_the_first_member_by_original_index ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_commands_are_scoped_to_rows_folders_and_empty_space ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_tools_star_follows_rule_tokens_after_sorting_without_exposing_content ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_tools_star_rejects_builtin_failed_and_replaced_rules ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_text_tools_star_persists_through_the_manager_and_blocks_stale_writes ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_panel_enter_and_copy_use_the_complete_visible_selection ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_panel_copy_rejects_folder_batches_and_overflow_without_partial_output ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_panel_menu_never_defaults_to_removal ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_panel_keeps_placement_and_styles_without_changing_windows_actions ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_clipboard_placement_is_searchable_without_windows_trigger_slots ... ok' "$RUNNER_TEMP/mac-actions.txt"

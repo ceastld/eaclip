@@ -82,6 +82,56 @@ fn panel_selection_release(event: &gpui::ClickEvent) -> bool {
     crate::history_keyboard::row_gesture(event) != crate::history_keyboard::RowGesture::Activate
 }
 
+// Match the complete-batch limit in HostState::macos_copy_panel_favorites.
+// Never silently drop a folder and copy only part of the selection.
+fn macos_panel_copy_error(count: usize, has_folder: bool) -> Option<&'static str> {
+    if has_folder {
+        Some(tr("复制时请取消选择收藏夹。", "Deselect folders before copying."))
+    } else if !(1..=50).contains(&count) {
+        Some(tr("请选择 1 至 50 条收藏进行复制。", "Select 1–50 favorites to copy."))
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum MacPanelActivation {
+    OpenFolder(String),
+    Copy(Vec<String>),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_panel_selection(items: &[Value], selected: &HashSet<String>) -> Option<(Vec<String>, bool)> {
+    let mut ids = Vec::new();
+    let mut has_folder = false;
+    for row in items {
+        let Some(id) = row["id"].as_str().filter(|id| selected.contains(*id)) else { continue };
+        if id.trim().is_empty() || id == ORPHANS { return None; }
+        has_folder |= row["isFolder"].as_bool()?;
+        ids.push(id.to_owned());
+    }
+    if ids.len() != selected.len() || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return None;
+    }
+    Some((ids, has_folder))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_panel_activation(
+    items: &[Value], selected: &HashSet<String>, enter: bool,
+) -> Result<MacPanelActivation, &'static str> {
+    let (mut ids, has_folder) = macos_panel_selection(items, selected)
+        .ok_or_else(|| tr("所选收藏已变化，请重新选择。", "The selected favorites changed. Select them again."))?;
+    if enter && has_folder && ids.len() == 1 {
+        return Ok(MacPanelActivation::OpenFolder(ids.remove(0)));
+    }
+    if let Some(error) = macos_panel_copy_error(ids.len(), has_folder) {
+        return Err(error);
+    }
+    Ok(MacPanelActivation::Copy(ids))
+}
+
 fn panel_folder_entries(sidebar: bool) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     if !sidebar {
@@ -2126,34 +2176,55 @@ impl PanelWindow {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn execute_selected(&mut self, task: Option<ChromeTask>, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
-        if self.index.is_none() && !self.items.is_empty() && !self.query.trim().is_empty() {
-            self.select(0, false, false, cx);
-        }
         let Some(item) = self.index.and_then(|index| self.items.get(index)).cloned() else {
             return;
         };
         self.execute_item(item, task, cx);
     }
 
+    #[cfg(target_os = "macos")]
+    fn execute_selected(&mut self, task: Option<ChromeTask>, cx: &mut Context<Self>) {
+        // Select All doesn't move focus. A search fallback must never replace that selection.
+        if self.selected.is_empty() && self.index.is_none() && !self.items.is_empty() && !self.query.trim().is_empty() {
+            self.select(0, false, false, cx);
+        }
+        self.activate_macos_selection(true, task, cx);
+    }
+
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.activate_macos_selection(false, None, cx);
+        #[cfg(not(target_os = "macos"))]
+        self.copy_selection(self.selected_ids(false), cx);
+    }
+
     // A Mac panel is a separate key window. Only an explicit paste-back
     // request with a verified receiver may deliver input to another app.
     #[cfg(target_os = "macos")]
-    fn execute_item(&mut self, item: Value, task: Option<ChromeTask>, cx: &mut Context<Self>) {
-        if !self.action_available() || self.menu_lease.is_some() || self.dialog.is_some()
+    fn activate_macos_selection(&mut self, enter: bool, task: Option<ChromeTask>, cx: &mut Context<Self>) {
+        if self.selected.is_empty() || !self.action_available() || self.menu_lease.is_some() || self.dialog.is_some()
             || self.settings_forms.is_some() || task.is_some_and(|t| !self.host.chrome_task_input_allowed(t))
         {
             return;
         }
-        let id = text(&item, "id");
-        if id.is_empty() || !self.items.iter().any(|row| row == &item) {
-            return;
+        match macos_panel_activation(&self.items, &self.selected, enter) {
+            Ok(MacPanelActivation::OpenFolder(id)) => self.navigate(self.root.clone(), Some(id), cx),
+            Ok(MacPanelActivation::Copy(ids)) => self.copy_selection(ids, cx),
+            Err(message) => {
+                self.error = Some(message.into());
+                cx.notify();
+            }
         }
-        if item["isFolder"] == true {
-            self.navigate(self.root.clone(), Some(id), cx);
-        } else {
-            self.copy_selection(vec![id], cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn execute_item(&mut self, item: Value, task: Option<ChromeTask>, cx: &mut Context<Self>) {
+        if self.selected.len() == 1 && self.selected.contains(&text(&item, "id"))
+            && self.items.iter().any(|row| row == &item)
+        {
+            self.activate_macos_selection(true, task, cx);
         }
     }
 
@@ -3541,7 +3612,7 @@ impl PanelWindow {
                     self.selected = self.items.iter().map(|item| text(item, "id")).collect();
                     cx.notify();
                 }
-                "c" => self.copy_selection(self.selected_ids(false), cx),
+                "c" => self.copy_selected(cx),
                 "z" => self.undo_drag(cx),
                 _ => return,
             }
@@ -4657,17 +4728,28 @@ impl Render for PanelWindow {
                 }),
             );
         if self.selected.len() > 1 {
+            let issue = if cfg!(target_os = "macos") {
+                macos_panel_copy_error(self.selected.len(), self.selected.iter()
+                    .any(|id| self.tree["items"][id]["isFolder"].as_bool() != Some(false)))
+            } else { None };
+            let copy = self.button("panel-copy-selected", tr("复制所选", "Copy selected"), &t);
+            let copy = if let Some(tip) = issue {
+                let tokens = self.tokens.clone();
+                let dark = self.dark;
+                copy.opacity(0.4).cursor_default().tooltip(move |_, cx| {
+                    cx.new(|_| PanelTooltip { text: tip.into(), tokens: tokens.clone(), dark }).into()
+                })
+            } else {
+                copy.on_click(cx.listener(|this, event, _, cx| {
+                    if panel_context_release(event) { return; }
+                    this.copy_selected(cx);
+                }))
+            };
             content = content.child(
                 rsx! {
                     <div flex flex_wrap gap={px(4.0)} flex_none />
                 }
-                    .child(
-                        self.button("panel-copy-selected", tr("复制所选", "Copy selected"), &t)
-                            .on_click(cx.listener(|this, event, _, cx| {
-                                if panel_context_release(event) { return; }
-                                this.copy_selection(this.selected_ids(false), cx)
-                            })),
-                    )
+                    .child(copy)
                     .when(!cfg!(target_os = "macos"), |bar| bar.child(
                         self.button("panel-paste-selected", tr("粘贴所选", "Paste selected"), &t)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4842,6 +4924,43 @@ impl Render for PanelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_panel_enter_and_copy_use_the_complete_visible_selection() {
+        let rows = vec![
+            json!({"id":"b","isFolder":false}),
+            json!({"id":"folder","isFolder":true}),
+            json!({"id":"a","isFolder":false}),
+        ];
+        let mut selected = HashSet::from(["a".into(), "b".into()]);
+        for enter in [false, true] {
+            assert_eq!(macos_panel_activation(&rows, &selected, enter),
+                Ok(MacPanelActivation::Copy(vec!["b".into(), "a".into()])));
+        }
+        selected.insert("folder".into());
+        assert!(macos_panel_copy_error(3, true).is_some());
+        for enter in [false, true] {
+            assert_eq!(macos_panel_activation(&rows, &selected, enter).err(), macos_panel_copy_error(3, true));
+        }
+        let folder = HashSet::from(["folder".into()]);
+        assert_eq!(macos_panel_activation(&rows, &folder, true), Ok(MacPanelActivation::OpenFolder("folder".into())));
+        assert!(macos_panel_activation(&rows, &folder, false).is_err());
+        assert!(macos_panel_activation(&rows, &HashSet::from(["gone".into()]), true).is_err());
+        assert!(macos_panel_activation(&[rows[0].clone(), rows[0].clone()], &HashSet::from(["b".into()]), true).is_err());
+    }
+
+    #[test]
+    fn macos_panel_copy_rejects_folder_batches_and_overflow_without_partial_output() {
+        let rows: Vec<_> = (0..51).map(|i| json!({"id":i.to_string(),"isFolder":false})).collect();
+        let mut selected: HashSet<_> = (0..50).map(|i| i.to_string()).collect();
+        assert!(matches!(macos_panel_activation(&rows, &selected, true), Ok(MacPanelActivation::Copy(ids)) if ids.len() == 50));
+        selected.insert("50".into());
+        for enter in [false, true] {
+            assert!(macos_panel_activation(&rows, &selected, enter).is_err());
+            let folders = [json!({"id":"x","isFolder":true}), json!({"id":"y","isFolder":true})];
+            assert!(macos_panel_activation(&folders, &HashSet::from(["x".into(), "y".into()]), enter).is_err());
+        }
+    }
 
     #[test]
     fn macos_drag_out_panel_binds_visible_order_session_folder_and_leaf_rows() {

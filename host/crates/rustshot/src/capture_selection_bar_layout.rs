@@ -1,9 +1,9 @@
 //! 尺寸/外观条布局；只把已投影的物理像素几何转换一次到窗口 DIP。
+use crate::toolbar_popup::{PanelRect, ToolbarFlyout};
+#[cfg(windows)]
 use crate::{
-    geometry::Rect,
-    selection_action_layout::SelectionActionLayout,
+    geometry::Rect, selection_action_layout::SelectionActionLayout,
     selection_chrome::SelectionChrome,
-    toolbar_layout::{PanelRect, ToolbarFlyout},
 };
 
 const HEIGHT: f32 = 34.;
@@ -114,6 +114,7 @@ impl SelectionBarLayout {
     /// 硬约束：在显示器内；与工具栏、属性栏、OCR 面板留出间距；不骑在选区边框上——
     /// 要么在选区外留出控制点间距，要么完全在选区内侧。控制点不再单独当障碍，
     /// 否则贴着工具栏的位置会因零点几像素相交被否决，条被赶到屏幕角落。
+    #[cfg(windows)]
     pub(crate) fn new(
         monitor: Rect,
         chrome: &SelectionChrome,
@@ -144,6 +145,16 @@ impl SelectionBarLayout {
             height: (crop_bottom - crop_top).max(0.),
         };
         let edge = crate::selection_chrome::HANDLE_SIZE as f32 / 2. / scale + AVOID_GAP;
+        Self::for_view(monitor, selection, edge, avoid, widths)
+    }
+
+    fn for_view(
+        monitor: PanelRect,
+        selection: PanelRect,
+        edge: f32,
+        avoid: &[PanelRect],
+        widths: SelectionBarWidths,
+    ) -> Self {
         let outer = grow(selection, edge);
         let inner = grow(selection, -edge);
         let blocked: Vec<PanelRect> = avoid.iter().copied().filter(|r| valid(*r)).collect();
@@ -259,12 +270,14 @@ impl SelectionBarLayout {
             })
     }
 
+    #[cfg(windows)]
     pub(crate) fn actions(self) -> SelectionActionLayout {
         SelectionActionLayout::anchored(self.panel, self.monitor)
     }
 
     /// 尺寸按钮在选区条最左边。让第一列输入靠近落点，避开工具条和识别面板；
     /// 选区外侧放不下时宁可短暂覆盖选区，也不绕到很远的另一端。
+    #[cfg(windows)]
     pub(crate) fn size_popup(
         self,
         button: PanelRect,
@@ -345,6 +358,7 @@ impl SelectionBarLayout {
 
     /// 外观面板不挡正在预览的圆角：条外侧 → 选区左 → 选区右，最后才贴着条盖住选区。
     /// `anchor_x` 是效果按钮组左缘，面板与它左对齐。
+    #[cfg(windows)]
     pub(crate) fn style_popup(self, width: f32, height: f32, anchor_x: f32) -> PanelRect {
         let monitor = self.monitor;
         let width = if width.is_finite() {
@@ -397,7 +411,136 @@ impl SelectionBarLayout {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+struct NativeSelectionBar {
+    row: PanelRect,
+    panel: PanelRect,
+    trigger: f32,
+    tip_x: f32,
+    above: u32,
+}
+
+// The canvas has already converted the crop into top-left window points.
+// Pass the measured native controls on either side of the style chip.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_selection_bar(
+    width: f32,
+    height: f32,
+    crop: PanelRect,
+    primary: PanelRect,
+    properties: PanelRect,
+    before: f32,
+    after: f32,
+) -> NativeSelectionBar {
+    let monitor = PanelRect {
+        x: 0.,
+        y: 0.,
+        width,
+        height,
+    };
+    let fixed = before + after;
+    let widths = SelectionBarWidths {
+        details: fixed + 106.,
+        dimensions: fixed + 50.,
+        compact: fixed + 34.,
+    };
+    let count = crate::selection_finish::FinishPreset::ALL.len();
+    let avoid = [primary, properties];
+    let place = |bar: SelectionBarLayout| {
+        let trigger = match bar.display {
+            SelectionBarDisplay::Details => 106.,
+            SelectionBarDisplay::Dimensions => 50.,
+            SelectionBarDisplay::Compact => 34.,
+        };
+        let x = bar.panel.x + before + trigger / 2.;
+        let bubble = bar.style_flyout(x, count, &avoid);
+        NativeSelectionBar {
+            row: bar.panel,
+            panel: bubble.panel,
+            trigger,
+            tip_x: bubble.tip_x,
+            above: bubble.above as u32,
+        }
+    };
+    // A three-point handle on either side of the crop plus the shared gap.
+    let layout = |avoid: &[PanelRect]| {
+        SelectionBarLayout::for_view(monitor, crop, 3. + AVOID_GAP, avoid, widths)
+    };
+    let initial = place(layout(&avoid));
+    if intersects(initial.panel, primary) {
+        // At the top of a small window there can be room for just the
+        // selection strip above the main toolbar. Try the far side before
+        // giving up the quick picker. The tuning sheet remains available.
+        let gap = initial.panel.height + crate::toolbar_popup::FLYOUT_TIP_HEIGHT;
+        let reserved = PanelRect {
+            y: primary.y - gap,
+            height: primary.height + gap * 2.,
+            ..primary
+        };
+        let other = place(layout(&[reserved, properties]));
+        if !intersects(other.panel, primary)
+            && !intersects(other.row, primary)
+            && !intersects(other.row, properties)
+        {
+            return other;
+        }
+    }
+    initial
+}
+
 #[cfg(test)]
+#[test]
+fn shared_finish_picker_places_rows_and_previews_around_the_primary_bar() {
+    let rect = |x, y, width, height| PanelRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    for (screen, crop, primary) in [
+        (
+            rect(0., 0., 1200., 750.),
+            rect(175., 75., 850., 600.),
+            rect(405., 62., 620., 48.),
+        ),
+        (
+            rect(0., 0., 360., 500.),
+            rect(28., 143., 304., 214.),
+            rect(12., 62., 336., 82.),
+        ),
+        (
+            rect(0., 0., 1200., 750.),
+            rect(76., 42., 1048., 568.),
+            rect(504., 620., 620., 48.),
+        ),
+        (
+            rect(0., 0., 480., 360.),
+            rect(0., 0., 480., 360.),
+            rect(12., 62., 440., 82.),
+        ),
+    ] {
+        let layout = rustshot_selection_bar(
+            screen.width,
+            screen.height,
+            crop,
+            primary,
+            rect(0., 0., 0., 0.),
+            126.,
+            134.,
+        );
+        let row = layout.row;
+        let popup = layout.panel;
+        assert!(contains(screen, row) && contains(screen, popup));
+        assert!(!intersects(row, primary) && !intersects(popup, primary));
+        assert!(!intersects(row, popup));
+        assert_eq!(row.width, 260. + layout.trigger);
+        assert_eq!(popup.x + layout.tip_x, row.x + 126. + layout.trigger / 2.);
+    }
+}
+
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
 

@@ -366,6 +366,72 @@ pub(crate) struct FinishLayout {
     pub geometry: RoundedGeometry,
 }
 
+impl FinishLayout {
+    /// Include rounded corners and an antialiasing margin in the same
+    /// disjoint edge bands for GPUI and AppKit.
+    pub(crate) fn preview_edges(self, style: SelectionFinishStyle) -> Vec<Rect> {
+        let band = self.padding.left
+            + self.geometry.radius.ceil() as u32
+            + if style.border_enabled {
+                style.border_thickness.ceil() as u32
+            } else {
+                0
+            }
+            + 2;
+        edge_regions(self.output_width, self.output_height, band)
+    }
+}
+
+pub(crate) const PREVIEW_TILE_SIZE: u32 = 4096;
+
+/// 四条互不重叠的边带；窄选区允许覆盖短边，但每块仍不超过 GPU 纹理上限。
+pub(crate) fn edge_regions(width: u32, height: u32, band: u32) -> Vec<Rect> {
+    let top = band.min(height.div_ceil(2));
+    let bottom = band.min(height - top);
+    let middle = height - top - bottom;
+    let left = band.min(width.div_ceil(2));
+    let right = band.min(width - left);
+    let mut regions = Vec::new();
+    for region in [
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: top,
+        },
+        Rect {
+            x: 0,
+            y: height - bottom,
+            width,
+            height: bottom,
+        },
+        Rect {
+            x: 0,
+            y: top,
+            width: left,
+            height: middle,
+        },
+        Rect {
+            x: width - right,
+            y: top,
+            width: right,
+            height: middle,
+        },
+    ] {
+        for y in (region.y..region.y + region.height).step_by(PREVIEW_TILE_SIZE as usize) {
+            for x in (region.x..region.x + region.width).step_by(PREVIEW_TILE_SIZE as usize) {
+                regions.push(Rect {
+                    x,
+                    y,
+                    width: (region.x + region.width - x).min(PREVIEW_TILE_SIZE),
+                    height: (region.y + region.height - y).min(PREVIEW_TILE_SIZE),
+                });
+            }
+        }
+    }
+    regions
+}
+
 /// 公共的圆角轮廓核，供 GPUI 遮罩与导出共同使用；采样坐标相对内容左上角。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RoundedGeometry {
@@ -680,6 +746,11 @@ impl SelectionFinishStyle {
     /// 输出坐标中的局部边框图；返回尺寸就是 region.width/height。
     pub fn border_region(self, width: u32, height: u32, region: Rect) -> Result<Image> {
         self.render_region(width, height, region, false, true)
+    }
+    /// A single transparent edge tile for hosts that draw the crop mask separately.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn preview_edge(self, width: u32, height: u32, region: Rect) -> Result<Image> {
+        self.render_region(width, height, region, true, true)
     }
     /// 装饰合成图。半透明边缘要求严格层序时使用下面两个分层 API。
     #[cfg(test)]

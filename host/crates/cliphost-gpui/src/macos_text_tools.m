@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 typedef void (*ECToolSend)(uint64_t, uint32_t, int32_t, uint64_t);
-enum { ECCancel, ECPreview, ECCopyResult, ECManage, ECPasteResult };
+enum { ECCancel, ECPreview, ECCopyResult, ECManage, ECPasteResult, ECToggleCommon };
 typedef NSDictionary<NSString *, id> *ECRuleLabel;
 
 #ifdef EACLIP_RULES_SMOKE
@@ -26,7 +26,7 @@ extern void ec_return_end(uint64_t);
 @interface ECTextTools : NSPanel <NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 @property(nonatomic) ECToolSend send;
 @property(nonatomic) uint64_t lease, serial;
-@property(nonatomic) BOOL english, refreshing, ready, finished, committing;
+@property(nonatomic) BOOL english, refreshing, ready, finished, committing, starring;
 @property(nonatomic) BOOL pasting, handoff;
 @property(nonatomic) uint64_t returnToken;
 @property(nonatomic,copy) NSString *destination;
@@ -37,8 +37,10 @@ extern void ec_return_end(uint64_t);
 @property(nonatomic,strong) NSPopUpButton *filter;
 @property(nonatomic,strong) NSTextField *status, *empty;
 @property(nonatomic,strong) NSTextView *input, *output;
-@property(nonatomic,strong) NSButton *applyButton, *cancelButton, *manageButton, *pasteButton;
+@property(nonatomic,strong) NSButton *applyButton, *cancelButton, *manageButton, *pasteButton, *starButton;
 - (void)build:(NSUInteger)count;
+- (void)reloadFilters;
+- (void)filterKeepingSelection:(NSInteger)old;
 - (void)stop:(uint32_t)command;
 - (NSInteger)selected;
 @end
@@ -130,8 +132,7 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     cell.toolTip = [NSString stringWithFormat:@"%@\n%@",title,summary];
     return cell;
 }
-- (void)choose {
-    if (self.refreshing || self.finished || self.committing) return;
+- (void)retirePreview {
     self.ready = NO;
     self.applyButton.enabled = NO;
     self.pasteButton.enabled = NO;
@@ -139,21 +140,46 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     self.status.hidden = NO;
     self.input.string = @"";
     self.output.string = @"";
+    self.serial++;
+}
+- (void)choose {
+    if (self.refreshing || self.finished || self.committing || self.starring) return;
+    [self retirePreview];
     NSInteger selected = [self selected];
+    ECRuleLabel rule = selected < 0 ? nil : self.rules[selected];
+    self.starButton.enabled = rule && ![rule[@"builtin"] boolValue];
+    self.starButton.hidden = !self.starButton.enabled;
+    self.starButton.title = [rule[@"common"] boolValue]
+        ? (self.english ? @"★ Unstar" : @"★ 取消常用")
+        : (self.english ? @"☆ Star" : @"☆ 设为常用");
     self.status.stringValue = selected < 0 ? @"" : (self.english ? @"Preparing preview…" : @"正在生成预览…");
     self.status.textColor = NSColor.secondaryLabelColor;
-    self.serial++;
     self.send(self.lease,ECPreview,(int32_t)selected,self.serial);
+}
+- (void)toggleCommon:(id)sender {
+    NSInteger row = [self selected];
+    if (sender != self.starButton || !self.starButton.enabled || self.refreshing ||
+        self.finished || self.committing || self.starring || row < 0 ||
+        [self.rules[row][@"builtin"] boolValue] ||
+        ([self.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)self.firstResponder hasMarkedText])) return;
+    self.starring = YES;
+    [self retirePreview];
+    self.starButton.enabled = self.manageButton.enabled = NO;
+    self.search.enabled = self.filter.enabled = self.table.enabled = NO;
+    self.status.stringValue = self.english ? @"Saving…" : @"正在保存…";
+    self.send(self.lease,ECToggleCommon,(int32_t)row,self.serial);
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)note { [self choose]; }
 - (void)filterChanged:(id)sender {
-    if (self.finished || self.committing) return;
+    [self filterKeepingSelection:[self selected]];
+}
+- (void)filterKeepingSelection:(NSInteger)old {
+    if (self.finished || self.committing || self.starring) return;
     NSString *query = [self.search.stringValue stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSArray<NSString *> *words = queryWords(query);
     NSMenuItem *option = self.filter.selectedItem;
     NSMutableArray<NSNumber *> *matches = [NSMutableArray array];
-    NSInteger old = [self selected];
     for (NSUInteger i=0; i<self.rules.count; i++) {
         ECRuleLabel item = self.rules[i];
         if ((option.tag == 1 && ![item[@"common"] boolValue]) ||
@@ -191,7 +217,7 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     if (command == @selector(cancelOperation:)) { [self stop:ECCancel]; return YES; }
     if (command == @selector(moveDown:) || command == @selector(moveUp:)) {
         NSInteger next = self.table.selectedRow + (command == @selector(moveDown:) ? 1 : -1);
-        if (!self.committing && next >= 0 && next < (NSInteger)self.rows.count) {
+        if (!self.committing && !self.starring && next >= 0 && next < (NSInteger)self.rows.count) {
             [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:next] byExtendingSelection:NO];
             [self.table scrollRowToVisible:next];
         }
@@ -205,7 +231,7 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     NSTextView *field = [self.firstResponder isKindOfClass:NSTextView.class] ? (id)self.firstResponder : nil;
     if (field.hasMarkedText) return NO;
     if (!keys && event.keyCode == 53) { [self stop:ECCancel]; return YES; }
-    if (keys == NSEventModifierFlagCommand && !self.committing) {
+    if (keys == NSEventModifierFlagCommand && !self.committing && !self.starring) {
         NSString *key = event.charactersIgnoringModifiers.lowercaseString;
         if ([key isEqual:@"w"]) { [self stop:ECCancel]; return YES; }
         if ([key isEqual:@"f"]) { [self.search selectText:nil]; return YES; }
@@ -222,10 +248,10 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     self.send(self.lease,command,-1,self.serial);
 }
 - (void)cancelOperation:(id)sender { [self stop:ECCancel]; }
-- (void)manage:(id)sender { [self stop:ECManage]; }
+- (void)manage:(id)sender { if (!self.starring) [self stop:ECManage]; }
 - (void)submit:(BOOL)paste {
     NSInteger row = [self selected];
-    if (self.finished || self.committing || !self.ready || row < 0 || !self.applyButton.enabled ||
+    if (self.finished || self.committing || self.starring || !self.ready || row < 0 || !self.applyButton.enabled ||
         ([self.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)self.firstResponder hasMarkedText])) return;
     if (paste && (!self.pasteButton.enabled || self.pasteButton.hidden)) return;
     if (paste && !ec_return_rules_front(self.returnToken,self)) {
@@ -240,7 +266,7 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     self.pasteButton.hidden = YES;
     self.pasteButton.enabled = NO;
     self.status.hidden = NO;
-    self.manageButton.enabled = self.applyButton.enabled = self.cancelButton.enabled = NO;
+    self.starButton.enabled = self.manageButton.enabled = self.applyButton.enabled = self.cancelButton.enabled = NO;
     self.search.enabled = self.filter.enabled = self.table.enabled = NO;
     self.status.stringValue = paste ? (self.english ? @"Checking destination…" : @"正在检查粘贴目标…")
                                    : (self.english ? @"Copying…" : @"正在复制…");
@@ -256,25 +282,11 @@ static NSArray<NSString *> *queryWords(NSString *query) {
     [self.contentView addSubview:button];
     return button;
 }
-- (void)build:(NSUInteger)count {
+- (void)reloadFilters {
     BOOL en = self.english;
-    self.title = en ? @"Text Actions" : @"文本操作";
-    self.releasedWhenClosed = NO;
-    self.restorable = NO;
-    self.hidesOnDeactivate = NO;
-    self.becomesKeyOnlyIfNeeded = NO;
-    NSView *view = self.contentView;
-    label(view,self.title,NSMakeRect(18,426,166,22),YES);
-    NSString *note = count > 1 ? [NSString stringWithFormat:
-        en ? @"%zu items joined in order, one per line" : @"已选 %zu 条，按选择顺序换行合并",(size_t)count] :
-        (en ? @"Preview changes without editing the original" : @"查看处理前后的文字，保留原记录");
-    label(view,note,NSMakeRect(276,426,442,22),NO);
-    self.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(16,390,246,27)];
-    self.search.placeholderString = en ? @"Find by name, group or type" : @"搜索名称、分组或类型，空格分词";
-    self.search.maximumRecents = 0;
-    self.search.delegate = self;
-    [view addSubview:self.search];
-    self.filter = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(13,356,252,28) pullsDown:NO];
+    NSString *selectedGroup = self.filter.selectedItem.representedObject;
+    NSInteger selected = selectedGroup ? 0 : self.filter.selectedItem.tag;
+    [self.filter removeAllItems];
     [self.filter addItemsWithTitles:en ? @[@"All actions",@"Starred",@"Built-in"]
         : @[@"全部操作",@"常用",@"内置"]];
     for (NSInteger i=0; i<3; i++) [self.filter itemAtIndex:i].tag = i;
@@ -288,7 +300,31 @@ static NSArray<NSString *> *queryWords(NSString *query) {
         NSString *title = [NSString stringWithFormat:en ? @"Group · %@" : @"分组 · %@",group];
         NSMenuItem *entry = [self.filter.menu addItemWithTitle:title action:NULL keyEquivalent:@""];
         entry.representedObject = group;
+        if ([group isEqual:selectedGroup]) selected = self.filter.numberOfItems - 1;
     }
+    [self.filter selectItemAtIndex:selected];
+}
+- (void)build:(NSUInteger)count {
+    BOOL en = self.english;
+    self.title = en ? @"Text Actions" : @"文本操作";
+    self.releasedWhenClosed = NO;
+    self.restorable = NO;
+    self.hidesOnDeactivate = NO;
+    self.becomesKeyOnlyIfNeeded = NO;
+    NSView *view = self.contentView;
+    label(view,self.title,NSMakeRect(18,426,108,22),YES);
+    self.starButton = [self button:@"" action:@selector(toggleCommon:) frame:NSMakeRect(126,422,140,30)];
+    NSString *note = count > 1 ? [NSString stringWithFormat:
+        en ? @"%zu items joined in order, one per line" : @"已选 %zu 条，按选择顺序换行合并",(size_t)count] :
+        (en ? @"Preview changes without editing the original" : @"查看处理前后的文字，保留原记录");
+    label(view,note,NSMakeRect(276,426,442,22),NO);
+    self.search = [[NSSearchField alloc] initWithFrame:NSMakeRect(16,390,246,27)];
+    self.search.placeholderString = en ? @"Find by name, group or type" : @"搜索名称、分组或类型，空格分词";
+    self.search.maximumRecents = 0;
+    self.search.delegate = self;
+    [view addSubview:self.search];
+    self.filter = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(13,356,252,28) pullsDown:NO];
+    [self reloadFilters];
     self.filter.target = self;
     self.filter.action = @selector(filterChanged:);
     [view addSubview:self.filter];
@@ -390,25 +426,32 @@ void ec_rules_close(uint64_t lease) {
     }
 }
 
+static NSArray<ECRuleLabel> *decodeLabels(const uint8_t *json, size_t len) {
+    if (!json || !len || len > 8*1024*1024) return nil;
+    NSArray *rows = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len]
+        options:0 error:NULL];
+    if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 4096) return nil;
+    for (ECRuleLabel row in rows) {
+        if (![row isKindOfClass:NSDictionary.class] ||
+            ![row[@"title"] isKindOfClass:NSString.class] || ![row[@"title"] length] ||
+            ![row[@"group"] isKindOfClass:NSString.class] ||
+            ![row[@"kind"] isKindOfClass:NSString.class] ||
+            ![row[@"common"] isKindOfClass:NSNumber.class] ||
+            ![row[@"builtin"] isKindOfClass:NSNumber.class]) return nil;
+    }
+    return rows;
+}
+
 bool ec_rules_open(uint64_t lease, const uint8_t *json, size_t len, size_t count, bool english,
                    uint64_t token, const uint8_t *appName, size_t nameLength, ECToolSend send) {
     if (!NSThread.isMainThread || !send || !lease || currentLease != lease || active ||
-        !json || !len || len > 8*1024*1024 || !count || count > 50) return false;
+        !count || count > 50) return false;
     @autoreleasepool {
         @try {
             NSWindow *parent = owner;
             if (!canPresent(parent)) return false;
-            NSArray *rows = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len]
-                options:0 error:NULL];
-            if (![rows isKindOfClass:NSArray.class] || !rows.count || rows.count > 4096) return false;
-            for (ECRuleLabel row in rows) {
-                if (![row isKindOfClass:NSDictionary.class] ||
-                    ![row[@"title"] isKindOfClass:NSString.class] || ![row[@"title"] length] ||
-                    ![row[@"group"] isKindOfClass:NSString.class] ||
-                    ![row[@"kind"] isKindOfClass:NSString.class] ||
-                    ![row[@"common"] isKindOfClass:NSNumber.class] ||
-                    ![row[@"builtin"] isKindOfClass:NSNumber.class]) return false;
-            }
+            NSArray<ECRuleLabel> *rows = decodeLabels(json,len);
+            if (!rows) return false;
             ECTextTools *panel = [[ECTextTools alloc] initWithContentRect:NSMakeRect(0,0,734,466)
                 styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
             if (!panel) return false;
@@ -458,9 +501,36 @@ static BOOL matches(uint64_t lease, size_t row, uint64_t serial) {
     return YES;
 }
 
+bool ec_rules_starring(uint64_t lease, size_t row, uint64_t serial) {
+    return matches(lease,row,serial) && active.starring && !active.committing &&
+        ![active.rules[row][@"builtin"] boolValue];
+}
+
+bool ec_rules_updated(uint64_t lease, size_t row, uint64_t serial,
+                      const uint8_t *json, size_t len, size_t selected) {
+    if (!ec_rules_starring(lease,row,serial)) return false;
+    @autoreleasepool {
+        @try {
+            NSArray<ECRuleLabel> *rows = decodeLabels(json,len);
+            if (selected >= rows.count || [rows[selected][@"builtin"] boolValue] ||
+                [rows[selected][@"common"] boolValue] == [active.rules[row][@"common"] boolValue]) return false;
+            // AppKit may ask for cells while the controls are re-enabled.
+            // Old filtered indices cannot address the new rule collection.
+            active.rows = @[];
+            active.rules = rows;
+            [active reloadFilters];
+            active.manageButton.enabled = YES;
+            active.search.enabled = active.filter.enabled = active.table.enabled = YES;
+            active.starring = NO;
+            [active filterKeepingSelection:(NSInteger)selected];
+            return true;
+        } @catch (NSException *error) { return false; }
+    }
+}
+
 bool ec_rules_result(uint64_t lease, size_t row, uint64_t serial,
                      const uint8_t *input, size_t inLen, const uint8_t *output, size_t outLen, bool ok) {
-    if (!matches(lease,row,serial) || active.committing || !input || !output ||
+    if (!matches(lease,row,serial) || active.committing || active.starring || !input || !output ||
         inLen > 256*1024 || outLen > 256*1024) return false;
     @autoreleasepool {
         @try {
@@ -645,6 +715,65 @@ int main(void) {
         REQUIRE(ec_rules_paste_confirmed(81,0,sentSerial,101,true));
         REQUIRE(!ec_rules_paste_confirmed(81,0,sentSerial,101,true));
         ec_rules_close(81);
+
+        panel = fixture(82,NO);
+        NSArray<ECRuleLabel> *original = panel.rules;
+        [panel.filter selectItemAtIndex:2];
+        [panel filterChanged:nil];
+        REQUIRE(sentRow == 2 && panel.starButton.hidden && !panel.starButton.enabled);
+        [panel toggleCommon:panel.starButton];
+        REQUIRE(!panel.starring && sent == ECPreview);
+        [panel.filter selectItemAtIndex:4]; // Work
+        panel.search.stringValue = @"摘要";
+        [panel filterChanged:nil];
+        REQUIRE(sentRow == 3 && panel.starButton.enabled && !panel.starButton.hidden);
+        REQUIRE(ec_rules_result(82,3,sentSerial,text.bytes,text.length,result.bytes,result.length,true));
+        uint64_t beforeStar = sentSerial;
+        [panel toggleCommon:panel.starButton];
+        uint64_t saving = sentSerial;
+        REQUIRE(sent == ECToggleCommon && saving != beforeStar && ec_rules_starring(82,3,saving));
+        REQUIRE(!panel.applyButton.enabled && !panel.pasteButton.enabled && panel.pasteButton.hidden);
+        REQUIRE(!panel.input.string.length && !panel.output.string.length && !panel.starButton.enabled);
+        [panel toggleCommon:panel.starButton];
+        [panel confirm:nil];
+        [panel pasteResult:panel.pasteButton];
+        REQUIRE(sentSerial == saving && sent == ECToggleCommon && pastes == 1 && copies == 1);
+        REQUIRE(!ec_rules_result(82,3,beforeStar,text.bytes,text.length,result.bytes,result.length,true));
+        REQUIRE(!ec_rules_result(82,3,saving,text.bytes,text.length,result.bytes,result.length,true));
+        NSMutableDictionary *star = original[3].mutableCopy;
+        star[@"common"] = @YES;
+        NSArray *stored = @[original[0],star,original[1],original[2]];
+        NSData *changed = [NSJSONSerialization dataWithJSONObject:stored options:0 error:NULL];
+        REQUIRE(!ec_rules_updated(81,3,saving,changed.bytes,changed.length,1));
+        REQUIRE(!ec_rules_updated(82,3,beforeStar,changed.bytes,changed.length,1));
+        REQUIRE(!ec_rules_updated(82,3,saving,changed.bytes,changed.length,3));
+        REQUIRE(ec_rules_updated(82,3,saving,changed.bytes,changed.length,1));
+        REQUIRE(sent == ECPreview && sentRow == 1 && sentSerial != saving && !panel.applyButton.enabled);
+        REQUIRE([panel.filter.selectedItem.representedObject isEqual:@"Work"]);
+        REQUIRE([panel.search.stringValue isEqual:@"摘要"] && [panel.starButton.title containsString:@"取消常用"]);
+        REQUIRE(!ec_rules_updated(82,3,saving,changed.bytes,changed.length,1));
+        [panel.filter selectItemAtIndex:1]; // Unstar the only filtered match.
+        [panel filterChanged:nil];
+        REQUIRE(panel.rows.count == 1 && sentRow == 1);
+        REQUIRE(ec_rules_result(82,1,sentSerial,text.bytes,text.length,result.bytes,result.length,true));
+        beforeStar = sentSerial;
+        [panel toggleCommon:panel.starButton];
+        REQUIRE(sent == ECToggleCommon && sentRow == 1);
+        NSData *restored = [NSJSONSerialization dataWithJSONObject:original options:0 error:NULL];
+        REQUIRE(ec_rules_updated(82,1,sentSerial,restored.bytes,restored.length,3));
+        REQUIRE(sent == ECPreview && sentRow < 0 && !panel.rows.count && !panel.empty.hidden);
+        REQUIRE(!panel.ready && !panel.applyButton.enabled && panel.starButton.hidden);
+        REQUIRE(!ec_rules_result(82,1,beforeStar,text.bytes,text.length,result.bytes,result.length,true));
+        ec_rules_close(82);
+        panel = fixture(83,YES);
+        REQUIRE([panel.starButton.title containsString:@"Unstar"]);
+        [panel toggleCommon:panel.starButton];
+        saving = sentSerial;
+        [panel cancelOperation:nil];
+        REQUIRE(sent == ECCancel && !ec_rules_starring(83,0,saving));
+        REQUIRE(!ec_rules_updated(83,0,saving,restored.bytes,restored.length,1));
+        ec_rules_close(83);
+        printf("Text action stars kept the selected rule through sorting and retired stale previews.\n");
         return 0;
     }
 }

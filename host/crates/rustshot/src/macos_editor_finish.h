@@ -61,6 +61,91 @@ static id rsfCompose(id pixels, RSFStyle style) {
     return CFBridgingRelease(image);
 }
 
+// Coordinates are relative to the unpadded crop. The Rust callback lends
+// one premultiplied tile at a time. No source or document pixels are cached.
+typedef bool (*RSFEdgeSink)(void *,int32_t,int32_t,uint32_t,uint32_t,const uint8_t *,size_t);
+extern bool rustshot_finish_edges(RSFStyle,uint32_t,uint32_t,void *,RSFEdgeSink);
+static void rseImage(CGContextRef, CGImageRef, CGRect);
+
+@interface RSFEdgeTile : NSObject
+@property(nonatomic,strong) id pixels;
+@property(nonatomic) CGRect frame;
+@end
+@implementation RSFEdgeTile
+@end
+
+static bool rsfCollectEdge(void *context, int32_t x, int32_t y, uint32_t w, uint32_t h,
+                           const uint8_t *bytes, size_t length) {
+    if (!context || !bytes || !w || !h || w > 4096 || h > 4096 || length != (size_t)w*h*4) return false;
+    @try {
+        CFDataRef copy = CFDataCreate(NULL,bytes,(CFIndex)length);
+        if (!copy) return false;
+        CGDataProviderRef data = CGDataProviderCreateWithCFData(copy);
+        CFRelease(copy);
+        if (!data) return false;
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef image = rgb ? CGImageCreate(w,h,8,32,(size_t)w*4,rgb,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,data,NULL,false,
+            kCGRenderingIntentDefault) : NULL;
+        if (rgb) CGColorSpaceRelease(rgb);
+        CGDataProviderRelease(data);
+        if (!image) return false;
+        id pixels = CFBridgingRelease(image);
+        RSFEdgeTile *tile = [RSFEdgeTile new];
+        tile.pixels = pixels;
+        tile.frame = CGRectMake(x,y,w,h);
+        [(__bridge NSMutableArray *)context addObject:tile];
+        return true;
+    } @catch (NSException *exception) { return false; }
+}
+
+@interface RSFEdgeCache : NSObject {
+    RSFStyle _style;
+    uint32_t _width, _height;
+}
+@property(nonatomic,strong,readonly) NSArray<RSFEdgeTile *> *tiles;
+- (BOOL)draw:(CGContextRef)c style:(RSFStyle)style crop:(NSRect)crop screen:(NSRect)s;
+@end
+
+@implementation RSFEdgeCache
+- (BOOL)draw:(CGContextRef)c style:(RSFStyle)style crop:(NSRect)crop screen:(NSRect)s {
+    CGFloat w = crop.size.width, h = crop.size.height;
+    if (!c || !isfinite(crop.origin.x) || !isfinite(crop.origin.y) ||
+        !isfinite(w) || !isfinite(h) || w < 1 || h < 1 || w > 32768 || h > 32768 ||
+        floor(w) != w || floor(h) != h || !isfinite(s.origin.x) || !isfinite(s.origin.y) ||
+        !isfinite(s.size.width) || !isfinite(s.size.height) || s.size.width <= 0 || s.size.height <= 0 ||
+        !isfinite(NSMaxX(s)) || !isfinite(NSMaxY(s))) return NO;
+    CGFloat sx = s.size.width/w, sy = s.size.height/h;
+    // The visible frame can extend by shadow blur plus an outside border.
+    CGFloat pad = (CGFloat)style.blur + style.thickness;
+    if (sx <= 0 || sy <= 0 || !isfinite(s.origin.x-pad*sx) || !isfinite(s.origin.y-pad*sy) ||
+        !isfinite(NSMaxX(s)+pad*sx) || !isfinite(NSMaxY(s)+pad*sy)) return NO;
+    if (!_tiles || _width != w || _height != h || memcmp(&_style,&style,sizeof style)) {
+        _tiles = nil;
+        NSMutableArray *tiles = [NSMutableArray array];
+        if (!rustshot_finish_edges(style,(uint32_t)w,(uint32_t)h,(__bridge void *)tiles,rsfCollectEdge))
+            return NO;
+        _tiles = tiles.copy;
+        _width = (uint32_t)w;
+        _height = (uint32_t)h;
+        _style = style;
+    }
+    if (!_tiles.count) return YES;
+    // Apply the view transform once to keep adjacent tiles on the same
+    // subpixel grid when panning or drawing a scaled Retina preview.
+    CGContextSaveGState(c);
+    CGContextTranslateCTM(c,s.origin.x,s.origin.y);
+    CGContextScaleCTM(c,sx,sy);
+    CGContextSetBlendMode(c,kCGBlendModeNormal);
+    CGContextSetInterpolationQuality(c,kCGInterpolationNone);
+    CGContextSetShouldAntialias(c,false);
+    for (RSFEdgeTile *tile in _tiles)
+        rseImage(c,(__bridge CGImageRef)tile.pixels,tile.frame);
+    CGContextRestoreGState(c);
+    return YES;
+}
+@end
+
 // Show the whole export or inspect the actual upper-left corner, where
 // downscaling a large screenshot could otherwise hide a one-pixel border.
 @interface RSFPreview : NSView
@@ -94,6 +179,11 @@ static id rsfCompose(id pixels, RSFStyle style) {
 static const uint32_t rsfPalette[] = {
     0xffffffff,0xff9aa5b1,0xff000000,0xff2777ee,0xffd54439,0xff268258
 };
+
+static NSArray<NSString *> *rsfLookTitles(void) {
+    return @[rseBarText(@"原样",@"Plain"),rseBarText(@"圆角",@"Rounded"),
+        rseBarText(@"卡片",@"Card"),rseBarText(@"描边",@"Outline"),rseBarText(@"窗口",@"Window")];
+}
 
 // Shared only on the main thread. Each sheet edits a copy of the five
 // presets. Cancel, stale sheets and undo never publish a preference.
@@ -164,6 +254,8 @@ static void rsfInstall(NSString *root, int dir) {
 @property(nonatomic) RSFStyle style;
 - (instancetype)initWithHeight:(CGFloat)height initial:(RSFStyle)initial;
 - (instancetype)initWithHeight:(CGFloat)height initial:(RSFStyle)initial profile:(RSFLookProfile *)profile;
+- (uint32_t)selectedLook;
+- (void)selectLook:(uint32_t)index style:(RSFStyle)style;
 - (void)rememberLooks;
 - (void)requestPreview;
 - (void)discardPreview;
@@ -229,8 +321,7 @@ static void rsfInstall(NSString *root, int dir) {
     panel.hidesOnDeactivate = NO;
     panel.restorable = NO;
     _presets = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [_presets addItemsWithTitles:@[rseBarText(@"原样",@"Plain"),rseBarText(@"圆角",@"Rounded"),
-        rseBarText(@"卡片",@"Card"),rseBarText(@"描边",@"Outline"),rseBarText(@"窗口",@"Window")]];
+    [_presets addItemsWithTitles:rsfLookTitles()];
     _presets.target = self;
     _presets.action = @selector(preset:);
     _presets.toolTip = profile.storage ?
@@ -295,6 +386,13 @@ static void rsfInstall(NSString *root, int dir) {
     }
     [self loadStyle:_slots[_selected]];
     return self;
+}
+- (uint32_t)selectedLook { return _selected; }
+- (void)selectLook:(uint32_t)index style:(RSFStyle)style {
+    if (_closed || index >= RSFCount || rustshot_finish_slot(index,style) != index) return;
+    _selected = index;
+    _slots[index] = index ? style : rustshot_finish_preset(0);
+    [self loadStyle:_slots[index]];
 }
 - (void)toggleDetail:(NSButton *)sender {
     _preview.detail = sender.state == NSControlStateValueOn;
@@ -435,6 +533,62 @@ static void rsfInstall(NSString *root, int dir) {
 @end
 
 #ifdef RUSTSHOT_SMOKE
+static CGContextRef rseBitmap(size_t width, size_t height);
+static int rsfSmokeEdges(void) {
+    CGContextRef c = rseBitmap(128,96);
+    if (!c) return 4600;
+    @try {
+        CGContextTranslateCTM(c,0,96);
+        CGContextScaleCTM(c,1,-1);
+        CGAffineTransform transform = CGContextGetCTM(c);
+        const uint8_t *bytes = CGBitmapContextGetData(c);
+        if (!bytes || CGBitmapContextGetBytesPerRow(c) != 128*4) return 4601;
+        uint8_t (^alpha)(int,int) = ^uint8_t(int x, int y) { return bytes[(y*128+x)*4+3]; };
+        CGRect all = CGRectMake(0,0,128,96);
+        NSRect crop = NSMakeRect(370,240,64,32), s = NSMakeRect(24,16,64,32);
+        RSFEdgeCache *cache = [RSFEdgeCache new];
+        RSFStyle style = rustshot_finish_preset(3);
+        style.radius = 0;
+        style.border = 0xffff0000;
+        CGContextClearRect(c,all);
+        if (![cache draw:c style:style crop:crop screen:s] || !cache.tiles.count ||
+            !CGAffineTransformEqualToTransform(transform,CGContextGetCTM(c))) return 4602;
+        CGContextFlush(c);
+        if (alpha(56,14) != 255 || alpha(22,25) != 255 || alpha(56,49) != 255 ||
+            alpha(56,17) || alpha(56,32) || alpha(56,55) ||
+            bytes[(14*128+56)*4] != 255 || bytes[(14*128+56)*4+2]) return 4603;
+        NSArray *cached = cache.tiles;
+        CGContextClearRect(c,all);
+        if (![cache draw:c style:style crop:NSOffsetRect(crop,11,27) screen:NSMakeRect(48,36,32,16)] ||
+            cache.tiles != cached) return 4604;
+        CGContextFlush(c);
+        if (!alpha(64,35) || alpha(64,44) || alpha(56,14)) return 4605;
+        style.inside = 1;
+        CGContextClearRect(c,all);
+        if (![cache draw:c style:style crop:crop screen:s] || cache.tiles == cached) return 4606;
+        CGContextFlush(c);
+        if (alpha(56,14) || alpha(56,17) != 255 || alpha(56,32)) return 4607;
+        style = rustshot_finish_preset(2);
+        CGContextClearRect(c,all);
+        if (![cache draw:c style:style crop:crop screen:s]) return 4608;
+        CGContextFlush(c);
+        if (!alpha(56,13) || alpha(56,13) >= 255 || alpha(56,32)) return 4609;
+        cached = cache.tiles;
+        if (![cache draw:c style:style crop:NSMakeRect(0,0,63,32) screen:s] || cache.tiles == cached)
+            return 4610;
+        if ([cache draw:c style:style crop:NSZeroRect screen:s] ||
+            [cache draw:c style:style crop:crop screen:NSMakeRect(NAN,0,64,32)] ||
+            [cache draw:c style:style crop:NSMakeRect(0,0,32768,32) screen:s]) return 4611;
+        style = rustshot_finish_preset(1);
+        CGContextClearRect(c,all);
+        if (![cache draw:c style:style crop:crop screen:s] || cache.tiles.count) return 4612;
+        CGContextFlush(c);
+        if (alpha(56,13) || alpha(56,17) || alpha(56,32)) return 4613;
+    } @finally { CGContextRelease(c); }
+    puts("Screenshot preview edges matched the shared finish renderer.");
+    return 0;
+}
+
 // Inject an isolated profile into every panel. Never touch the installed
 // settings or submit real pixels to the compositor in this smoke.
 static int rsfSmokeLooks(void) {
@@ -452,6 +606,14 @@ static int rsfSmokeLooks(void) {
         first = [[RSFFinishPanel alloc] initWithHeight:310 initial:plain profile:profile];
         if (!first || first.presets.numberOfItems != RSFCount || first.presets.indexOfSelectedItem ||
             first.restore.enabled || NSIntersectsRect(first.restore.frame,first.apply.frame)) return 4563;
+        RSFStyle explicitStyle = rustshot_finish_preset(3);
+        explicitStyle.thickness = 7;
+        [first selectLook:3 style:explicitStyle];
+        [first selectLook:RSFCount style:plain];
+        [first rememberLooks];
+        if (first.selectedLook != 3 || !rsfEqual(first.style,explicitStyle) ||
+            first.presets.indexOfSelectedItem != 3 || profile->slots[3].thickness == 7) return 4576;
+        [first selectLook:0 style:plain];
         // Editing Plain routes to Rounded. Changing a second slot and
         // returning to the first must preserve both drafts.
         first.sliders[0].integerValue = 27;

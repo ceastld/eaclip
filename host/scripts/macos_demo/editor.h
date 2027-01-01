@@ -323,6 +323,24 @@ int rustshot_editor_demo(void) {
         v.picks = nil;
         [v refresh];
         ecDemoFrame(v,@"style",2,pointer,NO);
+        // Drive the live selection row. The first frame is transient,
+        // the second uses the same look committed via the actual tile.
+        [v layoutSubtreeIfNeeded];
+        RSFLookButton *appearance = (RSFLookButton *)[v.captureBar.selectionStrip viewWithTag:RSEFinish];
+        [v pressStripButton:appearance];
+        RSFLookStrip *looks = v.currentFinishPicker;
+        if (looks.subviews.count != RSFCount) return 80;
+        RSFLookButton *windowLook = (RSFLookButton *)looks.subviews[4];
+        windowLook.over(windowLook,YES);
+        if (rsfEnabled(v.finishStyle) || !rsfEnabled(v.shownFinishStyle)) return 81;
+        NSPoint samplePoint = [windowLook convertPoint:NSMakePoint(20,22) toView:v];
+        ecDemoFrame(v,@"style",3,samplePoint,NO);
+        [v chooseFinishTile:windowLook];
+        if (v.finishLook != 4 || !rsfEnabled(v.finishStyle) || v.captureBar.flyout) return 82;
+        [v layoutSubtreeIfNeeded];
+        ecDemoFrame(v,@"style",4,pointer,NO);
+        [v invoke:RSEUndo];
+        if (v.finishLook || rsfEnabled(v.finishStyle)) return 83;
         // Render the actual standalone and pin editors using the same
         // synthetic poster and ink. Never open a file or create a real pin.
         [window setContentSize:NSMakeSize(1120,800)];
