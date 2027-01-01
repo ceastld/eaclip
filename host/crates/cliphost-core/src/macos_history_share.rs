@@ -323,6 +323,112 @@ pub(super) fn snapshots(staged: &[(Attachment, PathBuf)]) -> Result<Vec<Vec<u8>>
         .collect()
 }
 
+/// A menu is a display-only snapshot. Pairing credentials, device identifiers
+/// and addresses never become GPUI row keys. Only the original confirmation
+/// plan can turn the index back into a recipient.
+pub struct MacHistoryRecipients {
+    recipients: Vec<Recipient>,
+    icons: Vec<&'static str>,
+    sender: String,
+    ids: Vec<String>,
+    lease: u64,
+    deadline: Instant,
+}
+
+const MENU_DEVICE_LIMIT: usize = 32;
+
+fn recipients(lan: &LanRuntime, menu: bool) -> Result<Vec<Recipient>, String> {
+    let mut peers = vec![];
+    if lan.enabled {
+        for (id, peer) in &lan.discovered {
+            if !peer.trusted() || peer.is_pull() {
+                continue;
+            }
+            if id != &peer.device_id
+                || (menu && (peers.len() >= MENU_DEVICE_LIMIT || peer.alias.len() > 256))
+            {
+                return Err(changed());
+            }
+            peers.push(Recipient::of(peer)?);
+        }
+    }
+    if peers.is_empty() {
+        return Err(tr(
+            "请先开启设备互传并配对一台支持接收消息的设备。",
+            "Enable device sharing and pair a device that can receive messages first.",
+        )
+        .into());
+    }
+    peers.sort_by(|a, b| (!a.online, &a.alias, &a.id).cmp(&(!b.online, &b.alias, &b.id)));
+    Ok(peers)
+}
+
+impl MacHistoryRecipients {
+    fn capture(
+        host: &HostState,
+        page: &NativeClipboardActionRequest,
+        lease: u64,
+        ids: &[String],
+    ) -> Option<Self> {
+        if !(1..=100).contains(&ids.len())
+            || ids.iter().any(|id| id.trim().is_empty())
+            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        {
+            return None;
+        }
+        let paths = {
+            let inner = host.inner.try_lock()?;
+            validate(host, &inner, page, lease, ids).ok()?;
+            inner.paths.clone()
+        };
+        // No probing, database reads, attachment opens or waits on the menu
+        // path. Contention and unusually large sets use the existing chooser.
+        let lan = host.lan.try_lock()?;
+        if lan.discovered.len() > 512 || lan.lan_root != paths.data_root.join("LanShare") {
+            return None;
+        }
+        let recipients = recipients(&lan, true).ok()?;
+        let mut names = HashSet::new();
+        let mut icons = Vec::with_capacity(recipients.len());
+        for p in &recipients {
+            // The confirmation shows the first 40 characters plus the actual
+            // device ID. Ambiguous labels must use that detailed chooser.
+            if p.alias.trim() != p.alias || p.alias.chars().count() > 40
+                || !names.insert(p.alias.to_lowercase())
+            {
+                return None;
+            }
+            let kind = lan.discovered.get(&p.id)?.device_kind;
+            icons.push(lan.device_presentation.peer_display_kind(&p.id, kind).as_str());
+        }
+        Some(Self {
+            recipients,
+            icons,
+            sender: lan.identity.device_id.clone(),
+            ids: ids.to_vec(),
+            lease,
+            deadline: Instant::now() + Duration::from_secs(120),
+        })
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (&str, bool, &'static str)> {
+        self.recipients.iter().zip(&self.icons).map(|(p, &icon)| (p.alias.as_str(), p.online, icon))
+    }
+
+    /// Index equal to the number of rows denotes an explicit "all" choice.
+    /// Reject even a valid index if it could now point to another pairing.
+    pub fn review_index(&self, plan: &MacHistoryShare, index: usize) -> Result<usize, String> {
+        if self.lease != plan.lease || self.sender != plan.sender || self.ids != plan.ids
+            || self.recipients != plan.recipients || Instant::now() >= self.deadline
+            || (index == self.recipients.len() && !(2..=8).contains(&index))
+        {
+            return Err(changed());
+        }
+        plan.selected(index)?;
+        Ok(index)
+    }
+}
+
 pub struct MacHistoryShare {
     store: Arc<Mutex<AppStore>>,
     root: PathBuf,
@@ -386,25 +492,7 @@ impl MacHistoryShare {
         };
         let (recipients, sender) = {
             let lan = host.lan.lock();
-            let mut peers = vec![];
-            if lan.enabled {
-                for peer in lan
-                    .discovered
-                    .values()
-                    .filter(|p| p.trusted() && !p.is_pull())
-                {
-                    peers.push(Recipient::of(peer)?);
-                }
-            }
-            if peers.is_empty() {
-                return Err(tr(
-                    "请先开启设备互传并配对一台支持接收消息的设备。",
-                    "Enable device sharing and pair a device that can receive messages first.",
-                )
-                .into());
-            }
-            peers.sort_by_key(|p| (!p.online, p.alias.clone(), p.id.clone()));
-            (peers, lan.identity.device_id.clone())
+            (recipients(&lan, false)?, lan.identity.device_id.clone())
         };
         let mut files = vec![];
         let mut content = Content::default();
@@ -624,12 +712,32 @@ impl MacHistoryShare {
 }
 
 impl HostState {
-    fn permit_history_share(&self) -> Result<(), String> {
-        if cfg!(test)
+    fn history_share_runtime_denied(&self) -> bool {
+        cfg!(test)
             || crate::NATIVE_ACCEPTANCE_BUILD
             || crate::is_headless()
             || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
-        {
+            || self.keyboard_input_qa
+    }
+
+    pub fn macos_history_recipients(
+        &self,
+        page: &NativeClipboardActionRequest,
+        lease: u64,
+        ids: &[String],
+    ) -> Option<MacHistoryRecipients> {
+        if self.history_share_runtime_denied() || !self.lan.try_lock()?.enabled {
+            return None;
+        }
+        let store = self.inner.try_lock()?.store.clone();
+        if store.try_lock()?.is_core_store() {
+            return None;
+        }
+        MacHistoryRecipients::capture(self, page, lease, ids)
+    }
+
+    fn permit_history_share(&self) -> Result<(), String> {
+        if self.history_share_runtime_denied() {
             return Err(changed());
         }
         self.require_external_effects("share selected history")

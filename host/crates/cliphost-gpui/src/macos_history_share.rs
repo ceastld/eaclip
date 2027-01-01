@@ -21,6 +21,12 @@ pub(super) fn approved(answer: Option<usize>, current: bool) -> bool {
     answer == Some(1) && current
 }
 
+pub(super) enum Receiver<'a> {
+    Prompt,
+    Conversation(&'a str),
+    Menu(&'a cliphost_core::host::MacHistoryRecipients, usize),
+}
+
 async fn wait<F: std::future::Future>(
     response: F,
     cx: &mut gpui::AsyncApp,
@@ -59,7 +65,7 @@ pub(crate) async fn to_conversation(
         lease,
         &page,
         ids,
-        Some(conversation),
+        Receiver::Conversation(conversation),
         cx,
         current,
     )
@@ -74,7 +80,7 @@ pub(super) async fn run(
     lease: u64,
     page: &cliphost_core::host::NativeClipboardActionRequest,
     ids: &[String],
-    conversation: Option<&str>,
+    receiver: Receiver<'_>,
     cx: &mut gpui::AsyncApp,
     current: impl Fn(&mut gpui::AsyncApp) -> bool,
 ) -> Result<bool, String> {
@@ -99,18 +105,20 @@ pub(super) async fn run(
     if !valid(cx) {
         return Ok(false);
     }
-    let index = if let Some(chat) = conversation {
-        plan.conversation_index(chat)?
-    } else {
-        let choice = crate::favorites::macos_favorites::popup(&plan.choices());
-        let Some(index) = wait(choice, cx, &valid)
-            .await
-            .flatten()
-            .filter(|_| valid(cx))
-        else {
-            return Ok(false);
-        };
-        index
+    let index = match receiver {
+        Receiver::Conversation(chat) => plan.conversation_index(chat)?,
+        Receiver::Menu(snapshot, index) => snapshot.review_index(&plan, index)?,
+        Receiver::Prompt => {
+            let choice = crate::favorites::macos_favorites::popup(&plan.choices());
+            let Some(index) = wait(choice, cx, &valid)
+                .await
+                .flatten()
+                .filter(|_| valid(cx))
+            else {
+                return Ok(false);
+            };
+            index
+        }
     };
     let pages = plan.review(index)?;
     for (number, details) in pages.iter().enumerate() {

@@ -11,9 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const FPS_CHOICES: [u32; 5] = [5, 16, 24, 30, 60];
-pub(crate) const DEFAULT_FPS: u32 = 30;
-pub(crate) const DELAY_CHOICES: [u32; 6] = [0, 1, 2, 3, 5, 10];
+pub(crate) use crate::recording_choices::{DEFAULT_FPS, DELAY_CHOICES, FPS_CHOICES};
 /// 与截图静态像素预算一致的单帧上限；更大区域请缩小范围。
 pub(crate) const MAX_SIDE: u32 = 7680;
 pub(crate) const MAX_HEIGHT: u32 = 4320;
@@ -258,13 +256,7 @@ fn json_file(path: &Path) -> JsonFile<'_, RecordingOptions> {
 
 /// 旧值或手写值吸附到最近的支持档位，等距时取较高档；0 回到默认 30。
 pub(crate) fn normalize_fps(fps: u32) -> u32 {
-    if fps == 0 {
-        return DEFAULT_FPS;
-    }
-    FPS_CHOICES
-        .into_iter()
-        .min_by_key(|choice| (choice.abs_diff(fps), u32::MAX - *choice))
-        .unwrap_or(DEFAULT_FPS)
+    crate::recording_choices::nearest_fps(fps, &FPS_CHOICES)
 }
 
 /// H.264 4:2:0 要求偶数宽高；奇数边向下取偶，最小 2。

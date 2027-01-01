@@ -112,9 +112,21 @@ impl Target {
     }
 }
 
+const REVIEW_DEVICE_SHARE: bool = cfg!(all(target_os = "macos", feature = "fusion"));
+
+fn has_all_row(count: usize) -> bool {
+    // The native Mac confirmation can cover at most eight devices. Keep the
+    // empty placeholder for the generic desktop popup with no live peers.
+    !REVIEW_DEVICE_SHARE || count == 0 || (2..=8).contains(&count)
+}
+
+fn can_choose_all(count: usize) -> bool {
+    count != 0 && has_all_row(count)
+}
+
 fn child_targets(key: &str, groups: &Groups, peers: &[HistoryMenuPeer]) -> Vec<Target> {
     if key == "lan-share" {
-        std::iter::once(Target::AllDevices)
+        has_all_row(peers.len()).then_some(Target::AllDevices).into_iter()
             .chain(peers.iter().map(|peer| Target::Peer(peer.id.clone())))
             .collect()
     } else {
@@ -424,7 +436,9 @@ impl ContextMenuPopup {
             return;
         }
         let history = self.history.as_mut().unwrap();
-        if matches!(selection, MenuSelection::Action("lan-share")) && history.peers.is_empty() {
+        if matches!(selection, MenuSelection::Action("lan-share"))
+            && !can_choose_all(history.peers.len())
+        {
             return;
         }
         history.finished = true;
@@ -696,7 +710,13 @@ impl ContextMenuPopup {
             self.select_history(self.lease, MenuSelection::Dismiss, cx);
             return;
         }
-        if let Some(key) = target.opens(&self.history.as_ref().unwrap().groups) {
+        let history = self.history.as_ref().unwrap();
+        let open = if target == Target::Action("lan-share") && !has_all_row(history.peers.len()) {
+            Some("lan-share")
+        } else {
+            target.opens(&history.groups)
+        };
+        if let Some(key) = open {
             self.history_submenu(Some(key), true, window, cx);
             if pointer {
                 self.history_advance_scope(window);
@@ -989,12 +1009,19 @@ impl ContextMenuPopup {
             Target::Action(action.key)
         };
         let trigger = target.opens(&history.groups).is_some();
-        let label = if action.key == "lan-share" {
+        let reviewed = REVIEW_DEVICE_SHARE && action.key == "lan-share";
+        let label = if reviewed {
+            tr("发送到设备…", "Send to device…").to_owned()
+        } else if action.key == "lan-share" {
             tr("发送到局域网", "Send to device").to_owned()
         } else {
             action.label.clone()
         };
-        let tip = if action.key == "lan-share" {
+        let tip = if reviewed && can_choose_all(history.peers.len()) {
+            tr("核对后发送给所有已配对设备", "Review before sending to all paired devices").to_owned()
+        } else if reviewed {
+            tr("选择接收设备", "Pick device").to_owned()
+        } else if action.key == "lan-share" {
             tr("单击发送到所有已配对设备", "Send to all paired devices").to_owned()
         } else if primary && count > 1 {
             format!("{label} · {}", history.context.kind_label)
@@ -1159,10 +1186,11 @@ impl ContextMenuPopup {
         }
         // LAN keeps its split action: the label sends to all paired devices.
         let probe = self.history.as_ref().unwrap().row_bounds.clone();
+        let show_all = has_all_row(self.history.as_ref().unwrap().peers.len());
         let row = self.history_action(
             action,
             ActionStyle::Row,
-            Some(tr("全部", "All")),
+            show_all.then_some(tr("全部", "All")),
             window,
             cx,
         );
@@ -1483,22 +1511,31 @@ impl ContextMenuPopup {
                 .child(div().flex_1())
                 .child(format!("{} {}", peers.len(), tr("台已配对", "paired"))),
         );
-        let mut all = self
-            .history_button(
-                Target::AllDevices,
-                tr("发送到所有已配对设备", "Send to all paired devices").into(),
-                window,
-                cx,
-            )
-            .w_full()
-            .h(px(30.0))
-            .px(px(7.0))
-            .children(self.icon("all", 16.0, color(&theme.text_secondary)))
-            .child(tr("所有设备", "All devices"));
-        if peers.is_empty() {
-            all = all.opacity(0.4).cursor_default();
+        if has_all_row(peers.len()) {
+            let tip = if REVIEW_DEVICE_SHARE {
+                tr("核对后发送给所有已配对设备", "Review before sending to all paired devices")
+            } else {
+                tr("发送到所有已配对设备", "Send to all paired devices")
+            };
+            let mut all = self.history_button(Target::AllDevices, tip.into(), window, cx)
+                .w_full().h(px(30.0)).px(px(7.0))
+                .children(self.icon("all", 16.0, color(&theme.text_secondary)))
+                .child(tr("所有设备", "All devices"));
+            if peers.is_empty() {
+                all = all.opacity(0.4).cursor_default();
+            }
+            contents = contents.child(all);
+        } else {
+            let hint = if peers.len() > 8 {
+                tr("超过 8 台，请选择单台设备", "Over 8 paired. Pick one device.")
+            } else {
+                tr("选择后核对发送内容", "Review before sending")
+            };
+            contents = contents.child(div().h(px(30.0)).px(px(7.0)).flex_none()
+                .flex().items_center().text_size(px(11.0))
+                .text_color(color(&theme.text_muted)).child(hint));
         }
-        contents = contents.child(all).child(
+        contents = contents.child(
             div()
                 .h(px(4.0))
                 .flex_none()
@@ -1520,7 +1557,13 @@ impl ContextMenuPopup {
             );
         }
         for peer in peers {
-            let tip = if peer.online {
+            let tip = if REVIEW_DEVICE_SHARE {
+                if peer.online {
+                    format!("{}「{}」", tr("核对后发送到", "Review before sending to "), peer.name)
+                } else {
+                    format!("{}「{}」", tr("确认后排队，设备上线时发送到", "Review before queueing for "), peer.name)
+                }
+            } else if peer.online {
                 format!("{}「{}」", tr("发送到", "Send to "), peer.name)
             } else {
                 format!(

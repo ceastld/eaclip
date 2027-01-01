@@ -148,21 +148,36 @@ typedef struct {
     MovieScreen lockedScreen;
 } MovieOptions;
 
+// Wire layout of RecordingDefaults. No audio choices, path, region or screen
+// identity are supplied by a saved profile. Keep the hidden MP4 choices intact
+// until the final format is confirmed, even when the initial selection is GIF.
+typedef struct {
+    uint32_t fps, shortSide, delay, gifColors;
+    bool showCursor, gif, annotate;
+} RSRDefaults;
+extern RSRDefaults rustshot_record_defaults(bool interactive);
+extern int32_t rustshot_record_choice(int32_t kind, size_t index);
+#ifdef RUSTSHOT_SMOKE
+extern bool rustshot_record_defaults_fixture(const uint8_t *, size_t, RSRDefaults *);
+#endif
+enum { RSRFrameRate, RSRShortSide, RSRDelay, RSRColor };
+
+static MovieOptions movieFromDefaults(RSRDefaults value) {
+    return (MovieOptions){.fps=(int)value.fps, .shortSide=(int)value.shortSide,
+        .startDelay=(int)value.delay, .gifColors=value.gifColors, .cursor=value.showCursor,
+        .gif=value.gif, .annotate=value.annotate};
+}
+
 static MovieOptions movieDefaults(void) {
-    return (MovieOptions){ .fps = 30, .shortSide = 2160, .gifColors = 256, .cursor = true };
+    return movieFromDefaults(rustshot_record_defaults(false));
 }
 
 static NSString *movieText(NSString *zh, NSString *en) {
     return rsUIIsChinese() ? zh : en;
 }
 
-// Same options as recording_options::DELAY_CHOICES. Keep this UI delay
-// independent of the capture clock, including for short GIFs.
-static const int movieDelays[] = {0, 1, 2, 3, 5, 10};
-
 static int movieDelay(NSInteger index) {
-    return index >= 0 && (NSUInteger)index < sizeof(movieDelays)/sizeof(*movieDelays)
-        ? movieDelays[index] : -1;
+    return index < 0 ? -1 : rustshot_record_choice(RSRDelay,(size_t)index);
 }
 
 static int movieCountdownLeft(int seconds, NSTimeInterval since, NSTimeInterval now) {
@@ -178,8 +193,9 @@ static int movieCountdownLeft(int seconds, NSTimeInterval since, NSTimeInterval 
 
 static NSPopUpButton *movieDelayPicker(NSString *label) {
     NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(363,83,97,28) pullsDown:NO];
-    for (NSUInteger index = 0; index < sizeof(movieDelays)/sizeof(*movieDelays); ++index) {
+    for (NSUInteger index = 0; index < 16; ++index) {
         int seconds = movieDelay(index);
+        if (seconds < 0) break;
         [picker addItemWithTitle:seconds ?
             [NSString stringWithFormat:movieText(@"%d 秒",@"%d s"),seconds] :
             movieText(@"立即",@"Now")];
@@ -1016,20 +1032,66 @@ extern bool rustshot_macos_editor_active(void);
 bool rustshot_movie_idle(void);
 
 // Never restore a filename, an authorization decision or a running stream.
+static NSPopUpButton *movieOptionPicker(int kind, NSRect frame) {
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO];
+    for (size_t i=0; i<16; ++i) {
+        int value = rustshot_record_choice(kind,i);
+        if (value <= 0) break;
+        NSString *title = kind == RSRFrameRate ?
+            [NSString stringWithFormat:movieText(@"%d 帧/秒",@"%d fps"),value] :
+            value == 2160 ? movieText(@"原始尺寸（最高 4K）",@"Original (up to 4K)") :
+            [NSString stringWithFormat:@"%dp",value];
+        [picker addItemWithTitle:title];
+        picker.lastItem.representedObject = @(value);
+    }
+    picker.accessibilityLabel = kind == RSRFrameRate ? movieText(@"帧率",@"Frame rate") :
+        movieText(@"分辨率上限",@"Resolution limit");
+    return picker;
+}
+
 static BOOL applyMovieChoices(MovieOptions choices, NSPopUpButton *rate, NSPopUpButton *resolution,
-                              NSPopUpButton *delay, NSArray<NSButton *> *checks) {
-    NSUInteger frameRate = [@[@15,@24,@30,@60] indexOfObject:@(choices.fps)];
-    NSUInteger size = [@[@720,@1080,@2160] indexOfObject:@(choices.shortSide)];
+                              NSPopUpButton *delay, NSPopUpButton *colors, NSArray<NSButton *> *checks) {
+    NSInteger frameRate = [rate indexOfItemWithRepresentedObject:@(choices.fps)];
+    NSInteger size = [resolution indexOfItemWithRepresentedObject:@(choices.shortSide)];
+    NSInteger color = -1;
+    for (NSInteger i=0; i<colors.numberOfItems; ++i) {
+        int value = rustshot_record_choice(RSRColor,i);
+        if (value <= 0 || [colors itemAtIndex:i].title.intValue != value) return NO;
+        if ((uint32_t)value == choices.gifColors) color = i;
+    }
     NSInteger wait = 0;
     while (wait < delay.numberOfItems && movieDelay(wait) != choices.startDelay) ++wait;
-    if (frameRate >= (NSUInteger)rate.numberOfItems || size >= (NSUInteger)resolution.numberOfItems ||
+    if (frameRate < 0 || frameRate >= rate.numberOfItems || size < 0 || size >= resolution.numberOfItems ||
+        color < 0 || rustshot_record_choice(RSRColor,colors.numberOfItems) >= 0 ||
         wait >= delay.numberOfItems || checks.count != 4) return NO;
     [rate selectItemAtIndex:frameRate];
     [resolution selectItemAtIndex:size];
     [delay selectItemAtIndex:wait];
+    [colors selectItemAtIndex:color];
     BOOL values[] = {choices.systemAudio, choices.microphone, choices.cursor, choices.annotate};
     for (NSUInteger i=0; i<checks.count; ++i)
         checks[i].state = values[i] ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
+
+static BOOL readMovieChoices(MovieOptions *value, NSPopUpButton *rate, NSPopUpButton *resolution,
+                             NSPopUpButton *delay, NSPopUpButton *colors, NSArray<NSButton *> *checks) {
+    int fps = rustshot_record_choice(RSRFrameRate,rate.indexOfSelectedItem);
+    int side = rustshot_record_choice(RSRShortSide,resolution.indexOfSelectedItem);
+    int wait = movieDelay(delay.indexOfSelectedItem);
+    int palette = rustshot_record_choice(RSRColor,colors.indexOfSelectedItem);
+    if (fps <= 0 || side <= 0 || wait < 0 || palette <= 0 || checks.count != 4 ||
+        fps != [rate.selectedItem.representedObject intValue] ||
+        side != [resolution.selectedItem.representedObject intValue] ||
+        palette != colors.titleOfSelectedItem.intValue) return NO;
+    value->fps = fps;
+    value->shortSide = side;
+    value->startDelay = wait;
+    value->gifColors = (uint32_t)palette;
+    value->systemAudio = checks[0].state == NSControlStateValueOn;
+    value->microphone = checks[1].state == NSControlStateValueOn;
+    value->cursor = checks[2].state == NSControlStateValueOn;
+    value->annotate = checks[3].state == NSControlStateValueOn;
     return YES;
 }
 
@@ -1845,10 +1907,7 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     return NO;
 }
 
-- (void)formatChanged:(NSPopUpButton *)sender {
-    if (activeMenu != self || !_panel || sender != _format) return;
-    [_settings focusOptions:sender];
-    BOOL gif = sender.indexOfSelectedItem == 1;
+- (void)showFormatControls:(BOOL)gif {
     _gifDirectory = nil;
     _gifHint.hidden = _gifColorLabel.hidden = _gifColors.hidden = !gif;
     _quality.hidden = _resolution.hidden = _rate.hidden = gif;
@@ -1859,6 +1918,13 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _audio.enabled = _mic.enabled = !gif;
     _audio.state = !gif && _savedAudio ? NSControlStateValueOn : NSControlStateValueOff;
     _mic.state = !gif && _savedMic ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)formatChanged:(NSPopUpButton *)sender {
+    if (activeMenu != self || !_panel || sender != _format) return;
+    [_settings focusOptions:sender];
+    BOOL gif = sender.indexOfSelectedItem == 1;
+    [self showFormatControls:gif];
     NSString *name = _panel.nameFieldStringValue;
     if ([@[@"gif", @"mp4"] containsObject:name.pathExtension.lowercaseString])
         name = name.stringByDeletingPathExtension;
@@ -1882,7 +1948,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
 }
 
 - (void)chooseOutput:(uint32_t)displayID region:(MovieRegion)region {
-    MovieOptions initial = _repeatCurrent ? _options : movieDefaults();
+    // Freeze only new screen/region requests. Resume and Record Again must
+    // preserve their own confirmed recipe, including the original MP4 mode.
+    MovieOptions initial = _repeatCurrent ? _options : movieFromDefaults(rustshot_record_defaults(true));
     BOOL locked = region.enabled || initial.lockedScreen.display;
     _panel = [NSSavePanel savePanel];
     _panel.title = region.enabled ? movieText(@"录制选区",@"Record Region") : movieText(@"录制屏幕",@"Record Screen");
@@ -1971,14 +2039,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     [quality sizeToFit];
     [quality setFrameOrigin:NSMakePoint(0, 51)];
     [options addSubview:quality];
-    NSPopUpButton *resolution = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(63, 45, 222, 28)
-                                                            pullsDown:NO];
-    [resolution addItemsWithTitles:@[@"720p", @"1080p", movieText(@"原始尺寸（最高 4K）",@"Original (up to 4K)")]];
+    NSPopUpButton *resolution = movieOptionPicker(RSRShortSide,NSMakeRect(63,45,222,28));
     [options addSubview:resolution];
-    NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(291, 45, 169, 28)
-                                                      pullsDown:NO];
-    for (NSNumber *fps in @[@15,@24,@30,@60])
-        [rate addItemWithTitle:[NSString stringWithFormat:movieText(@"%@ 帧/秒",@"%@ fps"),fps]];
+    NSPopUpButton *rate = movieOptionPicker(RSRFrameRate,NSMakeRect(291,45,169,28));
     [options addSubview:rate];
     NSButton *audio = [NSButton checkboxWithTitle:movieText(@"系统音频",@"System audio") target:nil action:nil];
     NSButton *mic = [NSButton checkboxWithTitle:movieText(@"麦克风",@"Microphone") target:nil action:nil];
@@ -1992,9 +2055,9 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     _rate = rate;
     _resolution = resolution;
     NSArray<NSButton *> *checks = @[audio, mic, cursor, annotate];
-    if (!applyMovieChoices(initial,rate,resolution,delay,checks)) {
+    if (!applyMovieChoices(initial,rate,resolution,delay,_gifColors,checks)) {
         _panel = nil;
-        [self complete:MovieRepeatExpired];
+        [self complete:_repeatCurrent ? MovieRepeatExpired : MovieInvalid];
         return;
     }
     for (NSUInteger i = 0; i < checks.count; i++) {
@@ -2007,6 +2070,10 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         control.action = @selector(focusOptions:);
     }
     _panel.accessoryView = options;
+    if (initial.gif) {
+        [_format selectItemAtIndex:1];
+        [self formatChanged:_format];
+    }
     [_panel beginWithCompletionHandler:^(NSModalResponse result) {
         if (activeMenu != self || !self->_panel) return;
         NSURL *target = self->_panel.URL;
@@ -2028,20 +2095,11 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
                 self->_gifFolder = current;
             }
             MovieOptions settings = initial;
-            if (gif) settings.gifColors = self->_gifColors.titleOfSelectedItem.intValue;
             settings.region = region;
-            settings.startDelay = movieDelay(delay.indexOfSelectedItem);
-            if (settings.startDelay < 0) {
-                [self complete:MovieOK];
+            if (!readMovieChoices(&settings,rate,resolution,delay,self->_gifColors,checks)) {
+                [self complete:MovieInvalid];
                 return;
             }
-            settings.fps = rate.titleOfSelectedItem.intValue;
-            settings.shortSide = resolution.indexOfSelectedItem == 0 ? 720 :
-                                 resolution.indexOfSelectedItem == 1 ? 1080 : 2160;
-            settings.systemAudio = audio.state == NSControlStateValueOn;
-            settings.microphone = mic.state == NSControlStateValueOn;
-            settings.cursor = cursor.state == NSControlStateValueOn;
-            settings.annotate = annotate.state == NSControlStateValueOn;
             [self authorizeAndLaunch:selectedDisplay.unsignedIntValue url:target
                              options:movieFormat(settings,gif)];
         }
@@ -2157,18 +2215,17 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
         config.width != 1920 || config.height != 1080 || config.showsCursor ||
         !config.capturesAudio || !config.captureMicrophone ||
         configureStream(config,seed,screen.bounds.size,1) != MovieRegionInvalid) return 63;
-    NSPopUpButton *rate = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    NSPopUpButton *size = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    NSPopUpButton *rate = movieOptionPicker(RSRFrameRate,NSZeroRect);
+    NSPopUpButton *size = movieOptionPicker(RSRShortSide,NSZeroRect);
     NSPopUpButton *delay = movieDelayPicker(@"Delay");
-    [rate addItemsWithTitles:@[@"15",@"24",@"30",@"60"]];
-    [size addItemsWithTitles:@[@"720p",@"1080p",@"4K"]];
+    NSPopUpButton *colors = rsgGIFColorPicker(NSZeroRect,@"Colors");
     NSMutableArray<NSButton *> *checks = [NSMutableArray array];
     for (int i=0; i<4; ++i)
         [checks addObject:[NSButton checkboxWithTitle:@"" target:nil action:nil]];
-    if (!applyMovieChoices(seed,rate,size,delay,checks) || rate.indexOfSelectedItem != 3 ||
+    if (!applyMovieChoices(seed,rate,size,delay,colors,checks) || rate.titleOfSelectedItem.intValue != 60 ||
         size.indexOfSelectedItem != 1 || movieDelay(delay.indexOfSelectedItem) != 3 ||
         !checks[0].state || !checks[1].state || checks[2].state || !checks[3].state) return 64;
-    if (!applyMovieChoices(movieDefaults(),rate,size,delay,checks) || rate.indexOfSelectedItem != 2 ||
+    if (!applyMovieChoices(movieDefaults(),rate,size,delay,colors,checks) || rate.titleOfSelectedItem.intValue != 30 ||
         size.indexOfSelectedItem != 2 || delay.indexOfSelectedItem ||
         checks[0].state || checks[1].state || !checks[2].state || checks[3].state) return 65;
 
@@ -2223,8 +2280,79 @@ static BOOL claimMicrophoneReply(BOOL current, BOOL cancelled, BOOL *waiting) {
     return 0;
 }
 
++ (int)checkRecordingDefaults {
+    // The same Rust decoder and native controls as a new recording, using
+    // no installed preferences, save panel, display, permission or device.
+    static const char json[] =
+        "{\"version\":1,\"format\":\"gif\",\"fps\":16,\"shortSide\":1080,\"delay\":5,"
+        "\"gifColors\":128,\"showCursor\":false,\"annotate\":true}";
+    RSRDefaults saved = {0};
+    if (!rustshot_record_defaults_fixture((const uint8_t *)json,sizeof(json)-1,&saved)) return 80;
+    MovieOptions initial = movieFromDefaults(saved);
+    if (!initial.gif || initial.fps != 16 || initial.shortSide != 1080 || initial.startDelay != 5 ||
+        initial.gifColors != 128 || initial.cursor || !initial.annotate || initial.systemAudio ||
+        initial.microphone || initial.inkWindow || initial.lockedScreen.display || initial.region.enabled) return 81;
+    EaClipRecordMenu *menu = [EaClipRecordMenu new];
+    menu->_rate = movieOptionPicker(RSRFrameRate,NSMakeRect(291,45,169,28));
+    menu->_resolution = movieOptionPicker(RSRShortSide,NSMakeRect(63,45,222,28));
+    menu->_gifColors = rsgGIFColorPicker(NSMakeRect(72,45,84,28),@"Colors");
+    NSPopUpButton *delay = movieDelayPicker(@"Start in");
+    NSMutableArray<NSButton *> *checks = [NSMutableArray array];
+    for (int i=0; i<4; ++i)
+        [checks addObject:[NSButton checkboxWithTitle:@"" target:nil action:nil]];
+    menu->_audio = checks[0];
+    menu->_mic = checks[1];
+    if (!applyMovieChoices(initial,menu->_rate,menu->_resolution,delay,menu->_gifColors,checks)) return 82;
+    [menu showFormatControls:initial.gif];
+    if (!menu->_rate.hidden || !menu->_resolution.hidden || menu->_gifColors.hidden ||
+        menu->_gifColors.titleOfSelectedItem.intValue != 128 || movieDelay(delay.indexOfSelectedItem) != 5 ||
+        menu->_audio.enabled || menu->_mic.enabled || checks[0].state || checks[1].state ||
+        checks[2].state || !checks[3].state) return 83;
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    CGSize size = CGSizeMake(1920,1080);
+    MovieOptions current = initial;
+    if (!readMovieChoices(&current,menu->_rate,menu->_resolution,delay,menu->_gifColors,checks)) return 84;
+    MovieOptions gif = movieFormat(current,YES);
+    if (configureStream(config,gif,size,2) || config.width != 1280 || config.height != 720 ||
+        config.capturesAudio || config.captureMicrophone || config.showsCursor ||
+        CMTimeCompare(config.minimumFrameInterval,CMTimeMake(1,RSGRecordFPS)) ||
+        gif.startDelay != 5 || gif.gifColors != 128 || !gif.annotate) return 85;
+
+    // Switching back to MP4 restores the MP4 rate and resolution, with
+    // both audio inputs still unchecked until the user opts in.
+    [menu showFormatControls:NO];
+    if (menu->_rate.hidden || menu->_resolution.hidden || !menu->_gifColors.hidden ||
+        !menu->_audio.enabled || !menu->_mic.enabled || checks[0].state || checks[1].state ||
+        !readMovieChoices(&current,menu->_rate,menu->_resolution,delay,menu->_gifColors,checks)) return 86;
+    MovieOptions mp4 = movieFormat(current,NO);
+    if (mp4.gif || configureStream(config,mp4,size,2) || config.width != 1920 || config.height != 1080 ||
+        config.capturesAudio || config.captureMicrophone || config.showsCursor ||
+        CMTimeCompare(config.minimumFrameInterval,CMTimeMake(1,16))) return 87;
+
+    [menu->_rate selectItemAtIndex:1]; // Original Mac 15 fps setting.
+    [menu->_resolution selectItemAtIndex:0];
+    [delay selectItemAtIndex:0];
+    checks[0].state = checks[1].state = checks[2].state = NSControlStateValueOn;
+    checks[3].state = NSControlStateValueOff;
+    if (!readMovieChoices(&current,menu->_rate,menu->_resolution,delay,menu->_gifColors,checks) ||
+        current.fps != 15 || current.shortSide != 720 || current.startDelay ||
+        !current.systemAudio || !current.microphone || !current.cursor || current.annotate) return 88;
+    [menu showFormatControls:YES];
+    if (checks[0].state || checks[1].state || movieFormat(current,YES).microphone ||
+        movieFormat(current,YES).systemAudio) return 89;
+    [menu showFormatControls:NO];
+    if (!checks[0].state || !checks[1].state) return 90;
+    if (!applyMovieChoices(initial,menu->_rate,menu->_resolution,delay,menu->_gifColors,checks) ||
+        checks[0].state || checks[1].state || menu->_rate.titleOfSelectedItem.intValue != 16 ||
+        movieDelay(delay.indexOfSelectedItem) != 5 || activeMenu || atomic_load(&interactiveBusy)) return 91;
+    puts("Recording defaults checked saved choices, MP4 and silent GIF settings without starting capture.");
+    return 0;
+}
+
 + (int)checkCountdown {
     if (!NSThread.isMainThread || activeMenu) return 1;
+    int defaults = [self checkRecordingDefaults];
+    if (defaults) return defaults;
     NSPopUpButton *colors = rsgGIFColorPicker(NSMakeRect(72,45,84,28),@"Colors");
     if (colors.numberOfItems != 3 || colors.titleOfSelectedItem.intValue != 256 ||
         movieFormat(movieDefaults(),YES).gifColors != 256) return 21;

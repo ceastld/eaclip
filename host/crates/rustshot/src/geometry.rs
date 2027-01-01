@@ -135,6 +135,18 @@ impl Rotation {
     }
 }
 
+pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length = dx * dx + dy * dy;
+    let t = if length > 0. {
+        ((p.x - a.x) * dx + (p.y - a.y) * dy) / length
+    } else {
+        0.
+    }
+    .clamp(0., 1.);
+    (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy)
+}
+
 // Physical, top-left coordinates shared by annotations and selection masks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {

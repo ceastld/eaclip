@@ -21,6 +21,13 @@ mod interaction;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_editor_wheel;
 #[cfg(target_os = "macos")]
+mod macos_editor_smooth;
+#[cfg(target_os = "macos")]
+mod pencil;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // GPUI uses the additional shape and flattening helpers.
+mod vector_path;
+#[cfg(target_os = "macos")]
 mod macos_corners;
 #[cfg(target_os = "macos")]
 mod macos_pointer;
@@ -161,6 +168,10 @@ pub mod macos_pin;
 
 #[cfg(target_os = "macos")]
 pub mod macos_record;
+#[cfg(any(windows, target_os = "macos"))]
+mod recording_choices;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_record_defaults;
 
 #[cfg(target_os = "macos")]
 pub mod macos_image_tools;

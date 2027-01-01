@@ -401,6 +401,36 @@ int rustshot_editor_demo(void) {
             !rseSameCorners(rect.picked.corners,(RSEBoxCorners){{44,8,44,8},1})) return 38;
         [rect layoutSubtreeIfNeeded];
         ecDemoFrame(rect,@"parameter",1,NSMakePoint(671,232),NO);
+
+        // Trace the wave with the same selected mark and property button as
+        // the live editor. The saved samples are still editable after smoothing.
+        RSECanvas *curve = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        curve.overlay = YES;
+        curve.source = v.source;
+        window.contentView = curve;
+        [curve configure];
+        curve.selection = NSMakeRect(76,42,1048,568);
+        curve.tool = RSEEdit;
+        RSEMark *wave = rseEffectFixture(RSEPolyline, NSMakePoint(680,238), NSMakePoint(1060,176));
+        wave.path = [@[[NSValue valueWithPoint:NSMakePoint(774,157)],
+                       [NSValue valueWithPoint:NSMakePoint(896,229)],
+                       [NSValue valueWithPoint:NSMakePoint(981,134)],
+                       [NSValue valueWithPoint:wave.end]] mutableCopy];
+        wave.colour = ecPosterInk(0x103454);
+        wave.smooth = NO;
+        wave.weight = 7;
+        [curve commit:wave];
+        [curve refresh];
+        [curve layoutSubtreeIfNeeded];
+        RSEBarButton *smoothButton = (RSEBarButton *)[curve visibleCommand:RSEBarSmooth];
+        if (!smoothButton.enabled || curve.picked.tool != RSEPolyline || curve.picked.smooth) return 39;
+        NSPoint smoothPointer = [smoothButton convertPoint:NSMakePoint(NSMidX(smoothButton.bounds),
+                                                                NSMidY(smoothButton.bounds)) toView:curve];
+        ecDemoFrame(curve,@"smooth",0,smoothPointer,NO);
+        [curve pressStripButton:smoothButton];
+        [curve layoutSubtreeIfNeeded];
+        if (!curve.picked.smooth || curve.picked.path.count != 4) return 40;
+        ecDemoFrame(curve,@"smooth",1,smoothPointer,NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

@@ -4,15 +4,19 @@ use super::*;
 use crate::preview::SettingsTokens;
 use gpui::Div;
 use rustshot::macos_editor::{self as shot, SaveProfile};
+#[path = "macos_record_settings.rs"]
+mod recording;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Capture,
     Save,
+    Record,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
+    Record(recording::Edit),
     Finish(u8),
     History(bool),
     Jpeg(bool),
@@ -39,6 +43,9 @@ pub(super) struct Page {
     subscriptions: Vec<Subscription>,
     base: Option<SaveProfile>,
     draft: Option<SaveProfile>,
+    recording: Option<recording::Draft>,
+    #[cfg(debug_assertions)]
+    record_fixture: rustshot::macos_record::RecordingDefaults,
     busy: bool,
     message: Option<(bool, String)>,
     generation: u64,
@@ -77,6 +84,9 @@ impl Page {
             subscriptions: vec![edits, composition],
             base: None,
             draft: None,
+            recording: None,
+            #[cfg(debug_assertions)]
+            record_fixture: Default::default(),
             busy: false,
             message: None,
             generation: 0,
@@ -98,7 +108,8 @@ impl Page {
     }
 
     fn dirty(&self, cx: &App) -> bool {
-        self.draft != self.base || self.base.as_ref().is_some_and(|base| {
+        self.recording.as_ref().is_some_and(recording::Draft::dirty) ||
+            self.draft != self.base || self.base.as_ref().is_some_and(|base| {
             self.pattern.read(cx).text() != base.pattern
         })
     }
@@ -120,6 +131,7 @@ impl Page {
             self.tab = None;
             self.base = None;
             self.draft = None;
+            self.recording = None;
             self.message = None;
             self.generation = self.generation.wrapping_add(1);
         }
@@ -136,6 +148,7 @@ impl Page {
         let tab = match id {
             "shot-capture" => Tab::Capture,
             "shot-save" => Tab::Save,
+            "shot-record" => Tab::Record,
             _ => return,
         };
         let switch = self.tab != Some(tab);
@@ -231,13 +244,16 @@ impl Page {
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         self.message = None;
-        self.base = match self.snapshot() {
-            Ok(profile) => Some(profile),
-            Err(error) => {
-                self.message = Some((true, error));
-                None
-            }
+        self.base = None;
+        self.recording = None;
+        let loaded = if self.tab == Some(Tab::Record) {
+            self.record_snapshot().map(|draft| self.recording = Some(draft))
+        } else {
+            self.snapshot().map(|profile| self.base = Some(profile))
         };
+        if let Err(error) = loaded {
+            self.message = Some((true, error));
+        }
         self.draft = self.base.clone();
         let pattern = self.base.as_ref().map(|base| base.pattern.clone()).unwrap_or_default();
         self.pattern.update(cx, |input, cx| input.set_text(pattern, window, cx));
@@ -302,6 +318,16 @@ impl Page {
             self.message = Some((true, error));
             return;
         }
+        self.await_save(receive, Some(base), window, cx);
+    }
+
+    fn await_save(
+        &mut self,
+        receive: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        previous: Option<SaveProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let result = receive.await.unwrap_or_else(|_| {
                 Err(tr("保存未完成，请重试。", "The operation did not finish. Try again.").into())
@@ -312,7 +338,7 @@ impl Page {
                     Err(error) => this.message = Some((true, error)),
                     Ok(()) => {
                         this.reload(window, cx);
-                        if this.base.is_some() && this.base.as_ref() != Some(&base) {
+                        if this.recording.is_some() || (this.base.is_some() && this.base != previous) {
                             this.message = Some((false, tr("已保存", "Saved").into()));
                         }
                     }
@@ -325,6 +351,7 @@ impl Page {
         if self.busy || self.editing(cx) { return; }
         match action {
             Action::Reload => return self.reload(window, cx),
+            _ if self.tab == Some(Tab::Record) => return self.record_action(action, window, cx),
             Action::Repair if self.base.is_none() && self.interactive() => {
                 self.message = Some(match crate::macos_workspace::invoke("shot-capture", cx) {
                     Ok(()) => (false, tr("修复后点“重新加载”。", "Reload after repairing the settings.").into()),
@@ -430,14 +457,16 @@ impl Surface<'_> {
 
     fn button(
         &self,
-        id: &'static str,
-        title: &'static str,
+        id: impl Into<gpui::ElementId>,
+        title: impl Into<SharedString>,
         command: Option<Action>,
         cx: &Context<Page>,
     ) -> gpui::Stateful<Div> {
         let palette = self.palette;
         let generation = self.generation;
-        let primary = id == "shot-apply";
+        let id = id.into();
+        let title = title.into();
+        let primary = id == gpui::ElementId::from("shot-apply");
         div().id(id).min_h(px(self.sizes.control_height)).px(px(11.)).flex_none()
             .flex().items_center().justify_center().rounded(px(7.)).border_1()
             .text_size(px(13.)).text_color(color(&self.theme.text))
@@ -457,8 +486,8 @@ impl Surface<'_> {
 
     fn choice(
         &self,
-        id: &'static str,
-        title: &'static str,
+        id: impl Into<gpui::ElementId>,
+        title: impl Into<SharedString>,
         active: bool,
         action: Action,
         cx: &Context<Page>,
@@ -470,6 +499,27 @@ impl Surface<'_> {
                 .font_weight(FontWeight::MEDIUM))
             .when(!active, |chip| chip.bg(gpui::transparent_black())
                 .border_color(gpui::transparent_black()).text_color(color(&self.theme.text_secondary)))
+    }
+
+    fn toggle(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        on: bool,
+        action: Action,
+        cx: &Context<Page>,
+    ) -> gpui::Stateful<Div> {
+        let s = self.sizes;
+        let knob = (s.switch_height - 6.).max(1.);
+        self.button(id, "", Some(action), cx)
+            .min_h(px(s.switch_height)).h(px(s.switch_height)).w(px(s.switch_width))
+            .rounded_full().p(px(2.)).justify_start()
+            .bg(color(if on { &self.theme.accent } else { &self.theme.tertiary }))
+            .border_color(if on { color(&self.theme.accent) } else { self.palette.control_border })
+            .child(div().relative().left(px(if on { s.switch_width - 6. - knob } else { 0. }))
+                .flex_none().size(px(knob)).rounded_full()
+                .bg(if on { gpui::white() } else { color(&self.theme.text_muted) }))
+            .tooltip(settings_help(title.into(), self.theme.clone()))
     }
 
     fn capture(&self, profile: &SaveProfile, cx: &Context<Page>) -> Div {
@@ -494,16 +544,8 @@ impl Surface<'_> {
             )));
         let on = profile.history;
         let s = self.sizes;
-        let knob = (s.switch_height - 6.).max(1.);
-        let track = self.button("shot-history", "", Some(Action::History(!on)), cx)
-            .min_h(px(s.switch_height)).h(px(s.switch_height)).w(px(s.switch_width))
-            .rounded_full().p(px(2.)).justify_start()
-            .bg(color(if on { &self.theme.accent } else { &self.theme.tertiary }))
-            .border_color(if on { color(&self.theme.accent) } else { self.palette.control_border })
-            .child(div().relative().left(px(if on { s.switch_width - 6. - knob } else { 0. }))
-                .flex_none().size(px(knob)).rounded_full()
-                .bg(if on { gpui::white() } else { color(&self.theme.text_muted) }))
-            .tooltip(settings_help(tr("保留截图历史", "Keep screenshot history").into(), self.theme.clone()));
+        let track = self.toggle("shot-history", tr("保留截图历史", "Keep screenshot history"),
+            on, Action::History(!on), cx);
         let history = widgets::row(false, false, s)
             .child(widgets::label_column(false)
                 .child(self.label(tr("保留截图历史", "Keep screenshot history")))
@@ -628,12 +670,17 @@ impl Render for Page {
         let dirty = self.dirty(cx);
         let mut valid = false;
         let content = match (self.tab, self.values(cx)) {
+            (Some(Tab::Record), _) => {
+                valid = self.recording.is_some();
+                ui.recording(self.recording.as_ref(), cx)
+            }
             (Some(tab), Some(profile)) => {
                 let preview = shot::preview_save_name(&profile);
                 valid = preview.is_ok();
                 match tab {
                     Tab::Capture => ui.capture(&profile, cx),
                     Tab::Save => ui.save(self, &profile, preview, cx),
+                    Tab::Record => unreachable!(),
                 }
             }
             _ => widgets::page_column()

@@ -42,6 +42,7 @@ actions!(
         OpenLibraryPage,
         OpenPinsPage,
         OpenOutputPage,
+        OpenRecordingPage,
         OpenPreferences,
         QuickSaveFolder,
         AnnotateSelected,
@@ -671,6 +672,8 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     cx.on_action(move |_: &OpenPinsPage, cx| capture_page(&pins, "/main/settings/shot-pins", cx));
     let output = host.clone();
     cx.on_action(move |_: &OpenOutputPage, cx| capture_page(&output, "/main/settings/shot-save", cx));
+    let recorder = host.clone();
+    cx.on_action(move |_: &OpenRecordingPage, cx| capture_page(&recorder, "/main/settings/shot-record", cx));
     bind!(ShowGallery, gallery::show);
     bind!(QuickSaveFolder, editor::choose_quick_save_folder);
     bind!(SavePreferences, editor::open_save_settings);
@@ -837,6 +840,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                     ToggleRecordingPause,
                 ),
                 MenuItem::action(tr("停止录屏", "Stop Recording"), StopRecording),
+                MenuItem::action(tr("录屏设置…", "Recording Settings…"), OpenRecordingPage),
             ],
         },
         Menu {

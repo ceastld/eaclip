@@ -87,7 +87,7 @@ pub use macos_favorite_clipboard::{MacClipboardFavorite, MacFavoriteCapture, Mac
 #[path = "macos_history_share.rs"]
 mod macos_history_share;
 #[cfg(target_os = "macos")]
-pub use macos_history_share::MacHistoryShare;
+pub use macos_history_share::{MacHistoryRecipients, MacHistoryShare};
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_hover_link.rs"]
 mod macos_hover_link;

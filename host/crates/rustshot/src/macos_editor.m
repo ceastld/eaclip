@@ -315,6 +315,8 @@ typedef struct {
 @property(strong) NSColor *colour;
 @property(copy) NSNumber *opacity; // Percent. Nil preserves the tool's original default.
 @property(strong) NSMutableArray<NSValue *> *path;
+@property BOOL smooth;
+@property(strong) id penFit;
 // Preserve immutable, potentially long traces through resize previews and
 // history. This maps stored samples to local pixels before applying offset.
 @property CGAffineTransform traceTransform;
@@ -359,6 +361,8 @@ typedef struct {
     m.colour = self.colour;
     m.opacity = self.opacity;
     m.path = self.path;
+    m.smooth = self.smooth;
+    m.penFit = self.penFit;
     m.traceTransform = self.traceTransform;
     m.cut = self.cut;
     m.cutTransform = self.cutTransform;
@@ -662,6 +666,8 @@ static BOOL rseFigureFilled(RSEMark *m) {
     return m.tool == RSEHighlightBox || (m.filled && rseFillable(m));
 }
 
+#import "macos_editor_smooth.h"
+
 // Match annotation.rs::polygon_corners in top-left source coordinates. Use
 // one path for the outline, interior hit tests, selection bounds and export.
 static CGPathRef rseCreateFigure(RSEMark *m) {
@@ -669,6 +675,10 @@ static CGPathRef rseCreateFigure(RSEMark *m) {
     if (m.tool == RSEOval) return CGPathCreateWithEllipseInRect(box,NULL);
     if (m.tool == RSEBox) return rseCreateBox(box,m.corners);
     if (m.tool == RSEHighlightBox) return CGPathCreateWithRect(box,NULL);
+    if (m.tool == RSEPolyline && m.smooth) {
+        CGPathRef curve = rseCreateSmoothPath(m);
+        if (curve) return curve;
+    }
     CGMutablePathRef path = CGPathCreateMutable();
     if (m.tool == RSEPolyline) {
         CGPathMoveToPoint(path,NULL,m.start.x,m.start.y);
@@ -722,6 +732,12 @@ static CGRect rseInkBounds(RSEMark *m) {
         CGAffineTransform trace = rseTrace(m);
         for (NSValue *v in m.path)
             box = CGRectUnion(box,(CGRect){CGPointApplyAffineTransform(v.pointValue,trace),CGSizeZero});
+        // Keep both raw and fitted bounds conservative for protected areas.
+        CGPathRef curve = rseCreateSmoothPath(m);
+        if (curve) {
+            box = CGRectUnion(box,CGPathGetPathBoundingBox(curve));
+            CGPathRelease(curve);
+        }
         CGFloat pad = rseInkWidth(m)/2;
         box = CGRectInset(box,-pad,-pad);
     }
@@ -774,6 +790,12 @@ static BOOL rseHit(RSEMark *m, CGPoint p, CGFloat tolerance) {
         RSEArrowPaths paths = rseArrowPaths(m);
         BOOL hit = rseaHit(paths,p,m.weight,tolerance);
         rseaRelease(paths);
+        return hit;
+    }
+    CGPathRef curve = rseCreateSmoothPath(m);
+    if (curve) {
+        BOOL hit = rseaOnStroke(curve,p,2*radius);
+        CGPathRelease(curve);
         return hit;
     }
     CGPoint a = m.start;
@@ -1082,6 +1104,13 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
             break;
         case RSEPen:
         case RSEHighlight: {
+            CGPathRef curve = rseCreateSmoothPath(m);
+            if (curve) {
+                CGContextAddPath(c,curve);
+                CGContextStrokePath(c);
+                CGPathRelease(curve);
+                break;
+            }
             CGContextMoveToPoint(c, a.x, a.y);
             CGAffineTransform trace = rseTrace(m);
             for (NSValue *p in m.path) {
@@ -3832,6 +3861,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (!visible) visible = self.marks;
     RSShape *review = self.lasso && !self.regionDragging && self.shapeDraft.lasso ? self.shapeDraft : nil;
     CGRect previewCrop = review ? review.crop : (self.selecting || self.shapeDraft ? CGRectZero : self.selection);
+    rsePreparePen(self.draft);
     rseDraw(c,(__bridge CGImageRef)self.source,visible,self.draft,
             previewCrop,self.watermark,review ?: self.shape,YES);
     RSShape *shape = self.selecting ? nil : (self.shapeDraft ?: self.shape);
@@ -4085,6 +4115,53 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return !self.working && !self.saving && !self.scrolling && !self.editingDrag && !self.selecting &&
         !self.shapeDraft && (!self.draft || self.draft.tool == RSEPolyline) &&
         !self.window.attachedSheet && !NSIsEmptyRect(self.selection);
+}
+- (BOOL)smoothDefault:(RSETool)tool {
+    NSNumber *value = [self.toolPresets style:tool][@"smooth"];
+    return value ? value.boolValue : tool == RSEPen;
+}
+- (BOOL)hasSmoothTarget {
+    if (!self.picks.count) return rseSmoothTool(self.tool);
+    for (RSEMark *m in self.picks)
+        if (!rseSmoothTool(m.tool) || !m.path.count) return NO;
+    return YES;
+}
+- (BOOL)canSmooth {
+    if (!self.hasSmoothTarget || !self.canChooseFigure || self.pinAccess.revoked || self.smartPass ||
+        self.eraseJob || self.stitchJob || self.marquee || self.rendering) return NO;
+    if (!self.picks.count) return !self.draft || self.draft.tool == self.tool;
+    for (RSEMark *m in self.picks)
+        if (m.cut || [self.marks indexOfObjectIdenticalTo:m] == NSNotFound) return NO;
+    return !self.draft && rseGroupSafe(self,self.picks);
+}
+- (NSControlStateValue)smoothState {
+    BOOL on = self.picks.count ? self.picks.firstObject.smooth :
+        self.draft ? self.draft.smooth : [self smoothDefault:self.tool];
+    for (RSEMark *m in self.picks) if (on != m.smooth) return NSControlStateValueMixed;
+    return on ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)toggleSmooth {
+    if (!self.canSmooth) return;
+    BOOL on = self.smoothState != NSControlStateValueOn;
+    if (!self.picks.count) {
+        [self rememberParameters:@{@"smooth":@((int)on)}];
+        self.draft.smooth = on;
+        [self refresh];
+        return;
+    }
+    NSMutableArray<RSEMark *> *next = [NSMutableArray arrayWithCapacity:self.picks.count];
+    for (RSEMark *m in self.picks) {
+        if (m.smooth == on) { [next addObject:m]; continue; }
+        RSEMark *copy = [m copy];
+        copy.smooth = on;
+        rsePreparePen(copy);
+        [next addObject:copy];
+    }
+    // A cubic may extend beyond the original vertices. Check the resulting
+    // bounds as well as the originals before replacing the selection.
+    if (rseGroupSafe(self,next)) [self replacePicks:next];
+    else self.hint.stringValue = rseBarText(@"平滑后的笔迹会超出选区或碰到保护区域，已保留原样。",
+        @"The new stroke would leave the selection or touch a protected area. Nothing changed.");
 }
 - (BOOL)hasCornerTarget {
     if (self.draft || self.shapeDraft) return NO;
@@ -4908,6 +4985,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 
 - (void)commit:(RSEMark *)mark {
+    rsePreparePen(mark);
     self.draft = nil;
     [self change:nil to:mark];
 }
@@ -5660,6 +5738,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         self.needsDisplay = YES;
     }
     if (rseFigure(mark.tool)) mark.filled = self.figureFilled && mark.tool != RSEHighlightBox;
+    if (rseSmoothTool(mark.tool)) mark.smooth = [self smoothDefault:mark.tool];
     if (mark.tool == RSEBox) mark.corners = self.boxCorners;
     if (mark.tool == RSEPolyline) {
         mark.path = [NSMutableArray array];
@@ -5706,6 +5785,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         if (mark.path.count < 8192) [mark.path addObject:[NSValue valueWithPoint:p]];
         else mark.brushOverflow = YES;
     } else if (mark.path && mark.path.count < 8192) [mark.path addObject:[NSValue valueWithPoint:p]];
+    if (mark.tool == RSEPen) mark.penFit = nil;
     mark.end = p;
     if (mark.tool == RSEFillBrush) {
         self.erasePointer = p;
@@ -10673,6 +10753,8 @@ static int rseSmokePresets(id source) {
             [v invoke:RSEWeight];
             [v syncToolStyle];
             if (rseColourRGB(v.sample) != 0x012345 || !styles.dirty) return 1164;
+            [styles remember:RSEPen changes:@{@"smooth":@0}];
+            [styles remember:RSEPolyline changes:@{@"smooth":@1}];
             struct stat info;
             if (!fstatat(profile,name,&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 1165;
             [v windowWillClose:nil];
@@ -10684,6 +10766,7 @@ static int rseSmokePresets(id source) {
                 [json containsString:@"74565"] || ![rsepDecode(bytes) isEqual:styles.styles]) return 1166;
             RSEToolPresets *again = rsepLoad(root,profile);
             RSECanvas *next = canvas(again);
+            if ([next smoothDefault:RSEPen] || ![next smoothDefault:RSEPolyline]) return 2421;
             if (next.colourIndex != 1 || next.weight != 8 || !next.dashed ||
                 next.arrowKind != RSEAFilledDouble || again.dirty) return 1167;
             [next invoke:RSEBox];
@@ -10718,6 +10801,7 @@ static int rseSmokePresets(id source) {
             for (NSDictionary *bad in @[@{@"box":@{@"weight":@0}},@{@"cover":@{@"opacity":@0}},
                     @{@"arrow":@{@"weight":@100}},@{@"arrow":@{@"rgb":@(-1)}},
                     @{@"pen":@{@"opacity":@YES}},@{@"text":@{@"font":@8.5}},
+                    @{@"pen":@{@"smooth":@2}},@{@"arrow":@{@"smooth":@1}},
                     @{@"text":@{@"label":@"PRIVATE"}},@{@"triangle":@{@"path":path}},
                     @{@"arrow":@{@"arrow":@(RSEADart),@"dashed":@1}}]) {
                 NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"tools":bad}
@@ -12653,6 +12737,117 @@ static BOOL rseSmokeApplyPin(id source) {
 
 // Exercise the installed-family picker and both property-bar paths with
 // synthetic labels. No font file, clipboard or persistent profile is opened.
+static int rseSmokeSmoothing(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
+    v.overlay = YES;
+    v.source = source;
+    v.toolPresets = [RSEToolPresets new];
+    [v configure];
+    v.selection = v.full;
+    v.tool = RSEPen;
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    RSEBarButton *button = (RSEBarButton *)[v visibleCommand:RSEBarSmooth];
+    if (!button.enabled || !button.image || !button.selectedTool || [v smoothDefault:RSEPolyline]) return 2400;
+    [v pressStripButton:button];
+    if ([v smoothDefault:RSEPen] || v.history.count) return 2401;
+    [v layoutSubtreeIfNeeded];
+    [v pressStripButton:(RSEBarButton *)[v visibleCommand:RSEBarSmooth]];
+    if (![v smoothDefault:RSEPen] || v.history.count) return 2402;
+
+    // The same jitter as pencil.rs. No synthetic replacements of the
+    // canvas rendering, history or pointer paths.
+    NSPoint start = NSMakePoint(80,80.8);
+    RSEMark *pen = rseEffectFixture(RSEPen,start,start);
+    [v beginMark:pen shift:NO];
+    for (int i=1;i<160;i++) {
+        [v dragMarkTo:NSMakePoint(80+i,i%2 ? 79.2 : 80.8) shift:NO];
+        if (i==79) {
+            rsePreparePen(pen);
+            if (!pen.penFit) return 2403;
+        }
+    }
+    if (!pen.smooth || pen.penFit || pen.path.count != 159) return 2404;
+    NSArray *samples = [pen.path copy];
+    rsePreparePen(pen);
+    id fit = pen.penFit;
+    CGImageRef base = (__bridge CGImageRef)source;
+    NSData *preview = rseFinishPixels(rseRender(base,v.full,@[pen]));
+    [v commit:pen];
+    RSEMark *raw = [pen copy];
+    raw.smooth = NO;
+    NSData *paint = rseFinishPixels(rseRender(base,v.full,v.marks));
+    NSData *rough = rseFinishPixels(rseRender(base,v.full,@[raw]));
+    if (!fit || !paint.length || !rough.length || pen.penFit != fit || ![pen.path isEqualToArray:samples] ||
+        ![paint isEqual:preview] || [paint isEqual:rough] || v.history.count != 1) return 2405;
+    RSEMark *scaled = rseScaledMark(pen,CGPointZero,1.5,1.5,YES,NO);
+    if (scaled.penFit != fit || !rseHit(scaled,NSMakePoint(240,120),1) ||
+        rseHit(scaled,NSMakePoint(160,80),1)) return 2406;
+
+    v.tool = RSEPolyline;
+    NSPoint a = NSMakePoint(100,200), b = NSMakePoint(200,200), c = NSMakePoint(200,300);
+    RSEMark *line = rseEffectFixture(RSEPolyline,a,a);
+    [v beginMark:line shift:NO];
+    [v extendPolyline:b shift:NO clickCount:1];
+    [v extendPolyline:c shift:NO clickCount:1];
+    if (line.smooth || line.path.count != 2) return 2407;
+    [v toggleSmooth];
+    NSPoint bend = NSMakePoint(150,193.75);
+    if (!line.smooth || !rseHit(line,bend,0) || rseHit(line,NSMakePoint(150,200),0) ||
+        ![v smoothDefault:RSEPolyline] || v.history.count != 1) return 2408;
+    [v toggleSmooth];
+    [v finishPolyline:YES];
+    if (line.smooth || rseHit(line,bend,0) || v.history.count != 2) return 2409;
+    NSArray *vertices = [line.path copy];
+    NSArray *pair = v.marks;
+    NSDictionary *prefs = [v.toolPresets.styles copy];
+    v.tool = RSEEdit;
+    v.picks = pair;
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    button = (RSEBarButton *)[v visibleCommand:RSEBarSmooth];
+    if (!button.enabled || v.smoothState != NSControlStateValueMixed) return 2410;
+    [v pressStripButton:button];
+    RSEMark *curved = v.picked;
+    if (!curved.smooth || curved == line || ![curved.path isEqualToArray:vertices] ||
+        !rseHit(curved,bend,0) || !CGRectContainsPoint(rseInkBounds(curved),bend) ||
+        v.history.count != 3 || v.picks.count != 2 || ![prefs isEqual:v.toolPresets.styles]) return 2411;
+    NSData *smoothPixels = rseFinishPixels(rseRender(base,v.full,v.marks));
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:pair] || !smoothPixels.length ||
+        [smoothPixels isEqual:rseFinishPixels(rseRender(base,v.full,v.marks))]) return 2412;
+    [v invoke:RSERedo];
+    if (v.picked != curved || ![smoothPixels isEqual:rseFinishPixels(rseRender(base,v.full,v.marks))])
+        return 2413;
+    [v toggleSmooth];
+    if (v.picks.count != 2 || v.picks.firstObject.smooth || v.picked.smooth ||
+        ![v.picks.firstObject.path isEqualToArray:samples] || v.history.count != 4 ||
+        ![prefs isEqual:v.toolPresets.styles]) return 2414;
+    [v invoke:RSEUndo];
+    if (v.picks.firstObject != pen || v.picked != curved || !v.picked.smooth) return 2415;
+
+    RSEMark *closed = [curved copy];
+    closed.filled = YES;
+    if (!rseHit(closed,NSMakePoint(160,220),0) || rseHit(curved,NSMakePoint(160,220),0)) return 2416;
+    RSEMark *turned = [curved copy];
+    turned.rotation = 90;
+    turned.rotationPivot = NSMakePoint(150,250);
+    NSPoint target = CGPointApplyAffineTransform(bend,rsePlacement(turned));
+    if (!rseHit(turned,target,0) || !CGRectContainsPoint(rseMarqueeBounds(turned),target)) return 2417;
+    // The straight line is safe. Its smoothed curve would overlap a cover.
+    RSEMark *mask = rseEffectFixture(RSECover,NSMakePoint(144,191),NSMakePoint(156,196));
+    v.marks = @[line,mask];
+    v.picks = @[line];
+    if (!v.canSmooth || rseGroupSafe(v,@[curved])) return 2418;
+    [v toggleSmooth];
+    if (v.picked != line || v.picked.smooth || v.history.count != 3) return 2419;
+    v.picks = nil;
+    v.tool = RSEMosaic;
+    if (v.hasSmoothTarget || v.canSmooth || rsepValid(RSEMosaic,@{@"smooth":@1})) return 2420;
+    puts("Pen and polyline smoothing preserved raw samples, corners, hit tests and undo.");
+    return 0;
+}
+
 static int rseSmokeTypography(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
     v.overlay = YES;
@@ -13070,6 +13265,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (numeric) return numeric;
             int typography = rseSmokeTypography(source);
             if (typography) return typography;
+            int smoothing = rseSmokeSmoothing(source);
+            if (smoothing) return smoothing;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
             int groups = rseSmokeGroups(source);

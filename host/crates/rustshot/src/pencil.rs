@@ -1,7 +1,7 @@
 //! 保角铅笔：原始样本只读，局部降噪、受限简化和贝塞尔拟合共用物理像素误差预算。
 //! 不按线宽放大平滑范围，不做收笔二次润色。明显转角和首尾点必须精确经过。
 use crate::{
-    annotation::{distance_to_segment, Point},
+    geometry::{distance_to_segment, Point},
     vector_path::{Span, VectorPath},
 };
 
