@@ -16,7 +16,8 @@ extern void *eaclip_notice_snapshot(int32_t pid);
 #include <string.h>
 
 typedef void (*ECNoticeEvent)(uint64_t, uint32_t);
-enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem, ECOpenLink, ECPaste };
+enum { ECDismiss, ECCopy, ECFavorite, ECPin, ECAnnotate, ECHistory, ECEditItem, ECOpenLink,
+       ECPaste, ECOpenFolder };
 typedef enum { ECTopRight, ECBottomRight, ECBottomCenter } ECPlacement;
 
 void ec_notice_close(uint64_t token);
@@ -94,6 +95,7 @@ static NSDictionary *readNotice(const uint8_t *bytes, size_t len) {
         if (!isFlag(model[key])) return nil;
     if (model[@"link"] && !isFlag(model[@"link"])) return nil;
     if (model[@"paste"] && !isFlag(model[@"paste"])) return nil;
+    if (model[@"folder"] && !isFlag(model[@"folder"])) return nil;
     if (model[@"swatch"] && !validSwatch(model[@"swatch"])) return nil;
     NSNumber *duration = model[@"durationMs"];
     if (duration && (![duration isKindOfClass:NSNumber.class] || isFlag(duration) ||
@@ -350,6 +352,12 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
         if (self.allowPreview && [model[@"annotate"] boolValue])
             [buttons addObject:[self button:ECAnnotate icon:@"pencil.tip" title:en ? @"Annotate" : @"标注"
                 help:en ? @"Annotate this image" : @"标注图片"]];
+        if (!masked && [model[@"folder"] boolValue] && ![model[@"link"] boolValue] && !body.swatch) {
+            NSString *folderTitle = width < 270 ? (en ? @"Folder" : @"所在文件夹")
+                                               : (en ? @"Open folder" : @"打开所在文件夹");
+            [buttons addObject:[self button:ECOpenFolder icon:@"folder" title:folderTitle
+                help:en ? @"Open the first item's containing folder in Finder" : @"在访达中打开首项所在文件夹"]];
+        }
         if (body.lines.count) {
             ECNoticeButton *link = [self button:ECOpenLink icon:@"arrow.up.right" title:en ? @"Open" : @"打开"
                 help:en ? @"Open this web address" : @"打开这个网址"];
@@ -365,7 +373,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
         CGFloat textWidth = [button.title sizeWithAttributes:@{NSFontAttributeName:button.font}].width;
         widest = MAX(widest,ceil(textWidth)+32);
     }
-    // Balance wrapped actions, including the English seven-button image card.
+    // Balance wrapped actions, including the English eight-button image card.
     NSUInteger capacity = MAX(1,(NSUInteger)floor((width-16)/(widest+6)));
     NSUInteger rows = MAX(1,(buttons.count+capacity-1)/capacity);
     NSUInteger columns = MAX(1,(buttons.count+rows-1)/rows);
@@ -405,7 +413,7 @@ static NSTextField *label(NSRect frame, NSString *text, BOOL heading) {
     NSInteger command = sender.tag;
     if (command == ECDismiss) { ec_notice_close(owner.token); return; }
     if (owner.busy || owner.succeeded || !sender.enabled || ![owner.actions containsObject:sender] ||
-        sender.hidden || command < ECCopy || command > ECPaste) return;
+        sender.hidden || command < ECCopy || command > ECOpenFolder) return;
     if (command == ECPaste && (!owner.pasteEpoch || owner.pasteEpoch != ec_notice_paste_epoch())) return;
     owner.takingTarget = command == ECPaste;
     ECNoticeSurface *body = (ECNoticeSurface *)owner.contentView;
@@ -751,10 +759,10 @@ void ec_notice_preview(uint64_t token, const uint8_t *png, size_t len) {
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"Notice check failed on line %d\n",__LINE__); return 1; } } while (0)
-static unsigned fired[32][ECPaste+1];
+static unsigned fired[40][ECOpenFolder+1];
 
 static void fixtureEvent(uint64_t token, uint32_t command) {
-    if (token >= 32 || command > ECPaste) abort();
+    if (token >= 40 || command > ECOpenFolder) abort();
     ++fired[token][command];
     if (command == ECDismiss) {
         if (findNotice(token) || fired[token][0] > 1) abort();
@@ -968,6 +976,55 @@ static int checkNoticePaste(void) {
     return 0;
 }
 
+static int checkNoticeFolders(void) {
+    fixtureScreen = NSMakeRect(0,0,276,600);
+    fixtureTrusted = YES;
+    CHECK(ec_notice_paste_enable(true));
+    for (uint64_t token=32; token<=38; ++token) {
+        if (token == 38) fixtureScreen = NSMakeRect(0,0,960,600);
+        BOOL image = token == 32 || token == 34;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@{
+            @"title":@"Copied", @"summary":@"2 items", @"english":@((BOOL)(token == 32)),
+            @"copy":@((BOOL)(token != 35)), @"masked":@((BOOL)(token == 34)), @"image":@(image),
+            @"annotate":@(image), @"pinnable":@(image), @"paste":@YES,
+            @"folder":@((BOOL)(token != 36)), @"link":@((BOOL)(token == 37))
+        } options:0 error:NULL];
+        CHECK(ec_notice_present(token,data.bytes,data.length,fixtureEvent));
+        ECNoticePanel *card = findNotice(token);
+        ECNoticeButton *folder = control(card,ECOpenFolder);
+        CHECK(fits(card) && !card.canBecomeKeyWindow && !card.canBecomeMainWindow &&
+            !card.visible && !fired[token][ECOpenFolder]);
+        if (token == 38) {
+            CHECK([folder.title isEqual:@"打开所在文件夹"]);
+            card.deadline = clockNow();
+            [card selectCommand:folder];
+            CHECK(!findNotice(token) && !fired[token][ECOpenFolder]);
+        } else if (token >= 34) {
+            CHECK(!folder && !click(card,ECOpenFolder));
+        } else {
+            CHECK([folder.title isEqual:(image ? @"Folder" : @"所在文件夹")]);
+            CHECK(card.actions.count == (image ? 8 : 6));
+            CHECK(paint(card,NSAppearanceNameAqua) && paint(card,NSAppearanceNameDarkAqua));
+            NSRect frame = folder.frame;
+            ec_notice_hide_capture(token);
+            CHECK(NSEqualRects(frame,folder.frame) && click(card,ECOpenFolder));
+            CHECK(card.busy && fired[token][ECOpenFolder] == 1 && !click(card,ECOpenFolder));
+            ec_notice_result(token,false,NULL,0);
+            CHECK(!card.busy && click(card,ECOpenFolder));
+            ec_notice_result(token,true,NULL,0);
+            CHECK(card.succeeded && fired[token][ECOpenFolder] == 2 && !click(card,ECOpenFolder));
+        }
+        ec_notice_close(token);
+        if (folder) [card selectCommand:folder];
+        CHECK(!folder.target && fired[token][ECDismiss] == 1 &&
+            fired[token][ECOpenFolder] == (token < 34 ? 2 : 0));
+    }
+    fixtureTrusted = NO;
+    CHECK(ec_notice_paste_enable(false));
+    puts("Copy notices kept folder actions nonactivating, explicit and hidden under masking.");
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -1088,6 +1145,7 @@ int main(void) {
         for (unsigned i = 10; i <= 16; ++i) CHECK(fired[i][0] == 1);
         CHECK(checkNoticeLinks() == 0);
         CHECK(checkNoticePaste() == 0);
+        CHECK(checkNoticeFolders() == 0);
         puts("Nonactivating notices gated paste on a fresh click and drew validated color swatches.");
         CHECK(!stack.count && !ticker && NSApp.keyWindow == key);
         puts("Copy notices opened only a complete painted web address after an explicit click.");

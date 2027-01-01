@@ -18,7 +18,10 @@ impl Action {
             Self::Locate => ("desktop", tr("在屏幕上标出", "Locate on screen")),
             Self::Duplicate => ("plus", tr("再贴一张", "Pin another copy")),
             Self::Restore => ("history", tr("恢复贴图", "Restore pin")),
-            Self::Batch(command) => command.button(false),
+            Self::Pick(Batch::Inspect) => ("panel-right", tr("选择另一张图片对比…", "Choose another image to compare…")),
+            Self::Pick(Batch::Stitch) => ("grid", tr("选择图片拼接…", "Select images to stitch…")),
+            Self::Pick(Batch::Gif) => ("record", tr("选择图片制作 GIF…", "Select images for GIF…")),
+            Self::Batch(command) | Self::Pick(command) => command.button(false),
         }
     }
 }
@@ -381,7 +384,7 @@ impl Panel {
                 color(&t.text_muted),
             ));
         }
-        if let Some(n) = ordinal.filter(|_| self.selection.order.len() > 1) {
+        if let Some(n) = ordinal.filter(|_| self.selection.order.len() > 1 || self.pick.is_some()) {
             image = image.child(
                 div()
                     .absolute()
@@ -478,6 +481,12 @@ impl Panel {
                     ))
             })
             .when(!selected, |e| e.hover(move |s| s.bg(hover)))
+            .when(self.pick.as_ref().is_some_and(|p| p.cursor == index), |e| {
+                e.border_color(color(&t.accent))
+            })
+            .when(self.pick.is_some() && row.kind != Kind::Image, |e| {
+                e.opacity(0.5).cursor_default()
+            })
             .child(image)
             .child(text)
             .on_mouse_down(
@@ -512,6 +521,9 @@ impl Panel {
                     }
                     this.focus.focus(window);
                     let modifiers = event.modifiers();
+                    if this.pick.is_some() && event.click_count() > 1 {
+                        return;
+                    }
                     let twice = this.selection.sole() == Some(index)
                         && !modifiers.modified()
                         && event.click_count() == 2;
@@ -595,15 +607,18 @@ impl Panel {
             .text_size(px(12.))
             .text_color(color(&t.text_secondary));
         let mut any = false;
-        for &command in choices {
-            let Some(label) = command.tool_label(n == 1) else {
+        let picks = selection::pick_options(&self.entries, &self.visible, &self.selection, self.masked());
+        for (command, picking) in choices.iter().copied().map(|op| (op, false))
+            .chain(picks.into_iter().map(|op| (op, true)))
+        {
+            let Some(label) = command.tool_label(n == 1 && !picking) else {
                 continue;
             };
             any = true;
             let hover = color(&t.hover);
             strip = strip.child(
                 div()
-                    .id(("gallery-image-action", command as usize))
+                    .id((if picking { "gallery-pick" } else { "gallery-image-action" }, command as usize))
                     .rounded(px(5.))
                     .bg(color(&t.secondary))
                     .px(px(if self.width < 360. { 6. } else { 10. }))
@@ -614,11 +629,17 @@ impl Panel {
                     .when(self.pending.is_some(), |e| e.opacity(0.45))
                     .child(label)
                     .tooltip(preference_tooltip(
-                        command.button(n == 1).1.into(),
+                        if picking { Action::Pick(command).button(false).1 } else { command.button(n == 1).1 }.into(),
                         t.clone(),
                     ))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.batch(command, generation, window, cx);
+                        if picking {
+                            if this.tools_open {
+                                this.start_pick(command, generation, window, cx);
+                            }
+                        } else {
+                            this.batch(command, generation, window, cx);
+                        }
                     })),
             );
         }
@@ -956,6 +977,9 @@ impl Render for Panel {
             );
         }
         let choices = self.choices();
+        if let Some(pick) = &self.pick {
+            return body.child(self.pick_bar(t, pick, &choices, cx));
+        }
         if let Some(strip) = self.tool_strip(t, &choices, cx) {
             body = body.child(strip);
         }

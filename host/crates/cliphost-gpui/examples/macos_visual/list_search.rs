@@ -241,15 +241,19 @@ pub(super) fn exercise(
             Timer::after(Duration::from_millis(180)).await;
             gallery_click(cx, 170., 4. * 64. + 24., false, false);
             Timer::after(Duration::from_millis(180)).await;
-            gallery_click(cx, 170., 3. * 64. + 24., true, false);
-            Timer::after(Duration::from_millis(180)).await;
             if let Some(frame) = snapshot.as_ref().filter(|frame| frame.gallery) {
+                gallery_menu(cx, 170., 4. * 64. + 24., false, &[4], Some("Pick(Gif)"));
+                Timer::after(Duration::from_millis(180)).await;
+                gallery_click(cx, 170., 3. * 64. + 24., false, false);
+                Timer::after(Duration::from_millis(180)).await;
                 assert_eq!(selection(cx), [4, 3]);
                 assert_eq!(report(cx)["gallery"]["list"], true);
                 assert_eq!(report(cx)["nativeHostStarted"], false);
                 frame.ready(cx).await;
                 return;
             }
+            gallery_click(cx, 170., 3. * 64. + 24., true, false);
+            Timer::after(Duration::from_millis(180)).await;
             gallery_menu(cx, 170., 4. * 64. + 24., true, &[4, 3], Some("Batch(Gif)"));
             Timer::after(Duration::from_millis(180)).await;
             // An unselected movie owns the whole next menu, without the old pair.

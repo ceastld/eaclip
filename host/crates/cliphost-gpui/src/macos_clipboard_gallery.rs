@@ -29,6 +29,8 @@ mod dimensions;
 mod fixtures;
 #[path = "macos_gallery_menu.rs"]
 mod menu;
+#[path = "macos_gallery_pick.rs"]
+mod pick;
 #[path = "macos_gallery_rows.rs"]
 mod rows;
 #[path = "macos_gallery_selection.rs"]
@@ -278,6 +280,7 @@ enum Action {
     Duplicate,
     Restore,
     Batch(Batch),
+    Pick(Batch),
 }
 
 // Only visible rows and a single row of prefetch on both sides may request
@@ -355,6 +358,7 @@ pub(super) struct Panel {
     dimensions: HashMap<usize, (u32, u32)>,
     selection: Selection,
     menu: Option<menu::Menu>,
+    pick: Option<pick::Picker>,
     tools_open: bool,
     wanted: Vec<usize>,
     next_viewport: Option<(u64, Range<usize>)>,
@@ -430,6 +434,7 @@ impl Panel {
             dimensions: HashMap::new(),
             selection: Selection::default(),
             menu: None,
+            pick: None,
             tools_open: false,
             wanted: Vec::new(),
             next_viewport: None,
@@ -516,6 +521,7 @@ impl Panel {
 
     fn reset(&mut self, cx: &mut App) {
         self.menu = None;
+        self.pick = None;
         // The generation retires this panel's reads. The other window may
         // still be using the same native catalog and decoder queue.
         self.next_viewport = None;
@@ -636,6 +642,7 @@ impl Panel {
     fn filter(&mut self, keep: Option<&[String]>, cx: &mut Context<Self>) {
         self.cancel();
         self.menu = None;
+        self.pick = None;
         self.tools_open = false;
         if !self.entries.is_empty() {
             self.message = None;
@@ -799,6 +806,7 @@ impl Panel {
     ) {
         if !window.is_window_active()
             || self.view_generation != generation
+            || self.pick.is_some()
             || self.selection.sole() != Some(index)
             || self.menu.is_some()
             || !self.visible.contains(&index)
@@ -866,6 +874,9 @@ impl Panel {
     ) -> bool {
         if !self.current(cx) {
             return false;
+        }
+        if self.pick.is_some() {
+            return self.pick_key(key, shift, window, cx);
         }
         if key == "escape" && self.selection.order.len() > 1 {
             self.select(Selection::default(), cx);
@@ -995,6 +1006,7 @@ impl Workspace {
         let panel = self.0.read(cx);
         panel.pending.is_some()
             || panel.menu.is_some()
+            || panel.pick.is_some()
             || panel.search.read(cx).blocks_auto_fold(window)
     }
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -208,6 +209,23 @@ class MacReleaseTests(unittest.TestCase):
                          ["create", "verify", "attach", "detach"])
         self.assertEqual(sum(cmd[0] == probe.CODESIGN and "--verify" in cmd
                              and cmd[-1].parent.name == "模拟安装 Applications" for cmd in self.commands), 3)
+
+    def test_only_temporary_verify_locks_retry_the_same_disk_image(self):
+        image = self.root / "test.dmg"
+        args = (probe.HDIUTIL, "verify", image)
+        busy = subprocess.CalledProcessError(1, args, stderr="verify failed - Resource temporarily unavailable")
+        broken = subprocess.CalledProcessError(1, args, stderr="verify failed - checksum mismatch")
+        with patch.object(probe.time, "sleep") as sleep, redirect_stderr(StringIO()):
+            with patch.object(release.subprocess, "run", side_effect=[busy, busy, subprocess.CompletedProcess(args, 0, "")]) as tool:
+                probe.verify_disk_image(image, release.command)
+                self.assertEqual([c.args[0] for c in tool.call_args_list], [args] * 3)
+                self.assertTrue(all(c.kwargs["stderr"] == subprocess.PIPE for c in tool.call_args_list))
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 3])
+            for failure, attempts in ((busy, 3), (broken, 1)):
+                with patch.object(release, "command", side_effect=failure) as tool:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        probe.verify_disk_image(image, tool)
+                    self.assertEqual(tool.call_count, attempts)
 
     def test_invalid_volume_or_app_never_launches_and_always_detaches(self):
         def corrupt(*args):

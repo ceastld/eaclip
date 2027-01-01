@@ -47,6 +47,209 @@ fn enable(host: &HostState) {
 }
 
 #[test]
+fn macos_notice_folder_is_a_private_unmasked_file_or_image_capability() {
+    let (root, host, mut rx) = fixture();
+    enable(&host);
+    let path = root
+        .path()
+        .join("private-name.txt")
+        .to_string_lossy()
+        .into_owned();
+    save(&host, &ClipRecord::new_text(&path, "fixture"));
+    assert!(!rx.try_recv().unwrap().can_reveal_folder());
+
+    // The card is created without even requiring the file to exist. It
+    // carries a count, never a derived path or a display-name command.
+    let mut row = ClipRecord::new_text("", "fixture");
+    row.kind = ClipKind::FileClipItem;
+    row.file_paths = vec![path];
+    let row = save(&host, &row);
+    let visible = rx.try_recv().unwrap();
+    assert!(visible.can_reveal_folder());
+    assert!(!visible.summary.contains("private-name"));
+    visible.cancel();
+    assert!(!visible.can_reveal_folder());
+    send(&host, &row);
+    let mut expired = rx.try_recv().unwrap();
+    expired.expires = Instant::now();
+    assert!(!expired.can_reveal_folder());
+
+    host.config_update(&json!({"maskSensitiveText":true}))
+        .unwrap();
+    send(&host, &row);
+    let hidden = rx.try_recv().unwrap();
+    assert!(hidden.masked && !hidden.can_reveal_folder());
+    host.config_update(&json!({"maskSensitiveText":false}))
+        .unwrap();
+    assert!(!hidden.can_reveal_folder());
+}
+
+#[cfg(target_os = "macos")]
+fn reject_folder(_: std::process::Command) -> Result<(), String> {
+    panic!("stale card dispatched a Finder command")
+}
+
+#[cfg(target_os = "macos")]
+fn assert_folder(command: std::process::Command, path: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    assert_eq!(command.get_program(), OsStr::new("/usr/bin/open"));
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            OsStr::new("-b"),
+            OsStr::new("com.apple.finder"),
+            path.as_os_str()
+        ]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_folder_uses_the_original_first_parent_once_without_a_list_window() {
+    let (root, host, mut rx) = fixture();
+    enable(&host);
+    let folder = root.path().join("资料 # $x");
+    std::fs::create_dir(&folder).unwrap();
+    let other = root.path().join("other folder");
+    std::fs::create_dir(&other).unwrap();
+    let path = folder.join("-first.command");
+    std::fs::write(&path, b"file").unwrap();
+    let mut file = ClipRecord::new_text("", "fixture");
+    file.kind = ClipKind::FileClipItem;
+    file.file_paths = vec![
+        path.to_string_lossy().into_owned(),
+        other.to_string_lossy().into_owned(),
+    ];
+    save(&host, &file);
+    let card = rx.try_recv().unwrap();
+    save(&host, &ClipRecord::new_text("new clipboard value", "fixture"));
+    assert!(card.can_reveal_folder());
+    // Public actions are blocked under test/headless. The callback below
+    // inspects the literal command without launching any application.
+    assert!(host
+        .macos_notice_reveal_folder(&card, Instant::now())
+        .is_err());
+    let expired = Instant::now() - Duration::from_secs(6);
+    assert!(host
+        .reveal_notice_folder_with(&card, expired, || {}, reject_folder)
+        .is_err());
+    assert_eq!(
+        host.reveal_notice_folder_with(&card, Instant::now(), || {}, |_| Err("mock failure".into())),
+        Err("mock failure".into())
+    );
+    assert!(card.can_reveal_folder());
+    host.reveal_notice_folder_with(&card, Instant::now(), || {}, |cmd| assert_folder(cmd, &folder))
+        .unwrap();
+    assert!(!card.can_reveal_folder());
+    assert!(host
+        .reveal_notice_folder_with(&card, Instant::now(), || {}, reject_folder)
+        .is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_folder_rejects_dismissal_mask_changes_replacements_and_partial_sets() {
+    use std::fs;
+    for case in 0..8 {
+        let (root, host, mut rx) = fixture();
+        enable(&host);
+        let folder = root.path().join("first parent");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("one");
+        let second = root.path().join("two");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+        let mut file = ClipRecord::new_text("", "fixture");
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec![
+            first.to_string_lossy().into_owned(),
+            second.to_string_lossy().into_owned(),
+        ];
+        let row = save(&host, &file);
+        let card = rx.try_recv().unwrap();
+        let mut pinned = false;
+        let result = host.reveal_notice_folder_with(
+            &card,
+            Instant::now(),
+            || {
+                pinned = true;
+                match case {
+                    0 => card.cancel(),
+                    1 => {
+                        for masked in [true, false] {
+                            host.config_update(&json!({"maskSensitiveText":masked})).unwrap();
+                        }
+                    }
+                    2 => {
+                        host.inner.lock().deferred_hidden.lock().insert(row.id.clone());
+                    }
+                    3 => {
+                        let store = host.store();
+                        let mut changed = store.lock().get_clip(&row.id).unwrap();
+                        changed.title = Some("Different revision".into());
+                        store.lock().save_clip(&changed).unwrap();
+                    }
+                    4 => {
+                        fs::rename(&second, root.path().join("old")).unwrap();
+                        fs::write(&second, b"replacement").unwrap();
+                    }
+                    5 => {
+                        let moved = root.path().join("before");
+                        fs::rename(&folder, &moved).unwrap();
+                        fs::create_dir(&folder).unwrap();
+                        fs::hard_link(moved.join("one"), &first).unwrap();
+                    }
+                    6 => fs::remove_file(&second).unwrap(),
+                    7 => fs::write(&first, b"changed in place").unwrap(),
+                    _ => unreachable!(),
+                }
+            },
+            reject_folder,
+        );
+        assert!(pinned && result.is_err(), "case {case}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_notice_folder_rechecks_managed_image_digest_and_file_identity() {
+    let (_root, host, mut rx) = fixture();
+    enable(&host);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let folder = host.inner.lock().paths.image_temp.clone();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("notice.png");
+    std::fs::write(&path, png.get_ref()).unwrap();
+    let mut image = ClipRecord::new_text("", "fixture");
+    image.kind = ClipKind::ImageClipItem;
+    image.image_path = Some(path.to_string_lossy().into_owned());
+    image.content_hash = crate::model::sha256_hex(png.get_ref());
+    let saved = save(&host, &image);
+    let card = rx.try_recv().unwrap();
+    assert!(card.image && card.can_reveal_folder());
+    host.reveal_notice_folder_with(&card, Instant::now(), || {}, |cmd| assert_folder(cmd, &folder))
+        .unwrap();
+    send(&host, &saved);
+    let card = rx.try_recv().unwrap();
+    assert!(host
+        .reveal_notice_folder_with(&card, Instant::now(), || {
+            std::fs::rename(&path, folder.join("before.png")).unwrap();
+            std::fs::write(&path, png.get_ref()).unwrap();
+        }, reject_folder)
+        .is_err());
+    send(&host, &saved);
+    let card = rx.try_recv().unwrap();
+    std::fs::write(&path, b"wrong image").unwrap();
+    assert!(host
+        .reveal_notice_folder_with(&card, Instant::now(), || {}, reject_folder)
+        .is_err());
+}
+
+#[test]
 fn macos_notice_color_requires_complete_unmasked_plain_body() {
     let (_root, host, mut rx) = fixture();
     enable(&host);

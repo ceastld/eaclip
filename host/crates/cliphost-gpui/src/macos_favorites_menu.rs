@@ -162,7 +162,7 @@ impl ContextMenuPopup {
             count: 1,
         };
         Self::present_mac_cards(
-            host, lease, display, anchor, snapshot, groups, context, Vec::new(), tokens, dark, selected, cx,
+            host, lease, None, display, anchor, snapshot, groups, context, Vec::new(), tokens, dark, selected, cx,
         )
     }
 

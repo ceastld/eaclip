@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 import macos_release_bundle as release
 
@@ -158,6 +159,24 @@ def check_library(sandbox, binary, phase, start):
                 raise ValueError(f"Unexpected clipboard selection during {phase}")
 
 
+def verify_disk_image(image, run):
+    # A newly created image can still be held briefly by diskimages-helper.
+    # Verify the same file before any attach. Never retry a checksum failure.
+    delays = iter((1, 3))
+    while True:
+        try:
+            run(HDIUTIL, "verify", image)
+            return
+        except subprocess.CalledProcessError as error:
+            detail = error.stderr or ""
+            if detail:
+                print(detail.rstrip(), file=sys.stderr, flush=True)
+            pause = next(delays, None)
+            if pause is None or "Resource temporarily unavailable" not in detail:
+                raise
+            time.sleep(pause)
+
+
 def verify(stage, target, run, start=launch):
     stage = stage.resolve(strict=True)
     _, _, _, info = release.plan(release.options(["--output", str(stage / "candidate")]))
@@ -168,7 +187,7 @@ def verify(stage, target, run, start=launch):
     original = fingerprint(app)
     image = stage / "EaClip-Release-Check.dmg"
     release.disk_image(app, image, run)
-    run(HDIUTIL, "verify", image)
+    verify_disk_image(image, run)
     if image.stat().st_size == 0:
         raise ValueError("Release disk image is empty")
 

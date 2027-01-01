@@ -144,8 +144,35 @@ enum ActionStyle {
     Child,
 }
 
+/// A secondary window can own its menu without acquiring the clipboard
+/// window's input lease. Only the originating panel keeps the strong token.
+#[derive(Clone, Default)]
+struct MenuScope {
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    window: Option<(u64, std::sync::Weak<()>)>,
+}
+
+impl MenuScope {
+    fn current(&self, host: &HostState, lease: u64) -> bool {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Some((id, owner)) = &self.window {
+            return lease != 0 && lease == *id && owner.strong_count() != 0;
+        }
+        host.native_context_menu_is_current(lease)
+    }
+
+    fn keyboard_owner(&self, host: &HostState) -> Option<HostState> {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.window.is_some() {
+            return None;
+        }
+        Some(host.clone())
+    }
+}
+
 pub(super) struct HistoryMenu {
     host: HostState,
+    scope: MenuScope,
     context: HistoryMenuContext,
     peers: Vec<HistoryMenuPeer>,
     groups: Groups,
@@ -201,7 +228,7 @@ pub(crate) mod mac;
 enum HistoryOwner {
     Desktop(isize),
     #[cfg(all(target_os = "macos", feature = "fusion"))]
-    Attached(gpui::DisplayId, Option<platform::popup::ContextAnchor>),
+    Attached(gpui::DisplayId, Option<platform::popup::ContextAnchor>, MenuScope),
 }
 
 impl HistoryOwner {
@@ -209,7 +236,7 @@ impl HistoryOwner {
         match self {
             Self::Desktop(_) => platform::popup::passive_options(),
             #[cfg(all(target_os = "macos", feature = "fusion"))]
-            Self::Attached(display, _anchor) => {
+            Self::Attached(display, _anchor, _) => {
                 let options = platform::popup::options(Some(*display), _layout.window);
                 #[cfg(debug_assertions)]
                 if _anchor.is_none() && cliphost_core::is_headless()
@@ -231,7 +258,7 @@ impl HistoryOwner {
                 platform::overlay_show(window, *owner_hwnd, layout.window)
             }
             #[cfg(all(target_os = "macos", feature = "fusion"))]
-            Self::Attached(display, anchor) => {
+            Self::Attached(display, anchor, _) => {
                 if !anchor.as_ref().is_some_and(|a| a.attach(window, *display, layout.window)) {
                     return Err(tr("菜单已关闭。", "The menu has closed.").into());
                 }
@@ -310,9 +337,15 @@ impl ContextMenuPopup {
         on_select: HistorySelectHandler,
         cx: &mut App,
     ) -> Result<(), String> {
+        let scope = match &owner {
+            HistoryOwner::Desktop(_) => MenuScope::default(),
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            HistoryOwner::Attached(_, _, scope) => scope.clone(),
+        };
+        let guard_scope = scope.clone();
         let guarded_host = host.clone();
         let _guard = platform::guard_condition_inherited(move || {
-            guarded_host.native_context_menu_is_current(lease)
+            guard_scope.current(&guarded_host, lease)
         });
         let handle = if let Some(handle) = existing {
             *handle
@@ -323,7 +356,7 @@ impl ContextMenuPopup {
                     |window, cx| {
                         window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
                         cx.new(|_| Self {
-                            host: Some(host.clone()),
+                            host: scope.keyboard_owner(host),
                             tokens: tokens.clone(),
                             dark,
                             lease,
@@ -342,7 +375,7 @@ impl ContextMenuPopup {
         };
         handle
             .update(cx, |this, window, cx| {
-                this.host = Some(host.clone());
+                this.host = scope.keyboard_owner(host);
                 this.tokens = tokens;
                 this.dark = dark;
                 this.lease = lease;
@@ -353,6 +386,7 @@ impl ContextMenuPopup {
                     .map(|action| Target::Action(action.key));
                 this.history = Some(HistoryMenu {
                     host: host.clone(),
+                    scope,
                     context,
                     peers,
                     groups,
@@ -397,7 +431,7 @@ impl ContextMenuPopup {
                 }
                 cx.notify();
                 #[cfg(all(target_os = "macos", feature = "fusion", debug_assertions))]
-                if matches!(owner, HistoryOwner::Attached(_, None)) && cliphost_core::is_headless() {
+                if matches!(owner, HistoryOwner::Attached(_, None, _)) && cliphost_core::is_headless() {
                     return Ok(());
                 }
                 owner.present(window, layout)?;
@@ -427,7 +461,7 @@ impl ContextMenuPopup {
     fn history_current(&self) -> bool {
         self.lease != 0
             && self.history.as_ref().is_some_and(|history| {
-                !history.finished && history.host.native_context_menu_is_current(self.lease)
+                !history.finished && history.scope.current(&history.host, self.lease)
             })
     }
 
@@ -444,6 +478,7 @@ impl ContextMenuPopup {
         history.finished = true;
         history.open_task = None;
         let host = history.host.clone();
+        let scope = history.scope.clone();
         let select = history.on_select.clone();
         // The two favorites import handlers only capture changeCount and
         // complete a oneshot. Sampling after a defer could bind a later copy.
@@ -453,7 +488,7 @@ impl ContextMenuPopup {
             return;
         }
         cx.defer(move |cx| {
-            if host.native_context_menu_is_current(lease) {
+            if scope.current(&host, lease) {
                 select(lease, selection, cx);
             }
         });
@@ -1461,6 +1496,7 @@ impl ContextMenuPopup {
             history.previous_regions.clone(),
         );
         let (host, lease) = (history.host.clone(), self.lease);
+        let scope = history.scope.clone();
         root.child(
             canvas(
                 move |_, window, cx| {
@@ -1471,14 +1507,15 @@ impl ContextMenuPopup {
                     *previous.borrow_mut() = rectangles.clone();
                     let handle = window.window_handle();
                     cx.defer(move |cx| {
-                        if !host.native_context_menu_is_current(lease)
+                        if !scope.current(&host, lease)
                             || *previous.borrow() != rectangles
                         {
                             return;
                         }
                         let guard_host = host.clone();
+                        let guard_scope = scope.clone();
                         let _guard = platform::guard_condition_inherited(move || {
-                            guard_host.native_context_menu_is_current(lease)
+                            guard_scope.current(&guard_host, lease)
                         });
                         let _ = handle.update(cx, |_, window, _| {
                             platform::overlay_set_regions(window, rectangles)
