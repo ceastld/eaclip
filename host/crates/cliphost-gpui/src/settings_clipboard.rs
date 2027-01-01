@@ -94,12 +94,15 @@ pub(super) struct ClipboardPage {
 }
 
 impl ClipboardPage {
+    pub const IMAGE_MENU: Self =
+        Self::new("image-menu", "image", "图片右键菜单", "Image context menu");
+    pub const SECTION_IDS: [&'static str; 5] = ["history", "copy", "paste", "display", "privacy"];
     pub const ALL: [Self; 6] = [
         Self::new("history", "clipboard", "历史与分类", "History & tabs"),
         Self::new("copy", "copy", "复制与处理", "Copy & process"),
         Self::new("paste", "paste", "粘贴与格式", "Paste & formatting"),
         Self::new("display", "list", "列表与窗口", "List & window"),
-        Self::new("image-menu", "image", "图片右键菜单", "Image context menu"),
+        Self::IMAGE_MENU,
         Self::new("privacy", "broom", "隐私与清空", "Privacy & clearing"),
     ];
 
@@ -135,18 +138,25 @@ impl ClipboardPage {
         Self::from_anchor(settings_layout::section("clip", key).and_then(|s| s.anchor.as_deref()))
     }
 
-    pub fn adjacent(self, key: &str) -> Option<Self> {
-        let pages = Self::visible_pages();
-        let index = pages.iter().position(|page| *page == self)?;
-        let n = pages.len();
-        let next = match key {
-            "up" => (index + n - 1) % n,
-            "down" => (index + 1) % n,
-            "home" => 0,
-            "end" => n - 1,
-            _ => return None,
-        };
-        Some(pages[next])
+    pub fn shares_view(self, other: Self) -> bool {
+        (self == Self::IMAGE_MENU) == (other == Self::IMAGE_MENU)
+    }
+
+    pub fn tab_label(self, compact: bool) -> &'static str {
+        if !compact {
+            return self.label();
+        }
+        match self.id {
+            "history" => tr("历史", "History"),
+            "copy" => tr("复制", "Copy"),
+            #[cfg(target_os = "macos")]
+            "paste" => tr("格式", "Format"),
+            #[cfg(not(target_os = "macos"))]
+            "paste" => tr("粘贴", "Paste"),
+            "display" => tr("列表", "List"),
+            "privacy" => tr("隐私", "Privacy"),
+            _ => self.label(),
+        }
     }
 }
 
@@ -170,6 +180,13 @@ impl SettingsForm {
         } else {
             ClipboardPage::default()
         };
+        if let Some(sections) = &self.page_sections {
+            if self.clipboard_page == ClipboardPage::IMAGE_MENU {
+                sections.cancel_jump();
+            } else {
+                sections.request(self.clipboard_page.id);
+            }
+        }
         self.sync_slider_visibility(cx);
         cx.notify();
     }
@@ -196,7 +213,7 @@ impl SettingsWindow {
         {
             return;
         }
-        self.clip_nav_focus.focus(window);
+        self.window_focus.focus(window);
         self.form
             .update(cx, |form, cx| form.select_clipboard_page(page, cx));
         smooth_wheel::cancel_glide("settings-content", cx);

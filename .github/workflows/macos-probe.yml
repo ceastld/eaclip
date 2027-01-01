@@ -1195,7 +1195,7 @@ jobs:
             -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_workspace_ macos_text_action_rtl_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
-            layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_pages_are_flat_and_every_field_has_one_destination \
+            layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_has_five_continuous_sections_and_a_separate_image_menu clipboard_tabs_retain_their_own_selection_and_exclude_child_pages \
             language_refresh_keeps_optimistic_values_and_form_shape \
             macos_destination::tests:: macos_star_ history_ocr::tests:: macos_editor_paste_ macos_editor_image_ macos_list_edit_menu_ macos_hover_ \
             macos_option_drag_ macos_history_drop_ macos_favorite_rasters_ \
@@ -1379,7 +1379,8 @@ jobs:
           grep -F 'macos_settings_excluded_apps_merge_ids_and_recent_sources ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_excluded_apps_select_ids_and_keep_manual_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'layout_covers_live_schemas_once_and_keeps_future_fields_reachable ... ok' "$RUNNER_TEMP/mac-actions.txt"
-          grep -F 'clipboard_pages_are_flat_and_every_field_has_one_destination ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'clipboard_has_five_continuous_sections_and_a_separate_image_menu ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'clipboard_tabs_retain_their_own_selection_and_exclude_child_pages ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_settings_language_keeps_system_choice_and_native_names ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_localizes_generated_labels_and_preserves_user_text ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_hover_scroll_checks_the_whole_cut_line_before_masking ... ok' "$RUNNER_TEMP/mac-actions.txt"

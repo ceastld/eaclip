@@ -95,9 +95,9 @@ use settings_color_picker::{
 #[path = "settings_slider.rs"]
 mod settings_slider;
 use settings_slider::{SettingsSlider, SliderDomain};
-#[path = "settings_super_menu.rs"]
-mod super_menu_sections;
-use super_menu_sections::SuperMenuSections;
+#[path = "settings_sections.rs"]
+mod settings_sections;
+use settings_sections::SettingsSections;
 
 use crate::{
     filters::{FilterTabsEditor, FilterTabsEvent},
@@ -201,7 +201,6 @@ fn settings_nav_group(id: &str) -> usize {
 
 fn settings_nav_group_label(group: usize) -> Option<&'static str> {
     match group {
-        4 => Some(tr("剪贴板", "Clipboard")),
         1 => Some(tr("基本设置", "Basics")),
         2 => Some(tr("功能与工具", "Features")),
         3 => Some(tr("数据与支持", "Data & help")),
@@ -333,6 +332,10 @@ fn settings_navigation_id(config_id: &str) -> &str {
 }
 
 fn sidebar_settings_page(id: &str) -> bool {
+    id != "quickPaste" && settings_search_scope(id)
+}
+
+fn settings_search_scope(id: &str) -> bool {
     (cfg!(target_os = "macos") || id != TEXT_ACTIONS_PAGE) && settings_navigation_id(id) == id
 }
 
@@ -830,7 +833,7 @@ pub struct SettingsForm {
     search_label: Option<String>,
     disclosures: settings_layout::DisclosureState,
     content_scroll: Option<ScrollHandle>,
-    super_menu_sections: Option<SuperMenuSections>,
+    page_sections: Option<SettingsSections>,
     inputs: HashMap<String, Entity<SearchInput>>,
     sliders: HashMap<String, Entity<SettingsSlider>>,
     slider_search_input: Option<WeakEntity<SearchInput>>,
@@ -1574,7 +1577,7 @@ impl SettingsForm {
             search_label: None,
             disclosures: Default::default(),
             content_scroll: None,
-            super_menu_sections: None,
+            page_sections: None,
             inputs: HashMap::new(),
             sliders: HashMap::new(),
             slider_search_input: None,
@@ -5213,8 +5216,8 @@ impl Render for SettingsForm {
                     .child(text),
             );
         }
-        let sectioned = self.config_id == "menu_global"
-            && self.super_menu_sections.is_some() && self.search_keys.is_none();
+        let sections = self.page_sections.as_ref().filter(|_| self.search_keys.is_none()
+            && (self.config_id == "menu_global" || self.clipboard_page != ClipboardPage::IMAGE_MENU));
         let mut launcher = None;
         if self.config_id == "menu_global" && self.search_keys.is_none() {
             launcher = Some(
@@ -5242,7 +5245,7 @@ impl Render for SettingsForm {
                 .into_any_element(),
             );
         }
-        if !sectioned {
+        if self.config_id != "menu_global" || sections.is_none() {
             root = root.children(launcher.take());
         } else {
             root = root.gap(px(28.0));
@@ -5267,6 +5270,7 @@ impl Render for SettingsForm {
         // matching group directly without changing the user's expansion state.
         let reveal = self.disclosures.reveal.take();
         let mut details = Vec::new();
+        let mut previous_anchor = None;
         for group in self.groups() {
             if let Some(disclosure) = group.disclosure {
                 let header = self.disclosure_row(disclosure, t, window, cx);
@@ -5334,10 +5338,11 @@ impl Render for SettingsForm {
             } else {
                 let title = settings_search_group_title(self.search_label.as_deref(), group.title);
                 let mut section = widgets::section(title, s, t);
-                if sectioned {
-                    if let Some(anchor) = group.anchor {
-                        section = section.relative()
-                            .child(self.super_menu_sections.as_ref().unwrap().section_marker(anchor));
+                // Several clipboard cards share one tab. Only the first heading is its target.
+                if let (Some(sections), Some(anchor)) = (sections, group.anchor) {
+                    if previous_anchor != Some(anchor) {
+                        previous_anchor = Some(anchor);
+                        section = section.relative().child(sections.section_marker(anchor));
                         if anchor == "general" {
                             section = section.children(launcher.take());
                         }
@@ -5412,7 +5417,6 @@ pub struct SettingsWindow {
     window_message: Option<String>,
     last_nav_item: Option<(usize, Pixels)>,
     window_focus: FocusHandle,
-    clip_nav_focus: FocusHandle,
     scroll: ScrollHandle,
     scrollbar: ScrollbarState,
     _language_watch: Task<()>,
@@ -5422,7 +5426,8 @@ pub struct SettingsWindow {
     pending_route: Option<String>,
     pending_system_anchor: bool,
     pending_maintenance_anchor: bool,
-    super_menu_sections: SuperMenuSections,
+    super_menu_sections: SettingsSections,
+    clipboard_sections: SettingsSections,
     super_menu_actions_expanded: bool,
     text_actions_manager: bool,
     closed: bool,
@@ -5475,7 +5480,11 @@ impl SettingsWindow {
             .collect();
         json!({
             "activeCategory":self.active,
-            "clipboardPage":self.forms.get("clip").map(|form| form.read(cx).clipboard_page.id),
+            "clipboardPage":self.forms.get("clip").map(|form| {
+                let page = form.read(cx).clipboard_page;
+                if page == ClipboardPage::IMAGE_MENU { page.id } else { self.clipboard_sections.active() }
+            }),
+            "clipboardSections":self.clipboard_sections.diagnostics(),
             "scrollOffsetY":f32::from(self.scroll.offset().y),
             "visibleClipKeys":self.forms.get("clip").map(|form| {
                 let form = form.read(cx);
@@ -5626,8 +5635,8 @@ impl SettingsWindow {
             return;
         }
         let mut handles = vec![self.search_input.read(cx).focus_handle()];
-        if !self.search_query.is_active() && self.active == "clip" {
-            handles.push(self.clip_nav_focus.clone());
+        if self.clipboard_tabs_visible(cx) {
+            handles.extend(self.clipboard_sections.focus_handles());
         }
         #[cfg(all(windows, feature = "fusion"))]
         if !self.search_query.is_active() && settings_navigation_id(&self.active) == "trigger" {
@@ -6367,7 +6376,6 @@ impl SettingsWindow {
             window_message: None,
             last_nav_item: None,
             window_focus: cx.focus_handle(),
-            clip_nav_focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             scrollbar: ScrollbarState::default(),
             _language_watch: language_watch,
@@ -6377,7 +6385,8 @@ impl SettingsWindow {
             pending_route: None,
             pending_system_anchor,
             pending_maintenance_anchor: false,
-            super_menu_sections: SuperMenuSections::default(),
+            super_menu_sections: SettingsSections::super_menu(),
+            clipboard_sections: SettingsSections::clipboard(),
             super_menu_actions_expanded: false,
             text_actions_manager: requested_super_section == Some("text-actions"),
             closed: false,
@@ -6409,9 +6418,11 @@ impl SettingsWindow {
             form.standalone_window = true;
             form.content_scroll = Some(self.scroll.clone());
             form.slider_search_input = Some(self.search_input.downgrade());
-            if id == "menu_global" {
-                form.super_menu_sections = Some(self.super_menu_sections.clone());
-            }
+            form.page_sections = match id.as_str() {
+                "menu_global" => Some(self.super_menu_sections.clone()),
+                "clip" => Some(self.clipboard_sections.clone()),
+                _ => None,
+            };
         });
         let tab_subscription = cx.subscribe_in(
             &form,
@@ -6712,9 +6723,17 @@ impl SettingsWindow {
         }
     }
 
-    fn cancel_section_jump(&mut self, cx: &mut Context<Self>) {
-        self.pending_maintenance_anchor = false;
-        self.cancel_super_menu_section_jump(cx);
+    fn clipboard_tabs_visible(&self, cx: &App) -> bool {
+        !self.search_query.is_active() && self.active == "clip"
+            && self.form.read(cx).clipboard_page != ClipboardPage::IMAGE_MENU
+    }
+
+    fn reset_search_scroll(&mut self, cx: &mut Context<Self>) {
+        self.cancel_section_jump(cx);
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        if self.clipboard_tabs_visible(cx) {
+            self.clipboard_sections.request(self.clipboard_sections.active());
+        }
     }
 
     fn retire_system_request(&mut self) {
@@ -6955,8 +6974,7 @@ impl SettingsWindow {
         }
         if self.search_query.set_query(query) {
             self.window_message = None;
-            self.cancel_section_jump(cx);
-            self.scroll.set_offset(point(px(0.0), px(0.0)));
+            self.reset_search_scroll(cx);
             if self.search_query.is_active() && !self.schema_complete && !self.schema_loading {
                 self.start_schema_load(window, cx);
             }
@@ -6984,11 +7002,10 @@ impl SettingsWindow {
         }
         self.deferred_search.take_when_ready(true);
         self.search_query.clear();
-        self.cancel_section_jump(cx);
+        self.reset_search_scroll(cx);
         self.search_input
             .update(cx, |input, cx| input.set_text(String::new(), window, cx));
         self.window_message = None;
-        self.scroll.set_offset(point(px(0.0), px(0.0)));
         self.refresh_projection(window, cx);
         self.search_input.read(cx).focus_handle().focus(window);
     }
@@ -7431,7 +7448,7 @@ impl SettingsWindow {
                 match section {
                     Some(SettingsSection::Clipboard(destination)) => {
                         self.form.update(cx, |form, cx| form.select_clipboard_page(destination, cx));
-                        self.clip_nav_focus.focus(window);
+                        self.window_focus.focus(window);
                     }
                     Some(SettingsSection::SuperMenu(section)) => {
                         self.request_super_menu_section(section, cx);
@@ -7562,10 +7579,19 @@ impl Render for SettingsWindow {
             // until its breadcrumb brings it back and requests the text-actions heading.
             self.super_menu_sections.cancel_jump();
         }
-        let padding = if super_menu_visible { 22.0 } else { geometry.content_padding };
-        if !super_menu_visible {
+        let sections = if super_menu_visible {
+            Some(self.super_menu_sections.clone())
+        } else {
             self.super_menu_sections.clear_layout();
-        }
+            None
+        };
+        let sections = if self.clipboard_tabs_visible(cx) {
+            Some(self.clipboard_sections.clone())
+        } else {
+            self.clipboard_sections.clear_layout();
+            sections
+        };
+        let padding = if sections.is_some() { 22.0 } else { geometry.content_padding };
         let viewport = f32::from(window.viewport_size().width);
         let search_width = (viewport * 0.40).clamp(236., 420.).min((viewport - sidebar_width - 70.).max(120.));
         let search_start = ((viewport - search_width) * 0.5).max(sidebar_width);
@@ -7763,20 +7789,21 @@ impl Render for SettingsWindow {
             .children({
                 let mut previous_group = None;
                 let mut rows = Vec::new();
-                for (id, label, destination) in self.pages.iter().filter(|(id, _)| {
+                for (id, label) in self.pages.iter().filter(|(id, _)| {
+                    if searching {
+                        settings_search_scope(id) && matches.iter().any(|item| {
+                            settings_navigation_id(&item.config_id) == id.as_str()
+                        })
+                    } else {
                         sidebar_settings_page(id)
-                            && (!searching
-                                || matches.iter().any(|item| {
-                                    settings_navigation_id(&item.config_id) == id.as_str()
-                                }))
-                    }).flat_map(|(id, label)| {
-                        // Search keeps one Clipboard scope with a combined hit count.
-                        let parts = (!searching && id == "clip").then_some(ClipboardPage::visible_pages());
-                        (0..parts.map_or(1, |p| p.len())).map(move |i| (id, label, parts.map(|p| p[i])))
-                    }) {
-                    let group = if destination.is_some() { 4 } else { settings_nav_group(id) };
-                    let label = destination.map(ClipboardPage::label)
-                        .or_else(|| settings_layout::page_label(id)).unwrap_or(label).to_string();
+                    }
+                }) {
+                    let group = settings_nav_group(id);
+                    let label = if id == "clip" {
+                        tr("剪贴板", "Clipboard")
+                    } else {
+                        settings_layout::page_label(id).unwrap_or(label)
+                    }.to_string();
                     if !searching && previous_group != Some(group) {
                         if let Some(heading) = settings_nav_group_label(group) {
                             rows.push(div().flex_none().h(px(27.)).px(px(10.)).flex()
@@ -7788,7 +7815,8 @@ impl Render for SettingsWindow {
                         }
                     }
                     previous_group = Some(group);
-                    let selected = *id == nav_active && destination.is_none_or(|p| p == clip_page);
+                    let image_menu_active = nav_active == "clip" && clip_page == ClipboardPage::IMAGE_MENU;
+                    let selected = *id == nav_active && !image_menu_active;
                     if !searching && selected {
                         active_row = Some((rows.len(), window.viewport_size().height));
                     }
@@ -7808,10 +7836,7 @@ impl Render for SettingsWindow {
                             )
                         });
                         let page = id.clone();
-                        let nav_id = SharedString::from(match destination {
-                            Some(part) => format!("page-clip-{}", part.id),
-                            None => format!("page-{id}"),
-                        });
+                        let nav_id = SharedString::from(format!("page-{id}"));
                         let nav_hover = if active {
                             0.0
                         } else {
@@ -7839,7 +7864,7 @@ impl Render for SettingsWindow {
                                     .path(
                                         tokens
                                             .icons
-                                            .get(destination.map_or_else(|| settings_nav_icon(id), |part| part.icon))
+                                            .get(settings_nav_icon(id))
                                             .cloned()
                                             .unwrap_or_default(),
                                     )
@@ -7868,21 +7893,9 @@ impl Render for SettingsWindow {
                                     },
                                 )
                             })
-                            .when_some(destination.filter(|_| active), |row, part| {
-                                row.track_focus(&self.clip_nav_focus)
-                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                                        if !event.keystroke.modifiers.modified() {
-                                            if let Some(next) = part.adjacent(&event.keystroke.key) {
-                                                window.prevent_default();
-                                                cx.stop_propagation();
-                                                this.open_clipboard_page(next, window, cx);
-                                            }
-                                        }
-                                    }))
-                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(part) = destination {
-                                    this.open_clipboard_page(part, window, cx);
+                                if page == "clip" && !searching {
+                                    this.open_clipboard_page(ClipboardPage::default(), window, cx);
                                 } else {
                                     this.select(&page, window, cx);
                                 }
@@ -7890,32 +7903,53 @@ impl Render for SettingsWindow {
                             .when(id != "menu_global", |row| row.tooltip(settings_help(label, t.clone())))
                             .into_any_element()
                     });
-                    if id == "menu_global" && !searching && settings_navigation_id(&self.active) == id {
-                        for (page, row_id, label) in [
+                    if searching {
+                        continue;
+                    }
+                    let children = match id.as_str() {
+                        "clip" if matches!(nav_active.as_str(), "clip" | "quickPaste") => [
+                            ("quickPaste", "page-quickPaste", tr("便捷粘贴", "Quick paste")),
+                            ("image-menu", "page-clip-image-menu", ClipboardPage::IMAGE_MENU.label()),
+                        ],
+                        "menu_global" if settings_navigation_id(&self.active) == id => [
                             ("user", "page-explorer-child", tr("资源管理器", "Explorer")),
                             (TEXT_ACTIONS_PAGE, "page-text-actions-child", tr("文本操作", "Text actions")),
-                        ] {
-                            let active = nav_active == page;
-                            if active {
-                                active_row = Some((rows.len(), window.viewport_size().height));
-                            }
-                            rows.push(
-                                widgets::navigation_row(s)
-                                    .id(row_id)
-                                    .ml(px(18.0)).min_h(px(30.0)).h(px(30.0))
-                                    .text_size(px(s.description_font_size))
-                                    .text_color(color(if active { &t.text } else { &t.text_secondary }))
-                                    .when(active, |row| row.bg(palette.selected)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(widgets::navigation_marker(t)))
-                                    .when(!active, |row| row.hover(|style| style.bg(palette.control_hover)))
-                                    .child(svg().path(tokens.icons.get(settings_nav_icon(page)).cloned().unwrap_or_default())
-                                        .size(px(14.0)).flex_none().text_color(color(if active { &t.accent } else { &t.text_muted })))
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(page, window, cx)))
-                                    .into_any_element(),
-                            );
+                        ],
+                        _ => continue,
+                    };
+                    for (page, row_id, label) in children {
+                        let image_menu = page == "image-menu";
+                        if (image_menu && !ClipboardPage::visible_pages().contains(&ClipboardPage::IMAGE_MENU))
+                            || (page == "quickPaste" && !self.pages.iter().any(|(id, _)| id == page)) {
+                            continue;
                         }
+                        let active = if image_menu { image_menu_active } else { nav_active == page };
+                        let icon = if image_menu { ClipboardPage::IMAGE_MENU.icon } else { settings_nav_icon(page) };
+                        if active {
+                            active_row = Some((rows.len(), window.viewport_size().height));
+                        }
+                        rows.push(
+                            widgets::navigation_row(s)
+                                .id(row_id)
+                                .ml(px(18.0)).min_h(px(30.0)).h(px(30.0))
+                                .text_size(px(s.description_font_size))
+                                .text_color(color(if active { &t.text } else { &t.text_secondary }))
+                                .when(active, |row| row.bg(palette.selected)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(widgets::navigation_marker(t)))
+                                .when(!active, |row| row.hover(|style| style.bg(palette.control_hover)))
+                                .child(svg().path(tokens.icons.get(icon).cloned().unwrap_or_default())
+                                    .size(px(14.0)).flex_none().text_color(color(if active { &t.accent } else { &t.text_muted })))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if image_menu {
+                                        this.open_clipboard_page(ClipboardPage::IMAGE_MENU, window, cx);
+                                    } else {
+                                        this.navigate(page, window, cx);
+                                    }
+                                }))
+                                .into_any_element(),
+                        );
                     }
                 }
                 row_count = rows.len();
@@ -8008,7 +8042,7 @@ impl Render for SettingsWindow {
         }
         if !searching {
             let heading = match self.active.as_str() {
-                "clip" => Some(clip_page.label()),
+                "clip" if clip_page == ClipboardPage::IMAGE_MENU => Some(clip_page.label()),
                 "global" | "panel" => settings_layout::page_label(&self.active),
                 "quickPaste" => Some(tr("便捷粘贴", "Quick paste")),
                 _ => None,
@@ -8433,7 +8467,7 @@ impl Render for SettingsWindow {
             <div flex_1 min_w_0 h_full flex flex_col />
         }
             .children(trigger_strip)
-            .children(super_menu_visible.then(|| self.render_super_menu_tabs(window, cx)))
+            .children(sections.as_ref().map(|tabs| self.render_section_tabs(tabs, viewport - sidebar_width, window, cx)))
             .child(
                 rsx! {
                     <div relative flex_1 min_w_0 min_h_0 flex flex_col />
@@ -8450,7 +8484,7 @@ impl Render for SettingsWindow {
                             .px(px(padding))
                             .pt(px(20.0))
                             .pb(px(s.content_padding_y))
-                            .children((!searching && self.active == "menu_global").then(|| self.super_menu_scroll_probe(cx)))
+                            .children(sections.map(|tabs| self.section_scroll_probe(tabs, cx)))
                             .child(flow),
                     )
                     .child(content_scrollbar),
@@ -8519,6 +8553,8 @@ mod tests {
         );
         assert_eq!(sidebar_settings_page(TEXT_ACTIONS_PAGE), cfg!(target_os = "macos"));
         assert!(!sidebar_settings_page("textAction"));
+        assert!(!sidebar_settings_page("quickPaste"));
+        assert!(settings_search_scope("quickPaste"));
         assert!(!sidebar_settings_page(LAN_PAGE));
         for (route, page) in [("/main", HOME_PAGE), ("/main/sync/devices", HOME_PAGE), ("/docs", HELP_PAGE),
             ("/main/settings/devices", DEVICES_PAGE), ("/main/settings/lan", DEVICES_PAGE),
