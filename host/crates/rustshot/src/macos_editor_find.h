@@ -1,4 +1,5 @@
 #pragma once
+#import "macos_find_marks.h"
 
 // Private to macos_editor.m. A search is valid for a single OCR render,
 // including its crop, privacy layers, and undo position.
@@ -93,17 +94,20 @@
 }
 @end
 
+enum { RSEFindYellow = 0xffdc00 };
+
 // Convert normalized Vision boxes only at the document boundary. Adjacent
 // glyphs on a line should produce one editable highlighter, not a mark per
 // letter. Fail the entire operation if any box or the mark budget is invalid.
 static NSArray<RSEMark *> *rseFindMarks(NSArray<NSValue *> *boxes, CGRect crop, NSUInteger available) {
-    if (!boxes.count || boxes.count > RSMaxFindBoxes || CGRectIsEmpty(crop)) return nil;
+    if (!boxes.count || boxes.count > RSMaxFindBoxes || CGRectIsEmpty(crop) ||
+        !isfinite(crop.origin.x) || !isfinite(crop.origin.y) ||
+        !(crop.size.width <= 32768 && crop.size.height <= 32768)) return nil;
     NSMutableArray<RSEMark *> *result = [NSMutableArray array];
     CGRect last = CGRectZero;
     for (NSValue *value in boxes) {
         CGRect b = value.rectValue;
-        if (!isfinite(b.origin.x) || !isfinite(b.origin.y) || !isfinite(b.size.width) ||
-            !isfinite(b.size.height) || CGRectIsEmpty(b) || !CGRectContainsRect(CGRectMake(0,0,1,1),b)) return nil;
+        if (!rsMarkValidBox(b)) return nil;
         CGRect rect = CGRectMake(crop.origin.x + b.origin.x*crop.size.width,
                                  CGRectGetMaxY(crop) - CGRectGetMaxY(b)*crop.size.height,
                                  b.size.width*crop.size.width,b.size.height*crop.size.height);
@@ -118,7 +122,7 @@ static NSArray<RSEMark *> *rseFindMarks(NSArray<NSValue *> *boxes, CGRect crop, 
             if (result.count >= available) return nil;
             m = [RSEMark new];
             m.tool = RSEHighlightBox;
-            m.colour = rseRGBColour(0xffdc00);
+            m.colour = rseRGBColour(RSEFindYellow);
             m.opacity = @40;
             m.weight = 2;
             [result addObject:m];
@@ -128,6 +132,55 @@ static NSArray<RSEMark *> *rseFindMarks(NSArray<NSValue *> *boxes, CGRect crop, 
         last = rect;
     }
     return result.copy;
+}
+
+// Every search keystroke preflights the full batch without allocating
+// vertices. Build editable paths only for the explicitly confirmed marks.
+static BOOL rseFindStyleMarks(NSArray<RSEMark *> *groups, RSFindInk ink, NSUInteger available,
+                              NSMutableArray<RSEMark *> *result) {
+    if (!groups.count || groups.count > available || available > 256 ||
+        ink.style < RSFindHighlight || ink.style > RSFindStrike) return NO;
+    NSColor *colour = result ? rseRGBColour(rsMarkRGB(ink,RSEFindYellow)) : nil;
+    for (RSEMark *group in groups) {
+        CGRect rect = rseBounds(group);
+        // Leave room for round line caps, and for rseaPaths' one-pixel chord.
+        if (ink.style != RSFindHighlight && (rect.size.width < 2 || rect.size.height < 1)) return NO;
+        CGFloat width = MIN(rect.size.width-1,rsMarkWidth(rect));
+        NSUInteger steps = ink.style == RSFindWave ? rsMarkWaveSteps(rect) : 1;
+        // Split unusually long waves only between complete cycles. The final
+        // vertex of one part becomes the first vertex of the next one.
+        const NSUInteger part = (RSEMaxVertices-1)/8*8;
+        NSUInteger count = (steps+part-1)/part;
+        if (count > available) return NO;
+        available -= count;
+        if (!result) continue;
+        if (ink.style == RSFindHighlight) {
+            RSEMark *mark = [group copy];
+            mark.colour = colour;
+            [result addObject:mark];
+            continue;
+        }
+        BOOL wave = ink.style == RSFindWave;
+        for (NSUInteger first = 0; first < steps; first += part) {
+            NSUInteger last = MIN(steps,first+part);
+            RSEMark *mark = [RSEMark new];
+            mark.tool = wave ? RSEPolyline : RSELine;
+            mark.colour = colour;
+            mark.weight = width;
+            if (wave) mark.path = [NSMutableArray arrayWithCapacity:last-first];
+            for (NSUInteger i = first; i <= last; ++i) {
+                CGFloat dy = wave ? rsMarkWaveHeight(rect,width,i) :
+                    width/2+rsMarkLineOffset(rect,width,ink.style == RSFindStrike);
+                CGPoint p = CGPointMake(CGRectGetMinX(rect)+width/2+(rect.size.width-width)*i/steps,
+                                        CGRectGetMaxY(rect)-dy);
+                if (i == first) mark.start = p;
+                else if (wave) [mark.path addObject:[NSValue valueWithPoint:p]];
+                if (i == last) mark.end = p;
+            }
+            [result addObject:mark];
+        }
+    }
+    return YES;
 }
 
 enum { RSEFindCopy = 101, RSEFindMark = 103 };
@@ -190,14 +243,19 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
 @property(strong) RSERecognitionCopy *publisher;
 @property(strong) RSEOCRFilter *filter;
 @property(strong) NSTextField *search, *count, *status;
-@property(strong) NSButton *previous, *nextHit, *highlight, *overview;
+@property(strong) NSButton *previous, *nextHit, *highlight, *markOptions, *overview;
 @property(copy) NSString *query;
 @property(copy) NSArray<RSEMark *> *highlights;
+@property RSFindInk ink, confirmedInk;
+@property(weak) RSPinReading *markReading;
+@property(strong) RSPinHits *confirmedHits;
 - (instancetype)initWithFrame:(NSRect)frame pass:(RSEFindPass *)pass pixels:(id)pixels
                        reading:(RSPinReading *)reading text:(NSString *)text plan:(NSData *)plan;
 - (void)refreshQuery;
 - (BOOL)matchesOriginal;
 - (BOOL)composing;
+- (NSMenu *)markMenu;
+- (BOOL)confirmHighlights;
 - (BOOL)applyHighlights;
 - (void)discard;
 @end
@@ -265,11 +323,12 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
                            action:@selector(finish:)];
     back.keyEquivalent = @"\e";
     back.tag = NSModalResponseCancel;
-    _highlight = [self button:rseBarText(@"高亮全部",@"Highlight All") frame:NSMakeRect(157,12,138,32)
+    _highlight = [self button:@"" frame:NSMakeRect(154,12,122,32)
                       action:@selector(finish:)];
     _highlight.tag = RSEFindMark;
-    _highlight.toolTip = rseBarText(@"按识别框标黄，部分框包含整词或整行。⌘Z 整批撤销。",
-        @"Mark the recognized boxes in yellow. Some cover an entire word or line. Undo the batch with ⌘Z.");
+    _markOptions = [self button:@"" frame:NSMakeRect(276,12,56,32) action:@selector(showMarkOptions:)];
+    _markOptions.refusesFirstResponder = YES;
+    rsFindShowMark(_highlight,_markOptions,_ink,RSEFindYellow,rseBarText);
     if (plan.length && plan.length == text.length) {
         _body.plan = plan;
         NSButton *join = [self button:rseBarText(@"段落复制",@"Join Lines") frame:NSMakeRect(w-286,12,136,32)
@@ -305,6 +364,30 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     return _pass.current && !self.composing && self.matchesOriginal && _image.hits.count &&
         !_reading.reviewing && [_query isEqual:self.input];
 }
+- (BOOL)canStyleMatches {
+    return self.matchesQuery && _highlights.count && _markOptions.enabled && !_image.hits.truncated &&
+        _reading == _markReading && _reading && _pass.render && _pass.render == _image.pixels &&
+        !_filter.batch && !_filter.sampling && !_publisher.published;
+}
+- (NSMenu *)markMenu {
+    if (!self.canStyleMatches || _confirmedHits) return nil;
+    return rsFindMarkMenu(self,@selector(chooseFindMark:),_image.hits,_ink,RSEFindYellow,rseBarText);
+}
+- (void)showMarkOptions:(NSButton *)sender {
+    if (sender == _markOptions)
+        [self.markMenu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
+}
+- (void)checkStyle {
+    _highlight.enabled = rseFindStyleMarks(_highlights,_ink,256-MIN(_pass.marks.count,256),nil);
+    _status.stringValue = _highlight.enabled ? _highlight.toolTip :
+        rseBarText(@"识别框过小、缺失或总标注超过 256 项，请更换样式或缩小查找范围。",
+            @"Boxes are too small or missing, or the batch exceeds 256 marks. Change style or narrow the search.");
+}
+- (void)chooseFindMark:(NSMenuItem *)item {
+    if (_confirmedHits || !self.canStyleMatches || !rsFindChooseMark(item,_image.hits,&_ink)) return;
+    rsFindShowMark(_highlight,_markOptions,_ink,RSEFindYellow,rseBarText);
+    [self checkStyle];
+}
 - (void)locate {
     RSPinHits *hits = _image.hits;
     if (![hits selectIndex:_image.index inReading:_reading]) return;
@@ -329,9 +412,10 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     _image.focus = CGRectZero;
     _image.needsDisplay = YES;
     _highlights = nil;
+    _markReading = nil;
     _query = nil;
     _count.stringValue = @"";
-    _previous.enabled = _nextHit.enabled = _highlight.enabled = _overview.enabled = NO;
+    _previous.enabled = _nextHit.enabled = _highlight.enabled = _markOptions.enabled = _overview.enabled = NO;
     [_reading clearSelection];
     [_filter refresh];
     NSString *input = self.input;
@@ -358,16 +442,15 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
             _status.stringValue = rseBarText(@"只显示部分结果，请缩小选区或使用更长的关键词。",
                 @"Only some matches are shown. Narrow the selection or use a longer query.");
         else if (!hits.count) _status.stringValue = rseBarText(@"没有匹配的文字",@"No matches");
-        else if ((_pass.shape && !_pass.shape.info.polygon) || !pixels ||
+        else if ((_pass.shape && !_pass.shape.info.polygon) || !pixels || _pass.render != _image.pixels ||
                  CGImageGetWidth(pixels) != _pass.crop.size.width || CGImageGetHeight(pixels) != _pass.crop.size.height)
-            _status.stringValue = rseBarText(@"要在拼接成品上高亮，请先用 ⌘J 拼接并编辑，再识字。",
-                @"To highlight on the stitched image, press ⌘J in the editor, then recognize the text again.");
+            _status.stringValue = rseBarText(@"无法对应原图。拼接图请先用 ⌘J 拼接并编辑，再识字。",
+                @"Cannot match the source image. For a stitched image, press ⌘J before recognizing text.");
         else {
             _highlights = rseFindMarks(hits.boxes,_pass.crop,256-MIN(_pass.marks.count,256));
-            _highlight.enabled = _highlights.count > 0;
-            _status.stringValue = _highlight.enabled ? _highlight.toolTip :
-                rseBarText(@"识别框不完整或总标注超过 256 项，无法整批高亮。",
-                    @"Missing boxes or more than 256 annotations in total. The batch cannot be added.");
+            _markReading = _reading;
+            _markOptions.enabled = _highlights.count > 0;
+            [self checkStyle];
         }
     }
 }
@@ -420,17 +503,34 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
 }
 - (void)finish:(NSButton *)sender {
     if (self.composing || !sender.enabled) return;
-    if (![self.window makeFirstResponder:nil]) return;
-    if (sender == _highlight && !self.matchesQuery) { [self refreshQuery]; return; }
+    NSWindow *sheet = self.window, *owner = sheet.sheetParent;
+    RSPinHits *hits = _image.hits;
+    RSFindInk ink = _ink;
+    if (![sheet makeFirstResponder:nil]) return;
+    if (sender == _highlight) {
+        if (!owner || owner != rseWindow || owner.contentView != _pass.owner || !owner.visible ||
+            owner.miniaturized || owner.attachedSheet != sheet || sender.window != sheet || !sheet.visible) return;
+        if (hits != _image.hits || ink.style != _ink.style || ink.selected != _ink.selected ||
+            ![self confirmHighlights]) { [self refreshQuery]; return; }
+    }
     [_filter resetPreview];
-    [self.window.sheetParent endSheet:self.window returnCode:sender.tag];
+    [owner endSheet:sheet returnCode:sender.tag];
+}
+- (BOOL)confirmHighlights {
+    if (_confirmedHits || !self.canStyleMatches || !_highlight.enabled) return NO;
+    _confirmedHits = _image.hits;
+    _confirmedInk = _ink;
+    return YES;
 }
 - (BOOL)applyHighlights {
-    if (!self.matchesQuery || !_highlight.enabled || !_highlights.count || _image.hits.truncated) return NO;
+    if (!_confirmedHits || _confirmedHits != _image.hits || !self.canStyleMatches ||
+        !_highlight.enabled || _confirmedInk.style != _ink.style || _confirmedInk.selected != _ink.selected) return NO;
     RSECanvas *canvas = _pass.owner;
+    NSMutableArray<RSEMark *> *batch = [NSMutableArray array];
+    if (!rseFindStyleMarks(_highlights,_ink,256-MIN(canvas.marks.count,256),batch)) return NO;
     // Keep every existing protection above the new ink. History retains only
     // normal vector marks, never recognized text or a rendered image.
-    NSArray *next = [_highlights arrayByAddingObjectsFromArray:canvas.marks];
+    NSArray *next = [batch arrayByAddingObjectsFromArray:canvas.marks];
     [canvas updateMarks:next picks:nil];
     return [canvas.marks isEqualToArray:next];
 }
@@ -442,6 +542,8 @@ enum { RSEFindCopy = 101, RSEFindMark = 103 };
     _search.delegate = nil;
     _image.pixels = nil;
     _image.hits = nil;
+    _confirmedHits = nil;
+    _markReading = nil;
     _reading = nil;
     _query = nil;
     _highlights = nil;

@@ -9,7 +9,7 @@ fn open(
     folder: &str,
     app: &mut App,
 ) {
-    host.panel_show(&json!({"favorId":folder})).unwrap();
+    host.native_open_favorites_panel(folder).unwrap();
     let task = std::iter::from_fn(|| host.take_chrome_task())
         .find(|t| matches!(t.command(), ChromeCommand::ShowPanel))
         .expect("The host must dispatch a real panel presentation");
@@ -142,16 +142,45 @@ pub async fn exercise_mac_panel(
     cx.update(|app| open(&host, &tokens, &mut existing, root, app))
         .unwrap();
     ready(handle, &host, root, cx).await;
-    handle
+    let searched = handle
         .update(cx, |view, _, cx| {
             assert_eq!(view.hwnd, id);
             assert!(!view.accepts(&stamp));
             view.query = "现场导览".into();
             view.filter_items(cx);
             assert_eq!(view.items.len(), 1);
+            view.lifetime()
+        })
+        .unwrap();
+    // Exercise the real workspace dispatcher without installing global keys
+    // or Paste Back. The production action also defers work out of the click.
+    let raised = Rc::new(std::cell::Cell::new(false));
+    let observed = raised.clone();
+    cx.update(|app| {
+        app.on_action(move |_: &crate::macos_workspace::ShowFavoritesPanel, app| {
+            let observed = observed.clone();
+            app.defer(move |app| observed.set(PanelWindow::raise_for_launch(handle, "", app)));
+        });
+        crate::macos_workspace::invoke("panel", app).unwrap();
+    })
+    .unwrap();
+    for _ in 0..40 {
+        if raised.get() {
+            break;
+        }
+        Timer::after(Duration::from_millis(25)).await;
+    }
+    assert!(raised.get(), "Missing typed workspace panel command");
+    handle
+        .update(cx, |view, _, cx| {
+            assert!(view.accepts(&searched));
+            assert_eq!(view.query, "现场导览");
             view.navigate_key("enter", None, cx);
         })
         .unwrap();
+    println!(
+        "GPUI panel shortcut retained the active folder and search without replacing its window."
+    );
     ready(handle, &host, folder, cx).await;
     handle.update(cx, |view, _, cx| view.back(cx)).unwrap();
     ready(handle, &host, root, cx).await;

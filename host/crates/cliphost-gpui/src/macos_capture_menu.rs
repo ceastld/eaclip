@@ -9,7 +9,7 @@ use cliphost_gpui::{
         AdjustImage, AnnotateClipboard, AnnotateFile, CaptureDesktop, CaptureRegion, ComposeImages,
         CopyAndSaveRegion, CopyMainDisplay, CopyRegion, CopyRegionText, ImagesToPdf, ManagePins,
         PinClipboard, PinRegion, QuickCopy, QuickSaveRegion, SavePreferences,
-        SearchHistoryAndFavorites, ShowGallery, StartRecording,
+        SearchHistoryAndFavorites, ShowFavoritesPanel, ShowGallery, StartRecording, PANEL_STATUS_COMMAND,
     },
     view::ClipboardPreview,
 };
@@ -446,6 +446,8 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
                             return;
                         }
                         23 => return show_workspace(&host, cx),
+                        PANEL_STATUS_COMMAND if token == 0 && received.elapsed() < Duration::from_secs(2) =>
+                            return show_favorites_panel(handle, cx),
                         16 => {
                             host.show_web_route("/main/settings/clip");
                             cx.activate(true);
@@ -470,6 +472,13 @@ fn install_status(handle: MainWindow, host: Arc<HostState>, busy: Rc<Cell<bool>>
         }
     })
     .detach();
+}
+
+fn show_favorites_panel(handle: MainWindow, cx: &mut App) {
+    // The action can originate inside the clipboard window itself.
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |view, _, cx| view.request_favorites_panel(String::new(), cx));
+    });
 }
 
 fn show_search(handle: MainWindow, host: &Arc<HostState>, source: CeaBoxSource, cx: &mut App) {
@@ -555,6 +564,7 @@ pub(super) fn install(handle: MainWindow, host: Arc<HostState>, cx: &mut App) {
     cliphost_gpui::macos_quick::install(host.clone(), cx);
     feature::refresh_presentations();
     cx.on_action(|_: &QuickCopy, _| cliphost_gpui::macos_quick::open_copy());
+    cx.on_action(move |_: &ShowFavoritesPanel, cx| show_favorites_panel(handle, cx));
     let search = host.clone();
     cx.on_action(move |_: &SearchHistoryAndFavorites, cx| {
         show_search(handle, &search, CeaBoxSource::All, cx)
@@ -740,6 +750,7 @@ fn set_application_menus(cx: &mut App, edit_menu: Menu) {
                 MenuItem::action(tr("工作台…", "Workspace…"), OpenWorkspace),
                 MenuItem::action(tr("显示剪贴板历史", "Show Clipboard History"), ShowHistory),
                 MenuItem::action(tr("显示收藏", "Show Favorites"), ShowFavorites),
+                MenuItem::action(tr("打开收藏面板", "Open Favorites Panel"), ShowFavoritesPanel),
                 MenuItem::action(
                     tr("搜索历史与收藏…", "Search History and Favorites…"),
                     SearchHistoryAndFavorites,

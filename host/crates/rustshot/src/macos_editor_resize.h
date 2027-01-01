@@ -26,13 +26,19 @@ static BOOL rseResizeAllowed(NSArray<RSEMark *> *picks, NSArray<RSEMark *> *mark
     return YES;
 }
 
+// Straight marks have no sample array, including pins made by the old
+// Shift gesture. A freehand trace must never lose samples on a resize.
+static BOOL rseStraightHighlight(RSEMark *m) {
+    return m.tool == RSEHighlight && !m.path && !m.cut && rseaDist(m.start,m.end) >= 1;
+}
+
 static RSEGripLayout rseGripLayout(NSArray<RSEMark *> *picks) {
     RSEGripLayout s = {.box = CGRectNull};
     if (!picks.count) return s;
     RSEMark *m = picks.firstObject;
     if (picks.count == 1) {
         if (rseProtected(m) || m.tool == RSEPolyline) return s; // existing vertex controls
-        if (rseArrowTool(m.tool)) {
+        if (rseArrowTool(m.tool) || rseStraightHighlight(m)) {
             s.endpoints = YES;
             s.start = CGPointApplyAffineTransform(m.start,rsePlacement(m));
             s.end = CGPointApplyAffineTransform(m.end,rsePlacement(m));

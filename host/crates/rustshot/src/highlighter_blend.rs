@@ -1,6 +1,29 @@
 //! Style defaults shared by the GPUI property strip and the AppKit canvas.
 //! A style saved before blend modes existed keeps its original alpha behaviour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HighlighterShape {
+    #[default]
+    Freehand = 0,
+    Line = 1,
+}
+
+/// The gesture is latched on mouse down. In freehand mode keep the original
+/// Mac Shift shortcut (a straight stroke locked to 45-degree increments).
+/// Explicit line mode can acquire and release the constraint during a drag.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+extern "C" fn rustshot_highlighter_gesture(shape: u32, shift: bool) -> u32 {
+    if shape == HighlighterShape::Line as u32 {
+        HighlighterShape::Line as u32
+    } else if shift {
+        2
+    } else {
+        HighlighterShape::Freehand as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HighlighterBlend {
     #[default]
     Alpha,
@@ -61,6 +84,21 @@ extern "C" fn rustshot_highlighter_style(mode: u32) -> BlendStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlighter_shape_keeps_legacy_shift_and_explicit_line_distinct() {
+        assert_eq!(HighlighterShape::default(), HighlighterShape::Freehand);
+        for freehand in [HighlighterShape::Freehand as u32, 2, u32::MAX] {
+            assert_eq!(rustshot_highlighter_gesture(freehand, false), 0);
+            assert_eq!(rustshot_highlighter_gesture(freehand, true), 2);
+        }
+        for shift in [false, true] {
+            assert_eq!(
+                rustshot_highlighter_gesture(HighlighterShape::Line as u32, shift),
+                1
+            );
+        }
+    }
 
     #[test]
     fn highlighter_blend_keeps_custom_opacity_and_matches_both_property_strips() {

@@ -1457,10 +1457,7 @@ impl ClipboardPreview {
                     });
                 }
                 FavoritesEvent::OpenPanel(id) => {
-                    let id = id.clone();
-                    this.run_host(false, None, cx, move |host| {
-                        host.panel_show(&json!({"favorId":id}))
-                    });
+                    this.request_favorites_panel(id.clone(), cx);
                 }
             }
             cx.notify();
@@ -1482,6 +1479,33 @@ impl ClipboardPreview {
         if self.gallery_overlay(cx) { return true; }
         self.phrases.draft.is_some()
             || self.favorites.as_ref().is_some_and(|favorites| favorites.read(cx).blocks_external_navigation())
+    }
+
+    pub fn request_favorites_panel(&mut self, folder: String, cx: &mut Context<Self>) {
+        if self.exit_pending || cx.has_active_drag() { return; }
+        let Some(host) = self.model.host() else { return };
+        #[cfg(target_os = "macos")]
+        {
+            cx.activate(true);
+            if self.panel_window.is_some_and(|panel| PanelWindow::raise_for_launch(panel, &folder, cx)) {
+                return;
+            }
+        }
+        // Opening a concrete favorite is independent of the history tab.
+        // In particular, a stale folder must report back to Favorites.
+        let session = self.native_session;
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor()
+                .spawn(async move { host.native_open_favorites_panel(&folder) }).await;
+            if let Err(error) = answer {
+                let _ = this.update(cx, |this, cx| {
+                    if !this.exit_pending && this.native_session == session {
+                        this.show_notice(error, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     #[cfg(target_os = "macos")]

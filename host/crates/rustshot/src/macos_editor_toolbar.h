@@ -5,6 +5,11 @@
 enum { RSEToolbarMore = 48000 };
 enum { RSEBarDeleteVertex = 48100 };
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
+enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
+static BOOL rseHighlighterCommand(NSInteger tag) {
+    return (tag >= RSEBarMultiply && tag <= RSEBarBlend) ||
+        (tag >= RSEBarFreehand && tag <= RSEBarStroke);
+}
 enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator,
        RSEBarOpen, RSEBarFit, RSEBarActual, RSEBarZoomOut, RSEBarZoomIn, RSEBarScale,
        RSEBarReset, RSEBarDimensions, RSEBarChevron,
@@ -126,6 +131,7 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEBarSmooth):@"smooth",
             @(RSEBarDeleteVertex):@"delete-vertex",
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
+            @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),
             @(RSEBarItalic):rseGlyphName(RSEBarItalic,NO), @(RSEBarUnderline):rseGlyphName(RSEBarUnderline,NO),
             @(RSEBarStrike):rseGlyphName(RSEBarStrike,NO)

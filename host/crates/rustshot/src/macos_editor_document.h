@@ -130,22 +130,10 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         layer.rotationPivot = CGPointMake(m.rotationPivot.x + m.offset.x - crop.origin.x,
                                          m.rotationPivot.y + m.offset.y - crop.origin.y);
     }
-    if (m.tool == RSENumber) {
+    if (m.tool == RSENumber || m.tool == RSEText) {
         layer.end = layer.start;
-        layer.label = @(m.label.integerValue).stringValue;
         layer.fontSize = m.fontSize;
-    } else if (m.tool == RSEText) {
-        layer.end = layer.start;
-        // Detach text storage too. A substring may share its original buffer.
-        unichar text[RSETextLimit];
-        [m.label getCharacters:text range:NSMakeRange(0,m.label.length)];
-        layer.label = [[NSString alloc] initWithCharacters:text length:m.label.length];
-        if (!layer.label) return nil;
-        layer.fontSize = m.fontSize;
-        layer.italic = m.italic;
         layer.regular = m.regular;
-        layer.underline = m.underline;
-        layer.strike = m.strike;
         if (m.fontFamily) {
             if (!rseFontNameValid(m.fontFamily) || !rseFontNameValid(m.plainFace) ||
                 !rseFontNameValid(m.boldFace)) return nil;
@@ -153,6 +141,18 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
             layer.plainFace = m.plainFace;
             layer.boldFace = m.boldFace;
         }
+    }
+    if (m.tool == RSENumber) {
+        layer.label = @(m.label.integerValue).stringValue;
+    } else if (m.tool == RSEText) {
+        // Detach text storage too. A substring may share its original buffer.
+        unichar text[RSETextLimit];
+        [m.label getCharacters:text range:NSMakeRange(0,m.label.length)];
+        layer.label = [[NSString alloc] initWithCharacters:text length:m.label.length];
+        if (!layer.label) return nil;
+        layer.italic = m.italic;
+        layer.underline = m.underline;
+        layer.strike = m.strike;
         layer.alignment = m.alignment;
         layer.decoration = m.decoration;
     } else {

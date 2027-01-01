@@ -16,6 +16,9 @@ macro_rules! workspace_actions {
     };
 }
 
+// ecPanel in macos_status.m follows the capture-flow slots and Quick Copy.
+pub const PANEL_STATUS_COMMAND: u32 = 92;
+
 workspace_actions! {
     "capture" => CaptureRegion,
     "fullscreen" => CopyMainDisplay,
@@ -27,6 +30,7 @@ workspace_actions! {
     "shot-pins" => ManagePins,
     "shot-tools" => ComposeImages,
     "shot-capture" => SavePreferences,
+    "panel" => ShowFavoritesPanel,
     "quick-copy" => QuickCopy,
     "search" => SearchHistoryAndFavorites,
     "copy-region" => CopyRegion,
@@ -39,14 +43,19 @@ workspace_actions! {
     "images-pdf" => ImagesToPdf,
 }
 
+fn needs_capture(action: &dyn Action) -> bool {
+    !action.partial_eq(&QuickCopy)
+        && !action.partial_eq(&SearchHistoryAndFavorites)
+        && !action.partial_eq(&ShowFavoritesPanel)
+}
+
 /// Called on the GPUI thread. The menu owns permission prompts, capture busy
 /// state, clipboard guards and error reporting. ScreenCaptureKit excludes this
 /// process, so the workspace can stay in place even if the user cancels.
 pub fn invoke(id: &str, cx: &mut App) -> Result<(), &'static str> {
     let action = resolve(id).ok_or_else(|| tr("不支持此操作。", "Unsupported action."))?;
     let generation = crate::macos_capture_feature::epoch();
-    let needs_capture =
-        !action.partial_eq(&QuickCopy) && !action.partial_eq(&SearchHistoryAndFavorites);
+    let needs_capture = needs_capture(action);
     if !cx.is_action_available(action)
         || (needs_capture && !crate::macos_capture_feature::current(generation))
     {
@@ -82,6 +91,7 @@ mod tests {
             ("shot-pins", &ManagePins),
             ("shot-tools", &ComposeImages),
             ("shot-capture", &SavePreferences),
+            ("panel", &ShowFavoritesPanel),
             ("quick-copy", &QuickCopy),
             ("search", &SearchHistoryAndFavorites),
             ("copy-region", &CopyRegion),
@@ -96,6 +106,8 @@ mod tests {
         for &(id, action) in expected {
             assert!(resolve(id).unwrap().partial_eq(action), "{id}");
         }
+        assert!(!needs_capture(resolve("panel").unwrap()));
+        assert!(needs_capture(resolve("pin").unwrap()));
         // Paste needs a physical Option gesture and a captured external target.
         for id in ["quick-paste", "paste", "quit", "capture ", ""] {
             assert!(resolve(id).is_none(), "{id}");

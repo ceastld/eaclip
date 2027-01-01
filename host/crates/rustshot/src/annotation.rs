@@ -40,14 +40,7 @@ impl Tool {
 
 pub use crate::geometry::{distance_to_segment, Bounds, Point};
 
-pub use crate::highlighter_blend::HighlighterBlend;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HighlighterShape {
-    #[default]
-    Freehand,
-    Line,
-}
+pub use crate::highlighter_blend::{HighlighterBlend, HighlighterShape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {

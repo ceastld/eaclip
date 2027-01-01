@@ -62,10 +62,16 @@
 // Font-family menus build the names only when opened. The four glyph buttons
 // use the same bundled icons, order and labels as the Windows property strip.
 - (BOOL)textTargets {
-    if (!self.picks.count) return self.tool == RSEText;
+    if (!self.picks.count) return self.tool == RSEText || self.tool == RSENumber;
     if (self.tool != RSEEdit) return NO;
-    for (RSEMark *m in self.picks) if (m.tool != RSEText || m.cut) return NO;
+    for (RSEMark *m in self.picks) if (!rseSizeLabel(m) || m.cut) return NO;
     return YES;
+}
+- (NSInteger)lastGlyph {
+    // Mixed text/number selections expose just their common attributes.
+    if (self.tool == RSENumber) return RSEBarBold;
+    for (RSEMark *m in self.picks) if (m.tool == RSENumber) return RSEBarBold;
+    return RSEBarStrike;
 }
 - (BOOL)canStyleText {
     return self.textTargets && self.source && self.canArrangeTools && !NSIsEmptyRect(self.selection) &&
@@ -74,7 +80,7 @@
 }
 - (NSControlStateValue)glyphState:(NSInteger)tag {
     if (!self.picks.count) {
-        BOOL value = [[self.toolPresets style:RSEText][rseGlyphField(tag)] boolValue];
+        BOOL value = [[self.toolPresets style:self.tool][rseGlyphField(tag)] boolValue];
         return (tag == RSEBarBold ? !value : value) ? NSControlStateValueOn : NSControlStateValueOff;
     }
     BOOL value = rseGlyphOn(self.picked,tag);
@@ -83,7 +89,7 @@
 }
 - (NSString *)currentTextFamily {
     if (!self.picks.count) {
-        NSString *stored = [self.toolPresets style:RSEText][@"family"];
+        NSString *stored = [self.toolPresets style:self.tool][@"family"];
         return stored && [NSFontManager.sharedFontManager.availableFontFamilies containsObject:stored] ? stored : @"";
     }
     NSString *family = self.picked.fontFamily ?: @"";
@@ -95,15 +101,15 @@
     NSUInteger revision = self.editRevision;
     RSETool tool = self.tool;
     NSArray *marks = self.marks, *picks = self.picks;
-    NSDictionary *style = [self.toolPresets style:RSEText];
+    NSDictionary *style = [self.toolPresets style:tool];
     NSRect crop = self.selection;
     id source = self.source;
     RSShape *shape = self.shape;
     return ^BOOL(NSInteger tag, NSString *family) {
-        if (tag < RSEBarFamily || tag > RSEBarStrike || !self.canStyleText ||
+        if (tag < RSEBarFamily || tag > self.lastGlyph || !self.canStyleText ||
             self.editRevision != revision || self.source != source || self.marks != marks ||
             self.picks != picks || self.tool != tool || self.shape != shape || !NSEqualRects(self.selection,crop) ||
-            [self.toolPresets style:RSEText] != style ||
+            [self.toolPresets style:tool] != style ||
             self.window != owner || (owner && (!owner.visible || owner.contentView != self))) return NO;
         BOOL font = tag == RSEBarFamily;
         RSEMark *face = nil;
@@ -138,8 +144,8 @@
         }
         if ([picks isEqualToArray:next]) return YES;
         if (!rseGroupSafe(self,next)) {
-            self.hint.stringValue = rseBarText(@"调整后的文字须位于选区内并避开遮盖、打码和孔洞。",
-                @"Keep the formatted text within the selection and clear of masks and cutouts.");
+            self.hint.stringValue = rseBarText(@"调整后的文字或序号须位于选区内并避开遮盖、打码和孔洞。",
+                @"Keep text and numbers within the selection and clear of masks and cutouts.");
             return NO;
         }
         [self replacePicks:next];
@@ -157,7 +163,7 @@
         families.autoenablesItems = NO;
         font.submenu = families;
         [menu addItem:NSMenuItem.separatorItem];
-        for (NSInteger tag=RSEBarBold; tag<=RSEBarStrike; tag++) {
+        for (NSInteger tag=RSEBarBold; tag<=self.lastGlyph; tag++) {
             NSMenuItem *item = [menu addItemWithTitle:rseGlyphName(tag,YES) action:@selector(choose:) keyEquivalent:@""];
             item.target = menu;
             item.tag = tag;
@@ -193,10 +199,10 @@
         else self.typographyCommit(item.tag,nil);
     } else if (item.tag == RSEBarSmooth) {
         if (item.superview == bar.properties && !bar.properties.hidden) [self toggleSmooth];
-    } else if (item.tag == RSEBarBlend || item.tag == RSEBarMultiply || item.tag == RSEBarAlpha) {
+    } else if (rseHighlighterCommand(item.tag)) {
         if (item.superview != bar.properties || bar.properties.hidden || !self.canBlend) return;
-        if (item.tag == RSEBarBlend)
-            [self.blendMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
+        if (item.tag == RSEBarBlend || item.tag == RSEBarStroke)
+            [[self highlighterMenu:item.tag == RSEBarStroke] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
         else self.blendCommit(item.tag);
     } else if (item.tag == RSEBarDeleteVertex) {
         if (item.superview == bar.properties && !bar.properties.hidden &&
@@ -268,6 +274,14 @@
             rseBarText(@"平滑折线",@"Smooth polyline");
         item.toolTip = item.accessibilityLabel = state == NSControlStateValueMixed ?
             [title stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : title;
+    } else if (tag == RSEBarStroke || tag == RSEBarStraight || tag == RSEBarFreehand) {
+        item.enabled = self.canBlend && self.tool == RSEHighlight && !self.picks.count;
+        BOOL straight = [[self.toolPresets style:RSEHighlight][@"stroke"] boolValue];
+        if (tag == RSEBarStroke) item.title = rseBarText(@"笔迹 ⌄",@"Stroke ⌄");
+        else item.selectedTool = straight == (tag == RSEBarStraight);
+        NSInteger mode = tag == RSEBarStroke ? (straight ? RSEBarStraight : RSEBarFreehand) : tag;
+        item.accessibilityLabel = [self blendTitle:mode];
+        item.toolTip = [self strokeTip:mode];
     } else if (tag == RSEBarBlend || tag == RSEBarMultiply || tag == RSEBarAlpha) {
         item.enabled = self.canBlend;
         NSControlStateValue state = self.multiplyState;
@@ -340,7 +354,7 @@
         CGFloat width = tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
             tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
             tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
-            tag == RSEBoxRadius || tag == RSEBarBlend ? 54 : side;
+            tag == RSEBoxRadius || tag == RSEBarBlend || tag == RSEBarStroke ? 54 : side;
         if (tag == RSEBarSwatch) {
             NSUInteger i = index-1;
             item.swatch = self.palette[i];
@@ -539,10 +553,14 @@
         if (self.hasBlendTarget) {
             if (width >= 430) [properties addObjectsFromArray:@[@(RSEBarMultiply),@(RSEBarAlpha)]];
             else [properties addObject:@(RSEBarBlend)];
+            if (self.tool == RSEHighlight && !self.picks.count) {
+                if (width >= 430) [properties addObjectsFromArray:@[@(RSEBarFreehand),@(RSEBarStraight)]];
+                else [properties addObject:@(RSEBarStroke)];
+            }
         }
         if (self.textTargets) {
             if (width >= 430) {
-                for (NSInteger tag=RSEBarFamily;tag<=RSEBarStrike;tag++) [properties addObject:@(tag)];
+                for (NSInteger tag=RSEBarFamily;tag<=self.lastGlyph;tag++) [properties addObject:@(tag)];
             } else [properties addObject:@(RSEBarTypography)];
         }
         if (self.hasSmoothTarget) [properties addObject:@(RSEBarSmooth)];
@@ -557,7 +575,8 @@
         for (NSNumber *tag in properties) {
             NSInteger key = tag.integerValue;
             required += key == RSEBarFamily ? 114 :
-                key == RSEBarMultiply || key == RSEBarAlpha || key == RSEColour ||
+                key == RSEBarMultiply || key == RSEBarAlpha || key == RSEBarFreehand ||
+                key == RSEBarStraight || key == RSEColour ||
                 key == RSEObjects || key == RSEBarDeleteVertex ||
                 (key >= RSEBarBold && key <= RSEBarSmooth) ? 38 : 56;
         }

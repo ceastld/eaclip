@@ -19,7 +19,9 @@ enum { ECShow = 1, ECRegion, ECPin, ECAnnotate, ECManage, ECRecord, ECStop, ECQu
        ECCopyRegion = 20, ECPinRegion, ECCopyRegionText, ECWorkspace, ECCopySaveRegion };
 // Commands 25 through 89 are snapshots of RustShot presets and user actions.
 enum { ECFlowFirst = 25, ECFlowLimit = 65, ECFlows = ECFlowFirst + ECFlowLimit,
-       ECFastCopy = ECFlows + 1 }; // local to AppKit, never sent to the Rust command channel
+       ECFastCopy = ECFlows + 1, // handled entirely inside AppKit
+       ECPanel = ECFlows + 2, ECPanelChordSlot = 25 };
+_Static_assert(ECPanel == 92, "Keep the favorites panel command in sync with macos_workspace");
 static BOOL ecFlowUses(UInt32 chord);
 static OSStatus ecFlowDispatch(UInt32 identifier, BOOL pressed, EventTime when);
 static EaClipAction ecSend;
@@ -197,10 +199,15 @@ static BOOL ecRegisterKeys(ECReserveKey registerKey) {
     return any;
 }
 
+// The enable and save paths must agree about dormant capture bindings.
+// Preserve hidden choices without leaving the session enabled on their behalf.
+static BOOL ecRequestsShortcuts(const ECShortcut *keys) {
+    for (int i = 0; i < ECKeyCount; ++i) if (ecShortcutWanted(keys[i])) return YES;
+    return ecFlowWanted();
+}
+
 static BOOL ecEnable(void) {
-    BOOL requested = ecFlowWanted();
-    for (int i = 0; i < ECKeyCount; ++i) requested |= ecShortcutWanted(ecKeys[i]);
-    if (!requested) return NO;
+    if (!ecRequestsShortcuts(ecKeys)) return NO;
     EventTypeSpec types[] = {{kEventClassKeyboard,kEventHotKeyPressed},{kEventClassKeyboard,kEventHotKeyReleased}};
     EventHandlerRef handler = NULL;
     if (InstallApplicationEventHandler(ecPressed, 2, types, NULL, &handler) != noErr) return NO;
@@ -255,7 +262,7 @@ static BOOL ecEnable(void) {
         ECShortcut key = ecKeys[i];
         NSMenuItem *hint = self.shortcutHints[i];
         // Add the chord to the actual menu item. Keep inactive optional
-        // entries out of the hints so the main menu does not grow by 16 rows.
+        // entries out of the hints to keep the menu short.
         hint.hidden = (!ecCaptureEnabled && ecCaptureAction(key.action)) ||
             (i >= ECLegacyKeyCount && (key.disabled || key.registration));
         NSString *name = ecShortcutName(key.action, self.chinese);
@@ -384,9 +391,7 @@ static BOOL ecEnable(void) {
                 form.feedback.stringValue = error;
                 continue;
             }
-            BOOL any = NO;
-            for (int i = 0; i < ECKeyCount; ++i) any |= !ecKeys[i].disabled;
-            if (!any && ecHandler && !ecFlowWanted()) ecDisable();
+            if (ecHandler && !ecRequestsShortcuts(ecKeys)) ecDisable();
             [self renderShortcuts];
             [self renderQueue];
             break;
@@ -488,6 +493,7 @@ static BOOL ecEnable(void) {
     SEL run = @selector(performItem:);
     [self shortcutEntry:ECShow];
     [self shortcutEntry:ECFavorites];
+    [self shortcutEntry:ECPanel];
     [self shortcutEntry:ECSearch];
     [self shortcutEntry:ECFastCopy];
     _queueSeparator = NSMenuItem.separatorItem;
@@ -571,9 +577,9 @@ enum { ECWorkspaceKeys = 1, ECWorkspaceQuick = 2, ECWorkspaceReturn = 4,
        ECWorkspaceSingle = 128, ECWorkspaceEnter = 256 };
 typedef struct {
     uint32_t flags;
-    // Same 1-based chord codes as capture actions. Indices are menu tags,
-    // with slot zero reserved for Quick Copy, which never enters Rust dispatch.
-    uint8_t chords[25];
+    // Chord storage uses menu tags through 24. Capture presets occupy the
+    // next tags, so the panel uses a compact slot after the original array.
+    uint8_t chords[ECPanelChordSlot + 1];
 } ECWorkspaceState;
 _Static_assert(sizeof(ECWorkspaceState) == 32 && ECMaskCount * ECCodeCount <= UINT8_MAX,
                "Keep macos_workspace_controls::Session and the action key table in sync");
@@ -604,7 +610,8 @@ bool eaclip_workspace_state(ECWorkspaceState *state) {
     for (int i = 0; ecHandler && i < ECKeyCount; ++i) {
         ECShortcut key = ecKeys[i];
         if (!key.registration || !ecShortcutWanted(key)) continue;
-        UInt32 index = key.action == ECFastCopy ? 0 : key.action;
+        UInt32 index = key.action == ECFastCopy ? 0 :
+            key.action == ECPanel ? ECPanelChordSlot : key.action;
         if (index < sizeof(state->chords)) state->chords[index] = ecWorkspaceChord(key);
     }
     return true;
@@ -730,9 +737,15 @@ bool eaclip_macos_status_install(EaClipAction send, bool chinese) {
     @try {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         id saved = [defaults objectForKey:ecShortcutPreference];
+        id previous = [defaults objectForKey:ecV2Preference];
         id legacy = [defaults objectForKey:ecLegacyPreference];
-        if ([defaults objectIsForcedForKey:ecLegacyPreference]) saved = nil;
-        if (!ecLoadProfile(saved, legacy, ecKeys)) memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
+        if ([defaults objectIsForcedForKey:ecLegacyPreference]) {
+            saved = nil;
+            previous = nil;
+        } else if ([defaults objectIsForcedForKey:ecV2Preference]) {
+            saved = nil;
+        }
+        if (!ecLoadProfile(saved, previous, legacy, ecKeys)) memcpy(ecKeys, ecDefaults, sizeof(ecKeys));
         ecSend = send;
         ecStatus = [EaClipStatus new];
         ecStatus.chinese = chinese;
@@ -1403,11 +1416,23 @@ static int ecOptionalShortcutSmoke(void) {
     ecKeys[0].key = kVK_ANSI_A;
     ecKeys[2].disabled = YES;
     NSArray *legacy = [ecEncodeShortcuts(ecKeys) subarrayWithRange:NSMakeRange(0, ECLegacyKeyCount)];
-    if (!ecLoadProfile(nil, legacy, decoded) || ![ecEncodeShortcuts(decoded) isEqual:ecEncodeShortcuts(ecKeys)] ||
-        ecLoadProfile(legacy, legacy, decoded) || ecLoadProfile(nil, @[], decoded)) return 140;
+    if (!ecLoadProfile(nil, nil, legacy, decoded) ||
+        ![ecEncodeShortcuts(decoded) isEqual:ecEncodeShortcuts(ecKeys)] ||
+        ecLoadProfile(legacy, nil, legacy, decoded) ||
+        ecLoadProfile(nil, nil, @[], decoded)) return 140;
     for (int i=ECLegacyKeyCount; i<ECKeyCount; ++i) {
         if (!decoded[i].disabled || decoded[i].registration || decoded[i].eventID) return 141;
     }
+    // A customized v2 row beyond the legacy five must survive migration.
+    memcpy(draft,ecKeys,sizeof(draft));
+    draft[19].key = kVK_ANSI_X;
+    draft[19].disabled = NO;
+    NSArray *previous = [ecEncodeShortcuts(draft) subarrayWithRange:NSMakeRange(0, ECV2KeyCount)];
+    if (!ecLoadProfile(nil,previous,legacy,decoded) ||
+        ![ecEncodeShortcuts(decoded) isEqual:ecEncodeShortcuts(draft)] ||
+        !decoded[ECV2KeyCount].disabled || decoded[ECV2KeyCount].registration ||
+        ecLoadProfile(previous,previous,legacy,decoded) ||
+        ecLoadProfile(nil,legacy,legacy,decoded)) return 161;
     NSButton *save = [NSButton new];
     ECShortcutForm *form = [[ECShortcutForm alloc] initWithChinese:YES save:save];
     [form reset:nil];
@@ -1417,7 +1442,7 @@ static int ecOptionalShortcutSmoke(void) {
         form.pages.selectedSegment = page;
         [form changePage:nil];
         for (int i=0; i<ECKeyCount; ++i) {
-            BOOL hidden = i / ECKeyPageRows != page;
+            BOOL hidden = (i == ECV2KeyCount ? 0 : i / ECKeyPageRows) != page;
             if (form.boxes[i].hidden != hidden || form.masks[i].hidden != hidden ||
                 form.codes[i].hidden != hidden) return 143;
             if (hidden) continue;
@@ -1441,7 +1466,7 @@ static int ecOptionalShortcutSmoke(void) {
     [form changed:nil];
     [form read:draft];
     NSArray *profile = ecEncodeShortcuts(draft);
-    if (!save.enabled || !ecLoadProfile(profile,legacy,decoded) ||
+    if (!save.enabled || !ecLoadProfile(profile,previous,legacy,decoded) ||
         ![ecEncodeShortcuts(decoded) isEqual:profile]) return 148;
 
     static int fake[64];
@@ -1471,7 +1496,7 @@ static int ecOptionalShortcutSmoke(void) {
     ECWorkspaceState state;
     if (!eaclip_workspace_state(&state) || state.chords[ECRegion] != 19 ||
         state.chords[ECRecord] != 18 || state.chords[ECCopyRegionText] != 15 ||
-        state.chords[0] != 3 || state.chords[ECStop] != 90) return 152;
+        state.chords[ECPanelChordSlot] != 88 || state.chords[0] != 3 || state.chords[ECStop] != 90) return 152;
     UInt32 oldRecord = ecKeys[16].eventID;
     for (int i=0; i<ECKeyCount; ++i) {
         ECShortcut key = ecKeys[i];
@@ -1490,9 +1515,20 @@ static int ecOptionalShortcutSmoke(void) {
     if (form.pages.selectedSegment != 0 || [form.pages isEnabledForSegment:1] ||
         !eaclip_workspace_state(&state) || state.chords[ECRecord] || !state.chords[0] ||
         state.chords[ECCopyRegionText] || ecDispatchChord(oldRecord,YES) != eventNotHandledErr) return 157;
+    UInt32 beforePanel = sends, targets = captures;
+    if ([ecStatus.menu itemWithTag:ECPanel].hidden || !state.chords[ECPanelChordSlot] ||
+        ecDispatchChord(ecKeys[ECV2KeyCount].eventID,YES) != noErr ||
+        sent != ECPanel || captures != targets || lastToken || sends != beforePanel + 1) return 162;
+    [ecStatus performItem:[ecStatus.menu itemWithTag:ECPanel]];
+    if (sent != ECPanel || captures != targets || lastToken || sends != beforePanel + 2) return 163;
     [form reset:nil];
     [form read:decoded];
     if (decoded[16].disabled || decoded[9].disabled || !decoded[6].disabled) return 158;
+    for (int i = 0; i < ECKeyCount; ++i)
+        if (!ecCaptureAction(decoded[i].action)) decoded[i].disabled = YES;
+    if (ecRequestsShortcuts(decoded)) return 164;
+    decoded[ECV2KeyCount].disabled = NO;
+    if (!ecRequestsShortcuts(decoded)) return 165;
     eaclip_macos_status_capture(true);
     if (![form.pages isEnabledForSegment:1] || !eaclip_workspace_state(&state) ||
         !state.chords[ECRecord] || ecDispatchChord(oldRecord,YES) != eventNotHandledErr) return 159;
@@ -1502,7 +1538,7 @@ static int ecOptionalShortcutSmoke(void) {
     ecReserveShortcut = nil;
     ecReleaseShortcut = nil;
     ecStatus = nil;
-    puts("Global shortcuts migrated five saved bindings and exercised 16 optional commands across all three pages.");
+    puts("Global shortcuts migrated v1 and v2 profiles and exercised 17 optional commands, including the favorites panel without paste back.");
     return 0;
 }
 

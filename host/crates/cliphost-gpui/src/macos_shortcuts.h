@@ -36,9 +36,16 @@ static const ECShortcut ecDefaults[] = {
     {ECSavePreferences,  kVK_ANSI_Y, cmdKey | optionKey,              YES, NULL, 0},
     {ECWorkspace,        kVK_ANSI_W, cmdKey | optionKey,              YES, NULL, 0},
     {ECSettings,         kVK_ANSI_J, cmdKey | optionKey,              YES, NULL, 0},
+    // Append new profile rows without changing saved positions. Display
+    // this optional action beside Favorites in the General group.
+    {ECPanel,            kVK_ANSI_P, cmdKey | optionKey | controlKey, YES, NULL, 0},
 };
-enum { ECLegacyKeyCount = 5, ECKeyPageRows = 7, ECKeyCount = sizeof(ecDefaults) / sizeof(ecDefaults[0]) };
-_Static_assert(ECKeyCount == ECKeyPageRows * 3, "Shortcut editor pages must fit seven rows");
+enum { ECLegacyKeyCount = 5, ECV2KeyCount = 21, ECKeyPageRows = 7,
+       ECKeyCount = sizeof(ecDefaults) / sizeof(ecDefaults[0]) };
+_Static_assert(ECKeyCount == ECV2KeyCount + 1, "Assign new shortcuts to a visible group");
+static int ecKeyPage(int index) {
+    return ecDefaults[index].action == ECPanel ? 0 : index / ECKeyPageRows;
+}
 static ECShortcut ecKeys[ECKeyCount];
 
 static BOOL ecShortcutWanted(ECShortcut key) {
@@ -67,6 +74,7 @@ static NSString *ecShortcutName(UInt32 action, BOOL zh) {
     switch (action) {
         case ECResume: return zh ? @"剪贴板（上次的页签）" : @"Clipboard (last tab)";
         case ECFavorites: return zh ? @"显示收藏" : @"Show Favorites";
+        case ECPanel: return zh ? @"打开收藏面板" : @"Open Favorites Panel";
         case ECRegion: return zh ? @"选区截图与标注" : @"Capture Region";
         case ECPin: return zh ? @"贴出剪贴板内容" : @"Pin Clipboard";
         case ECSearch: return zh ? @"搜索历史与收藏…" : @"Search History and Favorites…";
@@ -157,7 +165,8 @@ static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh, BOOL capture
 }
 
 static NSString *const ecLegacyPreference = @"EaClip.GlobalShortcuts.v1";
-static NSString *const ecShortcutPreference = @"EaClip.GlobalShortcuts.v2";
+static NSString *const ecV2Preference = @"EaClip.GlobalShortcuts.v2";
+static NSString *const ecShortcutPreference = @"EaClip.GlobalShortcuts.v3";
 
 static NSArray *ecEncodeShortcuts(const ECShortcut *keys) {
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:ECKeyCount];
@@ -171,7 +180,7 @@ static NSArray *ecEncodeShortcuts(const ECShortcut *keys) {
 // Accept the entire typed, validated profile or none of it. Never derive
 // actions, session enablement or registration handles from a preference.
 static BOOL ecReadProfile(id saved, NSUInteger count, ECShortcut *out) {
-    if ((count != ECLegacyKeyCount && count != ECKeyCount) ||
+    if ((count != ECLegacyKeyCount && count != ECV2KeyCount && count != ECKeyCount) ||
         ![saved isKindOfClass:NSArray.class] || [saved count] != count) return NO;
     ECShortcut draft[ECKeyCount];
     memcpy(draft, ecDefaults, sizeof(draft));
@@ -197,16 +206,19 @@ static BOOL ecDecodeShortcuts(id saved, ECShortcut *out) {
     return ecReadProfile(saved, ECKeyCount, out);
 }
 
-// Do not partially accept truncated v2 data or mutate the old preferences
-// when previewing or cancelling. Older builds can still read their own key.
-static BOOL ecLoadProfile(id profile, id legacy, ECShortcut *out) {
-    return profile ? ecDecodeShortcuts(profile, out) : ecReadProfile(legacy, ECLegacyKeyCount, out);
+// The key determines the exact row count. A damaged current profile must
+// never silently enable older bindings. Saving leaves both old keys intact.
+static BOOL ecLoadProfile(id profile, id previous, id legacy, ECShortcut *out) {
+    if (profile) return ecDecodeShortcuts(profile, out);
+    if (previous) return ecReadProfile(previous, ECV2KeyCount, out);
+    return ecReadProfile(legacy, ECLegacyKeyCount, out);
 }
 
 static BOOL ecWriteShortcuts(NSArray *rows) {
     @try {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         if ([defaults objectIsForcedForKey:ecShortcutPreference] ||
+            [defaults objectIsForcedForKey:ecV2Preference] ||
             [defaults objectIsForcedForKey:ecLegacyPreference]) return NO;
         [defaults setObject:rows forKey:ecShortcutPreference];
         return YES;
@@ -372,11 +384,13 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     [self.pages setEnabled:ecCaptureEnabled forSegment:1];
     int row = 0;
     for (int i = 0; i < ECKeyCount; ++i) {
-        BOOL hidden = i / ECKeyPageRows != self.pages.selectedSegment ||
+        BOOL hidden = ecKeyPage(i) != self.pages.selectedSegment ||
             (!ecCaptureEnabled && ecCaptureAction(ecDefaults[i].action));
         self.boxes[i].hidden = self.masks[i].hidden = self.codes[i].hidden = hidden;
         if (hidden) continue;
-        CGFloat y = 281 - 33 * row++;
+        CGFloat y = self.pages.selectedSegment == 0 && ecCaptureEnabled ?
+            286 - 29 * row : 281 - 33 * row;
+        ++row;
         [self.boxes[i] setFrameOrigin:NSMakePoint(0, y)];
         [self.masks[i] setFrameOrigin:NSMakePoint(275, y-2)];
         [self.codes[i] setFrameOrigin:NSMakePoint(414, y-2)];

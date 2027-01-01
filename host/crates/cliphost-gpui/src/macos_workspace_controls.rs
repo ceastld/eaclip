@@ -22,7 +22,7 @@ pub(super) enum Control {
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub(super) struct Session {
     flags: u32,
-    chords: [u8; 25],
+    chords: [u8; 26],
 }
 
 #[cfg(target_os = "macos")]
@@ -69,6 +69,7 @@ impl Session {
             "shot-gallery" => 10,
             "quick-save" => 11,
             "favor" => 12,
+            "panel" => 25, // ECPanelChordSlot, after the indexed commands
             "clip" => 16,
             "search" => 17,
             "shot-save" => 18,
@@ -229,7 +230,7 @@ mod tests {
     fn macos_workspace_shortcuts_tooltips_use_only_live_action_chords() {
         let mut session = Session::default();
         for (id, slot) in [
-            ("quick-copy", 0), ("favor", 12), ("search", 17),
+            ("quick-copy", 0), ("favor", 12), ("panel", 25), ("search", 17),
             ("pin", 3), ("edit-clipboard", 4), ("shot-pins", 5),
             ("record", 6), ("all-screens", 9), ("shot-gallery", 10),
             ("quick-save", 11), ("clip", 16), ("shot-save", 18),

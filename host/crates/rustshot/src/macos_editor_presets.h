@@ -80,6 +80,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"rgb"]) return YES;
     if ([key isEqual:@"opacity"]) return t != RSECover && n <= 100;
     if ([key isEqual:@"blend"]) return rseHighlighter(t) && (n == RSEBlendMultiply || n == RSEBlendAlpha);
+    if ([key isEqual:@"stroke"]) return t == RSEHighlight && n <= RSEStrokeLine;
     if ([key isEqual:@"filled"]) return rseFigure(t) && t != RSEHighlightBox && n <= 1;
     if ([key isEqual:@"smooth"]) return (t == RSEPen || t == RSEPolyline) && n <= 1;
     if ([key isEqual:@"arrow"]) return t == RSEArrow && n <= RSEADart && n != RSEALine;
@@ -89,6 +90,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"font"]) return (t == RSEText || t == RSENumber) && n >= RSEFontMin && n <= RSEFontMax;
     if ([key isEqual:@"fontE5"]) return (t == RSEText || t == RSENumber) &&
         n >= RSEFontMin*100000 && n <= RSEFontMax*100000;
+    if (t == RSENumber) return [key isEqual:@"regular"] && n <= 1;
     if (t != RSEText) return NO;
     if ([key isEqual:@"alignment"]) return n == NSTextAlignmentLeft ||
         n == NSTextAlignmentCenter || n == NSTextAlignmentRight;
@@ -105,7 +107,7 @@ static BOOL rsepValid(RSETool tool, NSDictionary *style) {
         (style[@"widthE5"] && style[@"widthPx"])) return NO;
     for (NSString *field in style) {
         if ([field isEqual:@"family"]) {
-            if (tool != RSEText || !rseFontNameValid(style[field])) return NO;
+            if ((tool != RSEText && tool != RSENumber) || !rseFontNameValid(style[field])) return NO;
             continue;
         }
         NSNumber *value = style[field];
@@ -192,7 +194,7 @@ static dispatch_queue_t rsepQueue(void) {
     [style addEntriesFromDictionary:changes];
     // An explicit reset removes the optional family field, so old profiles
     // without a family still mean the system font. No label or file is saved.
-    if (tool == RSEText && [changes[@"family"] isEqual:@""]) {
+    if ((tool == RSEText || tool == RSENumber) && [changes[@"family"] isEqual:@""]) {
         [style removeObjectForKey:@"family"];
         if (!style.count) {
             if (_styles[name]) { [_styles removeObjectForKey:name]; _dirty = YES; }
@@ -240,10 +242,11 @@ void rustshot_editor_presets_install(NSString *root, int dir) {
 static void rsepApplyText(RSEMark *m, NSDictionary *style) {
     m.fontSize = rsepSize(style,YES);
     m.regular = [style[@"regular"] boolValue];
+    if (!rseSetFamily(m,style[@"family"])) rseSetFamily(m,nil);
+    if (m.tool == RSENumber) return;
     m.italic = [style[@"italic"] boolValue];
     m.underline = [style[@"underline"] boolValue];
     m.strike = [style[@"strike"] boolValue];
-    if (!rseSetFamily(m,style[@"family"])) rseSetFamily(m,nil);
     m.alignment = [style[@"alignment"] integerValue];
     RSETextDecoration d = rseDecoration(m);
     d.outline = [style[@"outline"] boolValue];
