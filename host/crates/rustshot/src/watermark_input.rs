@@ -1,6 +1,10 @@
 //! 水印副栏的输入元数据；组合预览与已确认正文分开，不持有图片或标注文档。
 use std::ops::Range;
 
+pub(crate) fn field_width(wide: bool) -> f32 {
+    if wide { 168. } else { 120. }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WatermarkFinishKey {
     Enter,

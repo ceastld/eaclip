@@ -198,7 +198,7 @@ impl Item {
     pub(crate) fn width(self) -> f32 {
         match self {
             Self::Count(count) => text_width(&trf!("{count} 个对象", "{count} objects"), 12.) + 18.,
-            Self::WatermarkInput(wide) => (if wide { 168. } else { 120. }) + 2. + ICON_BUTTON,
+            Self::WatermarkInput(wide) => crate::watermark_input::field_width(wide) + 2. + ICON_BUTTON,
             Self::Swatches => SWATCH * (SWATCHES.len() + 1) as f32,
             Self::ColorButton(opacity) => {
                 // 描边 2 + 左 6 + 色点 18 + 5 + 下拉角 9 + 右 5；不透明度再加 5 + 数字。

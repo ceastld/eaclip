@@ -262,6 +262,12 @@ impl ListEditTarget {
     }
 }
 
+// Match the history popup's Command-P while leaving Control-P on its existing binding.
+#[cfg(any(target_os = "macos", test))]
+fn macos_history_pin_key(key: &str, modifiers: &gpui::Modifiers, repeat: bool) -> bool {
+    key == "p" && *modifiers == gpui::Modifiers::command() && !repeat
+}
+
 fn normalize_main_settings_route(route: String) -> String {
     if let Some(route) = data_settings_route(&route) { return route.into(); }
     match route.split(['?', '#']).next().unwrap_or(&route).trim_end_matches('/') {
@@ -8427,6 +8433,17 @@ impl Render for ClipboardPreview {
                     return;
                 }
                 #[cfg(target_os = "macos")]
+                if macos_history_pin_key(&event.keystroke.key, modifiers, event.is_held)
+                    && !this.loading && !cx.has_active_drag() && this.image_ocr_pending.is_none()
+                    && this.macos_list_edit_target(window, cx) == Some(ListEditTarget::History)
+                    && this.macos_search_list(cx).is_some() && !crate::editor::has_active_input_windows()
+                {
+                    this.execute_selected("pin", cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                #[cfg(target_os = "macos")]
                 if let Some(index) = this.macos_digit_copy(window, cx).index(
                     &event.keystroke.key, modifiers, event.is_held,
                 ) {
@@ -8820,6 +8837,24 @@ mod tests {
         {
             assert_eq!(SETTINGS_ROUTE, "/main/home");
             assert_eq!(SETTINGS_SECONDARY_ROUTE, "/main/settings/clip");
+        }
+    }
+
+    #[test]
+    fn macos_history_pin_requires_command_p_without_repeat() {
+        let command = gpui::Modifiers::command();
+        assert!(macos_history_pin_key("p", &command, false));
+        assert!(!macos_history_pin_key("p", &command, true));
+        assert!(!macos_history_pin_key("c", &command, false));
+        for modifiers in [
+            gpui::Modifiers::default(),
+            gpui::Modifiers { control: true, ..Default::default() },
+            gpui::Modifiers { alt: true, ..command },
+            gpui::Modifiers { shift: true, ..command },
+            gpui::Modifiers { control: true, ..command },
+            gpui::Modifiers { function: true, ..command },
+        ] {
+            assert!(!macos_history_pin_key("p", &modifiers, false));
         }
     }
 

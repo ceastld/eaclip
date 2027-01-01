@@ -1,5 +1,9 @@
 //! 水印副栏的纯输入状态：文档是内容来源，IME 预编辑不进入历史。
+#[cfg(windows)]
 use crate::document::ObjectId;
+// AppKit has a single optional watermark in each canvas.
+#[cfg(target_os = "macos")]
+type ObjectId = u64;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,

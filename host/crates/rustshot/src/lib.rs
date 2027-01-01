@@ -18,6 +18,16 @@ mod text_typography;
 #[cfg(any(windows, target_os = "macos"))]
 mod parameter_values;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)] // AppKit needs one target. GPUI can also bind legacy documents.
+mod watermark_edit;
+#[cfg(all(target_os = "macos", test))]
+mod watermark_edit_tests;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // The native field editor owns its marked range and selection.
+mod watermark_input;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_watermark_input;
+#[cfg(target_os = "macos")]
 #[allow(dead_code)] // GPUI also uses effect selection, cursors and text panels.
 mod interaction;
 #[cfg(any(target_os = "macos", all(windows, test)))]

@@ -707,7 +707,7 @@ impl CaptureView {
                 let mut input = div()
                     .id("watermark-field")
                     .relative()
-                    .w(px(if wide { 168. } else { 120. }))
+                    .w(px(crate::watermark_input::field_width(wide)))
                     .h(px(28.))
                     .flex_shrink_0()
                     .overflow_hidden();

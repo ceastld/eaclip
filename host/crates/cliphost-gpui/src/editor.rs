@@ -103,7 +103,7 @@ fn editor_command(m: &gpui::Modifiers) -> bool {
     crate::history_keyboard::shortcut_modifier(m) && !m.alt && !(m.control && m.platform)
 }
 
-fn save_shortcut(key: &gpui::Keystroke) -> bool {
+pub(crate) fn save_shortcut(key: &gpui::Keystroke) -> bool {
     key.key == "s" && if cfg!(target_os = "macos") {
         // Command-Shift-S is the application's region capture shortcut.
         editor_command(&key.modifiers) && !key.modifiers.shift

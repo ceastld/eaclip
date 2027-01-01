@@ -1,6 +1,15 @@
 //! One focused text editor for both the favorites page and the clipboard column.
 use super::*;
 
+fn draft_save_shortcut(key: &gpui::Keystroke, title_focused: bool) -> bool {
+    // A focused body emits MultilineEvent::Save itself. Only intercept S
+    // for the single-line title, and never bind Return for other dialogs.
+    if key.key == "enter" && key.modifiers.number_of_modifiers() == 1 {
+        return key.modifiers.control || crate::history_keyboard::shortcut_modifier(&key.modifiers);
+    }
+    cfg!(target_os = "macos") && title_focused && crate::editor::save_shortcut(key)
+}
+
 impl PhraseState {
     fn accepts_text(&self, folder: &str, body: &str, prefilled: bool) -> bool {
         self.ready
@@ -381,7 +390,10 @@ impl ClipboardPreview {
                     .text_color(gpui::white())
                     .cursor_pointer()
                     .when(!enabled, |e| e.opacity(0.5))
-                    .tooltip(preference_tooltip("Ctrl+Enter".into(), t.clone()))
+                    .tooltip(preference_tooltip(
+                        if cfg!(target_os = "macos") { "⌘↩ · ⌘S" } else { "Ctrl+Enter" }.into(),
+                        t.clone(),
+                    ))
                     .child(if draft.saving {
                         tr("保存中…", "Saving…")
                     } else {
@@ -402,9 +414,11 @@ impl ClipboardPreview {
                 </div>{fields}{buttons}
             </div>
         </div> }.capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-            if event.keystroke.key == "enter" && event.keystroke.modifiers.control && event.keystroke.modifiers.number_of_modifiers() == 1 {
-                if !event.is_held { this.save_phrase_draft(window, cx); }
+            let title_focused = this.phrases.draft.as_ref()
+                .is_some_and(|draft| draft.title.read(cx).focus_handle().is_focused(window));
+            if draft_save_shortcut(&event.keystroke, title_focused) {
                 cx.stop_propagation();
+                if !event.is_held { this.save_phrase_draft(window, cx); }
             }
         })).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).into_any_element())
     }
@@ -413,6 +427,22 @@ impl ClipboardPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_input_favorite_draft_saves_once_without_stealing_newlines() {
+        let saves = |key, title| draft_save_shortcut(&gpui::Keystroke::parse(key).unwrap(), title);
+        for title in [true, false] {
+            assert!(saves("ctrl-enter", title));
+            assert!(saves("secondary-enter", title));
+            assert_eq!(saves("cmd-enter", title), cfg!(target_os = "macos"));
+            for key in ["enter", "shift-enter", "cmd-shift-enter", "ctrl-cmd-enter", "cmd-shift-s", "cmd-alt-s"] {
+                assert!(!saves(key, title), "{key}");
+            }
+        }
+        assert_eq!(saves("cmd-s", true), cfg!(target_os = "macos"));
+        assert!(!saves("cmd-s", false));
+        assert!(!saves("ctrl-s", false));
+    }
 
     #[test]
     fn raishot_draft_requires_fresh_folders_and_reviewable_content() {
