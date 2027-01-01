@@ -162,11 +162,45 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
                     | "WindowBackgroundImagePath" | "WindowBackgroundBlend"
                     | "WindowBackgroundFrostedGlass"
             ),
+            // The standalone Mac panel navigates folders and copies items.
+            // Keep Windows file actions in storage, outside this form.
+            "panel" => matches!(key, "ShowWindowLocation1" | "PanelStyle"),
             _ => true,
         }
     });
     for field in fields {
         match field["key"].as_str().unwrap_or_default() {
+            "ShowWindowLocation1" if id == "panel" => {
+                field["group"] = json!(tr("窗口", "Window"));
+                field["label"] = json!(tr("收藏面板打开位置", "Favorites panel position"));
+                field["description"] = json!(tr(
+                    "选择下次打开面板的位置。选择「自动」可恢复上次的位置。",
+                    "Choose where the panel opens next time. Auto restores its last position.",
+                ));
+            }
+            "PanelStyle" if id == "panel" => {
+                // The common enum builder lowercases option keys. Store the
+                // names consumed by the panel renderer when a style is chosen.
+                let normalize = |key: &mut Value| {
+                    let Some(raw) = key.as_str() else { return };
+                    let name = match raw.to_ascii_lowercase().as_str() {
+                        "1" | "panelstyle1" => "PanelStyle1",
+                        "2" | "panelstyle2" => "PanelStyle2",
+                        "3" | "panelstyle3" => "PanelStyle3",
+                        "4" | "panelstyle4" => "PanelStyle4",
+                        _ => return,
+                    };
+                    *key = json!(name);
+                };
+                normalize(&mut field["value"]);
+                for item in field["selectionItems"].as_array_mut().into_iter().flatten() {
+                    normalize(&mut item["key"]);
+                }
+                field["description"] = json!(tr(
+                    "点按收藏夹进入，点按条目复制。按住 ⌘ 点按可多选，按住 ⇧ 点按可选取范围。",
+                    "Click a folder to enter it or an item to copy it. ⌘-click to select multiple items or ⇧-click to select a range.",
+                ));
+            }
             "WindowBackgroundImagePath" => field["description"] = json!(tr(
                 "选择本机 PNG、JPEG、BMP 或静态 WebP（最多 32 MiB），也可选择小型 GIF 动画（最多 4 MiB）。EaClip 使用本地副本，移动原图不影响显示。",
                 "Choose a local PNG, JPEG, BMP or still WebP up to 32 MiB, or a small animated GIF up to 4 MiB. EaClip keeps a copy so you can move the original.",
@@ -426,6 +460,47 @@ mod tests {
             .iter()
             .find(|f| f["key"] == key)
             .unwrap()
+    }
+
+    #[test]
+    fn macos_settings_panel_keeps_placement_and_styles_without_changing_windows_actions() {
+        use cliphost_core::extra_settings::{apply_panel, ExtraSettings};
+
+        let mut extras = ExtraSettings::default();
+        extras.panel.file_default_click_action = "Paste".into();
+        extras.panel.folder_default_click_action = "Copy".into();
+        let load = |extras: &ExtraSettings| {
+            build_form(
+                "panel", &Default::default(), &Default::default(), &Default::default(),
+                "", extras, &[],
+            )
+        };
+        let source = load(&extras);
+        assert_eq!(field(&source, "FileDefaultClickAction")["value"], "paste");
+        let mut form = project_schema("panel", source);
+        // Embedded settings project fields again when refreshing metadata.
+        project_fields("panel", form["fields"].as_array_mut().unwrap());
+        let keys: Vec<_> = form["fields"].as_array().unwrap().iter()
+            .map(|item| item["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["ShowWindowLocation1", "PanelStyle"]);
+        for (key, options) in [
+            ("ShowWindowLocation1", ["na", "centerscreen", "mousearound", "mouserightbottom"]),
+            ("PanelStyle", ["PanelStyle1", "PanelStyle2", "PanelStyle3", "PanelStyle4"]),
+        ] {
+            let choices: Vec<_> = field(&form, key)["selectionItems"].as_array().unwrap()
+                .iter().map(|item| item["key"].as_str().unwrap()).collect();
+            assert_eq!(choices, options);
+            for value in options {
+                apply_panel(&mut extras.panel, &json!({(key): value}));
+                if key == "PanelStyle" {
+                    assert_eq!(extras.panel.panel_style, value);
+                }
+                let reopened = project_schema("panel", load(&extras));
+                assert_eq!(field(&reopened, key)["value"], value);
+            }
+        }
+        assert_eq!(extras.panel.file_default_click_action, "Paste");
+        assert_eq!(extras.panel.folder_default_click_action, "Copy");
     }
 
     #[test]

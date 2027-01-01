@@ -5837,8 +5837,16 @@ impl HostState {
         let items = store.lock().list_favors().map_err(|e| e.to_string())?;
         let ordered = self.ensure_root_children_order(&items);
         let user_icon = self.inner.lock().extras.favor.user_icon.clone();
-        let layout = crate::panel::layout(&items, &ordered, &default_id, &user_icon)
-            .ok_or_else(|| "Panel layout not found.".to_string())?;
+        let layout = crate::panel::layout(&items, &ordered, &default_id, &user_icon);
+        // The Mac favorites footer also opens on a fresh profile with only
+        // top-level items. Reuse the detached-items page without creating data.
+        #[cfg(target_os = "macos")]
+        let layout = layout.or_else(|| Some(json!({
+            "mode": "single", "defaultFavorItemId": crate::panel::DETACHED_ORPHANS_FOLDER_ID,
+            "rootTitle": tr("独立收藏", "Detached favorites"), "navEntries": [],
+            "showPanelHomeNav": true, "detachedOrphansCount": 0
+        })));
+        let layout = layout.ok_or_else(|| "Panel layout not found.".to_string())?;
         self.inner.lock().panel_layout = layout.clone();
         Ok(layout)
     }
@@ -6039,8 +6047,16 @@ impl HostState {
             .filter(|s| !s.is_empty());
         let items = self.store().lock().list_favors().map_err(|e| e.to_string())?;
         let ordered = self.ensure_root_children_order(&items);
-        let route = resolve_panel_show_route(&items, &ordered, favor_id, folder_id)
-            .ok_or_else(|| "Panel not found.".to_string())?;
+        let route = resolve_panel_show_route(&items, &ordered, favor_id, folder_id);
+        #[cfg(target_os = "macos")]
+        let route = route.or_else(|| {
+            (folder_id.is_none() && favor_id.is_none_or(|id| id == crate::panel::ROOT_FOLDER_ID))
+                .then(|| PanelShowRoute {
+                    panel_id: crate::panel::DETACHED_ORPHANS_FOLDER_ID.into(),
+                    current_id: crate::panel::DETACHED_ORPHANS_FOLDER_ID.into(),
+                })
+        });
+        let route = route.ok_or_else(|| "Panel not found.".to_string())?;
         {
             let mut inner = self.inner.lock();
             verify(&inner)?;
@@ -9441,7 +9457,24 @@ impl HostState {
 
     #[cfg(any(target_os = "macos", test))]
     pub fn macos_clipboard_position(&self) -> Option<(Option<Uuid>, f64, f64)> {
-        let state = self.saved_host_window_state("clipboard")?;
+        self.macos_window_position("clipboard")
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn remember_macos_panel_frame(&self, display: Uuid, frame: (f64, f64, f64, f64)) {
+        if frame.3 >= 80. {
+            self.remember_host_window_geometry("panel", frame, None, (!display.is_nil()).then_some(display));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn macos_panel_position(&self) -> Option<(Option<Uuid>, f64, f64)> {
+        self.macos_window_position("panel")
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_window_position(&self, label: &str) -> Option<(Option<Uuid>, f64, f64)> {
+        let state = self.saved_host_window_state(label)?;
         if !(state.monitor_left && state.monitor_top && state.left.is_finite() && state.top.is_finite()) {
             return None;
         }
@@ -9484,7 +9517,7 @@ impl HostState {
             if let Some(display) = display {
                 // A resize notification from before an asynchronous fold or
                 // expansion must not replace the normal frame after the switch.
-                if inner.is_collapsed != (height < 80.) { return; }
+                if label == "clipboard" && inner.is_collapsed != (height < 80.) { return; }
                 state.properties.insert("MacDisplayUuid".into(), display.to_string());
             }
             if label == "clipboard" {
@@ -13663,7 +13696,9 @@ impl HostState {
         crate::window_place::place_for_cursor_logical(location, width, height)
     }
 
-    fn take_panel_show_location(&self) -> crate::window_place::ShowWindowLocation {
+    /// Consume the requested location once, whether the screen is sampled by
+    /// the Win32 host or by GPUI on the AppKit thread.
+    pub fn take_panel_show_location(&self) -> crate::window_place::ShowWindowLocation {
         let loc = {
             let mut inner = self.inner.lock();
             inner

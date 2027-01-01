@@ -28,21 +28,71 @@ static BOOL rseSensitivePin(NSArray<RSEMark *> *marks, RSShape *shape, BOOL stit
     for (RSEMark *m in marks) {
         if (rseProtected(m) || m.mosaic || m.fillRuns || m.cut || m.filled ||
             (m.tool == RSEText && (m.decoration.background || !rseValidDecoration(rseDecoration(m)))) ||
-            (m.tool == RSEHighlightBox && rseMarkOpacity(m) == 100)) return YES;
+            (rseHighlighter(m.tool) && rseMarkOpacity(m) == 100)) return YES;
     }
     return NO;
 }
 
+static BOOL rsePinStroke(RSETool tool) {
+    return tool == RSEPen || tool == RSEHighlight || tool == RSEPolyline;
+}
+
+static BOOL rsePinPoint(CGPoint p) {
+    return isfinite(p.x) && isfinite(p.y) && fabs(p.x) <= 1e7 && fabs(p.y) <= 1e7;
+}
+
+// Rebase only the current samples. Neither the mutable array, nor a cached
+// path, nor the original screen coordinates should travel with the pin.
+// Retain the scale separately so changing smoothing after a resize still
+// runs the shared Rust fitter in the original sampling units.
+static BOOL rsePinCopyStroke(RSEMark *m, RSEMark *layer, CGRect crop) {
+    layer.smooth = rseSmoothTool(m.tool) && m.smooth;
+    if (!m.path.count) return m.tool != RSEPolyline && !m.penFit; // Shift-straight stroke
+    CGAffineTransform t = rseTrace(m);
+    if (!(t.a > 0 && t.d > 0) || t.b != 0 || t.c != 0 ||
+        !isfinite(t.a) || !isfinite(t.d) || !isfinite(t.tx) || !isfinite(t.ty)) return NO;
+    CGPoint origin = CGPointMake((m.start.x-t.tx)/t.a,(m.start.y-t.ty)/t.d);
+    if (!rsePinPoint(origin)) return NO;
+    CGAffineTransform placement = rsePlacement(m);
+    layer.traceTransform = CGAffineTransformMake(t.a,0,0,t.d,layer.start.x,layer.start.y);
+    layer.path = [NSMutableArray arrayWithCapacity:m.path.count];
+    for (NSValue *value in m.path) {
+        if (![value isKindOfClass:NSValue.class] || [value isKindOfClass:NSNumber.class]) return NO;
+        CGPoint raw = value.pointValue;
+        CGPoint local = CGPointMake(raw.x-origin.x,raw.y-origin.y);
+        CGPoint visible = CGPointApplyAffineTransform(CGPointApplyAffineTransform(raw,t),placement);
+        if (!rsePinPoint(raw) || !rsePinPoint(local) || !rsePinPoint(visible) ||
+            !CGRectContainsPoint(crop,visible)) return NO;
+        [layer.path addObject:[NSValue valueWithPoint:local]];
+    }
+    // Only a live polyline draft may have an uncommitted pointer endpoint.
+    // A full 8192-sample freehand trace may have a separate final segment.
+    if (CGPointEqualToPoint(m.end,rseLastVertex(m))) layer.end = rseLastVertex(layer);
+    else if (m.tool == RSEPolyline) return NO;
+    if (layer.tool == RSEPen && layer.smooth && m.penFit) {
+        layer.penFit = CFBridgingRelease(rseCreateFittedPath(layer));
+        if (!layer.penFit) return NO;
+    }
+    return YES;
+}
+
 // Whitelist both the tools and their fields. Never copy a filter texture,
-// an eraser mask, samples or text from a mark that no longer draws that text.
+// an eraser mask, or text from a mark that no longer draws that text.
 static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     switch (m.tool) {
         case RSEArrow: case RSELine: case RSEBox: case RSEOval:
         case RSETriangle: case RSEDiamond: case RSEStar: case RSEText:
+        case RSEPen: case RSEPolyline: case RSENumber:
+        case RSEHighlight: case RSEHighlightBox:
             break;
         default: return nil;
     }
-    if (m.path || m.mosaic || m.fillRuns || m.cut || m.filled || !m.colour ||
+    BOOL stroke = rsePinStroke(m.tool);
+    if ((!stroke && m.path) || m.path.count > 8192 ||
+        (m.tool == RSEPolyline && m.path.count >= RSEMaxVertices) ||
+        (rseHighlighter(m.tool) && rseMarkOpacity(m) == 100) ||
+        !rsePinPoint(m.start) || !rsePinPoint(m.end) || !rsePinPoint(m.offset) ||
+        m.mosaic || m.fillRuns || m.cut || m.filled || !m.colour ||
         !rseMarkOpacity(m) || !(m.weight > 0) || !isfinite(m.weight) ||
         m.rotation < -180 || m.rotation > 180 || m.rotation % 15 ||
         (m.rotation && !m.rotationCount) || m.rotationCount > 256 ||
@@ -52,8 +102,9 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     if (m.tool == RSEText && (!m.label.length || m.label.length > RSETextLimit ||
         m.decoration.background || !rseValidDecoration(rseDecoration(m)) ||
         !(rseFontSize(m) >= RSEFontMin && rseFontSize(m) <= RSEFontMax))) return nil;
-    CGRect ink = rseInkBounds(m);
-    if (CGRectIsEmpty(ink) || !CGRectContainsRect(crop,CGRectIntegral(ink))) return nil;
+    if (m.tool == RSENumber && (!m.label.length || m.label.length > 9 ||
+        m.label.integerValue < 1 || ![m.label isEqualToString:@(m.label.integerValue).stringValue] ||
+        !(rseFontSize(m) >= RSEFontMin && rseFontSize(m) <= RSEFontMax))) return nil;
     NSColor *colour = [m.colour colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     if (!(colour.alphaComponent > 0)) return nil;
     RSEMark *layer = [RSEMark new];
@@ -67,6 +118,10 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     layer.colour = [NSColor colorWithSRGBRed:colour.redComponent green:colour.greenComponent
                                        blue:colour.blueComponent alpha:colour.alphaComponent];
     layer.opacity = @(rseMarkOpacity(m));
+    if (rseHighlighter(m.tool)) {
+        if (m.blend > RSEBlendAlpha) return nil;
+        layer.blend = m.blend;
+    }
     layer.start = CGPointMake(m.start.x + m.offset.x - crop.origin.x,
                               m.start.y + m.offset.y - crop.origin.y);
     if (m.rotationCount) {
@@ -75,7 +130,11 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
         layer.rotationPivot = CGPointMake(m.rotationPivot.x + m.offset.x - crop.origin.x,
                                          m.rotationPivot.y + m.offset.y - crop.origin.y);
     }
-    if (m.tool == RSEText) {
+    if (m.tool == RSENumber) {
+        layer.end = layer.start;
+        layer.label = @(m.label.integerValue).stringValue;
+        layer.fontSize = m.fontSize;
+    } else if (m.tool == RSEText) {
         layer.end = layer.start;
         // Detach text storage too. A substring may share its original buffer.
         unichar text[RSETextLimit];
@@ -99,11 +158,21 @@ static RSEMark *rsePinInk(RSEMark *m, CGRect crop) {
     } else {
         layer.end = CGPointMake(m.end.x + m.offset.x - crop.origin.x,
                                 m.end.y + m.offset.y - crop.origin.y);
+        if (stroke && !rsePinCopyStroke(m,layer,crop)) return nil;
         if (rseArrowTool(m.tool)) {
             layer.arrowKind = m.arrowKind;
             layer.bend = m.bend;
             layer.dashed = m.dashed;
         }
+    }
+    // Validate the original footprint, including raw pen points and fitted
+    // overshoot. Stroke samples were checked before any path construction.
+    CGRect ink = rseInkBounds(m);
+    if (CGRectIsEmpty(ink) || !CGRectContainsRect(crop,CGRectIntegral(ink))) return nil;
+    if (stroke) {
+        CGRect localInk = rseInkBounds(layer);
+        if (CGRectIsEmpty(localInk) ||
+            !CGRectContainsRect((CGRect){CGPointZero,crop.size},CGRectIntegral(localInk))) return nil;
     }
     return layer;
 }
@@ -117,6 +186,12 @@ static RSEPinDocument *rseBuildPinDocument(CGImageRef source, CGRect crop, NSArr
     // Charge storage and per-object overhead before allocating any image.
     if (!rseGroupTree(marks,NULL)) return nil;
     NSUInteger metadata = 4096 + 1024*marks.count;
+    // Preflight before duplicating any arrays. Charge the boxed sample,
+    // array slot and a worst-case cubic even for a currently raw stroke.
+    for (RSEMark *m in marks) {
+        if (m.path.count > 8192 || (m.path && !rsePinStroke(m.tool))) return nil;
+        if (m.path.count) metadata += 256*(m.path.count+2);
+    }
     if (metadata > budget || crop.size.width*crop.size.height*4 > budget-metadata) return nil;
     NSMutableArray<RSEMark *> *layers = [NSMutableArray arrayWithCapacity:marks.count];
     for (RSEMark *m in marks) {

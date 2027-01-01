@@ -6,8 +6,8 @@ const OPEN: u32 = 2;
 const CLOSED: u32 = 3;
 
 #[no_mangle]
-unsafe extern "C" fn rustshot_editor_smooth(
-    points: *const [f32; 2],
+unsafe extern "C" fn rustshot_editor_smooth_relative(
+    points: *const [f64; 2],
     count: usize,
     kind: u32,
     out: *mut Segment,
@@ -31,7 +31,16 @@ unsafe extern "C" fn rustshot_editor_smooth(
         {
             return 0;
         }
-        let samples: Vec<_> = pairs.iter().map(|&[x, y]| Point { x, y }).collect();
+        // Remove the origin before reducing precision. Moving a stroke into
+        // a cropped pin must not change the fit or the polyline controls.
+        let [ox, oy] = pairs[0];
+        let samples: Vec<_> = pairs
+            .iter()
+            .map(|&[x, y]| Point {
+                x: (x - ox) as f32,
+                y: (y - oy) as f32,
+            })
+            .collect();
         let path = if kind == PEN {
             pencil::fit(&samples)
         } else {
@@ -52,9 +61,9 @@ unsafe extern "C" fn rustshot_editor_smooth(
 mod tests {
     use super::*;
 
-    fn fit(points: &[[f32; 2]], kind: u32, out: &mut [Segment]) -> usize {
+    fn fit(points: &[[f64; 2]], kind: u32, out: &mut [Segment]) -> usize {
         unsafe {
-            rustshot_editor_smooth(
+            rustshot_editor_smooth_relative(
                 points.as_ptr(),
                 points.len(),
                 kind,
@@ -69,15 +78,30 @@ mod tests {
         let points = [[0., 0.], [30., 0.], [30., 30.]];
         let mut out = [Segment::default(); 3];
         assert_eq!(fit(&points, PEN, &mut out), 2);
-        assert_eq!(out[0].end, points[1]);
-        assert_eq!(out[1].end, points[2]);
+        assert_eq!(out[0].end, [30., 0.]);
+        assert_eq!(out[1].end, [30., 30.]);
         assert_eq!(fit(&points, OPEN, &mut out), 2);
         assert_eq!(out[0].cubic, 1);
         assert_eq!(out[0].controls, [5., 0., 25., -5.]);
-        assert_eq!(out[1].end, points[2]);
+        assert_eq!(out[1].end, [30., 30.]);
         assert_eq!(fit(&points, CLOSED, &mut out), 3);
-        assert_eq!(out[2].end, points[0]);
+        assert_eq!(out[2].end, [0., 0.]);
         assert!(out.iter().all(|s| s.cubic == 1));
+    }
+
+    #[test]
+    fn rebasing_a_layered_pin_preserves_subpixel_strokes_and_vertices() {
+        let raw = [[0., 0.], [30.0625, 0.625], [55., 32.125], [86.25, 14.5]];
+        let moved = raw.map(|[x, y]| [x + 2_000_000.25, y - 3_000_000.5]);
+        for kind in [PEN, OPEN] {
+            let mut a = [Segment::default(); 4];
+            let mut b = a;
+            let n = fit(&raw, kind, &mut a);
+            assert!(n > 0);
+            assert_eq!(fit(&moved, kind, &mut b), n);
+            assert_eq!(&a[..n], &b[..n]);
+            assert_eq!(b[n - 1].end, [86.25, 14.5]);
+        }
     }
 
     #[test]
@@ -87,7 +111,7 @@ mod tests {
         assert_eq!(fit(&points, CLOSED, &mut out), 0);
         assert_eq!(fit(&points, 0, &mut out), 0);
         assert_eq!(fit(&points[..2], CLOSED, &mut out), 0);
-        assert_eq!(fit(&[[7., f32::NAN], points[2]], PEN, &mut out), 0);
+        assert_eq!(fit(&[[7., f64::NAN], points[2]], PEN, &mut out), 0);
         assert_eq!(fit(&vec![[0., 1.]; 8195], PEN, &mut out), 0);
         assert_eq!(out, [Segment::default(); 2]);
     }

@@ -26,14 +26,24 @@ static NSRect ecWorkArea(NSScreen *screen) {
 
 // Pick from the full screen frame so a pointer on the Dock or menu bar
 // still names the correct screen. Do not activate a window to query it.
-uint32_t eaclip_pointer_display(void) {
+uint32_t eaclip_tool_pointer(double *local) {
     if (!NSThread.isMainThread) return 0;
     @autoreleasepool {
         NSPoint pointer = NSEvent.mouseLocation;
-        for (NSScreen *screen in NSScreen.screens)
-            if (NSPointInRect(pointer,screen.frame)) return ecScreenNumber(screen);
+        for (NSScreen *screen in NSScreen.screens) {
+            if (!NSPointInRect(pointer,screen.frame)) continue;
+            if (local) {
+                local[0] = pointer.x - NSMinX(screen.frame);
+                local[1] = NSMaxY(screen.frame) - pointer.y;
+            }
+            return ecScreenNumber(screen);
+        }
         return 0;
     }
+}
+
+uint32_t eaclip_pointer_display(void) {
+    return eaclip_tool_pointer(NULL);
 }
 
 // GPUI adds the chosen screen's global origin itself. Convert AppKit's
@@ -138,6 +148,41 @@ void eaclip_prepare_tool_window(void *rawView) {
         if (!NSEqualRects(frame,window.frame)) [window setFrame:frame display:YES animate:NO];
         if (focused && window.firstResponder != view) [window makeFirstResponder:view];
     });
+}
+
+// Retained tools can reopen on another screen. Apply one screen-local
+// rectangle before ordering the window. Never resize inside a GPUI borrow.
+static char ecToolPlacement;
+bool eaclip_place_tool_window(void *rawView, const ECListFrame *requested) {
+    if (!NSThread.isMainThread || !rawView || !requested || !requested->screen) return false;
+    __weak NSView *owner = (__bridge NSView *)rawView;
+    __weak NSWindow *destination = owner.window;
+    if (!destination) return false;
+    ECListFrame frame = *requested;
+    NSObject *ticket = [NSObject new];
+    objc_setAssociatedObject(destination, &ecToolPlacement, ticket, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *w = destination;
+        if (!w || owner.window != w || objc_getAssociatedObject(w,&ecToolPlacement) != ticket) return;
+        objc_setAssociatedObject(w,&ecToolPlacement,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (w.inLiveResize || w.zoomed || (w.styleMask & NSWindowStyleMaskFullScreen)) return;
+        NSScreen *screen = nil;
+        for (NSScreen *candidate in NSScreen.screens) {
+            if (ecScreenNumber(candidate) == frame.screen) { screen = candidate; break; }
+        }
+        // A display may have disconnected since the request was queued.
+        if (!screen) screen = NSScreen.mainScreen;
+        if (!screen) return;
+        NSRect work = ecWorkArea(screen);
+        if (NSIsEmptyRect(work)) return;
+        CGFloat width = MIN(NSWidth(work),MAX(w.minSize.width,frame.width));
+        CGFloat height = MIN(NSHeight(work),MAX(w.minSize.height,frame.height));
+        CGFloat x = NSMinX(screen.frame)+frame.x, y = NSMaxY(screen.frame)-frame.y-height;
+        NSRect rect = NSMakeRect(MAX(NSMinX(work),MIN(x,NSMaxX(work)-width)),
+                                 MAX(NSMinY(work),MIN(y,NSMaxY(work)-height)),width,height);
+        if (!NSEqualRects(w.frame,rect)) [w setFrame:rect display:YES animate:NO];
+    });
+    return true;
 }
 
 bool eaclip_tool_window_resizable(void *rawView) {

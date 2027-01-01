@@ -431,6 +431,31 @@ int rustshot_editor_demo(void) {
         [curve layoutSubtreeIfNeeded];
         if (!curve.picked.smooth || curve.picked.path.count != 4) return 40;
         ecDemoFrame(curve,@"smooth",1,smoothPointer,NO);
+
+        // Render both blend modes on the same synthetic date label. Only
+        // the real property-strip action changes the selected highlight.
+        RSECanvas *ink = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
+        ink.overlay = YES;
+        ink.source = v.source;
+        window.contentView = ink;
+        [ink configure];
+        ink.selection = NSMakeRect(76,42,1048,568);
+        ink.tool = RSEEdit;
+        RSEMark *dateBox = rseEffectFixture(RSEHighlightBox,NSMakePoint(115,339),NSMakePoint(431,408));
+        dateBox.colour = ecPosterInk(0xffd43b);
+        dateBox.blend = RSEBlendMultiply;
+        dateBox.opacity = @100;
+        [ink commit:dateBox];
+        [ink refresh];
+        for (int mode=0;mode<2;++mode) {
+            [ink layoutSubtreeIfNeeded];
+            RSEBarButton *active = (RSEBarButton *)[ink visibleCommand:mode ? RSEBarAlpha : RSEBarMultiply];
+            if (!active.enabled || !active.selectedTool || !active.image ||
+                ink.picked.blend != (mode ? RSEBlendAlpha : RSEBlendMultiply)) return 41;
+            NSPoint center = NSMakePoint(NSMidX(active.bounds),NSMidY(active.bounds));
+            ecDemoFrame(ink,@"blend",mode,[active convertPoint:center toView:ink],NO);
+            if (!mode) [ink pressStripButton:(RSEBarButton *)[ink visibleCommand:RSEBarAlpha]];
+        }
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);

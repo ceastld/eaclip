@@ -7,6 +7,7 @@ use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
 use crate::menu::ContextMenuPopup;
 use crate::native_dialog::PathPicker;
+use crate::panel::macos_paths::picked_paths;
 use crate::view::macos_return_ui::{FavoriteStamp, HoverOffer, HoverRow, Mode, Selection};
 use cliphost_core::host::{MacClipboardFavorite, NativeClipboardActionRequest};
 use cliphost_core::macos_file_preview::Kind;
@@ -410,33 +411,6 @@ fn clipboard_draft(text: Option<String>) -> Result<String, &'static str> {
         ));
     }
     Ok(text)
-}
-
-fn picked_paths(reply: Value, folder: bool) -> Result<Vec<String>, String> {
-    if reply["cancelled"] == true {
-        return Ok(Vec::new());
-    }
-    let invalid = || tr("无法读取所选路径。", "Unable to read the selected paths.").to_string();
-    let paths = if folder {
-        vec![reply["path"].as_str().ok_or_else(invalid)?.to_owned()]
-    } else {
-        serde_json::from_value::<Vec<String>>(reply["paths"].clone()).map_err(|_| invalid())?
-    };
-    // Native batches accept at most 50 entries. Never silently
-    // drop a tail or send a relative or trimmed path to the wrong location.
-    if paths.len() > 50 {
-        return Err(tr(
-            "请一次选择不超过 50 项。",
-            "Select up to 50 items at a time.",
-        )
-        .into());
-    }
-    if paths.iter().any(|path| {
-        !std::path::Path::new(path).is_absolute() || path.trim() != path || path.contains('\0')
-    }) {
-        return Err(invalid());
-    }
-    Ok(paths)
 }
 
 pub(crate) enum CaptureTarget {

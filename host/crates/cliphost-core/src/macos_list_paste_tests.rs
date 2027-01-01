@@ -43,6 +43,279 @@ fn capture(
     )
 }
 
+mod panel_copy {
+    use super::*;
+    use crate::panel::{DETACHED_ORPHANS_FOLDER_ID as ORPHANS, ROOT_FOLDER_ID as ROOT};
+
+    fn page(host: &HostState, folder: &str) {
+        host.set_panel_web_view_ready(true);
+        host.set_panel_hwnd(909);
+        let mut inner = host.inner.lock();
+        inner.window_visible = false;
+        inner.ui.clipboard_route = "/gallery".into();
+        inner.ui.panel_visible = true;
+        inner.ui.panel_folder_id = Some(folder.into());
+        inner.ui.panel_no_focus_session = true;
+        inner.ui.panel_fake_focus = true;
+        inner.last_non_host_fg = 0;
+        inner.config.mask_sensitive_text = false;
+    }
+
+    fn text(value: &str, parent: Option<&str>) -> FavorRecord {
+        FavorRecord::from_clip(&ClipRecord::new_text(value, "panel"), parent.map(String::from))
+    }
+
+    fn capture_page(
+        host: &HostState,
+        ids: &[String],
+        revision: &str,
+    ) -> Result<(Selection, Vec<ClipRecord>), String> {
+        Selection::panel(host, ids, revision, &host.capture_native_panel_action(None)?)
+    }
+
+    #[test]
+    fn macos_panel_copy_binds_direct_members_shared_edges_and_selection_order() {
+        let (_root, host) = fixture();
+        let mut folder = HostState::new_favor_folder("Panel".into(), None);
+        let other = HostState::new_favor_folder("Other".into(), None);
+        let child = HostState::new_favor_folder("Child".into(), Some(folder.id.clone()));
+        let mut plain = text("甲", Some(&folder.id));
+        plain.execute_param = "never run this".into();
+        let shared = text("乙", Some(&other.id));
+        let sibling = text("丙", Some(&other.id));
+        let nested = text("丁", Some(&child.id));
+        let mut action = text("command", Some(&folder.id));
+        action.kind = ClipKind::CmdClipItem;
+        folder.children = vec![shared.id.clone()];
+        for item in [&folder, &other, &child, &plain, &shared, &sibling, &nested, &action] {
+            host.store().lock().insert_favor(item).unwrap();
+        }
+        // Older databases can have only the ParentId edge for some rows.
+        let mut stored = host.store().lock().get_favor(&folder.id).unwrap();
+        stored.children = vec![shared.id.clone()];
+        host.store().lock().save_favor(&stored).unwrap();
+        page(&host, &folder.id);
+        let tree = host.favor_tree().unwrap();
+        let revision = tree["dragRevision"].as_str().unwrap();
+        assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+        assert!(tree["childrenById"][folder.id.as_str()]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_str() == Some(plain.id.as_str())));
+        let ids = [plain.id.clone(), shared.id.clone()];
+        let (first, rows) = capture_page(&host, &ids, revision).unwrap();
+        assert_eq!(rows[0].body_text.as_deref(), Some("甲"));
+        assert_eq!(rows[1].body_text.as_deref(), Some("乙"));
+        first.verify(&host).unwrap();
+        let mut reversed = ids.clone();
+        reversed.reverse();
+        let (second, rows) = capture_page(&host, &reversed, revision).unwrap();
+        assert!(!first.current(&host));
+        assert_ne!(first.revision, second.revision);
+        assert_eq!(rows[0].body_text.as_deref(), Some("乙"));
+        assert_eq!(rows[1].body_text.as_deref(), Some("甲"));
+        assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+        for invalid in [&sibling.id, &nested.id, &child.id, &action.id, &plain.id] {
+            let bad = [plain.id.clone(), invalid.clone()];
+            assert!(capture_page(&host, &bad, revision).is_err());
+        }
+        assert!(capture_page(&host, &[], revision).is_err());
+        assert!(capture_page(&host, &ids, "old revision").is_err());
+        let mut changed = host.store().lock().get_favor(&other.id).unwrap();
+        changed.name = "Different tree".into();
+        host.store().lock().save_favor(&changed).unwrap();
+        assert!(capture_page(&host, &ids, revision).is_err());
+    }
+
+    #[test]
+    fn macos_panel_copy_supports_unfiled_favorites_without_a_folder_and_rejects_overflow() {
+        let (_root, host) = fixture();
+        let mut ids = Vec::new();
+        for i in 0..51 {
+            let row = text(&format!("item {i}"), None);
+            host.store().lock().insert_favor(&row).unwrap();
+            ids.push(row.id);
+        }
+        let revision = host.favorite_drag_revision().unwrap();
+        for folder in [ROOT, ORPHANS] {
+            page(&host, folder);
+            let (selection, rows) = capture_page(&host, &ids[..50], &revision).unwrap();
+            assert_eq!(rows.len(), 50);
+            assert_eq!(rows[49].id, ids[49]);
+            selection.verify(&host).unwrap();
+            assert!(capture_page(&host, &ids, &revision).is_err());
+        }
+        let mut folder = HostState::new_favor_folder("Explicit edge".into(), None);
+        folder.children = vec![ids[0].clone()];
+        let child = text("child", Some(&folder.id));
+        host.store().lock().insert_favor(&folder).unwrap();
+        host.store().lock().insert_favor(&child).unwrap();
+        let revision = host.favorite_drag_revision().unwrap();
+        page(&host, ORPHANS);
+        capture_page(&host, &ids[..1], &revision).unwrap();
+        assert!(capture_page(&host, &[child.id], &revision).is_err());
+        page(&host, ROOT);
+        assert!(capture_page(&host, &ids[..1], &revision).is_err());
+        let (checked, _) = capture_page(&host, &ids[1..2], &revision).unwrap();
+        // Root ordering lives outside SQLite and must participate in the guard.
+        let (path, mut favor) = {
+            let inner = host.inner.lock();
+            (inner.paths.configs.join("FavorConfig.json"), inner.extras.favor.clone())
+        };
+        favor.root_children = vec![folder.id];
+        save_json(&path, &favor).unwrap();
+        assert!(checked.verify(&host).is_err());
+    }
+
+    #[test]
+    fn macos_panel_copy_retires_masked_queued_closed_and_navigated_sessions() {
+        let (_root, host) = fixture();
+        let row = text("copy me", None);
+        host.store().lock().insert_favor(&row).unwrap();
+        let ids = [row.id];
+        let revision = host.favorite_drag_revision().unwrap();
+        page(&host, ROOT);
+        let capture = |request: &NativePanelPasteRequest| {
+            Selection::panel(&host, &ids, &revision, request)
+        };
+        let request = || host.capture_native_panel_action(None).unwrap();
+        let old = request();
+        let (accepted, _) = capture(&old).unwrap();
+        host.inner.lock().config.mask_sensitive_text = true;
+        let masked = request();
+        assert!(capture(&masked).is_err() && !accepted.current(&host));
+        {
+            let mut inner = host.inner.lock();
+            inner.config.mask_sensitive_text = false;
+            inner.macos_mask_epoch += 2;
+        }
+        assert!(capture(&masked).is_err() && capture(&old).is_err());
+        let before = request();
+        let (accepted, _) = capture(&before).unwrap();
+        let generation = host.inner.lock().chrome_presentation_epochs[1];
+        assert!(host.apply_native_panel_page(generation, 909, true, "another-folder"));
+        assert!(host.apply_native_panel_page(generation, 909, false, ROOT));
+        assert!(!accepted.current(&host) && capture(&before).is_err());
+        let before = request();
+        host.apply_panel_hide();
+        assert!(capture(&before).is_err());
+        page(&host, ROOT);
+        assert!(capture(&before).is_err());
+        let (accepted, _) = capture(&request()).unwrap();
+        host.set_panel_web_view_ready(false);
+        host.set_panel_web_view_ready(true);
+        assert!(!accepted.current(&host));
+        while host.take_chrome_task().is_some() {}
+        host.enqueue_chrome(ChromeCommand::PanelNavKey("Enter"));
+        let task = host.take_chrome_task().unwrap();
+        let queued = host.capture_native_panel_action(Some(task)).unwrap();
+        assert!(capture(&queued).is_err());
+        let (mut accepted, _) = capture(&request()).unwrap();
+        accepted.deadline = Instant::now();
+        assert!(!accepted.current(&host));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_panel_copy_private_board_does_not_paste_or_follow_a_new_page() {
+        let (_root, host) = fixture();
+        let a = text("first", None);
+        let b = text("second", None);
+        host.store().lock().insert_favor(&a).unwrap();
+        host.store().lock().insert_favor(&b).unwrap();
+        let ids = [b.id, a.id];
+        page(&host, ROOT);
+        host.panel_show(&json!({})).unwrap();
+        assert_eq!(host.panel_native_snapshot()["folderId"], ORPHANS);
+        let revision = host.favorite_drag_revision().unwrap();
+        let generation = host.inner.lock().chrome_presentation_epochs[1];
+        assert!(host.apply_native_panel_page(generation, 909, false, ROOT));
+        let old = host.capture_native_panel_action(None).unwrap();
+        assert!(host.apply_native_panel_page(generation, 909, true, ORPHANS));
+        assert_eq!(host.panel_native_snapshot()["folderId"], ORPHANS);
+        assert!(Selection::panel(&host, &ids, &revision, &old).is_err());
+        assert!(host
+            .macos_copy_panel_favorites(&ids, &revision, 0, &old)
+            .is_err());
+        let plan = || {
+            let (selection, rows) = capture_page(&host, &ids, &revision).unwrap();
+            MacListPaste::prepare(&host, selection, &rows).unwrap()
+        };
+        let prepared = plan();
+        let version = prepared.version;
+        prepared.copy_panel(&host, version).unwrap();
+        assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+        assert!(host.panel_native_snapshot()["visible"].as_bool().unwrap());
+        let bad = plan();
+        let wrong = bad.version + (1_i64 << 32);
+        assert!(bad.copy_panel(&host, wrong).is_err());
+        assert!(plan()
+            .deliver(
+                &host,
+                &AtomicBool::new(false),
+                || panic!("copy must not begin paste"),
+                |_, _, _| panic!(),
+            )
+            .is_err());
+        let changed = plan();
+        let version = changed.version;
+        host.inner.lock().macos_mask_epoch += 2;
+        assert!(changed.copy_panel(&host, version).is_err());
+        let closed = plan();
+        let version = closed.version;
+        host.apply_panel_hide();
+        assert!(closed.copy_panel(&host, version).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_panel_copy_private_board_preserves_managed_images_and_checked_file_urls() {
+        use std::fs;
+        let (root, host) = fixture();
+        page(&host, ORPHANS);
+        let path = root.path().join("example.txt");
+        fs::write(&path, "file").unwrap();
+        let mut file = text("file", None);
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec![path.to_string_lossy().into_owned()];
+        let mut image = text("image", None);
+        image.kind = ClipKind::ImageClipItem;
+        let dir = host.inner.lock().paths.image_temp.clone();
+        fs::create_dir_all(&dir).unwrap();
+        let asset = dir.join("panel.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(&asset, png.get_ref()).unwrap();
+        image.image_path = Some(asset.to_string_lossy().into_owned());
+        let words = text("words", None);
+        for row in [&image, &words, &file] {
+            host.store().lock().insert_favor(row).unwrap();
+        }
+        let ids = [image.id, words.id, file.id];
+        let revision = host.favorite_drag_revision().unwrap();
+        let plan = || {
+            let (selection, rows) = capture_page(&host, &ids, &revision)?;
+            MacListPaste::prepare(&host, selection, &rows)
+        };
+        let ok = plan().unwrap();
+        let version = ok.version;
+        ok.copy_panel(&host, version).unwrap();
+        let stale = plan().unwrap();
+        let version = stale.version;
+        fs::rename(&path, root.path().join("old.txt")).unwrap();
+        fs::write(&path, "file").unwrap();
+        assert!(stale.copy_panel(&host, version).is_err());
+        let changed = plan().unwrap();
+        let version = changed.version;
+        fs::write(&asset, "replacement").unwrap();
+        assert!(changed.copy_panel(&host, version).is_err());
+        assert!(plan().is_err());
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod outgoing {
     use super::*;

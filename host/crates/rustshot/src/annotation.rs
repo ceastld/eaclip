@@ -40,13 +40,8 @@ impl Tool {
 
 pub use crate::geometry::{distance_to_segment, Bounds, Point};
 
-/// 旧样式缺少该字段时保留半透明合成；新工具默认值由 ToolPresets 决定。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HighlighterBlend {
-    #[default]
-    Alpha,
-    Multiply,
-}
+pub use crate::highlighter_blend::HighlighterBlend;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HighlighterShape {
     #[default]
@@ -1034,36 +1029,17 @@ impl Annotation {
         }
     }
     pub fn node_insertion(&self, p: Point, tolerance: f32) -> Option<(usize, Point)> {
-        let p = self.to_local(p);
-        if self.tool != Tool::Polyline || self.points.iter().any(|v| v.distance(p) <= tolerance) {
+        if self.tool != Tool::Polyline {
             return None;
         }
-        self.local_vector_path()
-            .spans
-            .iter()
-            .enumerate()
-            .flat_map(|(i, span)| {
-                crate::vector_path::VectorPath {
-                    spans: vec![*span],
-                    ..Default::default()
-                }
-                .flattened()
-                .into_iter()
-                .map(move |(a, b)| {
-                    let (dx, dy) = (b.x - a.x, b.y - a.y);
-                    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy)
-                        / (dx * dx + dy * dy).max(0.0001))
-                    .clamp(0., 1.);
-                    let q = Point {
-                        x: a.x + t * dx,
-                        y: a.y + t * dy,
-                    };
-                    (i + 1, q, p.distance(q))
-                })
-            })
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .filter(|(_, _, d)| *d <= tolerance + self.style.width / 2.)
-            .map(|(i, q, _)| (i, q))
+        crate::polyline_vertices::insertion(
+            &self.points,
+            self.style.polyline_smooth,
+            self.style.filled,
+            self.to_local(p),
+            tolerance,
+            self.style.width,
+        )
     }
     pub fn segments(&self) -> Vec<(Point, Point)> {
         let segments = self.local_segments();

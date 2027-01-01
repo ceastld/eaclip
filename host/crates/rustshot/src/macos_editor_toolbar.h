@@ -3,6 +3,8 @@
 // Stable IDs are saved per user. AppKit tags, localized captions, grouping's
 // preferred tools and the active editor selection are all session-local.
 enum { RSEToolbarMore = 48000 };
+enum { RSEBarDeleteVertex = 48100 };
+enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator,
        RSEBarOpen, RSEBarFit, RSEBarActual, RSEBarZoomOut, RSEBarZoomIn, RSEBarScale,
        RSEBarReset, RSEBarDimensions, RSEBarChevron,
@@ -122,6 +124,8 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEObjects):@"layers", @(RSEBarOpen):@"folder", @(RSEBarFit):@"fit",
             @(RSEBarChevron):@"chevron-up", @(RSEApplyPin):@"confirm",
             @(RSEBarSmooth):@"smooth",
+            @(RSEBarDeleteVertex):@"delete-vertex",
+            @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),
             @(RSEBarItalic):rseGlyphName(RSEBarItalic,NO), @(RSEBarUnderline):rseGlyphName(RSEBarUnderline,NO),
             @(RSEBarStrike):rseGlyphName(RSEBarStrike,NO)

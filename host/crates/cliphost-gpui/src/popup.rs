@@ -57,13 +57,23 @@ pub(crate) fn focus(window: &Window) -> Result<(), String> {
     super::set_no_activate(window, false).and_then(|_| super::activate(window))
 }
 
+/// Borrow the current AppKit view only for this call on the UI thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_view<T>(window: &Window, call: impl FnOnce(*mut std::ffi::c_void) -> T) -> Option<T> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(app) = handle.as_raw() else {
+        return None;
+    };
+    Some(call(app.ns_view.as_ptr()))
+}
+
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 pub(crate) use native::*;
 
 #[cfg(all(target_os = "macos", feature = "fusion"))]
 mod native {
     use super::*;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
 
     #[derive(Default, Debug, Clone, Copy)]
@@ -101,14 +111,6 @@ mod native {
         fn eaclip_popup_pointer(view: *mut c_void) -> i32;
         fn eaclip_popup_regions(view: *mut c_void, rects: *const f32, count: usize) -> bool;
         fn eaclip_popup_focus(view: *mut c_void) -> bool;
-    }
-
-    pub(crate) fn with_view<T>(window: &Window, call: impl FnOnce(*mut c_void) -> T) -> Option<T> {
-        let handle = HasWindowHandle::window_handle(window).ok()?;
-        let RawWindowHandle::AppKit(app) = handle.as_raw() else {
-            return None;
-        };
-        Some(call(app.ns_view.as_ptr()))
     }
 
     fn unavailable() -> String {

@@ -38,6 +38,8 @@ fn main() -> anyhow::Result<()> {
                     | "--source-fixture"
                     | "--gallery-fixture"
                     | "--resize-fixture"
+                    | "--panel-fixture"
+                    | "--panel-smoke"
                     | "--flow-fixture"
                     | "--shot-gallery-fixture"
                     | "--shot-pins-fixture"
@@ -122,6 +124,30 @@ fn main() -> anyhow::Result<()> {
         "Unexpected workspace host state"
     );
     let tokens = DesignTokens::from_json(TOKENS_JSON).map_err(anyhow::Error::msg)?;
+    if matches!(args[0].as_str(), "--panel-fixture" | "--panel-smoke") {
+        ensure!(!dark, "Use the light panel fixture");
+        let smoke = args[0] == "--panel-smoke";
+        Application::new().with_assets(DesignAssets).run(move |cx| {
+            capture::install(&host, Rc::new(Cell::new(false)), |_, _| {}, cx);
+            cx.activate(true);
+            cx.spawn(async move |cx| {
+                let (width, height) = cliphost_gpui::panel::exercise_mac_panel(
+                    host.clone(), tokens, smoke, cx,
+                ).await;
+                assert!(isolated(&host));
+                if !smoke {
+                    fs::write(&report, json!({
+                        "fixture": "panel", "session": args[2], "isolated": true,
+                        "pid": std::process::id(), "width": width, "height": height,
+                        "language": i18n::displayed_language().wire_name(), "theme": args[1],
+                    }).to_string()).unwrap();
+                    Timer::after(Duration::from_secs(10)).await;
+                }
+                cx.update(|app| app.quit()).ok();
+            }).detach();
+        });
+        return Ok(());
+    }
     if matches!(
         args[0].as_str(),
         "--list-fixture" | "--source-fixture" | "--gallery-fixture"

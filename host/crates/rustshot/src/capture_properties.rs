@@ -1024,15 +1024,9 @@ impl CaptureView {
                               _: &mut gpui::Window,
                               _: &mut Context<CaptureView>| {
                             let mut s = v.editor.style;
-                            if s.highlighter_blend == blend {
-                                return;
+                            if s.highlighter_blend.switch_to(blend, &mut s.opacity) {
+                                v.editor.set_style(s);
                             }
-                            s.highlighter_blend = blend;
-                            s.opacity = match blend {
-                                HighlighterBlend::Alpha => 96. / 255.,
-                                HighlighterBlend::Multiply => 1.,
-                            };
-                            v.editor.set_style(s);
                         },
                     )
                         as Box<

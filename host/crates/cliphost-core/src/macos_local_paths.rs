@@ -1,6 +1,8 @@
 //! Mac local file access. Finder selection itself only stores references.
 //! Reading a preview requires a separate action and the original metadata pin.
-use super::{favor_from_path_kind, tr, HostState, NativeClipboardActionRequest};
+use super::{
+    favor_from_path_kind, tr, HostState, NativeClipboardActionRequest, NativePickerWindowRequest,
+};
 use crate::{model::FavorRecord, AppStore, StoreError};
 use serde_json::{json, Value};
 use std::{
@@ -308,6 +310,9 @@ struct Selection {
 
 impl Selection {
     fn prepare(paths: &[String], directory: bool, parent: Option<String>) -> Result<Self, String> {
+        if directory && paths.len() != 1 {
+            return Err(unavailable());
+        }
         let handles = pin_paths(paths, Some(directory))?;
         let items = paths
             .iter()
@@ -337,6 +342,37 @@ impl HostState {
         revision: &str,
         ticket: &NativeClipboardActionRequest,
     ) -> Result<Value, String> {
+        self.macos_add_picked_paths(paths, directory, parent, revision, || {
+            self.is_native_clipboard_action_current(ticket)
+        })
+    }
+
+    /// The detached panel has its own presentation. Opening the system sheet
+    /// can change focus without invalidating the panel or its destination.
+    pub fn macos_panel_add_paths(
+        &self,
+        paths: &[String],
+        directory: bool,
+        parent: &str,
+        revision: &str,
+        ticket: &NativePickerWindowRequest,
+    ) -> Result<Value, String> {
+        self.macos_add_picked_paths(paths, directory, Some(parent), revision, || {
+            !parent.is_empty()
+                && parent.trim() == parent
+                && !revision.is_empty()
+                && self.native_picker_window_is_current(ticket)
+        })
+    }
+
+    fn macos_add_picked_paths(
+        &self,
+        paths: &[String],
+        directory: bool,
+        parent: Option<&str>,
+        revision: &str,
+        current: impl Fn() -> bool,
+    ) -> Result<Value, String> {
         let changed = || {
             tr(
                 "收藏列表已变化，请重新选择。",
@@ -347,7 +383,7 @@ impl HostState {
         if crate::NATIVE_ACCEPTANCE_BUILD
             || !self.native_path_dialogs_enabled()
             || std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() == Ok("1")
-            || !self.is_native_clipboard_action_current(ticket)
+            || !current()
         {
             return Err(changed());
         }
@@ -357,9 +393,7 @@ impl HostState {
             directory,
             self.resolve_optional_favor_parent(parent)?,
         )?;
-        if self.favorite_drag_revision()? != revision
-            || !self.is_native_clipboard_action_current(ticket)
-        {
+        if self.favorite_drag_revision()? != revision || !current() {
             return Err(changed());
         }
         selected
@@ -463,6 +497,25 @@ mod tests {
             .save(&db)
             .unwrap();
         assert_eq!(db.list_favors().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn macos_panel_picker_accepts_only_one_folder_and_stores_an_orphan_reference() {
+        let root = scratch();
+        let db = AppStore::open(&root.path().join("userdata.db")).unwrap();
+        let children = ["first", "second"].map(|name| {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+        assert!(Selection::prepare(&children, true, None).is_err());
+        assert!(Selection::prepare(&children[..1], false, None).is_err());
+        let one = Selection::prepare(&children[..1], true, None).unwrap();
+        one.save(&db).unwrap();
+        let stored = db.get_favor(&one.items[0].id).unwrap();
+        assert_eq!(stored.parent_id, None);
+        assert_eq!(stored.file_paths.as_slice(), &children[..1]);
+        assert_eq!(db.list_favors().unwrap().len(), 1);
     }
 
     #[test]

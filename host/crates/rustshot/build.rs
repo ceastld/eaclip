@@ -9,6 +9,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_parameter.h");
         println!("cargo:rerun-if-changed=src/macos_editor_typography.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smooth.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_blend.h");
         println!("cargo:rerun-if-changed=src/macos_language.h");
         println!("cargo:rerun-if-changed=src/macos_record_overlay.h");
         println!("cargo:rerun-if-changed=src/macos_record_store.h");
@@ -51,9 +52,12 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_document.h");
         println!("cargo:rerun-if-changed=src/macos_editor_groups.h");
         println!("cargo:rerun-if-changed=src/macos_editor_text_style.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_text_selection.h");
         println!("cargo:rerun-if-changed=src/macos_editor_resize.h");
         println!("cargo:rerun-if-changed=src/macos_editor_smart.h");
         println!("cargo:rerun-if-changed=src/macos_editor_eraser.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_vertices.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_vertices_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_lasso.h");
         println!("cargo:rerun-if-changed=src/macos_editor_toolbar.h");
         println!("cargo:rerun-if-changed=src/macos_editor_strip.h");
@@ -97,6 +101,7 @@ fn main() {
             "Foundation",
             "CoreFoundation",
             "CoreGraphics",
+            "CoreText",
             "ImageIO",
             "ScreenCaptureKit",
             "Vision",

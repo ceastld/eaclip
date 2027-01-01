@@ -314,6 +314,7 @@ typedef struct {
 @property NSUInteger level; // lens magnification or shared spotlight dimming percent
 @property(strong) NSColor *colour;
 @property(copy) NSNumber *opacity; // Percent. Nil preserves the tool's original default.
+@property uint32_t blend; // 0 keeps old marks and generated highlights unchanged.
 @property(strong) NSMutableArray<NSValue *> *path;
 @property BOOL smooth;
 @property(strong) id penFit;
@@ -360,6 +361,7 @@ typedef struct {
     m.level = self.level;
     m.colour = self.colour;
     m.opacity = self.opacity;
+    m.blend = self.blend;
     m.path = self.path;
     m.smooth = self.smooth;
     m.penFit = self.penFit;
@@ -578,7 +580,7 @@ static NSString *rseTextLines(NSString *text) {
 // Layout is in source pixels. Only explicit line breaks survive the sheet.
 // Each draw (including background export) owns its own immutable font/style.
 typedef void (^RSETextLine)(NSString *line, NSDictionary *style, CGRect local);
-static CGSize rseTextLayout(RSEMark *m, RSETextLine visit) {
+static CGSize rseTextRows(RSEMark *m, BOOL includeEmpty, RSETextLine visit) {
     NSDictionary *style = rseLabelStyle(m);
     NSFont *font = style[NSFontAttributeName];
     CGFloat overhang = m.italic ? ceil(font.pointSize*.2) : 0;
@@ -601,10 +603,14 @@ static CGSize rseTextLayout(RSEMark *m, RSETextLine visit) {
         CGFloat align = m.alignment == NSTextAlignmentRight ? 1 : (m.alignment == NSTextAlignmentCenter ? .5 : 0);
         for (NSUInteger i=0; i<lines.count; i++) {
             CGFloat w = widths[i].doubleValue;
-            if (w > 0) visit(lines[i],style,CGRectMake((width-w)*align,i*height,w+overhang,height));
+            if (w > 0 || includeEmpty)
+                visit(lines[i],style,CGRectMake((width-w)*align,i*height,w+overhang,height));
         }
     }
     return CGSizeMake(width+overhang,height*lines.count);
+}
+static CGSize rseTextLayout(RSEMark *m, RSETextLine visit) {
+    return rseTextRows(m,NO,visit);
 }
 
 #import "macos_editor_text_style.h"
@@ -1041,16 +1047,25 @@ static void rsePaintFillStroke(CGContextRef c, RSEMark *m) {
     CGContextStrokePath(c);
 }
 
-static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
+static void rsePaintMark(CGContextRef c, RSEMark *m, BOOL allowSample, CGImageRef alphaSource) {
     NSUInteger opacity = rseMarkOpacity(m);
     if (!opacity) return;
+    BOOL multiply = rseHighlighter(m.tool) && m.blend == RSEBlendMultiply;
+    CGFloat alpha = opacity/100.;
+    if (rseHighlighter(m.tool) && m.blend == RSEBlendAlpha) {
+        RSEBlendStyle style = rustshot_highlighter_style(RSEBlendAlpha);
+        if (opacity == style.percent) alpha = style.alpha; // 96/255, displayed as 38%
+    }
     // Fill + stroke, arrowheads and badges must fade as a single object.
     // Reuse the partial eraser's bounded group instead of stacking layers.
     BOOL compound = m.tool == RSENumber || m.tool == RSEText || m.tool == RSEArrow ||
         (m.tool != RSEHighlightBox && rseFigureFilled(m));
-    BOOL isolate = (m.cut || (compound && opacity < 100)) && !rseProtected(m) && rseLayer(m) == 2;
+    BOOL isolate = (alphaSource || m.cut || (compound && opacity < 100)) && !rseProtected(m) && rseLayer(m) == 2;
     CGContextSaveGState(c);
-    CGContextSetAlpha(c,opacity/100.);
+    CGContextSetAlpha(c,alpha);
+    // Multiply the visible backdrop. Never paint an RGB copy of the desktop
+    // over an earlier mask, fill, lens, watermark or other annotation.
+    if (multiply) CGContextSetBlendMode(c,kCGBlendModeMultiply);
     if (isolate) {
         CGRect clip = CGRectIntersection(CGContextGetClipBoundingBox(c),CGRectInset(rseInkBounds(m),-4,-4));
         if (CGRectIsEmpty(clip)) { CGContextRestoreGState(c); return; }
@@ -1150,9 +1165,33 @@ static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
     CGContextRestoreGState(c);
     if (isolate) {
         if (m.cut) rseClearCuts(c,m);
+        if (alphaSource) {
+            // Use only coverage, never source RGB. Quartz multiply by itself
+            // would otherwise turn transparent parts of an image yellow.
+            CGContextSaveGState(c);
+            CGContextSetBlendMode(c,kCGBlendModeDestinationIn);
+            rseImage(c,alphaSource,CGRectMake(0,0,CGImageGetWidth(alphaSource),CGImageGetHeight(alphaSource)));
+            CGContextRestoreGState(c);
+        }
         CGContextEndTransparencyLayer(c);
     }
     CGContextRestoreGState(c);
+}
+
+static void rseMark(CGContextRef c, RSEMark *m, BOOL allowSample) {
+    rsePaintMark(c,m,allowSample,NULL);
+}
+
+static CGImageRef rseHighlightAlpha(CGImageRef source, RSEMark *m,
+                                    NSArray<RSEMark *> *marks, RSEMark *draft) {
+    if (!source || !rseHighlighter(m.tool) || m.blend != RSEBlendMultiply) return NULL;
+    CGImageAlphaInfo info = CGImageGetAlphaInfo(source);
+    if (info == kCGImageAlphaNone || info == kCGImageAlphaNoneSkipFirst || info == kCGImageAlphaNoneSkipLast)
+        return NULL;
+    // Even alpha may reveal a silhouette. Across a protected region use
+    // only the composited backdrop and keep all protected pixels in place.
+    CGRect bounds = CGRectIntegral(CGRectInset(rseInkBounds(m),-4,-4));
+    return rseTouchesMask(bounds,marks,draft) ? NULL : source;
 }
 
 enum { RSELightLimit = 64, RSELensLimit = 16 };
@@ -1277,7 +1316,8 @@ static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks
     if (isolate && shape) CGContextRestoreGState(c);
     if (isolate) CGContextEndTransparencyLayer(c);
     for (RSEMark *mark in marks) if (mark.tool != RSECover && rseLayer(mark) == 2)
-        rseMark(c,mark,mark.mosaic && rseFilterSafe(mark,crop,shape,marks,draft));
+        rsePaintMark(c,mark,mark.mosaic && rseFilterSafe(mark,crop,shape,marks,draft),
+                     rseHighlightAlpha(source,mark,marks,draft));
     if (draft.tool == RSEFillBrush) {
         CGContextSaveGState(c);
         CGContextClipToRect(c,crop);
@@ -1294,7 +1334,7 @@ static void rseDraw(CGContextRef c, CGImageRef source, NSArray<RSEMark *> *marks
     } else if (draft && rseLayer(draft) == 2) {
         CGContextSaveGState(c);
         if (rseFilter(draft.tool)) CGContextClipToRect(c,crop);
-        rseMark(c,draft,NO);
+        rsePaintMark(c,draft,NO,rseHighlightAlpha(source,draft,marks,draft));
         CGContextRestoreGState(c);
     }
     // A solid cover stays above all cached effects and in-progress strokes.
@@ -1996,7 +2036,7 @@ typedef struct {
     NSTimeInterval time;
 } RSEFinishClick;
 
-@class RSEMarquee;
+@class RSEMarquee, RSETextPress, RSEVertexChoice;
 #import "macos_editor_loupe.h"
 
 @interface RSECanvas : NSView <NSWindowDelegate>
@@ -2016,6 +2056,7 @@ typedef struct {
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
 @property(strong) RSEMarquee *marquee;
+@property(strong) RSETextPress *textPress;
 @property BOOL bending, dashed;
 @property RSEGrip resizeGrip;
 @property NSUInteger cornerGrab; // Local corner index + 1, independent of resize handles.
@@ -2025,6 +2066,7 @@ typedef struct {
 @property BOOL figureFilled;
 @property RSEBoxCorners boxCorners;
 @property NSUInteger movingVertex; // selected polyline vertex index + 1
+@property(strong) RSEVertexChoice *chosenVertex;
 @property(strong) NSMutableArray<NSValue *> *vertexRedo;
 @property(strong) NSTrackingArea *vertexTracking;
 @property(strong) NSTrackingArea *eraseTracking;
@@ -2130,6 +2172,9 @@ typedef struct {
 - (BOOL)containsSelectedPoint:(NSPoint)point;
 - (void)finishPolyline:(BOOL)commit;
 - (void)editVertices:(RSETool)action;
+- (BOOL)canEditObjects;
+- (BOOL)showVertex:(CGPoint)p radius:(CGFloat)radius;
+- (void)replacePicks:(NSArray<RSEMark *> *)next;
 - (void)dragPickTo:(NSPoint)p shift:(BOOL)shift;
 - (void)finishDrag:(BOOL)commit;
 - (void)cancelSmart;
@@ -2367,7 +2412,9 @@ static BOOL rseCopyString(NSString *text) {
 
 #import "macos_editor_find.h"
 #import "macos_editor_groups.h"
+#import "macos_editor_text_selection.h"
 #import "macos_editor_document.h"
+#import "macos_editor_vertices.h"
 #import "macos_editor_recognition_actions.h"
 
 // Use the same conservative coverage test as grouping, before AND after a
@@ -2483,7 +2530,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (rsepInk(tool)) {
         self.colourIndex = [s[@"palette"] unsignedIntegerValue];
         self.sample = self.canvasInk ?: (s[@"rgb"] ? rseRGBColour([s[@"rgb"] unsignedIntValue]) : nil);
-        if (rseHighlighter(tool)) self.highlighterOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 35;
+        if (rseHighlighter(tool)) {
+            RSEBlendStyle blend = rustshot_highlighter_style(rseBlendMode(s));
+            self.highlighterOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : blend.percent;
+            if (!s && !self.sample) self.sample = rseRGBColour(blend.rgb);
+        }
         else self.inkOpacity = s[@"opacity"] ? [s[@"opacity"] unsignedIntegerValue] : 100;
     }
     if (rseArrowTool(tool)) {
@@ -2627,7 +2678,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.lasso) { [self invoke:RSECancel]; return NO; }
     if (self.smartPass) { [self cancelSmart]; return NO; }
     if (self.eraseJob) { [self finishErase:NO]; return NO; }
-    if (self.resizeGrip || self.cornerGrab) { [self finishDrag:NO]; return NO; }
+    if (self.resizeGrip || self.cornerGrab || self.textPress || self.movingVertex) {
+        [self finishDrag:NO];
+        return NO;
+    }
     if (self.draft.tool == RSEPolyline) { [self finishPolyline:NO]; return NO; }
     if (self.stitchJob || self.stitchBase || [(RSEWindow *)sender parked].hasResultEdits) {
         [self invoke:RSECancel];
@@ -2652,7 +2706,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     if (self.draft.tool == RSEFillBrush) [self invoke:RSECancel];
     if (self.eraseJob) [self finishErase:NO];
     if (self.erasePointerVisible) { self.erasePointerVisible = NO; self.needsDisplay = YES; }
-    if (self.resizeGrip || self.cornerGrab || self.marquee) [self finishDrag:NO];
+    if (self.resizeGrip || self.cornerGrab || self.marquee || self.textPress || self.movingVertex)
+        [self finishDrag:NO];
 }
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds cursor:self.tool == RSEEdit && !self.shapeDraft ? NSCursor.arrowCursor : NSCursor.crosshairCursor];
@@ -2665,6 +2720,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.copiedOutput = nil;
     [self.toolPresets flush];
     self.marquee = nil;
+    if (self.textPress) self.editingDrag = NO;
+    self.textPress = nil;
     self.regionAction = nil;
     self.selecting = NO;
     self.renderCancelled = YES;
@@ -3195,7 +3252,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                      NSColor.systemGreenColor, NSColor.systemBlueColor, NSColor.systemPurpleColor,
                      NSColor.blackColor, NSColor.whiteColor];
     self.inkOpacity = 100;
-    self.highlighterOpacity = 35;
+    self.highlighterOpacity = rustshot_highlighter_style(RSEBlendInitial).percent;
     self.weightIndex = 1;
     self.objectSize = 48;
     self.pixelSize = 16;
@@ -3358,6 +3415,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self refreshControlsResuming:resume];
 }
 - (void)refreshControlsResuming:(BOOL)resume {
+    if (self.chosenVertex && !rseVertexBound(self)) self.chosenVertex = nil;
     BOOL valid = !NSIsEmptyRect(self.selection);
     RSShape *draft = self.shapeDraft;
     RSShapeInfo info = draft ? draft.info : (RSShapeInfo){0};
@@ -3598,8 +3656,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
             self.shape ? (double)self.shape.info.outputHeight : NSHeight(self.selection)];
     if (valid && !draft && self.tool == RSEText)
-        self.hint.stringValue = rseBarText(@"点击放置文字    ⇧↩ 换行    ↩ 确认    V 双击修改文字和样式",
-            @"Click to add text    ⇧↩ New line    ↩ Apply    V then double-click to edit text or style");
+        self.hint.stringValue = rseBarText(@"点击空白添加文字    点击原文定位或拖选修改    ⇧↩ 换行    ↩ 确认",
+            @"Click to add text    Click or drag on text to edit    ⇧↩ New line    ↩ Apply");
     if (valid && !draft && rseArrowTool(self.tool))
         self.hint.stringValue = rseBarText(@"线型切换箭头或虚实    ⇧ 吸附角度    V 选中后拖动中点弯曲",
             @"Line Style sets arrows and dashes. Hold ⇧ to snap. Press V and drag the midpoint to bend.");
@@ -3637,8 +3695,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             rseFigureName(self.tool),self.figureFilled ? rseBarText(@"填充",@"Filled") : rseBarText(@"空心",@"Outline")];
     }
     if (self.picks.count == 1 && self.picked.tool == RSEPolyline && !self.working)
-        self.hint.stringValue = rseBarText(@"拖动顶点调整折线    拖动线身移动    形状菜单切换开放或闭合填充",
-            @"Drag points to reshape or the line to move. Choose open or filled in Shapes.");
+        self.hint.stringValue = rseBarText(@"双击线段加点    点选顶点后按 Delete 删点    拖动顶点或线身调整",
+            @"Double-click a segment to add a point    Select a point and press Delete    Drag to reshape");
     if (valid && !draft && !self.working && self.tool == RSEEdit && self.picked) {
         if (!rseResizeAllowed(self.picks,self.marks,self.selection,self.shape))
             self.hint.stringValue = rseBarText(@"标注与保护区域或选区边界相交，无法缩放",
@@ -3839,7 +3897,10 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     for (NSUInteger i=0; i<=mark.path.count; ++i) {
         CGPoint p = rseVertex(mark,i);
         if (![self showVertex:p radius:5*unit]) continue;
-        CGRect dot = rseDab(p,8*unit);
+        BOOL active = self.movingVertex == i+1 ||
+            (rseVertexBound(self) && self.picked == mark && self.chosenVertex.index == i);
+        CGContextSetFillColorWithColor(c,(active ? NSColor.systemOrangeColor : NSColor.systemTealColor).CGColor);
+        CGRect dot = rseDab(p,(active ? 10 : 8)*unit);
         CGContextFillEllipseInRect(c,dot);
         CGContextStrokeEllipseInRect(c,dot);
     }
@@ -3898,6 +3959,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         }
     }
     // Selection chrome belongs only to the view. Exports render the marks directly.
+    if ([self.textPress current:self] && NSEqualRects(self.textPress.frame,b))
+        [self.textPress drawIn:c unit:1/self.scale];
     if (self.draft.tool == RSEPolyline) [self drawVertices:self.draft context:c];
     NSArray *shown = self.marquee.selected ? nil : (self.preview ?: self.picks);
     for (RSEMark *mark in shown) {
@@ -4111,6 +4174,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 - (void)replacePicks:(NSArray<RSEMark *> *)next {
     [self updateMarks:rseReplacing(self.marks,self.picks,next) picks:next];
 }
+#import "macos_editor_blend.h"
+
 - (BOOL)canChooseFigure {
     return !self.working && !self.saving && !self.scrolling && !self.editingDrag && !self.selecting &&
         !self.shapeDraft && (!self.draft || self.draft.tool == RSEPolyline) &&
@@ -5113,6 +5178,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)applyInkToMark:(RSEMark *)mark {
     mark.colour = self.sample ?: self.palette[self.colourIndex];
+    if (rseHighlighter(mark.tool)) mark.blend = rseBlendMode([self.toolPresets style:mark.tool]);
     mark.opacity = @(rseProtected(mark) ? 100 : (rseHighlighter(mark.tool) ? self.highlighterOpacity : self.inkOpacity));
     if (mark.tool == RSEText) rsepApplyText(mark,[self.toolPresets style:RSEText]);
     if (mark.tool == RSENumber) mark.fontSize = rsepSize([self.toolPresets style:RSENumber],YES);
@@ -5233,20 +5299,24 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     [self replacePicks:next];
 }
-- (void)applyText:(RSEMark *)draft replacing:(RSEMark *)old {
+- (void)applyText:(RSEMark *)draft replacing:(RSEMark *)old press:(RSETextPress *)press {
+    if (press && !old) return;
     if (draft.tool != RSEText || draft.label.length > RSETextLimit || !rseValidDecoration(rseDecoration(draft)) ||
         ![draft.label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
         !(rseFontSize(draft) >= RSEFontMin && rseFontSize(draft) <= RSEFontMax) ||
         !rseTextAccessible(draft,self.marks)) return;
-    if (old && (self.picked != old || self.picks.count != 1 || !rseTextAccessible(old,self.marks) ||
+    if (old && (!rseTextOwner(self,old,press) || !rseTextAccessible(old,self.marks) ||
         ([old.label isEqual:draft.label] && rseFontSize(old) == rseFontSize(draft) &&
           rseSameTypography(old,draft) && old.alignment == draft.alignment &&
           rseSameDecoration(old,draft)))) return;
     [self change:old to:[draft copy]];
 }
-- (RSETextForm *)textFormFor:(RSEMark *)mark replacing:(BOOL)editing {
-    if (mark.tool != RSEText) return nil;
-    if (editing && (self.picked != mark || self.picks.count != 1 || mark.cut ||
+- (void)applyText:(RSEMark *)draft replacing:(RSEMark *)old {
+    [self applyText:draft replacing:old press:nil];
+}
+- (RSETextForm *)textFormFor:(RSEMark *)mark replacing:(BOOL)editing press:(RSETextPress *)press {
+    if (mark.tool != RSEText || (press && !editing)) return nil;
+    if (editing && (!rseTextOwner(self,mark,press) || mark.cut ||
                     (self.shape && !rseSampleInside(CGRectIntegral(rseInkBounds(mark)),self.selection,self.shape)) ||
                     ![self.marks containsObject:mark] || !rseTextAccessible(mark,self.marks))) return nil;
     RSETextForm *form = [[RSETextForm alloc] initWithMark:mark];
@@ -5272,6 +5342,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [form refreshDraft:nil];
     return form;
 }
+- (RSETextForm *)textFormFor:(RSEMark *)mark replacing:(BOOL)editing {
+    return [self textFormFor:mark replacing:editing press:nil];
+}
 - (void)rememberNewText:(RSEMark *)result seed:(RSEMark *)seed {
     // Save only controls actually changed on a newly accepted text label.
     // Editing a prior label, cancelling, or failing validation never enters here.
@@ -5283,14 +5356,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self.toolPresets remember:RSEText changes:delta];
     if (delta.count) [self refresh];
 }
-- (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing press:(RSETextPress *)press {
     NSWindow *owner = self.window;
     if (!owner || owner.contentView != self || owner.attachedSheet || self.working) return;
     NSArray *marks = self.marks;
     NSRect crop = self.selection;
     RSShape *shape = self.shape;
     NSUInteger revision = self.editRevision;
-    RSETextForm *form = [self textFormFor:mark replacing:editing];
+    RSETextForm *form = [self textFormFor:mark replacing:editing press:press];
     if (!form) return;
     NSPanel *sheet = [[NSPanel alloc] initWithContentRect:form.frame styleMask:NSWindowStyleMaskTitled
         backing:NSBackingStoreBuffered defer:NO];
@@ -5307,12 +5380,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         RSEMark *result = [form result:response];
         if (result && self.editRevision == revision && self.marks == marks && self.shape == shape &&
             NSEqualRects(self.selection,crop) && !self.working) {
-            [self applyText:result replacing:editing ? mark : nil];
+            [self applyText:result replacing:(editing ? mark : nil) press:press];
             if (!editing && self.marks.count == marks.count+1) [self rememberNewText:result seed:mark];
         }
     }];
     [sheet makeFirstResponder:form.input];
-    if (editing) [form.input selectAll:nil];
+    if (editing) rseSelectTextInput(form.input,press);
+}
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
+    [self editText:mark replacing:editing press:nil];
 }
 - (void)togglePicked:(RSEMark *)hit {
     if (!hit || !rseInGroup(hit,self.groupScope)) return;
@@ -5325,6 +5401,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)pickAt:(NSPoint)p doubleClick:(BOOL)twice toggle:(BOOL)toggle allowMarquee:(BOOL)allow {
     self.movingVertex = 0;
+    self.chosenVertex = nil;
     if (!rseTextSelectionSafe(self.picks,self.marks)) self.picks = nil;
     RSEMark *hit = rseGroupHit(self,p);
     NSArray *unit = hit ? rseGroupSelection(self,@[hit]) : nil;
@@ -5340,6 +5417,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         rseEditGroup(self,RSEObjectEnter);
         return;
     }
+    if (twice && !toggle && (!hit || hit == self.picked) && rseInsertVertex(self,p)) return;
     BOOL editLabel = twice && !toggle && hit.tool == RSEText;
     CGPoint corners[4];
     if (!twice && !toggle && [self containsSelectedPoint:p] &&
@@ -5361,17 +5439,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         [self refresh];
         return;
     }
-    if (!toggle && self.picks.count == 1 && self.picked.tool == RSEPolyline &&
-        [self containsSelectedPoint:p] && !rseTouchesMask(rseDab(p,1),self.marks,nil)) {
-        CGFloat best = 7/self.scale;
-        for (NSUInteger i=0; i<=self.picked.path.count; ++i) {
-            CGPoint node = rseVertex(self.picked,i);
-            CGFloat distance = rseaDist(node,p);
-            if (distance <= best && [self showVertex:node radius:5/self.scale]) {
-                self.movingVertex = i+1;
-                best = distance;
-            }
-        }
+    if (!toggle && rseSinglePolyline(self) && (!hit || hit == self.picked)) {
+        self.movingVertex = rseVertexHandle(self,p);
+        if (self.movingVertex) rseChooseVertex(self,self.movingVertex-1);
     }
     self.bending = !toggle && [self showBendHandle:self.picked] &&
         rseaDist(p,rseArrowHandle(self.picked))*self.scale <= 7 &&
@@ -5414,6 +5484,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     [self dragPickTo:p shift:NO];
 }
 - (void)dragPickTo:(NSPoint)p shift:(BOOL)shift {
+    if (self.textPress) {
+        if (![self.textPress current:self] || !NSEqualRects(self.textPress.frame,self.frameForImage)) {
+            [self finishDrag:NO];
+            return;
+        }
+        [self.textPress dragTo:p scale:self.scale];
+        self.needsDisplay = YES;
+        return;
+    }
     CGFloat dx = p.x-self.anchor.x, dy = p.y-self.anchor.y;
     if (self.marquee) {
         RSEMarquee *box = self.marquee;
@@ -5470,12 +5549,19 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     if (hypot(dx,dy)*self.scale < 2 && !self.preview) return;
     if (self.movingVertex) {
+        if (!rseVertexBound(self) || !rseVertexTarget(self)) { [self finishDrag:NO]; return; }
         RSEMark *m = self.picked;
         NSUInteger i = self.movingVertex-1;
         CGPoint old = rseVertex(m,i);
         CGPoint p2 = CGPointMake(old.x+round(dx),old.y+round(dy));
         if (![self containsSelectedPoint:p2] || (i && rseaDist(p2,rseVertex(m,i-1)) < 1) ||
-            (i < m.path.count && rseaDist(p2,rseVertex(m,i+1)) < 1)) return;
+            (i < m.path.count && rseaDist(p2,rseVertex(m,i+1)) < 1) ||
+            (m.filled && !i && rseaDist(p2,rseVertex(m,m.path.count)) < 1) ||
+            (m.filled && i == m.path.count && rseaDist(p2,rseVertex(m,0)) < 1)) {
+            self.preview = nil;
+            self.needsDisplay = YES;
+            return;
+        }
         RSEMark *copy = [m copy];
         CGPoint local = rseLocalPoint(m,p2);
         // History and canvas-clipboard copies share the committed vertices.
@@ -5485,7 +5571,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                 CGPointApplyAffineTransform(local,CGAffineTransformInvert(rseTrace(m)))];
             copy.end = rseLastVertex(copy);
         } else copy.start = local;
-        self.preview = CGPointEqualToPoint(p2,old) ? nil : @[copy];
+        self.preview = CGPointEqualToPoint(p2,old) || !rseGroupSafe(self,@[copy]) ? nil : @[copy];
     } else if (self.bending) {
         RSEMark *mark = self.picked;
         CGPoint mid = rseArrowHandle(mark);
@@ -5501,6 +5587,15 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.needsDisplay = YES;
 }
 - (void)finishDrag:(BOOL)commit {
+    if (self.textPress) {
+        RSETextPress *press = self.textPress;
+        self.textPress = nil;
+        self.editingDrag = NO;
+        self.needsDisplay = YES;
+        if (commit && [press current:self] && NSEqualRects(press.frame,self.frameForImage))
+            [self editText:press.mark replacing:YES press:press];
+        return;
+    }
     if (self.marquee) {
         RSEMarquee *box = self.marquee;
         self.marquee = nil;
@@ -5524,7 +5619,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     self.preview = nil;
     self.editingDrag = NO;
     self.bending = NO;
+    NSUInteger vertex = self.movingVertex;
     self.movingVertex = 0;
+    if (vertex) {
+        if (!commit || !rseVertexBound(self) || !rseVertexTarget(self)) self.chosenVertex = nil;
+        else if (next.count == 1 && rseCommitVertex(self,next.firstObject)) rseChooseVertex(self,vertex-1);
+        [self refresh];
+        return;
+    }
     if (commit && next) [self replacePicks:next];
     else [self refresh];
 }
@@ -5908,6 +6010,25 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         CGImageRelease(pixel);
         return;
     }
+    // Re-editing does not allocate another mark, even at the object limit.
+    if (self.tool == RSEText && !(event.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl))) {
+        if (!NSPointInRect(viewPoint,self.frameForImage)) return;
+        if (rseTouchesMask(CGRectMake(floor(p.x),floor(p.y),1,1),self.marks,nil)) return;
+        RSEMark *label = rseTextBodyAt(self,p);
+        if (label) {
+            RSETextPress *press = [[RSETextPress alloc] initWithView:self mark:label point:p];
+            if (![press current:self]) {
+                self.hint.stringValue = rseBarText(@"请先进入组合，并确认文字完整位于选区内且未被遮挡",
+                    @"Enter the group and make sure the entire label is visible and unprotected.");
+                return;
+            }
+            self.textPress = press;
+            self.editingDrag = YES;
+            self.needsDisplay = YES;
+            return;
+        }
+    }
     if (self.marks.count >= 256) { self.hint.stringValue = rseBarText(@"标注已达上限，请先保存。",
         @"Annotation limit reached. Save the image first."); return; }
     RSEMark *mark = [RSEMark new];
@@ -6011,7 +6132,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     }
     if (self.editingDrag) {
         [self dragPickTo:[self point:event] shift:(event.modifierFlags & NSEventModifierFlagShift) != 0];
-        [self finishDrag:YES];
+        if (self.editingDrag) [self finishDrag:YES];
         return;
     }
     if (!self.selecting && !self.draft) return;
@@ -6794,7 +6915,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
 }
 - (void)invoke:(RSETool)tool confirmed:(BOOL)confirmed {
     if (self.window.attachedSheet || self.saving || self.scrolling) return;
-    if (self.marquee) {
+    if (self.marquee || self.textPress || self.movingVertex) {
         if (tool == RSECancel) [self finishDrag:NO];
         return;
     }
@@ -7130,7 +7251,8 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         rseBarText(@"下移一层    ⌘[",@"Send Backward    ⌘["),
         rseBarText(@"置于顶层    ⇧⌘]",@"Bring to Front    ⇧⌘]"),
         rseBarText(@"置于底层    ⇧⌘[",@"Send to Back    ⇧⌘["),
-        rseBarText(@"删除所选标注    Delete",@"Delete Selected Annotations    Delete"),
+        rseVertexBound(self) ? rseBarText(@"删除整条折线",@"Delete Entire Polyline") :
+            rseBarText(@"删除所选标注    Delete",@"Delete Selected Annotations    Delete"),
         rseBarText(@"组合    ⌘G",@"Group    ⌘G"),
         rseBarText(@"拆分组合    ⇧⌘G",@"Ungroup    ⇧⌘G"),
         rseBarText(@"进入组内编辑    双击",@"Enter Group    Double-click"),
@@ -7296,6 +7418,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
     return YES;
 }
 - (BOOL)editKey:(unsigned short)key shift:(BOOL)shift {
+    if (key == 53 && !self.editingDrag && rseVertexBound(self)) {
+        self.chosenVertex = nil;
+        [self refresh];
+        return YES;
+    }
     if (key == 53 && self.groupScope.count && !self.draft && !self.selecting && !self.editingDrag &&
         !self.working && !self.window.attachedSheet && !self.shapeDraft) {
         if (self.tool != RSEEdit) [self invoke:RSEEdit];
@@ -7316,6 +7443,7 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
             [self refresh];
             return YES;
         case 51: case 117:
+            if (self.chosenVertex) { rseDeleteVertex(self); return YES; }
             if (self.picked) [self editObjects:RSEObjectDelete];
             return YES;
         case 123: dx = -step; break;
@@ -7457,6 +7585,9 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         }
         return;
     }
+    // A held Delete must not remove the entire line after deleting a point.
+    if (self.tool == RSEEdit && self.picked.tool == RSEPolyline && event.isARepeat &&
+        (event.keyCode == 51 || event.keyCode == 117)) return;
     if (self.tool == RSEPolyline && event.isARepeat &&
         (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53 ||
          event.keyCode == 51 || event.keyCode == 117)) return;
@@ -9448,7 +9579,8 @@ static int rseSmokeEditorLanguage(id source) {
     RSETextForm *form = [[RSETextForm alloc] initWithMark:text];
     if (![form.applyButton.title isEqual:@"Apply"] || ![form.bold.title isEqual:@"Bold"] ||
         ![form.input.string isEqual:text.label] ||
-        ![view.hint.stringValue containsString:@"Click to add text"]) return 483;
+        ![view.hint.stringValue containsString:@"Click to add text"] ||
+        ![view.hint.stringValue containsString:@"Click or drag on text to edit"]) return 483;
     if (![[view.figureMenu itemWithTag:RSEStar].title isEqual:@"Star"] ||
         ![[view.bar viewWithTag:RSESmart].toolTip containsString:@"Review before covering"] ||
         ![rseFillMessage(RSEFillShape) containsString:@"rectangular"]) return 484;
@@ -9457,7 +9589,8 @@ static int rseSmokeEditorLanguage(id source) {
     NSRect selection = view.selection;
     rseTestToolbarChinese = @YES;
     [view editorLanguageChanged:nil];
-    if (![copy.toolTip isEqual:@"复制图片 ⌘C"] || ![view.hint.stringValue containsString:@"点击放置文字"] ||
+    if (![copy.toolTip isEqual:@"复制图片 ⌘C"] || ![view.hint.stringValue containsString:@"点击空白添加文字"] ||
+        ![view.hint.stringValue containsString:@"点击原文定位或拖选修改"] ||
         ![[view.bar viewWithTag:RSEComplete].toolTip containsString:@"复制并贴图"] ||
         ![[view.figureMenu itemWithTag:RSEStar].title isEqual:@"五角星"]) return 485;
     rseTestToolbarChinese = @NO;
@@ -10301,6 +10434,162 @@ static int rseSmokeCopySave(id source) {
     }
 }
 
+// Use the same mouse conversion, text layout, first-responder selection and
+// change/undo paths without presenting a sheet or touching a pasteboard.
+@interface RSETextSelectionProbe : RSETextProbe
+@property(strong) RSETextPress *request;
+@property(strong) RSETextForm *form;
+@property BOOL creating;
+@end
+@implementation RSETextSelectionProbe
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing {
+    self.creating = !editing;
+    [super editText:mark replacing:editing];
+}
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing press:(RSETextPress *)press {
+    self.request = press;
+    self.form = [self textFormFor:mark replacing:editing press:press];
+    rseSelectTextInput(self.form.input,press);
+}
+@end
+
+@interface RSEComposingInput : RSETextInput
+@property BOOL composing;
+@end
+@implementation RSEComposingInput
+- (BOOL)hasMarkedText { return self.composing || [super hasMarkedText]; }
+@end
+
+static int rseSmokeTextSelection(id source) {
+    RSETextSelectionProbe *v = [[RSETextSelectionProbe alloc] initWithFrame:NSMakeRect(0,0,940,720)];
+    v.source = source;
+    [v configure];
+    [v invoke:RSEText];
+    [v layoutSubtreeIfNeeded];
+    RSEMark *m = rseEffectFixture(RSEText,NSMakePoint(246,174),NSMakePoint(246,174));
+    m.fontSize = 26;
+    m.label = @"甲👩‍💻e\u0301乙\n\n二三";
+    m.rotation = 27;
+    m.rotationPivot = NSMakePoint(302,226);
+    m.offset = NSMakePoint(9,-4);
+    m.alignment = NSTextAlignmentRight;
+    v.marks = @[m];
+    NSEvent *(^mouse)(NSEventType,NSPoint) = ^NSEvent *(NSEventType type, NSPoint point) {
+        CGPoint p = CGPointApplyAffineTransform(CGPointMake(m.start.x+point.x,m.start.y+point.y),rsePlacement(m));
+        return rseLassoEvent(v,type,p.x,p.y);
+    };
+    __attribute__((objc_precise_lifetime)) NSData *stops = rseTextStops(m);
+    if (stops.length != 9*sizeof(RSETextStop)) return 2800;
+    const RSETextStop *s = stops.bytes;
+    if (s[0].index != 0 || s[1].index != 1 || s[2].index != 6 || s[3].index != 8 ||
+        s[5].index != 10 || s[6].index != 11 || s[8].index != m.label.length ||
+        !(s[0].x < s[1].x && s[1].x < s[2].x && s[2].x < s[3].x) || s[6].x <= s[0].x) return 2801;
+    CGFloat h = rseTextLayout(m,nil).height/3;
+    NSPoint a = NSMakePoint([@"甲" sizeWithAttributes:rseLabelStyle(m)].width,h*.5);
+    NSPoint b = NSMakePoint(s[2].x,h*.5), blank = NSMakePoint(3,h*1.5);
+    NSPoint end = NSMakePoint(s[8].x-1,h*2.5);
+    CGFloat initialScale = v.scale;
+    v.zoom = 1.65;
+    if (v.scale <= initialScale) return 2802;
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,a)];
+    if (!v.textPress || !v.editingDrag || v.form || v.picked || v.draft ||
+        !NSEqualRanges(v.textPress.selection,NSMakeRange(1,0))) return 2803;
+    [v mouseUp:mouse(NSEventTypeLeftMouseUp,a)];
+    if (!v.form || v.request.mark != m || v.textPress || v.editingDrag || v.creating ||
+        !NSEqualRanges(v.form.input.selectedRange,NSMakeRange(1,0))) return 2804;
+    [v.form.input insertText:@"新" replacementRange:v.form.input.selectedRange];
+    [v.form refreshDraft:nil];
+    if (![v.form.draft.label hasPrefix:@"甲新"] || [v.form result:NSModalResponseCancel] ||
+        [m.label containsString:@"新"] || v.history.count || v.marks.firstObject != m) return 2805;
+
+    // The input method keeps ownership even if its visible text happens to
+    // equal the original. A delayed focus callback cannot reset its caret.
+    RSEComposingInput *ime = [[RSEComposingInput alloc] initWithFrame:NSMakeRect(0,0,400,100)];
+    ime.string = m.label;
+    ime.selectedRange = NSMakeRange(0,0);
+    ime.composing = YES;
+    rseSelectTextInput(ime,v.request);
+    if (!NSEqualRanges(ime.selectedRange,NSMakeRange(0,0)) ||
+        rseTextKey(36,0,ime.hasMarkedText) != RSETextSystemKey) return 2806;
+    ime.composing = NO;
+
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,end)];
+    [v mouseDragged:mouse(NSEventTypeLeftMouseDragged,blank)];
+    if (!v.textPress.dragged || !NSEqualRanges(v.textPress.selection,NSMakeRange(10,3))) return 2807;
+    [v mouseDragged:mouse(NSEventTypeLeftMouseDragged,b)];
+    if (!NSEqualRanges(v.textPress.selection,NSMakeRange(6,7)) || v.preview || v.history.count) return 2808;
+    CGContextRef c = rseBitmap(640,480);
+    if (!c) return 2809;
+    CGContextClearRect(c,CGRectMake(0,0,640,480));
+    [v.textPress drawIn:c unit:1/v.scale];
+    const uint8_t *bytes = CGBitmapContextGetData(c);
+    BOOL painted = NO;
+    for (NSUInteger i=0; bytes && i<640*480; ++i) if (bytes[4*i+3]) { painted = YES; break; }
+    CGContextRelease(c);
+    if (!painted) return 2810;
+    [v mouseUp:mouse(NSEventTypeLeftMouseUp,b)];
+    if (!v.form || ![[m.label substringWithRange:v.form.input.selectedRange] isEqual:@"e\u0301乙\n\n二三"])
+        return 2811;
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,blank)];
+    [v mouseUp:mouse(NSEventTypeLeftMouseUp,blank)];
+    if (!v.form || !NSEqualRanges(v.form.input.selectedRange,NSMakeRange(10,0))) return 2812;
+
+    // Mouse-up delivers the final point even with no intermediate event.
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,a)];
+    [v mouseUp:mouse(NSEventTypeLeftMouseUp,b)];
+    if (!v.form || !NSEqualRanges(v.form.input.selectedRange,NSMakeRange(1,5))) return 2813;
+    [v.form.input insertText:@"改" replacementRange:v.form.input.selectedRange];
+    [v.form refreshDraft:nil];
+    [v applyText:[v.form result:NSModalResponseOK] replacing:m press:v.request];
+    RSEMark *changed = v.marks.firstObject;
+    if (v.marks.count != 1 || v.history.count != 1 || v.picked || v.tool != RSEText ||
+        ![changed.label isEqual:@"甲改e\u0301乙\n\n二三"] || changed.rotation != m.rotation ||
+        !CGPointEqualToPoint(changed.offset,m.offset) || changed.alignment != m.alignment) return 2814;
+    [v invoke:RSEUndo];
+    if (v.history.count || v.marks.firstObject != m || v.undone.count != 1) return 2815;
+    [v applyText:v.form.draft replacing:m press:v.request]; // Undo restored the object, not the lease.
+    if (v.history.count || v.marks.firstObject != m) return 2816;
+    v.request = nil;
+    v.form = nil;
+    for (int i=0; i<6; ++i) {
+        [v mouseDown:mouse(NSEventTypeLeftMouseDown,a)];
+        [v mouseDragged:mouse(NSEventTypeLeftMouseDragged,b)];
+        if (!v.textPress) return 2817;
+        if (i == 0) [v invoke:RSECancel];
+        if (i == 1) [v rightMouseDown:nil];
+        if (i == 2) [v windowDidResignKey:nil];
+        if (i == 3) ++v.editRevision;
+        if (i == 4) v.zoom = 1.2;
+        if (i == 5) { v.pinAccess = [RSEPinAccess new]; v.pinAccess.revoked = YES; }
+        [v mouseUp:mouse(NSEventTypeLeftMouseUp,b)];
+        if (v.request || v.form || v.creating || v.editingDrag || v.textPress ||
+            v.marks.firstObject != m || v.history.count || v.undone.count != 1) return 2818+i;
+        v.pinAccess = nil;
+    }
+    // An uncovered first glyph must not reveal the remainder under a cover.
+    CGRect ink = rseInkBounds(m);
+    RSEMark *mask = rseEffectFixture(RSECover,NSMakePoint(CGRectGetMidX(ink),CGRectGetMidY(ink)),
+                                    NSMakePoint(CGRectGetMaxX(ink),CGRectGetMaxY(ink)));
+    v.marks = @[m,mask];
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,a)];
+    if (v.textPress || v.request || v.creating || rseTextCoreSafe(v,m)) return 2824;
+    RSEMark *grouped = [m copy];
+    grouped.groupPath = @[@1];
+    v.marks = @[grouped];
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,a)];
+    if (v.textPress || v.creating) return 2825;
+    v.groupScope = grouped.groupPath;
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,a)];
+    if (!v.textPress) return 2826;
+    v.groupScope = nil;
+    [v mouseUp:mouse(NSEventTypeLeftMouseUp,b)];
+    if (v.request || v.creating || v.history.count) return 2827;
+    [v mouseDown:mouse(NSEventTypeLeftMouseDown,NSMakePoint(-32,-32))];
+    if (!v.creating || v.textPress) return 2828;
+    puts("Text tool positioned carets and selected complete graphemes on rotated labels without exposing protected text.");
+    return 0;
+}
+
 static int rseSmokeTextPlacement(id source, RSEMark *styled) {
     CGRect crop = CGRectMake(20,10,128,96);
     RSETextProbe *v = [[RSETextProbe alloc] initWithFrame:NSMakeRect(0,0,840,620)];
@@ -10566,8 +10855,11 @@ static int rseSmokeColour(id source) {
     [v commit:box];
     [v press:button];
     if (v.sample || v.colourIndex != 1 || v.currentOpacity != 50) return 631;
+    // Simulate a pre-blend profile. Reopening it must keep the exact 35%
+    // overlay and must not replace its palette entry with the new yellow.
+    v.toolPresets.styles[rsepKeys()[@(RSEHighlightBox)]] = @{@"palette":@0};
     [v invoke:RSEHighlightBox];
-    if (v.currentOpacity != 35) return 632;
+    if (v.currentOpacity != 35 || v.sample || v.multiplyState != NSControlStateValueOff) return 632;
     RSEMark *high = rseEffectFixture(RSEHighlightBox,NSMakePoint(80,34),NSMakePoint(112,80));
     [v applyInkToMark:high];
     high.colour = rseRGBColour(0x0000ff);
@@ -10704,7 +10996,8 @@ static int rseSmokePresets(id source) {
             if (![v applyColour:form]) return 1156;
             [v chooseFigure:[v.figureMenu itemWithTag:RSEFilled]];
             [v invoke:RSEHighlight];
-            if (v.currentOpacity != 35 || v.sample) return 1157;
+            if (v.currentOpacity != 100 || rseColourRGB(v.sample) != 0xffd43b ||
+                v.multiplyState != NSControlStateValueOn) return 1157;
             [v invoke:RSEBox];
             if (!v.figureFilled || v.currentOpacity != 50 || rseColourRGB(v.sample) != 0xff0000) return 1158;
             RSEMark *box = rseEffectFixture(RSEBox,CGPointMake(12,14),CGPointMake(90,74));
@@ -10755,6 +11048,8 @@ static int rseSmokePresets(id source) {
             if (rseColourRGB(v.sample) != 0x012345 || !styles.dirty) return 1164;
             [styles remember:RSEPen changes:@{@"smooth":@0}];
             [styles remember:RSEPolyline changes:@{@"smooth":@1}];
+            [styles remember:RSEHighlight changes:@{@"blend":@(RSEBlendAlpha),@"opacity":@52}];
+            [styles remember:RSEHighlightBox changes:@{@"opacity":@71}];
             struct stat info;
             if (!fstatat(profile,name,&info,AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return 1165;
             [v windowWillClose:nil];
@@ -10767,6 +11062,10 @@ static int rseSmokePresets(id source) {
             RSEToolPresets *again = rsepLoad(root,profile);
             RSECanvas *next = canvas(again);
             if ([next smoothDefault:RSEPen] || ![next smoothDefault:RSEPolyline]) return 2421;
+            if (rseBlendMode([again style:RSEHighlight]) != RSEBlendAlpha ||
+                [[again style:RSEHighlight][@"opacity"] integerValue] != 52 ||
+                rseBlendMode([again style:RSEHighlightBox]) != RSEBlendMultiply ||
+                [[again style:RSEHighlightBox][@"opacity"] integerValue] != 71) return 3001;
             if (next.colourIndex != 1 || next.weight != 8 || !next.dashed ||
                 next.arrowKind != RSEAFilledDouble || again.dirty) return 1167;
             [next invoke:RSEBox];
@@ -10802,6 +11101,7 @@ static int rseSmokePresets(id source) {
                     @{@"arrow":@{@"weight":@100}},@{@"arrow":@{@"rgb":@(-1)}},
                     @{@"pen":@{@"opacity":@YES}},@{@"text":@{@"font":@8.5}},
                     @{@"pen":@{@"smooth":@2}},@{@"arrow":@{@"smooth":@1}},
+                    @{@"highlighter":@{@"blend":@3}},@{@"pen":@{@"blend":@1}},
                     @{@"text":@{@"label":@"PRIVATE"}},@{@"triangle":@{@"path":path}},
                     @{@"arrow":@{@"arrow":@(RSEADart),@"dashed":@1}}]) {
                 NSData *invalid = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"tools":bad}
@@ -12414,6 +12714,8 @@ static int rseSmokeRotation(id source) {
     return 0;
 }
 
+#import "macos_editor_vertices_smoke.h"
+
 // Drive the production V-tool, object menu and pin reconstruction on a real
 // offscreen canvas. The two lines cross an unrelated layer in the paint stack.
 static int rseSmokeGroups(id source) {
@@ -12555,6 +12857,149 @@ static int rseSmokeGroups(id source) {
 
 // Use real editor marks, a cropped image and the shared pin callback. Nothing
 // is ordered front, persisted to disk, or sent to a real pin or pasteboard.
+// Real pin attachment and editor history, but only an in-memory bitmap.
+// The crop, transformed raw samples and rotated vertices have distinct origins.
+static int rseSmokePinStrokes(id source) {
+    CGImageRef original = (__bridge CGImageRef)source;
+    CGRect crop = CGRectMake(64,48,512,360), local = (CGRect){CGPointZero,crop.size};
+    RSFStyle plain = {0};
+    RSEMark *pen = rseEffectFixture(RSEPen,CGPointMake(90.25,112.25),CGPointZero);
+    pen.path = [NSMutableArray array];
+    for (int i=1;i<=72;i++) {
+        pen.end = NSMakePoint(90.25+i,112.25+(i%2 ? .875 : -.875));
+        [pen.path addObject:[NSValue valueWithPoint:pen.end]];
+    }
+    pen.smooth = YES;
+    rsePreparePen(pen);
+    pen = rseScaledMark(pen,pen.start,1.5,1.25,NO,NO);
+    pen.offset = NSMakePoint(4,6);
+    RSEMark *line = rseEffectFixture(RSEPolyline,NSMakePoint(290,145),NSMakePoint(402,201));
+    line.path = [@[[NSValue valueWithPoint:NSMakePoint(346,145)],
+                   [NSValue valueWithPoint:NSMakePoint(346,201)],
+                   [NSValue valueWithPoint:line.end]] mutableCopy];
+    line = rseScaledMark(line,NSMakePoint(346,173),1.25,1.25,YES,YES);
+    line.rotation = 90;
+    line.rotationCount = 1;
+    line.rotationPivot = NSMakePoint(346,173);
+    line.offset = NSMakePoint(6,10);
+    line.smooth = YES;
+    RSEMark *number = rseEffectFixture(RSENumber,NSMakePoint(465,268),NSMakePoint(465,268));
+    number.offset = NSMakePoint(2,1);
+    number.label = @"12";
+    number.fontSize = 22;
+    RSEMark *highlight = rseEffectFixture(RSEHighlight,NSMakePoint(115,246),NSMakePoint(185,253));
+    highlight.path = [@[[NSValue valueWithPoint:NSMakePoint(154,283)],
+                        [NSValue valueWithPoint:highlight.end]] mutableCopy];
+    RSEMark *band = rseEffectFixture(RSEHighlightBox,NSMakePoint(230,275),NSMakePoint(304,298));
+    RSEMark *box = rseEffectFixture(RSEBox,NSMakePoint(446,118),NSMakePoint(497,184));
+    NSArray *marks = @[pen,line,number,highlight,band,box];
+    if (!pen.penFit || rseSensitivePin(marks,nil,NO,NO,crop,crop)) return 2700;
+    RSEPinDocument *doc = nil;
+    id pixels = rsePinPixels(original,crop,marks,nil,nil,plain,RSEPin,NO,RSEPinDocumentLimit,&doc);
+    if (!pixels || doc.marks.count != marks.count || doc.cost <= 512*360*4+72*128 ||
+        doc.marks[0].path == pen.path || !doc.marks[0].penFit ||
+        doc.marks[0].penFit == pen.penFit || doc.marks[1].path == line.path ||
+        doc.marks[3].path == highlight.path || rseMarkOpacity(doc.marks[4]) != 35) return 2701;
+    NSData *expected = rseFinishPixels(rseFinalPixels(original,crop,marks,nil,nil,plain,RSECopy));
+    if (!expected.length || ![expected isEqual:rseFinishPixels(pixels)]) return 2702;
+    RSEMark *ink = doc.marks[0], *path = doc.marks[1], *serial = doc.marks[2];
+    if (rseaDist(ink.start,NSMakePoint(30.25,70.25)) > .00001 ||
+        rseaDist(ink.path.firstObject.pointValue,NSMakePoint(1,.875)) > .00001 ||
+        !ink.smooth || !path.smooth || path.rotation != 90 ||
+        !CGPointEqualToPoint(serial.start,NSMakePoint(403,221)) || serial.fontSize != 22 ||
+        ![serial.label isEqual:@"12"] || !rseHit(serial,serial.start,0)) return 2703;
+    for (RSEMark *before in @[pen,line,highlight]) {
+        RSEMark *after = doc.marks[[marks indexOfObjectIdenticalTo:before]];
+        if (before.path.count != after.path.count) return 2704;
+        for (NSUInteger i=0;i<=before.path.count;i++) {
+            CGPoint expectedVertex = rseaAdd(rseVertex(before,i),crop.origin,-1);
+            if (rseaDist(expectedVertex,rseVertex(after,i)) > .00001) return 2705;
+        }
+    }
+    // An oversized document must still yield the same visible raster.
+    RSEPinDocument *drop = nil;
+    id flat = rsePinPixels(original,crop,marks,nil,nil,plain,RSEPin,NO,doc.cost-1,&drop);
+    if (drop || ![expected isEqual:rseFinishPixels(flat)]) return 2706;
+    [pen.path removeAllObjects];
+    [line.path removeAllObjects];
+    if (ink.path.count != 72 || path.path.count != 3) return 2707;
+
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1000,720)];
+    v.source = pixels;
+    v.applyToPin = ^NSString *(CGImageRef frame, NSData *data, RSEPinDocument *layers, BOOL sensitive) {
+        return nil;
+    };
+    [v configure];
+    if (!rseResumePin(v,doc) || v.history.count != marks.count || !CGRectEqualToRect(v.full,local)) return 2708;
+    [v layoutSubtreeIfNeeded];
+    __attribute__((objc_precise_lifetime)) id retainedBase = v.source;
+    CGImageRef base = (__bridge CGImageRef)retainedBase;
+    if (![expected isEqual:rseFinishPixels(rseRender(base,local,v.marks))]) return 2709;
+    v.picks = @[v.marks[0],v.marks[1]];
+    [v toggleSmooth];
+    if (v.picks.count != 2 || v.picks[0].smooth || v.picks[1].smooth ||
+        [expected isEqual:rseFinishPixels(rseRender(base,local,v.marks))]) return 2710;
+    [v toggleSmooth];
+    if (!v.picks[0].smooth || !v.picks[1].smooth ||
+        ![expected isEqual:rseFinishPixels(rseRender(base,local,v.marks))]) return 2711;
+    v.picks = @[v.marks[1]];
+    CGPoint node = rseVertex(v.picked,1), moved = rseaAdd(node,NSMakePoint(-12,9),1);
+    [v pickAt:node doubleClick:NO];
+    if (v.movingVertex != 2) return 2712;
+    [v dragPickTo:moved];
+    [v finishDrag:YES];
+    if (v.picked.path == path.path || rseaDist(moved,rseVertex(v.picked,1)) > .001 ||
+        !CGPointEqualToPoint(node,rseVertex(path,1))) return 2713;
+    [v invoke:RSEUndo];
+    if (![expected isEqual:rseFinishPixels(rseRender(base,local,v.marks))]) return 2714;
+    [v invoke:RSERedo];
+    v.picks = @[v.marks[2]];
+    if (![v editKey:125 shift:NO] || v.picked.offset.y != 1) return 2715;
+    RSEPinDocument *updated = nil;
+    id next = rsePinPixels(base,local,v.marks,nil,nil,plain,RSEApplyPin,NO,RSEPinDocumentLimit,&updated);
+    if (updated.marks.count != marks.count || updated.marks[2].start.y != 222 ||
+        rseaDist(moved,rseVertex(updated.marks[1],1)) > .001 ||
+        ![rseFinishPixels(next) isEqual:rseFinishPixels(rseRender(base,local,v.marks))] ||
+        [expected isEqual:rseFinishPixels(next)]) return 2716;
+    v.picks = v.marks;
+    if (![v editKey:51 shift:NO] || v.marks.count) return 2717;
+    [v invoke:RSEUndo];
+    if (v.marks.count != marks.count || ![v.marks[2].label isEqual:@"12"]) return 2718;
+
+    // Only committed, complete, visible strokes are eligible. No foreign
+    // label or previous erasure can accompany the pin.
+    RSEMark *straight = rseEffectFixture(RSEPen,NSMakePoint(105,95),NSMakePoint(180,95));
+    RSEMark *clipped = [highlight copy];
+    clipped.path = [@[[NSValue valueWithPoint:NSMakePoint(55,233)]] mutableCopy];
+    RSEMark *invalid = [number copy];
+    invalid.label = @"12 note";
+    RSEMark *open = [path copy];
+    open.end = rseaAdd(open.end,NSMakePoint(2,1),1);
+    if (!rsePinInk(straight,crop) || rsePinInk(clipped,crop) || rsePinInk(invalid,crop) ||
+        rsePinInk(open,local)) return 2719;
+    RSEMark *bad = [highlight copy];
+    bad.path = [@[[NSValue valueWithPoint:NSMakePoint(NAN,233)]] mutableCopy];
+    if (rsePinInk(bad,crop)) return 2721;
+    bad.path = [NSMutableArray arrayWithCapacity:RSEMaxVertices];
+    for (NSUInteger i=0;i<RSEMaxVertices;++i) [bad.path addObject:[NSValue valueWithPoint:bad.end]];
+    bad.tool = RSEPolyline;
+    if (rsePinInk(bad,crop)) return 2722;
+    RSEMark *filled = [path copy];
+    filled.filled = YES;
+    RSEMark *cut = [ink copy];
+    cut.cut = [RSECut new];
+    RSEMark *opaque = [band copy];
+    opaque.opacity = @100;
+    RSEMark *cover = rseEffectFixture(RSEMosaic,NSMakePoint(20,48),NSMakePoint(130,112));
+    for (RSEMark *unsafeMark in @[filled,cut,opaque,cover]) {
+        NSArray *unsafeMarks = @[ink,unsafeMark];
+        if (!rseSensitivePin(unsafeMarks,nil,NO,NO,local,local) ||
+            rseBuildPinDocument(base,local,unsafeMarks,RSEPinDocumentLimit)) return 2720;
+    }
+    puts("Layered pins preserved pen strokes, open polylines and numbers through edits, undo and safe fallback.");
+    return 0;
+}
+
 static int rseSmokePinDocument(void) {
     CGContextRef c = rseBitmap(256,192);
     if (!c) return 751;
@@ -12737,6 +13182,123 @@ static BOOL rseSmokeApplyPin(id source) {
 
 // Exercise the installed-family picker and both property-bar paths with
 // synthetic labels. No font file, clipboard or persistent profile is opened.
+static int rseSmokeBlend(id white) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
+    v.source = white;
+    v.overlay = YES;
+    v.toolPresets = [RSEToolPresets new];
+    [v configure];
+    v.selection = v.full;
+    v.tool = RSEHighlightBox;
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    RSEBarButton *multiply = (RSEBarButton *)[v visibleCommand:RSEBarMultiply];
+    RSEBarButton *alpha = (RSEBarButton *)[v visibleCommand:RSEBarAlpha];
+    if (!multiply.enabled || !multiply.image || !multiply.selectedTool || !alpha.enabled ||
+        !alpha.image || alpha.selectedTool || v.currentOpacity != 100 ||
+        rseColourRGB(v.sample) != 0xffd43b || NSIntersectsRect(multiply.frame,alpha.frame)) return 3002;
+    RSEBlendCommit stale = v.blendCommit;
+    [v pressStripButton:alpha];
+    if (v.currentOpacity != 38 || v.multiplyState != NSControlStateValueOff || v.history.count ||
+        stale(RSEBarMultiply)) return 3003;
+    [v rememberParameters:@{@"opacity":@61}];
+    [v syncToolStyle];
+    if (!v.blendCommit(RSEBarAlpha) || v.currentOpacity != 61) return 3004;
+    v.tool = RSEHighlight;
+    if (v.multiplyState != NSControlStateValueOn || v.currentOpacity != 100) return 3005;
+    v.tool = RSEHighlightBox;
+    if (v.currentOpacity != 61 || v.multiplyState != NSControlStateValueOff) return 3006;
+
+    // A narrow capture overlay still has a property strip. The standalone
+    // editor switches to its fallback bar at this width.
+    RSECanvas *narrow = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,400,610)];
+    narrow.source = white;
+    narrow.overlay = YES;
+    narrow.toolPresets = v.toolPresets;
+    [narrow configure];
+    narrow.selection = narrow.full;
+    narrow.tool = RSEHighlightBox;
+    [narrow refresh];
+    [narrow layoutSubtreeIfNeeded];
+    NSMenu *menu = narrow.blendMenu;
+    NSMenuItem *on = [menu itemWithTag:RSEBarMultiply];
+    if (![narrow visibleCommand:RSEBarBlend].enabled || !on.enabled || !on.image ||
+        [menu itemWithTag:RSEBarAlpha].state != NSControlStateValueOn) return 3007;
+    [narrow chooseHighlighterBlend:on];
+    if (narrow.multiplyState != NSControlStateValueOn || narrow.currentOpacity != 100) return 3008;
+    [narrow chooseHighlighterBlend:[menu itemWithTag:RSEBarAlpha]];
+    if (narrow.multiplyState != NSControlStateValueOn) return 3009;
+
+    // Opaque gray, black text and a transparent edge, with a nonzero crop.
+    CGContextRef ctx = rseBitmap(160,144);
+    if (!ctx) return 3010;
+    CGContextSetRGBFillColor(ctx,.5,.5,.5,1);
+    CGContextFillRect(ctx,CGRectMake(0,0,160,144));
+    CGContextSetRGBFillColor(ctx,0,0,0,1);
+    CGContextFillRect(ctx,CGRectMake(48,0,24,144));
+    CGContextClearRect(ctx,CGRectMake(130,0,30,144));
+    __attribute__((objc_precise_lifetime)) id source = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    if (!source) return 3011;
+    CGImageRef base = (__bridge CGImageRef)source;
+    CGRect crop = CGRectMake(16,24,128,96);
+    RSEMark *box = rseEffectFixture(RSEHighlightBox,NSMakePoint(20,28),NSMakePoint(142,116));
+    [narrow applyInkToMark:box];
+    box.colour = rseRGBColour(0x80ff40);
+    RSEMark *overlay = [box copy];
+    overlay.blend = RSEBlendAlpha;
+    overlay.opacity = @38;
+    NSData *deep = rseWatermarkPixels(source,crop,@[box],nil);
+    NSData *faded = rseWatermarkPixels(source,crop,@[overlay],nil);
+    if (!rseEffectPixel(deep,12,24,64,128,32) || !rseEffectPixel(deep,42,24,0,0,0) ||
+        ((const uint8_t *)deep.bytes)[(24*128+120)*4+3] != 0 ||
+        !rseEffectPixel(faded,12,24,128,176,104) || !rseEffectPixel(faded,42,24,48,96,24)) return 3012;
+    id final = rseFinalPixels(base,crop,@[box],nil,nil,(RSFStyle){0},RSECopy);
+    if (![deep isEqual:rseCompositePixels(final,crop)] ||
+        !rseEffectPixel(rseFinishPixels(rseDecode(rseEncode(final))),12,24,32,128,64)) return 3013;
+
+    RSEMark *stroke = rseEffectFixture(RSEHighlight,NSMakePoint(84,52),NSMakePoint(84,92));
+    stroke.path = [@[[NSValue valueWithPoint:NSMakePoint(124,92)],
+                     [NSValue valueWithPoint:NSMakePoint(124,52)],
+                     [NSValue valueWithPoint:stroke.end]] mutableCopy];
+    stroke.colour = box.colour;
+    stroke.blend = RSEBlendMultiply;
+    stroke.opacity = @50;
+    NSData *cross = rseWatermarkPixels(source,crop,@[stroke],nil);
+    if (!rseEffectPixel(cross,88,48,96,128,80) || !rseEffectPixel(cross,78,38,96,128,80))
+        return 3014;
+    RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(94,62),NSMakePoint(115,83));
+    if (rseHighlightAlpha(base,stroke,@[cover],nil) ||
+        !rseEffectPixel(rseWatermarkPixels(source,crop,@[cover,stroke],nil),88,48,0,0,0)) return 3015;
+    RSEPinDocument *doc = rseBuildPinDocument(base,crop,@[stroke],RSEPinDocumentLimit);
+    if (doc.marks.count != 1 || doc.marks.firstObject.blend != RSEBlendMultiply ||
+        ![cross isEqual:rseWatermarkPixels(doc.basePixels,(CGRect){CGPointZero,crop.size},doc.marks,nil)] ||
+        rseBuildPinDocument(base,crop,@[box],RSEPinDocumentLimit) ||
+        !rseSensitivePin(@[box],nil,NO,NO,crop,crop)) return 3016;
+
+    v.tool = RSEEdit;
+    NSArray *pair = @[stroke,overlay];
+    v.marks = v.picks = pair;
+    NSDictionary *presets = v.toolPresets.styles.copy;
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    stale = v.blendCommit;
+    if (v.multiplyState != NSControlStateValueMixed) return 3017;
+    [v pressStripButton:(RSEBarButton *)[v visibleCommand:RSEBarMultiply]];
+    if (v.history.count != 1 || v.picks.count != 2 || v.picks[0] != stroke ||
+        rseMarkOpacity(v.picks[0]) != 50 || v.picks[1].blend != RSEBlendMultiply ||
+        rseMarkOpacity(v.picks[1]) != 100 || stale(RSEBarAlpha)) return 3018;
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:pair] || v.multiplyState != NSControlStateValueMixed) return 3019;
+    [v invoke:RSERedo];
+    if (v.multiplyState != NSControlStateValueOn || ![presets isEqual:v.toolPresets.styles]) return 3020;
+    v.marks = @[stroke,cover];
+    v.picks = @[stroke];
+    if (v.canBlend || v.blendCommit(RSEBarAlpha) || v.history.count != 1) return 3021;
+    puts("Highlighter blend controls preserved dark text, legacy opacity, protected pixels and undo.");
+    return 0;
+}
+
 static int rseSmokeSmoothing(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
     v.overlay = YES;
@@ -13088,7 +13650,8 @@ static int rseSmokeParameterWheel(id source) {
     wheel(1,NO,0,1.6);
     if (fabs(v.weight*5-21) > .0001) return 2105;
     v.tool = RSEHighlightBox;
-    if (!wheel(-5,NO,0,1.7) || v.highlighterOpacity != 30) return 2106;
+    if (!wheel(-5,NO,0,1.7) || v.highlighterOpacity != 95 ||
+        v.multiplyState != NSControlStateValueOn) return 2106;
     v.tool = RSEBox;
     wheel(4,NO,NSEventModifierFlagShift,1.8);
     if (!rseSameCorners(v.boxCorners,(RSEBoxCorners){{4,4,4,4},0})) return 2107;
@@ -13267,10 +13830,16 @@ int rustshot_macos_canvas_smoke(void) {
             if (typography) return typography;
             int smoothing = rseSmokeSmoothing(source);
             if (smoothing) return smoothing;
+            int blend = rseSmokeBlend(source);
+            if (blend) return blend;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
+            int pinStrokes = rseSmokePinStrokes(source);
+            if (pinStrokes) return pinStrokes;
             int groups = rseSmokeGroups(source);
             if (groups) return groups;
+            int vertices = rseSmokePolylineVertices(source);
+            if (vertices) return vertices;
             int rotation = rseSmokeRotation(source);
             if (rotation) return rotation;
             int marquee = rseSmokeMarquee(source);
@@ -13313,6 +13882,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (presets) return presets;
             int multiline = rseSmokeMultiline(source);
             if (multiline) return multiline;
+            int textSelection = rseSmokeTextSelection(source);
+            if (textSelection) return textSelection;
             int textStyle = rseSmokeTextStyle(source);
             if (textStyle) return textStyle;
             int arrows = rseSmokeArrows(source);

@@ -79,6 +79,7 @@ static BOOL rsepValidField(RSETool t, NSString *key, NSUInteger n) {
     if ([key isEqual:@"palette"]) return n < 8;
     if ([key isEqual:@"rgb"]) return YES;
     if ([key isEqual:@"opacity"]) return t != RSECover && n <= 100;
+    if ([key isEqual:@"blend"]) return rseHighlighter(t) && (n == RSEBlendMultiply || n == RSEBlendAlpha);
     if ([key isEqual:@"filled"]) return rseFigure(t) && t != RSEHighlightBox && n <= 1;
     if ([key isEqual:@"smooth"]) return (t == RSEPen || t == RSEPolyline) && n <= 1;
     if ([key isEqual:@"arrow"]) return t == RSEArrow && n <= RSEADart && n != RSEALine;
@@ -170,6 +171,13 @@ static dispatch_queue_t rsepQueue(void) {
         (!rseFontNameValid(changes[@"family"]) || !NSThread.isMainThread ||
          ![NSFontManager.sharedFontManager.availableFontFamilies containsObject:changes[@"family"]])) return;
     NSMutableDictionary *style = [_styles[name] mutableCopy] ?: [NSMutableDictionary dictionary];
+    // Only a tool with no previous section gets the new default. Remember
+    // it even on a width-only edit, without persisting sampled canvas ink.
+    if (rseHighlighter(tool) && !_styles[name]) {
+        RSEBlendStyle fresh = rustshot_highlighter_style(RSEBlendInitial);
+        style[@"blend"] = @(rseBlendMode(nil));
+        style[@"rgb"] = @(fresh.rgb);
+    }
     if (changes[@"rgb"]) [style removeObjectForKey:@"palette"];
     if (changes[@"palette"]) [style removeObjectForKey:@"rgb"];
     if (changes[@"weight"]) {

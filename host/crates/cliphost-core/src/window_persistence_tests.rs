@@ -35,6 +35,26 @@ fn macos_placement_reopens_folded_window_on_original_screen_with_expanded_size()
 }
 
 #[test]
+fn macos_placement_panel_remembers_its_screen_even_when_the_clipboard_is_folded() {
+    let (dir, host) = fixture();
+    let root = dir.path().join("BetterClipTauri");
+    let display = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    host.apply_window_action("setCollapsed", true);
+    host.remember_macos_clipboard_frame(display, (11.5, 15., 400., 36.));
+    host.apply_window_action_for("setPinned", true, "panel");
+    host.remember_macos_panel_frame(other, (71.5, 151., 420., 520.));
+    host.remember_macos_panel_frame(display, (10., 10., 420., 36.));
+    host.window_states.flush(&root, true).unwrap();
+    drop(host);
+    let reopened = HostState::open(AppPaths::from_data_root(root), 28965).unwrap();
+    assert_eq!(reopened.macos_panel_position(), Some((Some(other), 71.5, 151.)));
+    assert_eq!(reopened.macos_clipboard_position(), Some((Some(display), 11.5, 15.)));
+    reopened.restored_host_window_rect("panel").unwrap();
+    assert_eq!(reopened.panel_window_state_dto()["isPinned"], true);
+}
+
+#[test]
 fn macos_placement_accepts_legacy_points_without_importing_another_windows_state() {
     let (_dir, host) = fixture();
     host.remember_physical_host_window_rect("clipboard", 250, 125, 640, 750, 1.);
