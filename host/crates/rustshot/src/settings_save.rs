@@ -666,16 +666,12 @@ impl Render for SaveSettings {
             .when_some(self.recent_button(cx), |block, button| {
                 block.child(div().flex().child(button))
             });
-        // “应用／取消修改”条与“恢复默认”由设置窗口底部和页眉提供，切到别的分类也看得到。
+        // “应用／取消修改”条与“恢复默认”由设置窗口提供。
         div()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_6()
-            .child(widgets::note(
-                tr!("截图、贴图和图片编辑共用快速保存位置。选择文件夹后立即生效，手动输入路径或文件名模板后点「应用」。", "Captures, pins and the image editor share this quick save folder. Choosing a folder takes effect immediately. Click Apply after typing a path or name template."),
-                palette,
-            ))
             .child(
                 widgets::section(tr!("保存位置", "Location"), palette)
                     .child(widgets::card(surface, [location.into_any_element()])),
