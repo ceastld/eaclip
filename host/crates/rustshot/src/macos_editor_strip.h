@@ -4,7 +4,21 @@ typedef struct { uint32_t kind, index; float x, y, width, height; } RSEBarItem;
 extern size_t rustshot_toolbar_layout(size_t,float,RSEBarItem *,size_t);
 extern uint32_t rustshot_toolbar_color(bool,size_t);
 extern bool rustshot_toolbar_popup(float,float,const float *,const float *,float,float,size_t,float *);
-extern uint32_t rustshot_popup_delay(bool);
+// FlyoutHover<NonZeroU32> in toolbar_popup.rs. Zero means no button. The
+// entire state travels by value; only AppKit knows about the views.
+typedef struct {
+    uint32_t open, pending, overRoot;
+    bool overPanel;
+    uint64_t generation;
+} RSEHoverState;
+typedef struct { RSEHoverState state; uint32_t delayMS, changed; } RSEHoverReply;
+_Static_assert(sizeof(RSEHoverState) == 24 && sizeof(RSEHoverReply) == 32, "Rust flyout ABI mismatch");
+enum { RSEHoverEnter = 1, RSEHoverExit, RSEHoverPanelIn, RSEHoverPanelOut,
+       RSEHoverShow, RSEHoverClose, RSEHoverTimer };
+extern RSEHoverReply rustshot_popup_hover(RSEHoverState,uint32_t,uint32_t,uint64_t);
+static uint32_t rseHoverKey(NSButton *button) {
+    return button && button.tag >= 0 && button.tag < UINT32_MAX ? (uint32_t)button.tag+1 : 0;
+}
 extern size_t rustshot_image_toolbar_layout(size_t,float,float,bool,const float *,const float *,RSEBarItem *,size_t);
 extern bool rustshot_image_toolbar_viewport(float,float,float,float *);
 extern bool rustshot_image_commands(float,bool,RSEBarItem *,size_t);
@@ -170,11 +184,12 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @property BOOL moving;
 @property(strong) RSEStrip *selectionStrip, *properties, *flyout, *footer;
 @property BOOL band, legacy;
-@property NSUInteger hoverEpoch;
+@property RSEHoverState hover;
 @property(weak) NSButton *flyoutOwner;
 @property CGFloat tipX;
 @property BOOL above;
 - (void)syncPropertiesVisibility;
+- (void)detachFlyout;
 - (void)dismiss;
 @end
 @implementation RSEStrip
@@ -196,7 +211,11 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
     if (self.properties.hidden != hide) self.properties.hidden = hide;
 }
 - (void)dismiss {
-    self.hoverEpoch++;
+    self.hover = rustshot_popup_hover(self.hover,RSEHoverClose,0,0).state;
+    [self detachFlyout];
+}
+- (void)detachFlyout {
+    self.flyout.overPanel = nil;
     [self.flyout removeFromSuperview];
     self.flyout = nil;
     self.flyoutOwner = nil;

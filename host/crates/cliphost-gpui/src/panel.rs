@@ -2501,18 +2501,6 @@ impl PanelWindow {
         self.drag_scroll = Some(DragScroll { sidebar, velocity, last, bounds });
     }
 
-    fn hide_context_popup(&mut self, cx: &mut Context<Self>) {
-        // Attached GPUI panels are removed on dismissal. The desktop
-        // implementation keeps a reusable window for subsequent menus.
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let menu = self.menu.take();
-        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
-        let menu = self.menu;
-        if let Some(menu) = menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
-    }
-
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
         if let Some(native) = &self.interactions {
@@ -2522,7 +2510,7 @@ impl PanelWindow {
         if let Some((lease, _)) = self.menu_lease.take() {
             self.host.release_native_context_menu(lease);
         }
-        self.hide_context_popup(cx);
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
     }
 
     #[cfg(not(all(target_os = "macos", feature = "fusion")))]
@@ -2716,7 +2704,7 @@ impl PanelWindow {
         if let Some(native) = &self.interactions {
             let _ = native.set_menu_open(false);
         }
-        self.hide_context_popup(cx);
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
         if !self.host.release_native_context_menu(lease) || !self.current() {
             return;
         }

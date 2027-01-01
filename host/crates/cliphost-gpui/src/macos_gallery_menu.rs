@@ -238,7 +238,7 @@ impl Panel {
                         .unwrap_or(false)
                 };
                 let picked = if let Some((anchor, tokens, dark, cards)) = presentation {
-                    let (tx, mut rx) = tokio::sync::oneshot::channel();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
                     let handle = if live(cx) {
                         cx.update(|app| {
                             ContextMenuPopup::show_mac_gallery(
@@ -260,16 +260,7 @@ impl Panel {
                         None
                     };
                     if let Some(handle) = handle {
-                        let result = loop {
-                            tokio::select! {
-                                answer = &mut rx => break answer.ok().flatten(),
-                                _ = Timer::after(Duration::from_millis(60)) => {
-                                    if !live(cx) { break None; }
-                                }
-                            }
-                        };
-                        let _ = cx.update(|app| ContextMenuPopup::hide(handle, app));
-                        result
+                        ContextMenuPopup::wait_for_selection(handle, lease, rx, cx, live).await.flatten()
                     } else {
                         None
                     }

@@ -506,8 +506,23 @@ impl ContextMenuPopup {
             .map_err(|error| error.to_string())?
     }
 
+    pub(crate) fn dismiss(slot: &mut Option<WindowHandle<Self>>, cx: &mut App) {
+        if let Some(handle) = platform::popup::handle_for_dismissal(slot) {
+            Self::hide(handle, cx);
+        }
+    }
+
     pub fn hide(handle: WindowHandle<Self>, cx: &mut App) {
-        let _ = handle.update(cx, |popup, window, _| {
+        Self::hide_matching(handle, None, cx);
+    }
+
+    // A deferred response owns just one presentation, even when two
+    // consecutive menus use the same GPUI window.
+    fn hide_matching(handle: WindowHandle<Self>, expected: Option<u64>, cx: &mut App) -> bool {
+        handle.update(cx, |popup, window, _| {
+            if expected.is_some_and(|lease| lease != popup.lease) {
+                return false;
+            }
             let history = popup.history.take().is_some();
             if history {
                 if let Some(host) = popup.host.as_ref() {
@@ -519,10 +534,11 @@ impl ContextMenuPopup {
             if history {
                 platform::popup::dismiss(window);
                 window.remove_window();
-                return;
+                return true;
             }
             let _ = platform::hide(window);
-        });
+            true
+        }).unwrap_or(false)
     }
 
     fn icon(&self, key: &str, size: f32, tint: Hsla) -> Option<crate::crisp_svg::CrispSvg> {

@@ -97,7 +97,9 @@
 
 [popup.rs](../crates/cliphost-gpui/src/popup.rs) 中的 `passive_options` 统一设置菜单、历史子菜单、收藏夹浮窗、悬浮预览、键盘粘贴提示、拖动预览和文件晾衣绳的初始状态。创建时先隐藏、保持透明且不抢焦点。指定显示器的收藏夹浮窗在此基础上设置屏幕坐标和 Mac 弹窗类型。验收时先在外部输入框打字，再移入或移出菜单，核对显示前焦点不变、点击区域随实际绘制更新，关闭后不残留透明遮挡。
 
-普通截图主栏从 [toolbar_primary.rs](../crates/rustshot/src/toolbar_primary.rs) 读取按钮顺序、尺寸和颜色。Windows 使用 GPUI 渲染，Mac 的 AppKit 画布调用同一模型。默认六组在足够宽的屏幕占 620 × 48 点，缩窄后应按项换行。检查尺寸栏、属性栏、鼠标模式、拖动和空格隐藏。分组和识别按钮共用 [toolbar_popup.rs](../crates/rustshot/src/toolbar_popup.rs) 的定位与延迟。悬停后移入气泡，检查上下翻转、避开属性栏、Esc 收起、选择后切换组内工具。多区域拼接单独检查返回和确认操作。
+[ContextMenuPopup::dismiss](../crates/cliphost-gpui/src/menu.rs) 统一关闭列表、收藏页、独立收藏面板和通知的右键菜单。Windows 保留窗口供下次使用，Mac 在移除挂接窗口前清空引用。历史条目、历史空白处、收藏与图库通过 [wait_for_selection](../crates/cliphost-gpui/src/macos_history_popup.rs) 等待回复。打开菜单后切换目录、开启遮罩或关闭所属窗口，菜单应自行消失。随即在另一条记录上右键，检查旧菜单的延迟回复不会关闭新菜单或触发操作。
+
+普通截图主栏从 [toolbar_primary.rs](../crates/rustshot/src/toolbar_primary.rs) 读取按钮顺序、尺寸和颜色。Windows 使用 GPUI 渲染，Mac 的 AppKit 画布调用同一模型。默认六组在足够宽的屏幕占 620 × 48 点，缩窄后应按项换行。检查尺寸栏、属性栏、鼠标模式、拖动和空格隐藏。分组和识别按钮共用 [toolbar_popup.rs](../crates/rustshot/src/toolbar_popup.rs) 的定位和悬停逻辑。快速经过按钮时不展开，移过按钮与气泡间的空隙时保持可见。切换分组或隐藏工具栏后，旧计时器不能重开气泡。检查上下翻转、避开属性栏、Esc 收起、选择后切换组内工具。多区域拼接单独检查返回和确认操作。
 
 独立图片标注和贴图编辑复用 [image_commands.rs](../crates/rustshot/src/image_commands.rs) 的顶部命令布局及 [toolbar_image.rs](../crates/rustshot/src/toolbar_image.rs) 的画布、工具栏计算。在 860 × 600 与 480 × 360 下切换中英文，依次检查带文字按钮、图标、换行和拖动。画笔弹层若只能放在属性栏上方，检查属性栏暂时隐藏并在收起后恢复。切换工具时画面应保持原位。验证适合窗口、原始像素、重置裁剪、应用到贴图，以及 ⌘O 取消、坏图、窗口关闭后的延迟回调不会覆盖旧内容。
 

@@ -4177,11 +4177,7 @@ impl ClipboardPreview {
             crate::favorite_save::macos_destination::Picker::close(lease);
             if let Some(host) = self.model.host() { host.release_native_context_menu(lease); }
         }
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
-        let popup = self.favorite_popup.take();
-        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
-        let popup = self.favorite_popup;
-        if let Some(popup) = popup {
+        if let Some(popup) = platform::popup::handle_for_dismissal(&mut self.favorite_popup) {
             crate::favorite_save::FavoriteSavePopup::hide(popup, cx);
         }
         self.menu_anchor = None;
@@ -4194,11 +4190,7 @@ impl ClipboardPreview {
                 host.release_native_context_menu(lease);
             }
         }
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-            #[cfg(all(target_os = "macos", feature = "fusion"))]
-            { self.menu = None; }
-        }
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
         cx.notify();
     }
 
@@ -4214,9 +4206,7 @@ impl ClipboardPreview {
         if let Some(native) = self.interactions.borrow().as_ref() {
             let _ = native.set_menu_open(false);
         }
-        if let Some(menu) = self.menu {
-            ContextMenuPopup::hide(menu, cx);
-        }
+        ContextMenuPopup::dismiss(&mut self.menu, cx);
         // A choice only counts while the core still holds this lease.
         if host.release_native_context_menu(lease) {
             match selection {

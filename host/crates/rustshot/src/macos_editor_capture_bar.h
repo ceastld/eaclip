@@ -386,15 +386,6 @@
     [panel setFrameSize:index ? NSMakeSize(x+3,height) : NSZeroSize];
     panel.hidden = !index || self.bar.hidden;
 }
-- (void)queueStripClose {
-    RSEStrip *bar = self.captureBar;
-    NSUInteger epoch = ++bar.hoverEpoch;
-    __weak RSEStrip *weak = bar;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)rustshot_popup_delay(false)*NSEC_PER_MSEC),
-                   dispatch_get_main_queue(),^{
-        if (weak.hoverEpoch == epoch) [weak dismiss];
-    });
-}
 - (NSArray<NSNumber *> *)stripOptions:(NSButton *)button {
     if (button.tag == RSERecognize) return @[@(RSERecognize),@(RSETable),@(RSECode)];
     for (NSNumber *slot in self.toolLayout.slots) {
@@ -406,13 +397,39 @@
     }
     return nil;
 }
-- (void)showStripOptions:(NSButton *)button {
+- (void)stripHover:(uint32_t)event key:(uint32_t)key timer:(uint64_t)token {
     RSEStrip *bar = self.captureBar;
-    [bar dismiss];
-    if (bar.hidden || button.superview != bar || button.hidden || !button.enabled ||
-        !self.canArrangeTools || NSIsEmptyRect(self.selection)) return;
+    if (!bar) return;
+    RSEHoverReply reply = rustshot_popup_hover(bar.hover,event,key,token);
+    bar.hover = reply.state;
+    if (reply.delayMS && self.window) {
+        uint64_t generation = reply.state.generation;
+        __weak RSECanvas *weak = self;
+        __weak RSEStrip *origin = bar;
+        __weak NSWindow *owner = self.window;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)reply.delayMS*NSEC_PER_MSEC),
+                       dispatch_get_main_queue(),^{
+            RSECanvas *view = weak;
+            RSEStrip *current = origin;
+            NSWindow *window = owner;
+            if (!current || view.captureBar != current || current.hover.generation != generation) return;
+            if (!window.isKeyWindow || view.window != window || window.contentView != view) {
+                [current dismiss];
+                return;
+            }
+            [view stripHover:RSEHoverTimer key:0 timer:generation];
+        });
+    }
+    if (!reply.changed) return;
+    [bar detachFlyout];
+    uint32_t root = reply.state.open;
+    if (!root) return;
+    NSButton *button = [self commandForTag:root-1];
+    if (bar.hidden || bar.legacy || bar.moving || bar.superview != self ||
+        button.superview != bar || button.hidden || !button.enabled ||
+        !self.canArrangeTools || NSIsEmptyRect(self.selection)) { [bar dismiss]; return; }
     NSArray *options = [self stripOptions:button];
-    if (options.count < 2) return;
+    if (options.count < 2) { [bar dismiss]; return; }
     NSRect p = bar.frame, a = bar.properties.frame;
     NSPoint center = [button convertPoint:NSMakePoint(NSMidX(button.bounds),NSMidY(button.bounds)) toView:self];
     CGFloat top = self.overlay ? 0 : 52, bottom = self.overlay ? 0 : 32;
@@ -420,15 +437,20 @@
     float avoid[] = {a.origin.x,a.origin.y-top,a.size.width,a.size.height};
     float out[6];
     if (!rustshot_toolbar_popup(NSWidth(self.bounds),NSHeight(self.bounds)-top-bottom,main,
-        bar.properties.hidden ? NULL : avoid,center.x,center.y-top,options.count,out)) return;
+        bar.properties.hidden ? NULL : avoid,center.x,center.y-top,options.count,out)) {
+        [bar dismiss];
+        return;
+    }
     BOOL above = out[5] != 0;
     RSEStrip *flyout = [[RSEStrip alloc] initWithFrame:NSMakeRect(out[0],top+out[1]-(above ? 0 : 8),out[2],out[3]+8)];
     flyout.tipX = out[4];
     flyout.above = above;
     __weak RSECanvas *weak = self;
+    __weak RSEStrip *panel = flyout;
     flyout.overPanel = ^(BOOL over) {
-        if (over) weak.captureBar.hoverEpoch++;
-        else [weak queueStripClose];
+        RSECanvas *view = weak;
+        if (panel && view.captureBar.flyout == panel)
+            [view stripHover:over ? RSEHoverPanelIn : RSEHoverPanelOut key:root timer:0];
     };
     CGFloat x = 5, y = above ? 5 : 13;
     for (NSNumber *tag in options) {
@@ -444,22 +466,19 @@
     bar.flyoutOwner = button;
     [self addSubview:flyout];
 }
+- (void)showStripOptions:(NSButton *)button {
+    if (button.superview == self.captureBar)
+        [self stripHover:RSEHoverShow key:rseHoverKey(button) timer:0];
+}
 - (void)hoverTool:(NSButton *)button entered:(BOOL)entered {
-    if (!entered) {
-        if (!self.captureBar.flyoutOwner || self.captureBar.flyoutOwner == button) [self queueStripClose];
-        return;
-    }
     RSEStrip *bar = self.captureBar;
-    if (bar.flyoutOwner == button) { bar.hoverEpoch++; return; }
-    [bar dismiss];
-    NSUInteger epoch = bar.hoverEpoch;
-    __weak RSECanvas *weak = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)rustshot_popup_delay(true)*NSEC_PER_MSEC),
-                   dispatch_get_main_queue(),^{
-        RSECanvas *view = weak;
-        if (view.captureBar.hoverEpoch == epoch && view.window.isKeyWindow)
-            [view showStripOptions:button];
-    });
+    if (button.superview != bar || bar.hidden || bar.legacy || bar.moving) return;
+    uint32_t key = rseHoverKey(button);
+    if (entered) {
+        if (!self.canArrangeTools || button.hidden || !button.enabled || NSIsEmptyRect(self.selection) ||
+            [self stripOptions:button].count < 2) return;
+    } else if (key != bar.hover.overRoot && key != bar.hover.pending && key != bar.hover.open) return;
+    [self stripHover:entered ? RSEHoverEnter : RSEHoverExit key:key timer:0];
 }
 
 - (NSArray<NSButton *> *)drawingSlots:(NSArray<NSButton *> *)ordered {
@@ -512,6 +531,10 @@
         if (![button isKindOfClass:RSEBarButton.class]) continue;
         [shown addObject:button];
         button.compact = YES;
+        uint32_t key = rseHoverKey(button);
+        if (key && (key == bar.hover.open || key == bar.hover.pending) &&
+            (!NSEqualRects(button.frame,box) || !button.enabled || [self stripOptions:button].count < 2))
+            [bar dismiss];
         button.frame = box;
         button.selectedTool = button.tag == self.tool || button.tag == RSEComplete;
         button.keyBadge = @{@(RSEEdit):@"0",@(RSEScroll):@"L",@(RSEMovie):@"G"}[@(button.tag)];
@@ -529,12 +552,17 @@
     }
     for (NSButton *button in bar.subviews) {
         BOOL hidden = ![shown containsObject:button];
+        if (hidden && (bar.hover.pending || bar.hover.open)) {
+            uint32_t key = rseHoverKey(button);
+            if (key && (key == bar.hover.open || key == bar.hover.pending)) [bar dismiss];
+        }
         if (button.hidden != hidden) button.hidden = hidden;
     }
     bar.lines = lines;
     bar.needsDisplay = YES;
-    if (bar.flyout && (!bar.flyoutOwner || bar.flyoutOwner.hidden || !bar.flyoutOwner.enabled ||
-        !self.canArrangeTools)) [bar dismiss];
+    if ((bar.flyout && (!bar.flyoutOwner || bar.flyoutOwner.hidden || !bar.flyoutOwner.enabled)) ||
+        ((bar.flyout || bar.hover.pending) && (!self.canArrangeTools || NSIsEmptyRect(self.selection))))
+        [bar dismiss];
 }
 - (void)updateStripProperties:(BOOL)valid {
     RSEStrip *bar = self.captureBar;
