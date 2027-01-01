@@ -133,7 +133,7 @@
             RSECanvas *v = weak;
             if (!v || !v.canArrangeTools || ![v commandForTag:RSEWeight].enabled) return;
             RSETool kind = v.picked ? v.picked.tool : v.tool;
-            if (kind == RSEHighlightBox || (v.picks.count && !rseGroupSafe(v,v.picks))) return;
+            if (kind == RSEHighlightBox || v.picks.count) return;
             [v invoke:RSEWeight];
         };
     } else if (tag == RSEColour) {

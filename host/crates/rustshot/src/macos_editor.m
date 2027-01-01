@@ -3441,12 +3441,6 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     @"Change brush size in original pixels and adjust mosaic or blur strength.");
             } else if (rseFilter(self.tool)) button.toolTip = rseBarText(@"切换马赛克颗粒大小或模糊强度",
                 @"Change the mosaic block size or blur strength");
-            else if (rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter) {
-                NSString *gesture = self.overlay ? rseBarText(@"滚轮",@"Scroll") : rseBarText(@"⌥滚轮",@"⌥-scroll");
-                button.toolTip = [NSString stringWithFormat:@"%@\n%@%@%@",button.toolTip,gesture,
-                    rseBarText(@"在画布内微调参数",@" on the canvas to fine-tune"),
-                    kind == RSEBox ? rseBarText(@"，加 ⇧ 调整圆角",@", add ⇧ for corners") : @""];
-            }
             if (kind == RSEHighlightBox) button.title = [NSString stringWithFormat:@"%lu%%",
                 (unsigned long)(self.picked ? rseMarkOpacity(self.picked) : self.highlighterOpacity)];
             if (kind == RSEMosaic || kind == RSEBlur)
@@ -3454,8 +3448,11 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
                     kind == RSEMosaic ? MAX(8,self.weight*4) : MAX(2,self.weight)];
             if (!self.draft && (rseFilter(kind) || rseEraser(kind) || kind == RSEFillBrush ||
                 rustshot_editor_wheel_value(rsepKeys()[@(kind)].UTF8String,false,0,0).parameter)) {
-                button.toolTip = rseBarText(@"点按输入数值、拖动滑杆或选择预设。右键切换档位。",
-                    @"Click to enter a value, drag a slider or choose a preset. Right-click to cycle.");
+                button.toolTip = rseBarText(@"点按输入数值、拖动滑杆或选择预设。",
+                    @"Click to enter a value, drag a slider or choose a preset.");
+                if (!self.picks.count && kind != RSEHighlightBox && !self.captureBar.legacy)
+                    button.toolTip = [button.toolTip stringByAppendingString:
+                        rseBarText(@" 右键切换档位。",@" Right-click to cycle.")];
                 if (!rseFilter(kind) && !rseEraser(kind) && kind != RSEFillBrush)
                     button.toolTip = [button.toolTip stringByAppendingString:self.overlay ?
                         rseBarText(@" 画布上滚轮微调。",@" Scroll on the canvas to fine-tune.") :
