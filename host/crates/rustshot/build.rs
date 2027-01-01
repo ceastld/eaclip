@@ -53,6 +53,9 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_presets.h");
         println!("cargo:rerun-if-changed=src/macos_editor_preset_store.h");
         println!("cargo:rerun-if-changed=src/macos_editor_finish.h");
+    println!("cargo:rerun-if-changed=src/macos_editor_finish_picker.h");
+    println!("cargo:rerun-if-changed=src/macos_editor_finish_controls.h");
+    println!("cargo:rerun-if-changed=src/macos_editor_finish_picker_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_find.h");
         println!("cargo:rerun-if-changed=src/macos_find_marks.h");
         println!("cargo:rerun-if-changed=src/macos_editor_find_marks_smoke.h");

@@ -59,6 +59,11 @@ extern "C" fn rustshot_finish_preset(index: u32) -> Style {
     style_fields(s)
 }
 
+#[no_mangle]
+extern "C" fn rustshot_finish_thumbnail(style: Style) -> crate::finish_picker::Thumbnail {
+    crate::finish_picker::thumbnail(style.model().unwrap_or_default(), false)
+}
+
 fn style_fields(s: SelectionFinishStyle) -> Style {
     Style {
         radius: if s.corner_enabled {
@@ -196,6 +201,78 @@ fn bounded(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width <= 32_768 && height <= 32_768 && width * height <= 40_000_000
 }
 
+// Edge tiles are independent of source pixels, crop position and zoom. The
+// host supplies only the style and dimensions. It paints its own rounded
+// selection shade before displaying the transparent shadow and border.
+fn render_edges(
+    style: Style,
+    width: u32,
+    height: u32,
+    mut emit: impl FnMut(i32, i32, &Image) -> bool,
+) -> Option<()> {
+    let style = style.model()?;
+    if !bounded(width, height) {
+        return None;
+    }
+    let layout = style.layout(width, height).ok()?;
+    if !bounded(layout.output_width, layout.output_height) {
+        return None;
+    }
+    if !style.has_border() && !style.has_shadow() {
+        return Some(());
+    }
+    let mut remaining = 40 * 1024 * 1024usize;
+    for rect in layout.preview_edges(style) {
+        remaining = remaining.checked_sub(rect.width as usize * rect.height as usize * 4)?;
+        let mut tile = style.preview_edge(width, height, rect).ok()?;
+        if !tile.bgra.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+            continue;
+        }
+        premultiply(&mut tile.bgra);
+        if !emit(
+            rect.x as i32 - layout.content_rect.x as i32,
+            rect.y as i32 - layout.content_rect.y as i32,
+            &tile,
+        ) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+type EdgeSink = unsafe extern "C" fn(*mut c_void, i32, i32, u32, u32, *const u8, usize) -> bool;
+
+// The borrowed bytes and context are valid only for the synchronous
+// callback. The recipient publishes its cache only after the entire pass.
+#[no_mangle]
+unsafe extern "C" fn rustshot_finish_edges(
+    style: Style,
+    width: u32,
+    height: u32,
+    context: *mut c_void,
+    sink: Option<EdgeSink>,
+) -> bool {
+    let Some(sink) = sink else { return false };
+    if context.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(|| {
+        render_edges(style, width, height, |x, y, tile| unsafe {
+            sink(
+                context,
+                x,
+                y,
+                tile.width,
+                tile.height,
+                tile.bgra.as_ptr(),
+                tile.bgra.len(),
+            )
+        })
+        .is_some()
+    })
+    .unwrap_or(false)
+}
+
 fn decorate(
     style: Style,
     width: u32,
@@ -256,7 +333,12 @@ fn decorate(
             }
         }
     }
-    for pixel in output.bgra.chunks_exact_mut(4) {
+    premultiply(&mut output.bgra);
+    Some(output)
+}
+
+fn premultiply(bgra: &mut [u8]) {
+    for pixel in bgra.chunks_exact_mut(4) {
         let a = u32::from(pixel[3]);
         if a != 255 {
             for c in &mut pixel[..3] {
@@ -264,7 +346,6 @@ fn decorate(
             }
         }
     }
-    Some(output)
 }
 
 #[repr(C)]
@@ -314,6 +395,73 @@ unsafe extern "C" fn rustshot_finish_render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_finish_edges_match_shared_layers_and_skip_the_center() {
+        for (width, height) in [(1, 1), (9, 3), (191, 125), (4201, 101), (101, 4201)] {
+            for inside in [0, 1] {
+                let mut raw = rustshot_finish_preset(4);
+                raw.inside = inside;
+                raw.shadow = 0xff27_77ee;
+                let style = raw.model().unwrap();
+                let layout = style.layout(width, height).unwrap();
+                let full = style.overlay(width, height).unwrap();
+                let mut actual = vec![0; full.bgra.len()];
+                let mut visited = vec![false; actual.len() / 4];
+                render_edges(raw, width, height, |x, y, tile| {
+                    let left = (x + layout.padding.left as i32) as usize;
+                    let top = (y + layout.padding.top as i32) as usize;
+                    assert!(tile.width <= 4096 && tile.height <= 4096);
+                    for (index, pixel) in tile.bgra.chunks_exact(4).enumerate() {
+                        let x = left + index % tile.width as usize;
+                        let y = top + index / tile.width as usize;
+                        assert!(x < full.width as usize && y < full.height as usize);
+                        let i = y * full.width as usize + x;
+                        assert!(!visited[i]);
+                        visited[i] = true;
+                        actual[4 * i..4 * i + 4].copy_from_slice(pixel);
+                    }
+                    true
+                })
+                .unwrap();
+                if width > 100 && height > 100 {
+                    assert!(!visited[(full.height / 2 * full.width + full.width / 2) as usize]);
+                }
+                for (src, got) in full.bgra.chunks_exact(4).zip(actual.chunks_exact(4)) {
+                    assert_eq!(src[3], got[3]);
+                    for channel in 0..3 {
+                        assert_eq!(
+                            (u32::from(src[channel]) * u32::from(src[3]) + 127) / 255,
+                            u32::from(got[channel])
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macos_finish_edges_reject_bad_frames_and_stop_at_failed_tiles() {
+        for idx in [0, 1] {
+            assert_eq!(
+                render_edges(rustshot_finish_preset(idx), 80, 40, |_, _, _| panic!()),
+                Some(())
+            );
+        }
+        let mut style = rustshot_finish_preset(4);
+        for (w, h) in [(0, 20), (32_768, 12), (8000, 5000), (20, u32::MAX)] {
+            assert!(render_edges(style, w, h, |_, _, _| panic!()).is_none());
+        }
+        let mut calls = 0;
+        assert!(render_edges(style, 250, 180, |_, _, _| {
+            calls += 1;
+            false
+        })
+        .is_none());
+        assert_eq!(calls, 1);
+        style.blur = 49;
+        assert!(render_edges(style, 80, 40, |_, _, _| panic!()).is_none());
+    }
 
     #[test]
     fn macos_finish_looks_keep_separate_slots_and_plain_start() {

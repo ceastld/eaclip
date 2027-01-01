@@ -75,6 +75,7 @@ typedef NS_ENUM(NSInteger, RSEObjectAction) {
 };
 #import "macos_editor_toolbar.h"
 #import "macos_editor_finish.h"
+#import "macos_editor_finish_picker.h"
 
 typedef NS_ENUM(uint32_t, RSESource) { RSERegion, RSECurrentScreen, RSELastRegion };
 
@@ -412,6 +413,7 @@ typedef struct {
 @property(strong) RSWatermark *oldWatermark, *nextWatermark;
 @property BOOL finishChange;
 @property RSFStyle oldFinish, nextFinish;
+@property uint32_t oldLook, nextLook;
 @property BOOL selectionChange;
 @property(strong) RSShape *oldShape, *nextShape;
 @property NSRect oldCrop, nextCrop;
@@ -1765,6 +1767,7 @@ static int rseFillColor(RSEFillJob *job, uint32_t *rgb) {
 @property(weak) RSWatermark *watermark;
 @property BOOL hadWatermark;
 @property RSFStyle finishStyle;
+@property uint32_t finishLook;
 @property(copy) NSString *title;
 @property(atomic) BOOL cancelled;
 @end
@@ -2141,6 +2144,14 @@ typedef struct {
 - (void)recordChange:(RSEChange *)change;
 - (void)editWatermark;
 @property RSFStyle finishStyle;
+@property uint32_t finishLook;
+@property RSFBarLayout finishPlacement;
+@property float finishRemainder;
+@property NSTimeInterval finishWheelTime;
+@property(copy) NSArray *finishWheelContext;
+@property(strong) RSFEdgeCache *finishEdges;
+- (RSFStyle)shownFinishStyle;
+- (void)stripHover:(uint32_t)event key:(uint32_t)key timer:(uint64_t)token;
 @property(strong) NSMutableArray<RSEChange *> *history, *undone;
 @property(readonly) RSEMark *picked;
 @property BOOL editingDrag;
@@ -2827,6 +2838,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.guideX.hidden = self.guideY.hidden = YES;
     self.parameterWheel = nil;
     self.wheelRemainder = 0;
+    self.finishWheelContext = nil;
     [self hideLoupe];
     [self.captureBar dismiss];
     self.finishClick = (RSEFinishClick){0};
@@ -2864,6 +2876,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
 }
 - (void)windowWillClose:(NSNotification *)note {
+    [self.captureBar dismiss];
+    self.finishWheelContext = nil;
+    self.finishEdges = nil;
     RSEWindow *owner = note.object;
     [self.watermarkRow detach];
     if (self.guideTracking) [self removeTrackingArea:self.guideTracking];
@@ -3405,6 +3420,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
 }
 - (void)editorLanguageChanged:(NSNotification *)notification {
+    [self.captureBar dismiss];
     [self localizeToolbar:self.toolbarActions];
     RSEWindow *owner = (RSEWindow *)self.window;
     if (owner.contentView == self)
@@ -4181,6 +4197,27 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             CGContextStrokeRect(c,self.regionPreview);
         }
     }
+    // Keep the protected image and marks underneath the preview. The
+    // shared compositor supplies only the decorative edge tiles, never
+    // another copy of the original screenshot. Grips stay above them.
+    NSRect s = self.screenSelection;
+    RSFStyle finish = !shape && !self.selecting && !NSIsEmptyRect(s) ? self.shownFinishStyle : (RSFStyle){0};
+    BOOL framed = NO;
+    if (rsfEnabled(finish)) {
+        CGContextRestoreGState(c);
+        CGFloat radius = MIN(finish.radius*self.scale,MIN(NSWidth(s),NSHeight(s))/2);
+        NSBezierPath *shade = [NSBezierPath bezierPathWithRect:b];
+        shade.windingRule = NSWindingRuleEvenOdd;
+        [shade appendBezierPath:[NSBezierPath bezierPathWithRoundedRect:s xRadius:radius yRadius:radius]];
+        [[NSColor colorWithWhite:0 alpha:.42] setFill];
+        [shade fill];
+        if (!self.finishEdges) self.finishEdges = [RSFEdgeCache new];
+        framed = [self.finishEdges draw:c style:finish crop:self.selection screen:s] && finish.thickness;
+        CGContextSaveGState(c);
+        CGContextClipToRect(c,b);
+        CGContextTranslateCTM(c,b.origin.x,b.origin.y);
+        CGContextScaleCTM(c,self.scale,self.scale);
+    } else self.finishEdges = nil;
     // Selection chrome belongs only to the view. Exports render the marks directly.
     if ([self.textPress current:self] && NSEqualRects(self.textPress.frame,b))
         [self.textPress drawIn:c unit:1/self.scale];
@@ -4220,15 +4257,19 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (self.erasePointerVisible && self.eraseTracking) [self drawEraserCursor:c];
     CGContextRestoreGState(c);
     if (shape) return;
-    NSRect s = self.screenSelection;
-    NSBezierPath *outside = [NSBezierPath bezierPathWithRect:b];
-    outside.windingRule = NSWindingRuleEvenOdd;
-    if (!NSIsEmptyRect(s)) [outside appendBezierPathWithRect:s];
-    [[NSColor colorWithWhite:0 alpha:.42] setFill];
-    [outside fill];
+    if (!rsfEnabled(finish)) {
+        NSBezierPath *outside = [NSBezierPath bezierPathWithRect:b];
+        outside.windingRule = NSWindingRuleEvenOdd;
+        if (!NSIsEmptyRect(s)) [outside appendBezierPathWithRect:s];
+        [[NSColor colorWithWhite:0 alpha:.42] setFill];
+        [outside fill];
+    }
     if (NSIsEmptyRect(s)) return;
     [NSColor.systemTealColor setStroke];
-    [NSBezierPath strokeRect:NSInsetRect(s,-.5,-.5)];
+    if (!framed) {
+        CGFloat radius = MIN(finish.radius*self.scale,MIN(NSWidth(s),NSHeight(s))/2);
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(s,-.5,-.5) xRadius:radius yRadius:radius] stroke];
+    }
     if (self.tool == RSESelect || (self.overlay && self.tool == RSEEdit && !self.picks.count)) {
         for (int y=0; y<3; ++y) for (int x=0; x<3; ++x) {
             if ((x == 1 && y == 1) || (x == 1 && NSWidth(s) < 18) || (y == 1 && NSHeight(s) < 18)) continue;
@@ -4245,6 +4286,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     ++self.editRevision;
     if (change.finishChange) {
         self.finishStyle = forward ? change.nextFinish : change.oldFinish;
+        self.finishLook = forward ? change.nextLook : change.oldLook;
         return;
     }
     if (change.oldWatermark || change.nextWatermark) {
@@ -4289,11 +4331,16 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self refresh];
 }
 - (void)commitFinish:(RSFStyle)style {
-    if (rsfEqual(style,self.finishStyle)) return;
+    [self commitFinish:style look:rustshot_finish_slot(0,style)];
+}
+- (void)commitFinish:(RSFStyle)style look:(uint32_t)look {
+    if (look >= RSFCount || (rsfEqual(style,self.finishStyle) && look == self.finishLook)) return;
     RSEChange *change = [RSEChange new];
     change.finishChange = YES;
     change.oldFinish = self.finishStyle;
-    change.nextFinish = rsfEnabled(style) ? style : (RSFStyle){0};
+    change.oldLook = self.finishLook;
+    change.nextLook = look;
+    change.nextFinish = look ? style : (RSFStyle){0};
     [self recordChange:change];
 }
 - (void)editFinish {
@@ -4306,9 +4353,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSArray *marks = self.marks;
     RSWatermark *watermark = self.watermark;
     RSFStyle previous = self.finishStyle;
+    uint32_t previousLook = self.finishLook;
     RSFFinishPanel *panel = [[RSFFinishPanel alloc] initWithHeight:NSHeight(parent.screen.visibleFrame)-100
         initial:previous];
     if (!panel) return;
+    if (previousLook && previousLook < RSFCount) [panel selectLook:previousLook style:previous];
     panel.renderSource = ^id{
         return rseRenderSelection((__bridge CGImageRef)source,crop,marks,shape,watermark);
     };
@@ -4317,8 +4366,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if (response != NSModalResponseOK || self.window != parent || parent.contentView != self ||
             self.source != source || self.marks != marks || self.watermark != watermark ||
             self.shape != shape || !CGRectEqualToRect(crop,self.selection) ||
-            !rsfEqual(previous,self.finishStyle)) return;
-        [self commitFinish:panel.style];
+            previousLook != self.finishLook || !rsfEqual(previous,self.finishStyle)) return;
+        [self commitFinish:panel.style look:panel.selectedLook];
         [panel rememberLooks];
     }];
     [panel requestPreview];
@@ -5137,6 +5186,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     base.watermark = self.watermark;
     base.hadWatermark = self.watermark != nil;
     base.finishStyle = self.finishStyle;
+    base.finishLook = self.finishLook;
     base.title = owner.title;
     self.stitchJob = base;
     self.working = YES;
@@ -5163,6 +5213,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             // Carry the setting, not a baked-in frame. A later crop or reset
             // therefore never leaves an old border inside the stitched image.
             result.finishStyle = base.finishStyle;
+            result.finishLook = base.finishLook;
             result.toolPresets = self.toolPresets;
             [result configure];
             if ([self switchCanvas:result]) return YES;
@@ -8491,6 +8542,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)keyDown:(NSEvent *)event {
     [self cancelGuideGesture];
     if ([self routeHelp:event]) return;
+    if ([self routeFinishKey:event]) return;
     if ([self routePropertyChoiceKey:event]) return;
     BOOL dismissOnly = self.captureBar.flyout && event.keyCode == 53;
     BOOL hadFlyout = self.captureBar.flyout != nil;
@@ -12341,6 +12393,8 @@ static int rseSmokePresets(id source) {
 }
 
 static int rseSmokeFinish(id source) {
+    int frameEdges = rsfSmokeEdges();
+    if (frameEdges) return frameEdges;
     int looks = rsfSmokeLooks();
     if (looks) return looks;
     RSECanvas *view = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,480,360)];
@@ -14581,6 +14635,7 @@ static BOOL rseSmokeApplyPin(id source) {
 #import "macos_editor_colour_popup_smoke.h"
 #import "macos_editor_property_popup_smoke.h"
 #import "macos_editor_choice_smoke.h"
+#import "macos_editor_finish_picker_smoke.h"
 
 static int rseSmokeBlend(id white) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
@@ -15527,6 +15582,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (dashSmoke) return dashSmoke;
             int finish = rseSmokeFinish(source);
             if (finish) return finish;
+            int quickLook = rseSmokeFinishPicker(source);
+            if (quickLook) return quickLook;
             int colour = rseSmokeColour(source);
             if (colour) return colour;
             int presets = rseSmokePresets(source);

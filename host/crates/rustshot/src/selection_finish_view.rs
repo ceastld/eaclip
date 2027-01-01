@@ -74,8 +74,6 @@ pub(crate) enum FinishSection {
     Tune,
 }
 
-// 长截图不受 GPU 单纹理尺寸限制；每条边继续分片，不上传巨型透明纹理。
-const PREVIEW_TILE_SIZE: u32 = 4096;
 const MASK_ALPHA: u32 = 0x77;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,27 +272,14 @@ impl CaptureView {
             return;
         }
         let delta = crate::capture_interaction::notches(event, self.wheel_settings);
-        if !delta.is_finite() || delta == 0. {
-            return;
+        if let Some(next) = crate::finish_picker::wheel(
+            self.finish_preset,
+            &mut self.finish_look_wheel,
+            delta,
+        ) {
+            self.finish_hover = None;
+            self.change_finish(Change::Look(next), cx);
         }
-        if self.finish_look_wheel * delta < 0. {
-            self.finish_look_wheel = 0.;
-        }
-        self.finish_look_wheel += delta;
-        let steps = self.finish_look_wheel.trunc();
-        if steps == 0. {
-            return;
-        }
-        self.finish_look_wheel -= steps;
-        let all = FinishPreset::ALL;
-        let index = all
-            .iter()
-            .position(|look| *look == self.finish_preset)
-            .unwrap_or(0) as i32;
-        let next = (index - steps as i32).clamp(0, all.len() as i32 - 1) as usize;
-        // 滚轮换的是当前样式，悬停预览让位给它。
-        self.finish_hover = None;
-        self.change_finish(Change::Look(all[next]), cx);
     }
     /// 指针进出某个样式：进入时在选区上预览，离开时恢复；不提交、不写盘。
     pub(crate) fn hover_finish_look(
@@ -317,31 +302,26 @@ impl CaptureView {
     }
     /// 样式缩略图：按该样式记住的外观画出圆角、阴影与边框，缩略图就是导出效果的示意。
     pub(crate) fn finish_thumb(&self, preset: FinishPreset, large: bool) -> gpui::Div {
-        // 代表截图内容的面，颜色不随主题；底槽随主题。
-        const FACE: u32 = 0x7aa0c8;
         let p = Palette::new(self.light_theme);
-        let style = self.finish_looks.get(preset);
+        let icon = crate::finish_picker::thumbnail(self.finish_looks.get(preset), large);
         let k = if large { 1.8 } else { 1. };
-        let (width, height) = (15. * k, 10. * k);
-        let mut face = div().w(px(width)).h(px(height)).bg(rgb(FACE));
-        if style.corner_enabled {
-            face = face.rounded(px(
-                (style.corner_radius * 0.25 * k).clamp(1.5 * k, height / 2.)
-            ));
+        let mut face = div().w(px(icon.width)).h(px(icon.height)).bg(rgb(icon.face));
+        if icon.radius > 0. {
+            face = face.rounded(px(icon.radius));
         }
-        if style.has_shadow() {
-            let mut color: gpui::Hsla = rgb(style.shadow_color & 0xff_ffff).into();
-            color.a = (style.shadow_opacity + 0.3).min(0.95);
+        if icon.opacity > 0. {
+            let mut color: gpui::Hsla = rgb(icon.shadow & 0xff_ffff).into();
+            color.a = icon.opacity;
             face = face.shadow(vec![gpui::BoxShadow {
                 color,
-                offset: point(px(0.), px(1.2 * k)),
-                blur_radius: px((style.shadow_blur * 0.18 * k).clamp(2. * k, 5. * k)),
+                offset: point(px(0.), px(icon.offset)),
+                blur_radius: px(icon.blur),
                 spread_radius: px(0.),
             }]);
         }
-        if style.has_border() {
-            let color = style.border_color;
-            face = if large && style.border_thickness >= 3. {
+        if icon.stroke > 0. {
+            let color = icon.border;
+            face = if icon.stroke == 2. {
                 face.border_2()
             } else {
                 face.border_1()
@@ -1108,17 +1088,9 @@ impl CaptureView {
             cache.style != style || cache.width != selected.width || cache.height != selected.height
         }) {
             let layout = style.layout(selected.width, selected.height)?;
-            let band = layout.padding.left
-                + layout.geometry.radius.ceil() as u32
-                + if style.border_enabled {
-                    style.border_thickness.ceil() as u32
-                } else {
-                    0
-                }
-                + 2;
             let mut shadows = Vec::new();
             let mut borders = Vec::new();
-            for region in edge_regions(layout.output_width, layout.output_height, band) {
+            for region in layout.preview_edges(style) {
                 if style.shadow_enabled {
                     let mut shadow =
                         style.shadow_region(selected.width, selected.height, region)?;
@@ -1513,53 +1485,6 @@ fn preview_part(rect: Rect, image: Image, layer: FinishLayer) -> Result<Option<F
     }))
 }
 
-/// 四条互不重叠的边带；窄选区允许覆盖短边，但每块仍不超过 GPU 纹理上限。
-fn edge_regions(width: u32, height: u32, band: u32) -> Vec<Rect> {
-    let top = band.min(height.div_ceil(2));
-    let bottom = band.min(height - top);
-    let middle = height - top - bottom;
-    let left = band.min(width.div_ceil(2));
-    let right = band.min(width - left);
-    let mut regions = Vec::new();
-    for region in [
-        Rect {
-            x: 0,
-            y: 0,
-            width,
-            height: top,
-        },
-        Rect {
-            x: 0,
-            y: height - bottom,
-            width,
-            height: bottom,
-        },
-        Rect {
-            x: 0,
-            y: top,
-            width: left,
-            height: middle,
-        },
-        Rect {
-            x: width - right,
-            y: top,
-            width: right,
-            height: middle,
-        },
-    ] {
-        for y in (region.y..region.y + region.height).step_by(PREVIEW_TILE_SIZE as usize) {
-            for x in (region.x..region.x + region.width).step_by(PREVIEW_TILE_SIZE as usize) {
-                regions.push(Rect {
-                    x,
-                    y,
-                    width: (region.x + region.width - x).min(PREVIEW_TILE_SIZE),
-                    height: (region.y + region.height - y).min(PREVIEW_TILE_SIZE),
-                });
-            }
-        }
-    }
-    regions
-}
 fn corner_regions(width: u32, height: u32, radius: f64) -> Vec<Rect> {
     let span = radius.ceil() as u32;
     let left = span.min(width.div_ceil(2));
@@ -1698,6 +1623,8 @@ mod tests {
 
     #[test]
     fn preview_edge_tiles_are_bounded_disjoint_and_skip_the_middle() {
+        use crate::selection_finish::{edge_regions, PREVIEW_TILE_SIZE};
+
         for (width, height, band) in [(20_000, 200, 48), (200, 20_000, 48), (9, 3, 8)] {
             let regions = edge_regions(width, height, band);
             for (index, region) in regions.iter().enumerate() {

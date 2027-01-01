@@ -117,6 +117,10 @@ mod selection_wheel;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // The Windows editor also uses the preset store and preview overlays.
 mod selection_finish;
+#[cfg(any(windows, target_os = "macos"))]
+mod finish_picker;
+#[cfg(target_os = "macos")]
+mod capture_selection_bar_layout;
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_finish;
 #[cfg(any(windows, target_os = "macos"))]

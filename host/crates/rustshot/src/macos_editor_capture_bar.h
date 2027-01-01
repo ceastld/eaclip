@@ -189,6 +189,7 @@
 #import "macos_editor_property_popup.h"
 #import "macos_editor_choice_popup.h"
 #import "macos_editor_angle.h"
+#import "macos_editor_finish_controls.h"
 
 // Mixed selections keep the preset popup so changing a head never
 // implicitly normalizes the other end of every selected arrow.
@@ -248,6 +249,18 @@
         (item.superview != bar.flyout && item.superview != bar.properties && item.superview != bar.selectionStrip))
         return;
     self.finishClick = (RSEFinishClick){0};
+    if ((item.tag == RSEFinish || item.tag == RSEBarStyle) &&
+        (item.superview != bar.selectionStrip || bar.selectionStrip.hidden ||
+         ![[item.cell representedObject] isEqual:self.finishAnchorContext])) return;
+    if (item.tag == RSEFinish) {
+        if (self.canPickFinish) {
+            if (!self.currentFinishPicker)
+                [self stripHover:RSEHoverShow key:rseHoverKey(item) timer:0];
+            if (self.currentFinishPicker) return;
+        }
+        // Keep the detailed sheet available when the selection is masked
+        // or there is no safe space for a floating row.
+    }
     if (item.tag == RSEBarAngle) { [self toggleAnglePopup:item]; return; }
     if (bar.flyout.propertyContext && bar.flyoutOwner == item) { [bar dismiss]; return; }
     [bar dismiss];
@@ -321,6 +334,7 @@
 }
 - (RSEBarButton *)stripButton:(NSInteger)tag size:(CGFloat)size {
     RSEBarButton *item = tag == RSEBarDeleteVertex ? [[RSEVertexButton alloc] initWithFrame:NSZeroRect] :
+        tag == RSEFinish ? [[RSFLookButton alloc] initWithFrame:NSZeroRect] :
         tag == RSEColour ? [[RSEInkButton alloc] initWithFrame:NSZeroRect] :
         (tag == RSEBarAngle || tag == RSEBarOpacity) ? [[RSEValueButton alloc] initWithFrame:NSZeroRect] :
         [[RSEBarButton alloc] initWithFrame:NSZeroRect];
@@ -439,9 +453,12 @@
         item.accessibilityLabel = item.title;
         item.toolTip = rseBarText(@"精确选区 ⌘K",@"Set selection size ⌘K");
     } else if (tag == RSEFinish) {
-        item.title = rseBarText(@"外观  ⌄",@"Style  ⌄");
         item.image = nil;
-        item.selectedTool = rsfEnabled(self.finishStyle);
+        [self configureFinishTrigger:(RSFLookButton *)item];
+    } else if (tag == RSEBarStyle) {
+        [item.cell setRepresentedObject:self.finishAnchorContext];
+        item.accessibilityLabel = item.toolTip = [NSString stringWithFormat:rseBarText(@"调整“%@”",@"Adjust %@"),
+                                                   rsfLookTitles()[self.finishLook]];
     } else if (tag == RSEUniformRadius) {
         [item.cell setRepresentedObject:self.annotationContext];
         item.image = nil;
@@ -516,7 +533,7 @@
     if (tag == RSEBarAngle) return NSWidth(self.bounds) < 410 ? 56 : 80;
     if (tag == RSEUniformRadius) return self.hasHighlightRadius && NSWidth(self.bounds)<420 ? 46 : 76;
     return tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
-        tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
+        tag == RSEBarSize ? 110 : tag == RSEFinish ? self.finishPlacement.trigger :
         tag == RSEWeight || tag == RSEEffect || tag == RSEFigures ||
         tag == RSEBoxRadius || tag == RSEBarBlend || tag == RSEBarStroke ? 54 : height-6;
 }
@@ -595,6 +612,11 @@
                 ((RSEInkButton *)old).collapsed = ((RSEInkButton *)item).collapsed;
                 ((RSEInkButton *)old).customRGB = ((RSEInkButton *)item).customRGB;
             }
+            if (tag == RSEFinish) {
+                ((RSFLookButton *)old).look = ((RSFLookButton *)item).look;
+                ((RSFLookButton *)old).sample = ((RSFLookButton *)item).sample;
+                item.selectedTool = self.captureBar.flyoutOwner == old;
+            }
             old.accessibilityLabel = item.accessibilityLabel;
             old.selectedTool = item.selectedTool || (self.captureBar.flyout.propertyContext && self.captureBar.flyoutOwner == old);
             old.needsDisplay = YES;
@@ -654,6 +676,10 @@
     [bar detachFlyout];
     uint32_t root = reply.state.open;
     if (!root) return;
+    if (root == RSEFinish+1) {
+        if (![self openFinishPicker]) [bar dismiss];
+        return;
+    }
     NSButton *button = [self commandForTag:root-1];
     if (bar.hidden || bar.legacy || bar.moving || bar.superview != self ||
         button.superview != bar || button.hidden || !button.enabled ||
@@ -791,7 +817,9 @@
     }
     for (NSButton *button in bar.subviews) {
         BOOL hidden = ![shown containsObject:button];
-        if (hidden && (bar.hover.pending || bar.hover.open)) {
+        // The hidden finish command and its visible selection chip have
+        // the same tag. Only the chip owns the popup and its hover ticket.
+        if (hidden && button.tag != RSEFinish && (bar.hover.pending || bar.hover.open)) {
             uint32_t key = rseHoverKey(button);
             if (key && (key == bar.hover.open || key == bar.hover.pending)) [bar dismiss];
         }
@@ -980,32 +1008,44 @@
     if (!NSEqualRects(bar.frame,next)) { [bar dismiss]; bar.frame = next; }
     [self placeStripButtons:items count:count slots:tools];
     RSEStrip *selection = bar.selectionStrip;
+    if (!selection.lookWheel) {
+        __weak RSECanvas *weak = self;
+        selection.lookWheel = ^(NSEvent *event) { [weak finishWheelEvent:event]; };
+    }
     NSMutableArray *controls = [NSMutableArray array];
     if (valid) [controls addObjectsFromArray:@[@(RSEBarSize),@(RSEBarSeparator),@(RSEFinish),
         @(RSEBarStyle),@(RSEBarSeparator)]];
     [controls addObjectsFromArray:@[@(RSEPolygon),@(RSERegions),@(RSEToolbarMore)]];
-    [self fillStrip:selection tags:controls height:34 colourWidth:0];
-    CGFloat sx = MAX(12,MIN(valid ? NSMinX(crop) : NSMaxX(bar.frame)-NSWidth(selection.frame),
-                            width-NSWidth(selection.frame)-12));
-    CGFloat sy = valid ? NSMinY(crop)-40 : NSMinY(bar.frame)-42;
-    if (sy < 6) sy = 6;
-    NSRect row = NSMakeRect(sx,sy,NSWidth(selection.frame),34);
-    if (NSIntersectsRect(row,bar.frame))
-        row.origin.y = NSMinY(bar.frame) >= 54 ? NSMinY(bar.frame)-42 : NSMaxY(bar.frame)+8;
-    selection.frame = row;
-
     [self updateStripProperties:valid];
     RSEStrip *props = bar.properties;
     if (!NSIsEmptyRect(props.frame)) {
         NSPoint origin = NSMakePoint(MAX(12,NSMaxX(bar.frame)-NSWidth(props.frame)),
                                      below ? NSMaxY(bar.frame)+8 : NSMinY(bar.frame)-50);
         [props setFrameOrigin:origin];
-        if (NSIntersectsRect(props.frame,selection.frame)) {
-            CGFloat y = NSMinY(props.frame)-42;
-            if (y<6) y = MAX(NSMaxY(props.frame),NSMaxY(bar.frame))+6;
-            [selection setFrameOrigin:NSMakePoint(sx,y)];
-        }
     }
+    if (valid) {
+        // The shared layout receives window points exactly once. Measure
+        // the fixed native controls instead of assuming the style width.
+        CGFloat left = 5, right = 3;
+        BOOL pastTrigger = NO;
+        for (NSNumber *key in controls) {
+            if (key.integerValue == RSEFinish) { pastTrigger = YES; right += 2; continue; }
+            CGFloat span = [self stripItemWidth:key.integerValue height:34]+2;
+            if (pastTrigger) right += span;
+            else left += span;
+        }
+        self.finishPlacement = rustshot_selection_bar(width,height,rsfRect(crop),rsfRect(bar.frame),
+                                                      rsfRect(props.frame),left,right);
+    }
+    [self fillStrip:selection tags:controls height:34 colourWidth:0];
+    if (valid) {
+        RSFRect row = self.finishPlacement.row;
+        [selection setFrameOrigin:NSMakePoint(row.x,row.y)];
+    } else {
+        CGFloat sx = MAX(12,MIN(NSMaxX(bar.frame)-NSWidth(selection.frame),width-NSWidth(selection.frame)-12));
+        [selection setFrameOrigin:NSMakePoint(sx,MAX(6,NSMinY(bar.frame)-42))];
+    }
+    if ([bar.flyout isKindOfClass:RSFLookStrip.class] && !self.currentFinishPicker) [bar dismiss];
     [self syncPropertyPopup];
     [bar syncPropertiesVisibility];
     // Keep dynamic error and operation hints live. The selection controls

@@ -260,6 +260,7 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 @property(copy) NSArray<NSValue *> *segmentTracks;
 @property(copy) void (^moveBar)(NSPoint);
 @property(copy) void (^overPanel)(BOOL);
+@property(copy) void (^lookWheel)(NSEvent *);
 @property(strong) NSTrackingArea *tracking;
 @property NSPoint anchor;
 @property BOOL moving;
@@ -298,6 +299,10 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
     [self detachFlyout];
 }
 - (void)detachFlyout {
+    if (self.flyoutOwner.tag == RSEFinish) {
+        ((RSEBarButton *)self.flyoutOwner).selectedTool = NO;
+        self.flyoutOwner.needsDisplay = YES;
+    }
     if (self.flyout.propertyContext) {
         // The window's field editor is shared. Only restore the canvas if
         // the focus is still in this popup, never steal it from a new view.
@@ -341,7 +346,9 @@ static void rseDrawIcon(NSImage *mask, NSRect frame, NSColor *ink) {
 }
 - (void)mouseUp:(NSEvent *)event { self.moving = NO; }
 - (void)rightMouseDown:(NSEvent *)event {}
-- (void)scrollWheel:(NSEvent *)event {}
+- (void)scrollWheel:(NSEvent *)event {
+    if (self.lookWheel) self.lookWheel(event);
+}
 - (void)drawRect:(NSRect)dirty {
     NSRect body = self.bounds;
     if (self.band) {

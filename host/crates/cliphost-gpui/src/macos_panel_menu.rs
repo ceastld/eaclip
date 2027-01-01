@@ -53,7 +53,7 @@ pub(crate) fn item_entries(count: usize, has_folder: bool) -> Vec<MenuEntry> {
         return Vec::new();
     }
     let mut entries = Vec::new();
-    if !has_folder {
+    if macos_panel_copy_error(count, has_folder).is_none() {
         entries.push(MenuAction::tile("copy-only", tr("复制", "Copy")));
     }
     if count == 1 {
@@ -148,22 +148,11 @@ fn selected_items(
         return None;
     }
     let index = items.iter().position(|item| item["id"].as_str() == Some(id))?;
-    let multiple = selected.contains(id);
-    let mut ids = Vec::new();
-    let mut has_folder = false;
-    for row in items {
-        let Some(key) = row["id"].as_str() else { continue };
-        if key == id || (multiple && selected.contains(key)) {
-            has_folder |= row["isFolder"].as_bool() == Some(true);
-            ids.push(key.to_owned());
-        }
-    }
-    if ids.len() != (if multiple { selected.len() } else { 1 })
-        || ids.iter().any(|key| key.is_empty() || key == ORPHANS)
-        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-    {
-        return None;
-    }
+    let (ids, has_folder) = if selected.contains(id) {
+        macos_panel_selection(items, selected)?
+    } else {
+        macos_panel_selection(items, &HashSet::from([id.to_owned()]))?
+    };
     Some((index, ids, has_folder))
 }
 
@@ -447,6 +436,8 @@ mod tests {
         }).collect::<Vec<_>>();
         assert_eq!(keys(item_entries(1, false)), ["copy-only", "rename", "move", "delete"]);
         assert_eq!(keys(item_entries(2, false)), ["copy-only", "move", "delete"]);
+        assert_eq!(keys(item_entries(50, false)), ["copy-only", "move", "delete"]);
+        assert_eq!(keys(item_entries(51, false)), ["move", "delete"]);
         assert_eq!(keys(item_entries(2, true)), ["move", "delete"]);
         assert_eq!(keys(item_entries(1, true)), ["rename", "move", "delete"]);
         assert!(keys(item_entries(0, false)).is_empty());
