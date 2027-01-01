@@ -105,11 +105,15 @@ static BOOL rseTurnControl(RSECanvas *v, NSArray<RSEMark *> *items, RSETurnContr
     RSETurnGeometry geometry = rseTurnGeometry(items);
     CGRect b = geometry.bounds;
     NSInteger degrees = items.count == 1 ? items.firstObject.rotation : 0;
-    if (degrees) {
-        // Rotate the edge midpoint along with the object, not the enclosing
-        // screen rectangle. Its local extent does not include the rotation.
-        CGSize size = rseLocalInkBounds(items.firstObject).size;
-        b = CGRectMake(CGRectGetMidX(b)-size.width/2,CGRectGetMidY(b)-size.height/2,size.width,size.height);
+    if (items.count == 1) {
+        RSEGripLayout s = rseGripLayout(items);
+        if (!degrees && !CGRectIsEmpty(s.box)) b = s.box;
+        if (degrees) {
+            CGRect local = s.oriented ? s.local : rseLocalInkBounds(items.firstObject);
+            CGPoint center = CGPointApplyAffineTransform(rseInkCenter(local),rsePlacement(items.firstObject));
+            b = CGRectMake(center.x-local.size.width/2,center.y-local.size.height/2,
+                           local.size.width,local.size.height);
+        }
     }
     double ax,ay,x,y;
     if (!rustshot_editor_rotation_handle(b.origin.x*z,b.origin.y*z,b.size.width*z,b.size.height*z,

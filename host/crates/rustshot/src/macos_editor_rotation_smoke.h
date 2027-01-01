@@ -22,8 +22,8 @@ static int rseSmokeTurnControl(id source) {
     [v refresh];
     RSETurnControl c;
     if (!rseTurnControl(v,v.picks,&c) || fabs(v.scale-1)>.001 ||
-        rseaDist(c.anchor,CGPointMake(320,190)) > .01 ||
-        rseaDist(c.knob,CGPointMake(320,166)) > .01) return 3800;
+        rseaDist(c.anchor,CGPointMake(320,192)) > .01 ||
+        rseaDist(c.knob,CGPointMake(320,168)) > .01) return 3800;
     NSUInteger depth = v.history.count;
     void (^press)(CGPoint) = ^(CGPoint p) { [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,p.x,p.y)]; };
     void (^drag)(CGPoint) = ^(CGPoint p) { [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,p.x,p.y)]; };
@@ -53,6 +53,50 @@ static int rseSmokeTurnControl(id source) {
     if (rsePick(v.marks,corner,1) != turned ||
         rseaDist(CGPointApplyAffineTransform(layer.start,rsePlacement(layer)),
                  rseaAdd(corner,crop.origin,-1)) > .001) return 3808;
+    RSEGripLayout tilted = rseGripLayout(v.picks);
+    CGPoint east = rseGripPoint(tilted,RSEGripE), west = rseGripPoint(tilted,RSEGripW);
+    if (!tilted.oriented || [v resizeAt:east] != RSEGripE ||
+        rseaDist(rseGripPoint(tilted,RSEGripN),c.anchor) > .01 ||
+        rseaDist(rseGripPoint(tilted,RSEGripNW),corner) > .01) return 3823;
+    // Stretch the local X axis through the live mouse responder. The far edge
+    // must not move when the object is at 23 degrees.
+    CGPoint farther = rseaAdd(east,rseaAdd(east,west,-1),.2);
+    press(east);
+    if (v.resizeGrip != RSEGripE || v.rotating) return 3824;
+    drag(farther);
+    release(farther);
+    RSEGripLayout wide = rseGripLayout(v.picks);
+    if (v.history.count != depth+2 || v.picked.rotation != 23 ||
+        rseaDist(rseGripPoint(wide,RSEGripW),west) > .01 ||
+        rseaDist(rseGripPoint(wide,RSEGripE),farther) > .01 ||
+        fabs(wide.local.size.height-tilted.local.size.height) > .01) return 3825;
+    [v invoke:RSEUndo];
+    if (v.picked != turned) return 3826;
+    RSEMark *text = rseEffectFixture(RSEText,CGPointMake(224,190),CGPointMake(224,190));
+    text.label = @"海岛日游";
+    text.fontSize = 24;
+    NSArray<RSEMark *> *labels = rseTurnedBy(@[text],-23,NO);
+    RSEGripLayout label = rseGripLayout(labels);
+    CGPoint fixed = rseGripPoint(label,RSEGripNW);
+    CGPoint grow = rseaAdd(rseGripPoint(label,RSEGripSE),fixed,-1);
+    NSArray<RSEMark *> *scaled = rseResize(labels,RSEGripSE,CGPointMake(grow.x/2,grow.y/2),crop,NO);
+    if (scaled.firstObject.fontSize != 36 || scaled.firstObject.rotation != -23 ||
+        rseaDist(rseGripPoint(rseGripLayout(scaled),RSEGripNW),fixed) > .01) return 3827;
+    RSEMark *ink = rseEffectFixture(RSEPen,CGPointMake(240,192),CGPointMake(340,238));
+    ink.weight = 20;
+    ink.path = [@[[NSValue valueWithPoint:CGPointMake(272,206)],[NSValue valueWithPoint:ink.end]] mutableCopy];
+    NSArray<RSEMark *> *strokes = rseTurnedBy(@[ink],23,NO);
+    RSEGripLayout trace = rseGripLayout(strokes);
+    west = rseGripPoint(trace,RSEGripW);
+    east = rseGripPoint(trace,RSEGripE);
+    CGPoint step = rseaAdd(east,west,-1);
+    NSArray<RSEMark *> *stretched = rseResize(strokes,RSEGripE,step,crop,NO);
+    if (stretched.firstObject.weight != 20 || rseaDist(rseGripPoint(rseGripLayout(stretched),RSEGripW),west) > .01 ||
+        rseaDist(rseGripPoint(rseGripLayout(stretched),RSEGripE),rseaAdd(east,step,1)) > .01) return 3828;
+    NSArray<RSEMark *> *larger = rseResize(@[turned],RSEGripSE,
+        rseaAdd(rseGripPoint(tilted,RSEGripSE),corner,-1),crop,YES);
+    if (larger.firstObject.weight != turned.weight || larger.firstObject.rotation != 23) return 3829;
+    puts("Rotated selection grips followed local edges and preserved the opposite anchor after resizing text and shapes.");
     // A click must not reset an existing nonzero angle. Neither the last
     // mouse-up nor a delayed action may reinstate a cancelled preview.
     press(c.knob);

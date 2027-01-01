@@ -3996,16 +3996,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     CGFloat unit = 1/self.scale;
     CGContextSaveGState(c);
     CGContextSetLineDash(c,0,NULL,0);
-    CGContextSetLineWidth(c,1.5*unit);
-    CGContextSetStrokeColorWithColor(c,NSColor.systemTealColor.CGColor);
-    CGContextSetFillColorWithColor(c,NSColor.whiteColor.CGColor);
+    CGContextSetLineWidth(c,unit);
+    CGContextSetRGBStrokeColor(c,108./255,159./255,252./255,1);
+    CGContextSetRGBFillColor(c,108./255,159./255,252./255,1);
     if (items.count > 1) CGContextStrokeRect(c,layout.box);
     for (RSEGrip g=RSEGripNW; g<=RSEGripEnd; g++) {
         CGPoint p;
         if (![self gripPoint:g layout:layout unit:unit point:&p]) continue;
-        CGRect rect = rseDab(p,(g == self.resizeGrip ? 9 : 7)*unit);
-        CGContextFillRect(c,rect);
-        CGContextStrokeRect(c,rect);
+        CGContextFillEllipseInRect(c,rseDab(p,(g == self.resizeGrip ? 8 : 6)*unit));
     }
     CGPoint corners[4];
     if ([self cornerHandles:corners marks:items]) {
@@ -4101,17 +4099,21 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         [self.textPress drawIn:c unit:1/self.scale];
     if (self.draft.tool == RSEPolyline) [self drawVertices:self.draft context:c];
     NSArray *shown = self.marquee.selected ? nil : (self.preview ?: self.picks);
+    BOOL groupedFrame = shown.count > 1 && self.tool == RSEEdit &&
+        rseResizeAllowed(shown,self.marks,self.selection,self.shape);
     for (RSEMark *mark in shown) {
+        if (groupedFrame) break;
         CGFloat unit = 1/self.scale;
-        CGRect box = CGRectInset(rseInkBounds(mark),-3*unit,-3*unit);
+        CGContextSaveGState(c);
         CGContextSetLineDash(c,0,NULL,0);
         CGContextSetLineWidth(c,unit);
-        CGContextSetStrokeColorWithColor(c,NSColor.whiteColor.CGColor);
-        CGContextStrokeRect(c,box);
-        CGFloat dash[] = {4*unit,3*unit};
-        CGContextSetLineDash(c,0,dash,2);
-        CGContextSetStrokeColorWithColor(c,NSColor.blackColor.CGColor);
-        CGContextStrokeRect(c,box);
+        CGContextSetRGBStrokeColor(c,108./255,159./255,252./255,1);
+        RSEGripLayout layout = rseGripLayout(@[mark]);
+        if (mark.rotation) {
+            CGContextConcatCTM(c,rsePlacement(mark));
+            CGContextStrokeRect(c,layout.oriented ? layout.local : rseLocalInkBounds(mark));
+        } else CGContextStrokeRect(c,CGRectIsEmpty(layout.box) ? rseInkBounds(mark) : layout.box);
+        CGContextRestoreGState(c);
         if (mark.tool == RSEPolyline && self.picks.count == 1) [self drawVertices:mark context:c];
         if ([self showBendHandle:mark]) {
             CGPoint p = rseArrowHandle(mark);
@@ -13420,7 +13422,7 @@ static int rseSmokeRotation(id source) {
     [v chooseObjectAction:[v.objectMenu itemWithTag:RSEObjectRight90]];
     RSEMark *turned = v.picked;
     NSData *red = rseWatermarkPixels(source,crop,v.marks,nil);
-    if (turned.rotation != 90 || !rseGripLayout(v.picks).uniform ||
+    if (turned.rotation != 90 || !rseGripLayout(v.picks).oriented ||
         !CGRectEqualToRect(rseInkBounds(turned),CGRectMake(70,24,28,68)) ||
         !rseEffectPixel(red,52,29,255,0,0) || !rseEffectPixel(red,40,36,255,255,255) ||
         rsePick(v.marks,CGPointMake(72,39),0) != turned || rsePick(v.marks,CGPointMake(60,46),0)) return 923;

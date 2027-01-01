@@ -158,6 +158,59 @@ fn while_blocked(path: &Path, work: impl FnOnce()) {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_clipboard_placement_scopes_verb_location_to_one_live_show() {
+    use crate::window_place::ShowWindowLocation as At;
+    let (_dir, host) = fixture();
+    host.settings_form_update(&json!({"configId":"clip","values":{
+        "MacClipboardWindowLocation":"centerscreen"
+    }})).unwrap();
+    let ordinary_show = || {
+        assert!(host.inner.lock().ui.pending_show_loc.is_none());
+        host.request_show();
+        assert_eq!(host.take_main_show_location(), Some(At::CenterScreen));
+    };
+    for command in ["clip hide --loc m2", "clip close --loc m2", "clip toggle --loc m2",
+                    "clip show_or_hide --fold --loc m2"] {
+        // Also cancel an earlier Show that the window has not yet consumed.
+        host.execute_verb("clip show --loc m1").unwrap();
+        {
+            let mut inner = host.inner.lock();
+            inner.config.dismiss_behavior = "Hide".into();
+            inner.has_host_fake_focus = true;
+        }
+        let result = host.execute_verb(command).unwrap();
+        if command.contains("toggle") || command.contains("show_or_hide") {
+            assert_eq!(result["shown"], false, "{command}");
+        }
+        let state = host.hide_snapshot();
+        assert_eq!((state.visible, state.is_collapsed), if command.contains("--fold") {
+            (true, true)
+        } else { (false, false) }, "{command}");
+        ordinary_show();
+    }
+    host.execute_verb("clip -p true --loc m2").unwrap();
+    ordinary_show();
+    host.window_hide();
+    assert_eq!(host.execute_verb("clip toggle --loc m2").unwrap()["shown"], true);
+    assert_eq!(host.take_main_show_location(), Some(At::MouseRightBottom));
+    assert_eq!(host.take_main_show_location(), Some(At::CenterScreen));
+    host.execute_verb("clip show --loc m1").unwrap();
+    host.execute_verb("clip none --loc m2").unwrap();
+    assert_eq!(host.take_main_show_location(), Some(At::MouseAround));
+    host.execute_verb("clip show --loc m2").unwrap();
+    let old = std::iter::from_fn(|| host.take_chrome_task())
+        .find(|task| task.command() == ChromeCommand::Show).unwrap();
+    assert!(host.chrome_task_explicit_presentation(old));
+    host.request_show();
+    assert!(!host.chrome_task_explicit_presentation(old));
+    assert_eq!(host.take_main_show_location(), Some(At::CenterScreen));
+    host.execute_verb("clip show --loc m2").unwrap();
+    host.begin_webview_recovery("clipboard");
+    ordinary_show();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn macos_clipboard_placement_saves_independently_of_windows_and_recent_colors() {
     use crate::window_place::ShowWindowLocation as At;
     let (_dir, host) = fixture();

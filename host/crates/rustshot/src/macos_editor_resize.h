@@ -8,8 +8,10 @@ typedef NS_ENUM(NSInteger, RSEGrip) {
 
 typedef struct {
     CGRect box;
+    CGRect local;
+    CGAffineTransform placement;
     CGPoint start, end;
-    BOOL endpoints, uniform;
+    BOOL endpoints, uniform, oriented;
 } RSEGripLayout;
 
 static BOOL rseSizeLabel(RSEMark *m) { return m.tool == RSEText || m.tool == RSENumber; }
@@ -44,8 +46,23 @@ static RSEGripLayout rseGripLayout(NSArray<RSEMark *> *picks) {
             s.end = CGPointApplyAffineTransform(m.end,rsePlacement(m));
             return s;
         }
-        // Axis-aligned handles on angled objects must preserve proportions.
-        // Stretching a rotated local rectangle in screen axes would shear it.
+        if (m.rotation || rseSizeLabel(m)) {
+            s.local = rseFigure(m.tool) ? rseBounds(m) : rseLocalInkBounds(m);
+            if (m.tool == RSEPen || m.tool == RSEHighlight) {
+                // As for an upright stroke, scale the trace, keeping its
+                // width fixed. A line with no area needs uniform scaling.
+                CGRect trace = CGRectInset(s.local,rseInkWidth(m)/2,rseInkWidth(m)/2);
+                if (trace.size.width >= 1 && trace.size.height >= 1) s.local = trace;
+                else s.uniform = YES;
+            }
+            if (s.local.size.width >= 1 && s.local.size.height >= 1) {
+                s.oriented = YES;
+                s.uniform |= rseSizeLabel(m);
+                s.placement = rsePlacement(m);
+                s.box = rseInkBounds(m);
+                return s;
+            }
+        }
         if (!rseSizeLabel(m) && !m.rotation) {
             if (m.tool == RSEPen || m.tool == RSEHighlight) {
                 s.box = CGRectInset(rseInkBounds(m),rseInkWidth(m)/2,rseInkWidth(m)/2);
@@ -66,17 +83,23 @@ static RSEGripLayout rseGripLayout(NSArray<RSEMark *> *picks) {
 static BOOL rseGripCorner(RSEGrip g) {
     return g == RSEGripNW || g == RSEGripNE || g == RSEGripSW || g == RSEGripSE;
 }
-static CGPoint rseGripPoint(RSEGripLayout s, RSEGrip g) {
-    if (g == RSEGripStart || g == RSEGripEnd) return g == RSEGripStart ? s.start : s.end;
+static CGPoint rseLocalGrip(CGRect box, RSEGrip g) {
     static const CGFloat x[] = {0, 0,.5,1, 0,1, 0,.5,1};
     static const CGFloat y[] = {0, 0, 0,0,.5,.5,1, 1,1};
-    return CGPointMake(s.box.origin.x+s.box.size.width*x[g],s.box.origin.y+s.box.size.height*y[g]);
+    return CGPointMake(box.origin.x+box.size.width*x[g],box.origin.y+box.size.height*y[g]);
+}
+static CGPoint rseGripPoint(RSEGripLayout s, RSEGrip g) {
+    if (g == RSEGripStart || g == RSEGripEnd) return g == RSEGripStart ? s.start : s.end;
+    if (s.oriented) return CGPointApplyAffineTransform(rseLocalGrip(s.local,g),s.placement);
+    return rseLocalGrip(s.box,g);
 }
 static BOOL rseGripAvailable(RSEGripLayout s, RSEGrip g, CGFloat unit) {
     if (s.endpoints) return g == RSEGripStart || g == RSEGripEnd;
     if (CGRectIsEmpty(s.box) || g < RSEGripNW || g > RSEGripSE) return NO;
     if (rseGripCorner(g)) return YES;
-    return !s.uniform && ((g == RSEGripN || g == RSEGripS) ? s.box.size.width : s.box.size.height) >= 24*unit;
+    CGRect box = s.oriented ? s.local : s.box;
+    return (!s.uniform || s.oriented) &&
+        ((g == RSEGripN || g == RSEGripS) ? box.size.width : box.size.height) >= 24*unit;
 }
 
 static RSEMark *rseChangeEndpoint(RSEMark *m, BOOL start, CGPoint p) {
@@ -169,8 +192,8 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
         // linear. Pin the opposite corner, or the label's center in a group.
         CGRect old = rseInkBounds(m), measured = rseInkBounds(copy);
         CGRect dest = CGRectApplyAffineTransform(old,world);
-        CGFloat fx = group ? .5 : (pivot.x > CGRectGetMidX(old) ? 1 : 0);
-        CGFloat fy = group ? .5 : (pivot.y > CGRectGetMidY(old) ? 1 : 0);
+        CGFloat fx = group || fabs(pivot.x-CGRectGetMidX(old)) < .001 ? .5 : (pivot.x > CGRectGetMidX(old) ? 1 : 0);
+        CGFloat fy = group || fabs(pivot.y-CGRectGetMidY(old)) < .001 ? .5 : (pivot.y > CGRectGetMidY(old) ? 1 : 0);
         CGSize correction = CGSizeMake((dest.origin.x-measured.origin.x) + fx*(dest.size.width-measured.size.width),
                                        (dest.origin.y-measured.origin.y) + fy*(dest.size.height-measured.size.height));
         // Glyph rounding moves only this label. Convert the correction as
@@ -188,6 +211,62 @@ static RSEMark *rseScaledMark(RSEMark *m, CGPoint pivot, CGFloat sx, CGFloat sy,
     return copy;
 }
 
+// An angled single selection is resized in its own axes. The model's
+// offsets, clipping checks and pointer samples remain in image coordinates.
+extern bool rustshot_editor_resize_bounds(double,double,double,double,uint32_t,double,double,
+                                          double *,double *,double *,double *);
+
+static RSEMark *rseResizeOriented(RSEMark *m, RSEGripLayout s, RSEGrip g,
+                                  CGPoint delta, CGRect crop, BOOL shift) {
+    RSEMark *base = [m copy];
+    base.offset = base.rotationPivot = CGPointZero;
+    base.rotationCount = 0;
+    base.rotation = 0;
+    CGRect b = s.local;
+    CGPoint handle = rseLocalGrip(b,g);
+    CGPoint fixed = rseLocalGrip(b,(RSEGrip)(RSEGripNW+RSEGripSE-g));
+    CGSize motion = CGSizeApplyAffineTransform(CGSizeMake(delta.x,delta.y),
+        CGAffineTransformInvert(s.placement));
+    CGFloat dx = handle.x-fixed.x, dy = handle.y-fixed.y;
+    CGFloat sx, sy;
+    CGPoint pivot = fixed;
+    CGSize move = CGSizeZero;
+    BOOL proportional = shift || s.uniform;
+    if (proportional) {
+        CGFloat ratio = 1+(motion.width*dx+motion.height*dy)/(dx*dx+dy*dy);
+        CGFloat lower = MIN(1,MAX(.02,2/MIN(b.size.width,b.size.height)));
+        sx = sy = MIN(64,MAX(lower,ratio));
+    } else {
+        double x,y,w,h;
+        if (!rustshot_editor_resize_bounds(b.origin.x,b.origin.y,b.size.width,b.size.height,
+            (uint32_t)(g-RSEGripNW),handle.x+motion.width,handle.y+motion.height,&x,&y,&w,&h)) return nil;
+        sx = w/b.size.width;
+        sy = h/b.size.height;
+        pivot = b.origin;
+        move = CGSizeApplyAffineTransform(CGSizeMake(x-pivot.x,y-pivot.y),s.placement);
+    }
+    if (fabs(sx-1)<1e-5 && fabs(sy-1)<1e-5 && hypot(move.width,move.height)<.001) return nil;
+    CGRect allowed = CGRectInset(CGRectUnion(crop,s.box),-.001,-.001);
+    // Re-measure the actual transformed ink at the edge of the crop.
+    CGFloat low = 0, high = 1;
+    RSEMark *best = nil;
+    for (int pass=0; pass<12; ++pass) {
+        CGFloat t = pass ? (low+high)/2 : 1;
+        RSEMark *next = rseScaledMark(base,pivot,1+(sx-1)*t,1+(sy-1)*t,s.uniform,NO);
+        if (!next || next == base) return best;
+        next.rotation = m.rotation;
+        next.rotationPivot = m.rotationPivot;
+        next.rotationCount = m.rotationCount;
+        next.offset = CGPointMake(m.offset.x+move.width*t,m.offset.y+move.height*t);
+        if (CGRectContainsRect(allowed,rseInkBounds(next))) {
+            if (!pass) return next;
+            best = next;
+            low = t;
+        } else high = t;
+    }
+    return best;
+}
+
 static NSArray<RSEMark *> *rseResize(NSArray<RSEMark *> *picks, RSEGrip g, CGPoint delta,
                                      CGRect crop, BOOL shift) {
     if (!picks.count || !isfinite(delta.x) || !isfinite(delta.y) || CGPointEqualToPoint(delta,CGPointZero))
@@ -195,6 +274,10 @@ static NSArray<RSEMark *> *rseResize(NSArray<RSEMark *> *picks, RSEGrip g, CGPoi
     RSEGripLayout s = rseGripLayout(picks);
     if (!rseGripAvailable(s,g,0)) return nil;
     RSEMark *m = picks.firstObject;
+    if (s.oriented) {
+        RSEMark *next = rseResizeOriented(m,s,g,delta,crop,shift);
+        return next ? @[next] : nil;
+    }
     CGPoint handle = rseGripPoint(s,g), p = rseaAdd(handle,delta,1);
     if (s.endpoints) {
         RSEMark *next = rseDragEndpoint(m,s,g,p,crop,shift);

@@ -133,10 +133,10 @@
     }
     if (!compact) {
         NSString *tip = multi ?
-            rseBarText(@"按主项角度整体旋转，0° 将所有选中标注复位。",
+            rseBarText(@"按主标注角度整体旋转。\n选 0° 可全部复位。",
                        @"Presets use the primary angle. 0° resets all selected angles.") :
-            rseBarText(@"拖动画布上的旋转柄，按住 Shift 吸附 15°。",
-                       @"Drag the rotate handle on canvas. Hold Shift to snap to 15°.");
+            rseBarText(@"拖动旋转柄，按住 Shift 每次转 15°。",
+                       @"Drag to rotate. Hold Shift to snap to 15°.");
         NSTextField *hint = [NSTextField wrappingLabelWithString:tip];
         hint.frame = NSMakeRect(12,122,212,NSHeight(frame)-128);
         hint.maximumNumberOfLines = 2;

@@ -13499,11 +13499,11 @@ impl HostState {
     }
 
     pub fn request_show(&self) {
-        self.request_show_maybe_automatic(false, None);
+        self.request_show_maybe_automatic(false, None, None);
     }
 
     /// C# `ShowWindow`: automatic-run verbs skip `Show()` when the host is not already open.
-    fn request_show_maybe_automatic(&self, automatic: bool, paste_target: Option<isize>) {
+    fn request_show_maybe_automatic(&self, automatic: bool, paste_target: Option<isize>, location: Option<String>) {
         if automatic && !self.inner.lock().window_visible {
             let mut inner = self.inner.lock();
             inner.is_collapsed = false;
@@ -13513,10 +13513,15 @@ impl HostState {
         }
         let live_foreground = (!crate::clipboard::is_headless())
             .then(crate::clipboard::resolved_foreground_root_hwnd).flatten();
-        self.request_show_with_foreground(automatic, paste_target, live_foreground);
+        self.request_show_at(automatic, paste_target, live_foreground, location);
     }
 
+    #[cfg(test)]
     fn request_show_with_foreground(&self, automatic: bool, paste_target: Option<isize>, live_foreground: Option<isize>) {
+        self.request_show_at(automatic, paste_target, live_foreground, None);
+    }
+
+    fn request_show_at(&self, automatic: bool, paste_target: Option<isize>, live_foreground: Option<isize>, _location: Option<String>) {
         if !automatic {
             let mut inner = self.inner.lock();
             if inner.capture_visibility.is_some_and(|guard| !guard.holding_input()) {
@@ -13553,6 +13558,14 @@ impl HostState {
             inner.is_collapsed = false;
             inner.expand_grace_until_ms =
                 chrono::Utc::now().timestamp_millis() + crate::hide_policy::EXPAND_GRACE_MS;
+            // The location belongs to this explicit presentation. A superseded
+            // Show must not consume a later verb's one-shot override.
+            #[cfg(target_os = "macos")]
+            if !automatic && (_location.is_some() || inner.ui.pending_show_loc.is_some()) {
+                let inner = &mut *inner;
+                revoke_window_presentation(&mut inner.chrome_presentation_epochs, &mut inner.chrome, "clipboard");
+                inner.ui.pending_show_loc = _location;
+            }
             push_chrome_with_presentation(&mut inner, ChromeCommand::Show, !automatic);
             !automatic && std::mem::take(&mut inner.data_fallback_notice_pending)
         };
@@ -13823,10 +13836,10 @@ impl HostState {
     /// Show when folded, not visible, or not user-foreground-engaged; otherwise hide (or fold).
     /// `fold_hide` is C# `cmd.FoldHide`; it also ORs `DismissBehavior.Fold`.
     pub fn request_toggle(&self, fold_hide: bool) -> bool {
-        self.request_toggle_maybe_automatic(fold_hide, false, None)
+        self.request_toggle_maybe_automatic(fold_hide, false, None, None)
     }
 
-    fn request_toggle_maybe_automatic(&self, fold_hide: bool, automatic: bool, paste_target: Option<isize>) -> bool {
+    fn request_toggle_maybe_automatic(&self, fold_hide: bool, automatic: bool, paste_target: Option<isize>, location: Option<String>) -> bool {
         let (visible, collapsed, engaged, fold_hide) = {
             let inner = self.inner.lock();
             let engaged = clipboard_is_active(&inner) || inner.has_host_fake_focus;
@@ -13860,7 +13873,7 @@ impl HostState {
             }
             return false;
         }
-        self.request_show_maybe_automatic(automatic, paste_target);
+        self.request_show_maybe_automatic(automatic, paste_target, location);
         true
     }
 
@@ -14076,13 +14089,14 @@ impl HostState {
             }
             PinChange::None => {}
         }
-        // C# `ClipVerbShowLocation.Resolve`: `--loc` wins; automatic-run uses `WindowLocations.NA`.
-        if !loc.is_empty() {
-            self.inner.lock().ui.pending_show_loc = Some(loc.clone());
-        } else if ctx.map(|c| c.is_automatic_run).unwrap_or(false) {
-            self.inner.lock().ui.pending_show_loc = Some("NA".into());
-        }
         let automatic = ctx.map(|c| c.is_automatic_run).unwrap_or(false);
+        // Keep the legacy Windows placement slot. AppKit binds only when a
+        // show/toggle actually presents the clipboard, never on pin or hide.
+        let location = if !loc.is_empty() { Some(loc) } else { automatic.then(|| "NA".into()) };
+        #[cfg(not(target_os = "macos"))]
+        if location.is_some() {
+            self.inner.lock().ui.pending_show_loc = location.clone();
+        }
         let paste_target = ctx.map(|c| c.target_window_handle as isize).filter(|hwnd| *hwnd != 0);
         let fold = fold
             || crate::model::DismissBehavior::parse(&self.inner.lock().config.dismiss_behavior)
@@ -14091,7 +14105,7 @@ impl HostState {
             VerbAction::None => Ok(verb_ok(json!({ "action": "none", "pin": pin.as_str() }))),
             VerbAction::Hide | VerbAction::Close => Ok(self.window_hide()),
             VerbAction::Toggle | VerbAction::ShowOrHide => {
-                let shown = self.request_toggle_maybe_automatic(fold, automatic, paste_target);
+                let shown = self.request_toggle_maybe_automatic(fold, automatic, paste_target, location);
                 if shown {
                     self.queue_clip_window_nav(&tab, focus_search);
                     self.push_event(
@@ -14122,7 +14136,7 @@ impl HostState {
             }
             VerbAction::Show => {
                 self.queue_clip_window_nav(&tab, focus_search);
-                self.request_show_maybe_automatic(automatic, paste_target);
+                self.request_show_maybe_automatic(automatic, paste_target, location);
                 self.push_event(
                     "hostShow",
                     json!({ "tab": tab, "focusSearch": focus_search }),
@@ -14203,7 +14217,7 @@ impl HostState {
         match action {
             VerbAction::Hide | VerbAction::Close => Ok(self.window_hide()),
             VerbAction::Toggle | VerbAction::ShowOrHide => {
-                let shown = self.request_toggle_maybe_automatic(false, automatic, paste_target);
+                let shown = self.request_toggle_maybe_automatic(false, automatic, paste_target, None);
                 if shown {
                     self.queue_clip_window_nav("favor", focus_search);
                     self.push_event(
@@ -14216,7 +14230,7 @@ impl HostState {
             VerbAction::None => Ok(verb_ok(json!({ "action": "none" }))),
             _ => {
                 self.queue_clip_window_nav("favor", focus_search);
-                self.request_show_maybe_automatic(automatic, paste_target);
+                self.request_show_maybe_automatic(automatic, paste_target, None);
                 self.push_event(
                     "hostShow",
                     json!({ "tab": "favor", "id": id, "all": all, "focusSearch": focus_search }),
@@ -15717,6 +15731,10 @@ fn push_chrome_with_flags(inner: &mut HostInner, cmd: ChromeCommand, explicit: b
         ChromeCommand::HideToast => Some("copy-toast"),
         _ => None,
     };
+    #[cfg(target_os = "macos")]
+    if hides_owner == Some("clipboard") {
+        inner.ui.pending_show_loc = None;
+    }
     if let Some(menu) = inner.native_context_menu.filter(|menu| Some(menu.owner) == hides_owner) {
         release_native_context_menu_locked(inner, menu.id);
         inner.chrome.push_back(QueuedChrome { command: ChromeCommand::DismissContextMenu(menu.id), presentation_epoch: None, key_repeat: false });
@@ -15923,7 +15941,11 @@ fn invalidate_window_input(epochs: &mut [ChromeInputEpoch; 3], chrome: &mut Chro
 }
 
 fn cancel_window_presentation(inner: &mut HostInner, window: &str) {
-    if window == "clipboard" { inner.native_fifo_keyboard.retire_binding(); }
+    if window == "clipboard" {
+        inner.native_fifo_keyboard.retire_binding();
+        #[cfg(target_os = "macos")]
+        { inner.ui.pending_show_loc = None; }
+    }
     revoke_window_presentation(&mut inner.chrome_presentation_epochs, &mut inner.chrome, window);
 }
 

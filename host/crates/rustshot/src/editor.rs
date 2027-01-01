@@ -2244,11 +2244,11 @@ impl Editor {
                         current.points[handle] = local;
                         current.preserve_rotation_frame(center);
                     } else {
-                        let bounds = if before.rotation == 0. {
-                            resize_bounds(before.local_bounds(), handle, local)
-                        } else {
-                            resize_rotated_bounds(before.local_bounds(), handle, local)
-                        };
+                        let bounds = crate::selection_rotation::resize_bounds(
+                            before.local_bounds(),
+                            handle,
+                            local,
+                        );
                         *current = base.resized(bounds);
                         if preview_style.font_size != before.style.font_size {
                             current.style.font_size = preview_style.font_size;
@@ -4493,30 +4493,6 @@ mod screenshot_empty_inside_edge_tests {
     }
 }
 
-fn resize_bounds(r: Bounds, handle: usize, p: Point) -> Bounds {
-    let (mut x, mut y, mut right, mut bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
-    if [0, 3, 5].contains(&handle) {
-        x = p.x;
-    }
-    if [2, 4, 7].contains(&handle) {
-        right = p.x;
-    }
-    if [0, 1, 2].contains(&handle) {
-        y = p.y;
-    }
-    if [5, 6, 7].contains(&handle) {
-        bottom = p.y;
-    }
-    let bx = x.min(right);
-    let by = y.min(bottom);
-    Bounds {
-        x: bx,
-        y: by,
-        width: (right - x).abs().max(2.),
-        height: (bottom - y).abs().max(2.),
-    }
-}
-
 /// 圆角柄用与该角同向的对角光标；旋转后按柄相对中心的屏幕方向取。
 fn radius_hover(a: &Annotation, control: &crate::radius_handle::RadiusControl) -> Hover {
     let center = crate::transform::center(a.local_bounds());
@@ -4538,27 +4514,6 @@ fn resize_hover(a: &Annotation, index: usize) -> Hover {
         1 => Hover::DiagonalDown,
         2 => Hover::Vertical,
         _ => Hover::DiagonalUp,
-    }
-}
-fn resize_rotated_bounds(r: Bounds, handle: usize, p: Point) -> Bounds {
-    let (mut x, mut y, mut right, mut bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
-    if [0, 3, 5].contains(&handle) {
-        x = p.x;
-    }
-    if [2, 4, 7].contains(&handle) {
-        right = p.x;
-    }
-    if [0, 1, 2].contains(&handle) {
-        y = p.y;
-    }
-    if [5, 6, 7].contains(&handle) {
-        bottom = p.y;
-    }
-    Bounds {
-        x: x.min(right),
-        y: y.min(bottom),
-        width: (right - x).abs().max(2.),
-        height: (bottom - y).abs().max(2.),
     }
 }
 

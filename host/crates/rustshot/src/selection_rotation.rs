@@ -78,10 +78,84 @@ pub(crate) fn delta(pivot: Point, angle: f32, p: Point) -> Option<f32> {
     Some((bearing(pivot, p) - angle + 180.).rem_euclid(360.) - 180.)
 }
 
+/// Both the initial frame and the pointer are in the object's local axes.
+/// The opposite edge stays in place on crossing. As in the Windows editor,
+/// normalize before applying the two-pixel minimum. See Bounds::handles.
+pub(crate) fn resize_bounds(r: Bounds, handle: usize, p: Point) -> Bounds {
+    let (mut x, mut y, mut right, mut bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
+    if [0, 3, 5].contains(&handle) {
+        x = p.x;
+    }
+    if [2, 4, 7].contains(&handle) {
+        right = p.x;
+    }
+    if [0, 1, 2].contains(&handle) {
+        y = p.y;
+    }
+    if [5, 6, 7].contains(&handle) {
+        bottom = p.y;
+    }
+    Bounds {
+        x: x.min(right),
+        y: y.min(bottom),
+        width: (right - x).abs().max(2.),
+        height: (bottom - y).abs().max(2.),
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn valid(values: &[f64]) -> bool {
     // Leave room for offsets, rotation and point subtraction in f32.
     values.iter().all(|x| x.abs() <= f64::from(f32::MAX / 16.))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn valid_outputs(outputs: &[*mut f64; 4]) -> bool {
+    outputs
+        .iter()
+        .enumerate()
+        .all(|(i, &out)| !out.is_null() && out.is_aligned() && !outputs[..i].contains(&out))
+}
+
+// SAFETY: the four output addresses must each accept one double. Only
+// AppKit maps these local bounds back to the displayed rotation frame.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "macos", no_mangle)]
+unsafe extern "C" fn rustshot_editor_resize_bounds(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    handle: u32,
+    px: f64,
+    py: f64,
+    left: *mut f64,
+    top: *mut f64,
+    out_width: *mut f64,
+    out_height: *mut f64,
+) -> bool {
+    let outputs = [left, top, out_width, out_height];
+    if handle >= 8 || !valid(&[x, y, width, height, px, py]) || !valid_outputs(&outputs) {
+        return false;
+    }
+    let frame = Bounds {
+        x: x as f32,
+        y: y as f32,
+        width: width as f32,
+        height: height as f32,
+    };
+    if frame.x + frame.width <= frame.x || frame.y + frame.height <= frame.y {
+        return false;
+    }
+    let p = Point {
+        x: px as f32,
+        y: py as f32,
+    };
+    let b = resize_bounds(frame, handle as usize, p);
+    for (out, value) in outputs.into_iter().zip([b.x, b.y, b.width, b.height]) {
+        unsafe { out.write(f64::from(value)) };
+    }
+    true
 }
 
 // SAFETY: AppKit supplies four writable, distinct doubles for this call only.
@@ -106,10 +180,7 @@ unsafe extern "C" fn rustshot_editor_rotation_handle(
     position_y: *mut f64,
 ) -> bool {
     let outputs = [anchor_x, anchor_y, position_x, position_y];
-    if outputs
-        .iter()
-        .enumerate()
-        .any(|(i, out)| out.is_null() || outputs[..i].contains(out))
+    if !valid_outputs(&outputs)
         || !valid(&[
             x,
             y,
@@ -187,6 +258,104 @@ extern "C" fn rustshot_editor_rotation_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FRAME: Bounds = Bounds {
+        x: 10.,
+        y: 20.,
+        width: 40.,
+        height: 60.,
+    };
+
+    fn resized(index: usize, px: f32, py: f32) -> Bounds {
+        let mut result = [f64::NAN; 4];
+        let [x, y, w, h] = &mut result;
+        assert!(unsafe {
+            rustshot_editor_resize_bounds(
+                FRAME.x.into(),
+                FRAME.y.into(),
+                FRAME.width.into(),
+                FRAME.height.into(),
+                index as u32,
+                px.into(),
+                py.into(),
+                x,
+                y,
+                w,
+                h,
+            )
+        });
+        let [x, y, width, height] = result.map(|v| v as f32);
+        Bounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn macos_rotation_resize_keeps_opposite_grips_for_all_eight_handles() {
+        // Deliberately drag side grips off-axis. Their orthogonal axis must not move.
+        let targets = [
+            (4., 13., 4., 13.),
+            (100., 13., 30., 13.),
+            (57., 13., 57., 13.),
+            (4., -100., 4., 50.),
+            (57., 140., 57., 50.),
+            (4., 89., 4., 89.),
+            (100., 89., 30., 89.),
+            (57., 89., 57., 89.),
+        ];
+        for angle in [0., 23., -90.] {
+            let rotation = Rotation::new(center(FRAME), angle);
+            for (i, (px, py, x, y)) in targets.into_iter().enumerate() {
+                let pointer = rotation.map(Point { x: px, y: py });
+                let p = rotation.inverse().map(pointer);
+                let handles = resized(i, p.x, p.y).handles();
+                let fixed = rotation.map(FRAME.handles()[7 - i]);
+                let moved = rotation.map(Point { x, y });
+                assert!(
+                    rotation.map(handles[7 - i]).distance(fixed) < 0.001,
+                    "fixed {i} at {angle}"
+                );
+                assert!(
+                    rotation.map(handles[i]).distance(moved) < 0.001,
+                    "dragged {i} at {angle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn macos_rotation_resize_normalizes_crossings_and_applies_windows_minimum() {
+        let bounds = |i, px, py| {
+            let b = resized(i, px, py);
+            [b.x, b.y, b.width, b.height]
+        };
+        assert_eq!(bounds(0, 60., 95.), [50., 80., 10., 15.]);
+        assert_eq!(bounds(2, 2., 100.), [2., 80., 8., 20.]);
+        assert_eq!(bounds(4, -20., -10.), [-20., 20., 30., 60.]);
+        assert_eq!(bounds(0, 50., 80.), [50., 80., 2., 2.]);
+        assert_eq!(bounds(3, 49., 20.), [49., 20., 2., 60.]);
+    }
+
+    #[test]
+    fn macos_rotation_resize_rejects_invalid_inputs_without_writes() {
+        let mut out = [1., 2., 3., 4.];
+        let [a, b, c, d] = out.each_mut().map(std::ptr::from_mut);
+        let drag = |w, h, i, x, y, last| unsafe {
+            rustshot_editor_resize_bounds(10., 20., w, h, i, x, y, a, b, c, last)
+        };
+        assert!(!drag(40., 60., 8, 12., 15., d));
+        assert!(!drag(40., 60., u32::MAX, 12., 15., d));
+        assert!(!drag(0., 60., 0, 12., 15., d));
+        assert!(!drag(40., -1., 0, 12., 15., d));
+        assert!(!drag(40., 60., 0, f64::NAN, 15., d));
+        assert!(!drag(40., 60., 0, 12., f64::INFINITY, d));
+        assert!(!drag(40., 60., 0, 12., 15., b));
+        assert!(!drag(40., 60., 0, 12., 15., std::ptr::null_mut()));
+        assert_eq!(out, [1., 2., 3., 4.]);
+    }
 
     fn handle([x, y, w, h, angle]: [f64; 5], [cx, cy, cw, ch]: [f64; 4]) -> [f64; 4] {
         let mut result = [f64::NAN; 4];
