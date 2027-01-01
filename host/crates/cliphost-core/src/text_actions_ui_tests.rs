@@ -101,6 +101,24 @@ fn text_actions_ui_preview_never_evaluates_expressions_or_launches_quicker() {
     assert_eq!(text_actions::list_response(&[generate])["actions"][0]["needInput"], false);
 }
 
+// The AppKit text tools fixture checks the same queries against its visible labels.
+#[test]
+fn macos_text_action_filter_matches_all_words_across_labels() {
+    let rows = [
+        json!({"title":"Prefix", "group":"Work", "typeLabel":"Wrap", "common":true}),
+        json!({"title":"前后缀", "group":"编辑", "typeLabel":"Wrap"}),
+        json!({"title":"Format JSON", "group":"Built-in", "typeLabel":"JSON"}),
+        json!({"title":"摘要", "group":"Work", "typeLabel":"本地表达式"}),
+    ];
+    let matches = |query| filter_actions(&rows, "all", None, false, query);
+    assert_eq!(matches("  本地表达式　work  摘要 "), &rows[3..4]);
+    assert_eq!(matches("后缀  WRAP 编辑"), &rows[1..2]);
+    assert_eq!(matches("wrap  Work Prefix"), &rows[..1]);
+    assert!(matches("Work 编辑").is_empty());
+    assert_eq!(matches(" \t　"), rows);
+    assert!(filter_actions(&rows, "all", Some("编辑"), false, "Work Wrap").is_empty());
+}
+
 #[test]
 fn text_actions_ui_filter_combines_purpose_literal_group_common_and_words() {
     let list = text_actions::list_response(&[

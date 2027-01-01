@@ -579,6 +579,9 @@ static BOOL adjustCodeOutput(RSAdjustResult *output, ToolLimits limits) {
     _window.delegate = self;
     _sourceLabel = [self label:adjustText(@"输出预览",@"Output preview") rect:NSMakeRect(18,512,486,22)];
     _image = [[RSAdjustPreview alloc] initWithFrame:NSMakeRect(18,96,486,406)];
+    // A dirty rect can extend past an AppKit view, including the size
+    // label above it. Keep the preview background and partial tiles inside.
+    _image.clipsToBounds = YES;
     _image.imageScaling = NSImageScaleProportionallyUpOrDown;
     [_window.contentView addSubview:_image];
     [self label:adjustText(@"输出尺寸（像素）",@"Output size (pixels)") rect:NSMakeRect(526,512,295,22)];
@@ -1272,6 +1275,8 @@ static BOOL adjustCodeOutput(RSAdjustResult *output, ToolLimits limits) {
         });
         if (!wait() || !valid) return 31;
         [owner buildWindow];
+        if (!owner->_image.clipsToBounds ||
+            NSIntersectsRect(owner->_image.frame,owner->_sourceLabel.frame)) return 96;
         if (owner->_next.enabled || [owner outputMenu] ||
             NSIntersectsRect(owner->_next.frame,owner->_compare.frame) ||
             NSIntersectsRect(owner->_next.frame,owner->_cancel.frame) ||

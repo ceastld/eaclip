@@ -166,7 +166,8 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -DEACLIP_RULES_SMOKE \
             crates/cliphost-gpui/src/macos_text_tools.m -framework AppKit -o "$RUNNER_TEMP/text-tools"
-          "$RUNNER_TEMP/text-tools"
+          "$RUNNER_TEMP/text-tools" | tee "$RUNNER_TEMP/text-tools.txt"
+          grep -F 'Text action search matched all terms across visible labels and retired stale previews.' "$RUNNER_TEMP/text-tools.txt"
 
       - name: Require native fonts and the embedded capture engine in the default build
         id: features
@@ -896,6 +897,7 @@ jobs:
           grep -F 'macos_text_action_manager_checks_tokens_and_preserves_unsupported_rules ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_bounded_replacements_preserve_legacy_syntax ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_rtl_matches_windows_captures_anchors_and_unicode ... ok' "$RUNNER_TEMP/core-tests.txt"
+          grep -F 'macos_text_action_filter_matches_all_words_across_labels ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_rtl_rejects_unsupported_options_and_retains_work_limits ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_rtl_legacy_rules_round_trip_and_recheck_preview ... ok' "$RUNNER_TEMP/core-tests.txt"
           grep -F 'macos_text_action_rtl_favorite_uses_only_the_accepted_private_board_version ... ok' "$RUNNER_TEMP/core-tests.txt"
