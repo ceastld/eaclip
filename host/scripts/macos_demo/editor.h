@@ -424,13 +424,13 @@ int rustshot_editor_demo(void) {
         [curve layoutSubtreeIfNeeded];
         RSEBarButton *smoothButton = (RSEBarButton *)[curve visibleCommand:RSEBarSmooth];
         if (!smoothButton.enabled || curve.picked.tool != RSEPolyline || curve.picked.smooth) return 39;
-        NSPoint pointer = [smoothButton convertPoint:NSMakePoint(NSMidX(smoothButton.bounds),
+        NSPoint smoothPointer = [smoothButton convertPoint:NSMakePoint(NSMidX(smoothButton.bounds),
                                                                 NSMidY(smoothButton.bounds)) toView:curve];
-        ecDemoFrame(curve,@"smooth",0,pointer,NO);
+        ecDemoFrame(curve,@"smooth",0,smoothPointer,NO);
         [curve pressStripButton:smoothButton];
         [curve layoutSubtreeIfNeeded];
         if (!curve.picked.smooth || curve.picked.path.count != 4) return 40;
-        ecDemoFrame(curve,@"smooth",1,pointer,NO);
+        ecDemoFrame(curve,@"smooth",1,smoothPointer,NO);
         return frame == 228 ? 0 : 9;
     } @catch (NSException *error) {
         NSLog(@"Synthetic editor exception: %@ %@",error.name,error.reason);
