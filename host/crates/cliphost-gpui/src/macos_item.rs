@@ -341,11 +341,15 @@ fn split_action(kind: &str, summary: &str, display: &str, files: i32) -> Option<
 }
 
 impl ClipboardPreview {
-    pub(super) fn open_macos_history_commands(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_macos_history_commands(
+        &mut self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(&self.model, UiModel::Live(service) if !service.isolated())
             || self.exit_pending
             || !self.history_active()
-            || self.list_dialog_open()
+            || self.list_overlay_open()
             || self.search.read(cx).is_composing()
             || self.favorite_lease.is_some()
             || self.menu_lease.is_some()
@@ -367,33 +371,72 @@ impl ClipboardPreview {
         };
         self.cancel_native_hover();
         let scope = (self.native_session, self.generation);
-        let entries = [
-            ("scroll-top", tr("回到开头", "Top")),
-            ("add-text", tr("添加文本…", "Add Text…")),
-            ("", ""),
-            ("distinct", tr("全部历史去重", "Deduplicate All History")),
-            ("clear-history", tr("清空…", "Clear History…")),
-        ];
-        let labels = entries
-            .iter()
-            .map(|(_, label)| label.to_string())
-            .collect::<Vec<_>>();
-        let choice = crate::favorites::macos_favorites::popup(&labels);
+        let anchor = crate::platform::popup::ContextAnchor::capture(window);
+        self.menu_lease = Some((lease, Vec::new()));
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let picked = choice.await;
-            if !host.release_native_context_menu(lease)
-                || !host.is_native_clipboard_action_current(&ticket)
-            {
-                return;
-            }
-            let Some(&(key, _)) = picked.and_then(|index| entries.get(index)) else {
-                return;
+            use crate::menu::ContextMenuPopup;
+            let current = |view: &ClipboardPreview, app: &gpui::App| {
+                !view.exit_pending && view.history_active() && !view.list_overlay_open()
+                    && !view.search.read(app).is_composing()
+                    && (view.native_session, view.generation) == scope
+                    && view.menu_lease.as_ref().is_some_and(|(active, ids)| *active == lease && ids.is_empty())
+                    && host.native_context_menu_is_current(lease)
+                    && host.is_native_clipboard_action_current(&ticket)
             };
+            let choice = if let Some(anchor) = anchor {
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                let shown = this.update(cx, |view, cx| {
+                    if !current(view, cx) { return None; }
+                    let handle = ContextMenuPopup::show_mac_history_commands(
+                        &host, lease, anchor, view.tokens.clone(), view.dark, tx, cx,
+                    )?;
+                    view.menu = Some(handle);
+                    cx.notify();
+                    Some(handle)
+                }).ok().flatten();
+                if let Some(handle) = shown {
+                    let result = loop {
+                        tokio::select! {
+                            reply = &mut rx => break reply.ok().flatten(),
+                            _ = gpui::Timer::after(std::time::Duration::from_millis(100)) => {
+                                if !this.update(cx, |view, app| current(view, app)).unwrap_or(false) {
+                                    break None;
+                                }
+                            }
+                        }
+                    };
+                    let _ = cx.update(|app| ContextMenuPopup::hide(handle, app));
+                    result
+                } else {
+                    None
+                }
+            } else if this.update(cx, |view, app| current(view, app)).unwrap_or(false) {
+                let entries = crate::menu::history_commands();
+                let labels = entries.iter().map(|(_, label)| label.to_string()).collect::<Vec<_>>();
+                crate::favorites::macos_favorites::popup(&labels).await
+                    .and_then(|index| entries.get(index).map(|(key, _)| *key))
+                    .filter(|key| !key.is_empty())
+            } else {
+                None
+            };
+            let valid = this.update(cx, |view, cx| {
+                let valid = current(view, cx);
+                if view.menu_lease.take_if(|(active, _)| *active == lease).is_some() {
+                    view.menu = None;
+                    cx.notify();
+                }
+                valid
+            }).unwrap_or(false);
+            if !host.release_native_context_menu(lease) || !valid { return; }
+            let Some(key) = choice else { return };
             let _ = this.update(cx, |this, cx| {
-                if !key.is_empty()
+                if host.is_native_clipboard_action_current(&ticket)
                     && !this.exit_pending
                     && this.history_active()
-                    && !this.list_dialog_open()
+                    && this.menu_lease.is_none()
+                    && this.favorite_lease.is_none()
+                    && !this.list_overlay_open()
                     && !this.search.read(cx).is_composing()
                     && (this.native_session, this.generation) == scope
                 {
@@ -532,7 +575,7 @@ impl ClipboardPreview {
             if !host.acquire_native_context_menu(lease, "clipboard") {
                 return;
             }
-            if let Err(error) = Picker::begin(lease) {
+            if let Err(error) = Picker::begin(lease, self.window, cx) {
                 host.release_native_context_menu(lease);
                 self.show_notice(error, cx);
                 return;
@@ -549,7 +592,7 @@ impl ClipboardPreview {
         self.favorite_lease = Some(lease);
         self.favorite_trigger_id = star.as_ref().map(|s| s.trigger.clone());
         self.action_reply_sequence = self.action_reply_sequence.wrapping_add(1);
-        let placement = star.as_ref().and_then(|_| Picker::placement(lease, cx));
+        let placement = Picker::placement(lease, star.is_none(), cx);
         let scope = self.action_reply_sequence;
         let count = ids.len();
         cx.spawn(async move |this, cx| {
@@ -601,7 +644,7 @@ impl ClipboardPreview {
                 let chosen = loop {
                     tokio::select! {
                         choice = &mut pending => break choice?,
-                        _ = gpui::Timer::after(std::time::Duration::from_millis(180)), if star.is_some() => {
+                        _ = gpui::Timer::after(std::time::Duration::from_millis(180)) => {
                             if !this.update(cx, |view, cx| valid(view, cx)).unwrap_or(false) {
                                 return Ok(None);
                             }

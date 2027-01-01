@@ -83,6 +83,21 @@ static BOOL starDeparture(NSPoint mouse, NSRect anchor, NSRect panel, NSTimeInte
 - (void)finish:(int32_t)index;
 @end
 static ECStarHover *destinationHover;
+static ECAttachedPopup *destinationClick;
+
+bool eaclip_destination_begin(uint64_t lease, void *raw) {
+    if (!NSThread.isMainThread || !raw || !lease || destinationLease) return false;
+    NSView *view = (__bridge NSView *)raw;
+    if (![view isKindOfClass:NSView.class] || view.isHiddenOrHasHiddenAncestor ||
+        !ecPopupOwnerReady(view.window)) return false;
+    // Capture the weak view and the command's point before reading the tree.
+    // No eligible screen or VoiceOver => retain the existing sheet path.
+    ECPopupAnchor anchor;
+    destinationOwner = view.window;
+    destinationLease = lease;
+    destinationClick = (__bridge_transfer ECAttachedPopup *)ecCaptureContext(raw,&anchor,YES);
+    return true;
+}
 
 bool eaclip_destination_hover(uint64_t lease, void *nsView, double x, double y,
                               double width, double height, uint32_t count) {
@@ -112,9 +127,16 @@ bool eaclip_destination_hover(uint64_t lease, void *nsView, double x, double y,
 // Supply one consistent point coordinate system to the shared GPUI layout.
 // Keep the existing native table for VoiceOver and compact work areas.
 bool eaclip_destination_anchor(uint64_t lease, ECPopupAnchor *out) {
-    if (!NSThread.isMainThread || !out || !lease || lease != destinationLease ||
-        !destinationHover || destinationHover.closed || destinationQueued ||
+    if (!NSThread.isMainThread || !out || !lease || lease != destinationLease || destinationQueued ||
         NSWorkspace.sharedWorkspace.isVoiceOverEnabled) return false;
+    if (destinationClick) {
+        ECAttachedPopup *click = destinationClick;
+        if (!click.folderPicker || click.owner != destinationOwner || ![click contextCurrent]) return false;
+        *out = (ECPopupAnchor){ecPopupLocal(click.screenFrame,click.work),
+                                ecPopupLocal(click.screenFrame,click.anchor), click.display};
+        return true;
+    }
+    if (!destinationHover || destinationHover.closed) return false;
     NSRect anchor = destinationHover.screenAnchor;
     NSScreen *screen = ecPopupDisplay(anchor);
     if (!screen || !NSContainsRect(screen.visibleFrame,anchor)) return false;
@@ -129,6 +151,11 @@ bool eaclip_destination_attach(uint64_t lease, void *raw, uint32_t display, ECPo
     ECPopupAnchor snapshot;
     if (!raw || !eaclip_destination_anchor(lease,&snapshot) || snapshot.display != display ||
         frame.width <= 0 || frame.height <= 0 || NSEvent.pressedMouseButtons) return false;
+    if (destinationClick) {
+        if (!eaclip_context_attach((__bridge void *)destinationClick,raw,display,frame)) return false;
+        destinationQueued = true;
+        return true;
+    }
     ECStarHover *hover = destinationHover;
     NSWindow *owner = destinationOwner;
     NSView *view = (__bridge NSView *)raw;

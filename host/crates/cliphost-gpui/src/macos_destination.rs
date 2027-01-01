@@ -15,7 +15,7 @@ use std::{collections::HashSet, ffi::c_void};
 use tokio::sync::oneshot;
 
 unsafe extern "C" {
-    fn eaclip_destination_begin(lease: u64) -> bool;
+    fn eaclip_destination_begin(lease: u64, view: *mut c_void) -> bool;
     fn eaclip_destination_hover(
         lease: u64,
         view: *mut c_void,
@@ -88,8 +88,18 @@ impl Picker {
         }
     }
 
-    pub(crate) fn begin(lease: u64) -> Result<(), String> {
-        if unsafe { eaclip_destination_begin(lease) } {
+    pub(crate) fn begin(
+        lease: u64,
+        owner: gpui::AnyWindowHandle,
+        cx: &mut gpui::App,
+    ) -> Result<(), String> {
+        let accepted = owner.update(cx, |_, window, _| {
+            crate::platform::popup::with_view(window, |v| unsafe {
+                eaclip_destination_begin(lease, v)
+            })
+            .unwrap_or(false)
+        }).unwrap_or(false);
+        if accepted {
             Ok(())
         } else {
             Err(unavailable())

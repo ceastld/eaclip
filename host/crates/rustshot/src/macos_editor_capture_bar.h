@@ -59,6 +59,125 @@
     }
     return menu;
 }
+// Font-family menus build the names only when opened. The four glyph buttons
+// use the same bundled icons, order and labels as the Windows property strip.
+- (BOOL)textTargets {
+    if (!self.picks.count) return self.tool == RSEText;
+    if (self.tool != RSEEdit) return NO;
+    for (RSEMark *m in self.picks) if (m.tool != RSEText || m.cut) return NO;
+    return YES;
+}
+- (BOOL)canStyleText {
+    return self.textTargets && self.source && self.canArrangeTools && !NSIsEmptyRect(self.selection) &&
+        !self.pinAccess.revoked && !self.regionAction && !self.automatic && !self.stitchJob &&
+        !self.marquee && !self.rendering && (!self.picks.count || rseGroupSafe(self,self.picks));
+}
+- (NSControlStateValue)glyphState:(NSInteger)tag {
+    if (!self.picks.count) {
+        BOOL value = [[self.toolPresets style:RSEText][rseGlyphField(tag)] boolValue];
+        return (tag == RSEBarBold ? !value : value) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    BOOL value = rseGlyphOn(self.picked,tag);
+    for (RSEMark *m in self.picks) if (rseGlyphOn(m,tag) != value) return NSControlStateValueMixed;
+    return value ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (NSString *)currentTextFamily {
+    if (!self.picks.count) {
+        NSString *stored = [self.toolPresets style:RSEText][@"family"];
+        return stored && [NSFontManager.sharedFontManager.availableFontFamilies containsObject:stored] ? stored : @"";
+    }
+    NSString *family = self.picked.fontFamily ?: @"";
+    for (RSEMark *m in self.picks) if (![family isEqual:(m.fontFamily ?: @"")]) return nil;
+    return family;
+}
+- (RSETypographyCommit)typographyCommit {
+    NSWindow *owner = self.window;
+    NSUInteger revision = self.editRevision;
+    RSETool tool = self.tool;
+    NSArray *marks = self.marks, *picks = self.picks;
+    NSDictionary *style = [self.toolPresets style:RSEText];
+    NSRect crop = self.selection;
+    id source = self.source;
+    RSShape *shape = self.shape;
+    return ^BOOL(NSInteger tag, NSString *family) {
+        if (tag < RSEBarFamily || tag > RSEBarStrike || !self.canStyleText ||
+            self.editRevision != revision || self.source != source || self.marks != marks ||
+            self.picks != picks || self.tool != tool || self.shape != shape || !NSEqualRects(self.selection,crop) ||
+            [self.toolPresets style:RSEText] != style ||
+            self.window != owner || (owner && (!owner.visible || owner.contentView != self))) return NO;
+        BOOL font = tag == RSEBarFamily;
+        RSEMark *face = nil;
+        BOOL on = NO;
+        if (font) {
+            face = [RSEMark new];
+            if (![family isKindOfClass:NSString.class] || !rseSetFamily(face,family)) {
+                self.hint.stringValue = rseBarText(@"此字体不可用，请选择其他本机字体。",
+                    @"This font is unavailable. Choose another installed font.");
+                return NO;
+            }
+        } else on = [self glyphState:tag] != NSControlStateValueOn;
+        self.parameterWheel = nil;
+        if (!picks.count) {
+            NSDictionary *changes = font ? @{@"family":family} :
+                @{rseGlyphField(tag):@((int)(tag == RSEBarBold ? !on : on))};
+            [self rememberParameters:changes];
+            [self refresh];
+            return YES;
+        }
+        NSMutableArray *next = [picks mutableCopy];
+        for (NSUInteger i=0;i<picks.count;i++) {
+            RSEMark *m = picks[i];
+            if (font ? [(m.fontFamily ?: @"") isEqual:family] : rseGlyphOn(m,tag) == on) continue;
+            RSEMark *copy = [m copy];
+            if (font) {
+                copy.fontFamily = face.fontFamily;
+                copy.plainFace = face.plainFace;
+                copy.boldFace = face.boldFace;
+            } else rseSetGlyph(copy,tag,on);
+            next[i] = copy;
+        }
+        if ([picks isEqualToArray:next]) return YES;
+        if (!rseGroupSafe(self,next)) {
+            self.hint.stringValue = rseBarText(@"调整后的文字须位于选区内并避开遮盖、打码和孔洞。",
+                @"Keep the formatted text within the selection and clear of masks and cutouts.");
+            return NO;
+        }
+        [self replacePicks:next];
+        return self.editRevision != revision;
+    };
+}
+- (RSEFontMenu *)fontMenu:(BOOL)compact {
+    RSEFontMenu *menu = [[RSEFontMenu alloc] initWithTitle:rseBarText(@"文字样式",@"Text style")];
+    menu.autoenablesItems = NO;
+    menu.commit = self.typographyCommit;
+    NSMenu *families = menu;
+    if (compact) {
+        NSMenuItem *font = [menu addItemWithTitle:rseBarText(@"字体",@"Font") action:NULL keyEquivalent:@""];
+        families = [[NSMenu alloc] initWithTitle:font.title];
+        families.autoenablesItems = NO;
+        font.submenu = families;
+        [menu addItem:NSMenuItem.separatorItem];
+        for (NSInteger tag=RSEBarBold; tag<=RSEBarStrike; tag++) {
+            NSMenuItem *item = [menu addItemWithTitle:rseGlyphName(tag,YES) action:@selector(choose:) keyEquivalent:@""];
+            item.target = menu;
+            item.tag = tag;
+            item.image = rseSharedIcon(@(tag));
+            item.state = [self glyphState:tag];
+        }
+    }
+    NSString *current = self.currentTextFamily;
+    for (NSString *name in [@[@""] arrayByAddingObjectsFromArray:rseLocalFamilies()]) {
+        NSMenuItem *item = [families addItemWithTitle:name.length ? name : rseSystemFontTitle()
+            action:@selector(choose:) keyEquivalent:@""];
+        item.target = menu;
+        item.tag = RSEBarFamily;
+        item.representedObject = name;
+        item.state = [current isEqual:name] ? NSControlStateValueOn : NSControlStateValueOff;
+        if (!name.length) [families addItem:NSMenuItem.separatorItem];
+    }
+    return menu;
+}
+
 - (void)pressStripButton:(RSEBarButton *)item {
     RSEStrip *bar = self.captureBar;
     if (!item.enabled || bar.hidden || self.window.attachedSheet || !item.superview ||
@@ -66,7 +185,13 @@
         return;
     self.finishClick = (RSEFinishClick){0};
     [bar dismiss];
-    if (item.tag == RSEBarSize) {
+    if (item.tag >= RSEBarFamily && item.tag <= RSEBarTypography) {
+        if (item.superview != bar.properties || !self.canStyleText) return;
+        if (item.tag == RSEBarFamily || item.tag == RSEBarTypography)
+            [[self fontMenu:item.tag == RSEBarTypography] popUpMenuPositioningItem:nil
+                atLocation:NSMakePoint(0,NSMinY(item.bounds)) inView:item];
+        else self.typographyCommit(item.tag,nil);
+    } else if (item.tag == RSEBarSize) {
         [self editSelectionSize:item];
     } else if (item.tag == RSEBoxRadius) {
         [self editCorners];
@@ -105,7 +230,23 @@
     item.toolTip = source.toolTip;
     item.accessibilityLabel = source.accessibilityLabel;
     item.image = rseSharedIcon(@(tag)) ?: source.image;
-    if (tag == RSEBarSeparator) {
+    if (tag >= RSEBarFamily && tag <= RSEBarTypography) {
+        item.enabled = self.canStyleText;
+        if (tag == RSEBarFamily) {
+            NSString *name = self.currentTextFamily;
+            NSString *label = !name ? rseBarText(@"混合字体",@"Mixed fonts") : name.length ? name : rseSystemFontTitle();
+            item.title = [rseShortFamily(label) stringByAppendingString:@" ⌄"];
+            item.toolTip = item.accessibilityLabel = label;
+        } else if (tag == RSEBarTypography) {
+            item.toolTip = item.accessibilityLabel = rseBarText(@"字体与字形",@"Font and style");
+        } else {
+            NSControlStateValue state = [self glyphState:tag];
+            item.selectedTool = state == NSControlStateValueOn;
+            NSString *title = rseGlyphName(tag,YES);
+            item.toolTip = item.accessibilityLabel = state == NSControlStateValueMixed ?
+                [title stringByAppendingString:rseBarText(@"（混合）",@" (mixed)")] : title;
+        }
+    } else if (tag == RSEBarSeparator) {
         item.enabled = NO;
         [item setAccessibilityElement:NO];
     } else if (tag == RSERegions) {
@@ -154,7 +295,7 @@
     for (NSNumber *entry in tags) {
         NSInteger tag = entry.integerValue;
         RSEBarButton *item = [self stripButton:tag size:16];
-        CGFloat width = tag == RSEBarSeparator ? 7 :
+        CGFloat width = tag == RSEBarFamily ? 112 : tag == RSEBarSeparator ? 7 :
             tag == RSEBarSize ? 110 : tag == RSEFinish ? 68 :
             tag == RSEWeight || tag == RSEArrowStyle || tag == RSEEffect || tag == RSEFigures ||
             tag == RSEBoxRadius ? 54 : side;
@@ -352,6 +493,11 @@
                 if ([self commandForTag:tag.integerValue].enabled) [properties addObject:tag];
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
+        if (self.textTargets) {
+            if (width >= 430) {
+                for (NSInteger tag=RSEBarFamily;tag<=RSEBarStrike;tag++) [properties addObject:@(tag)];
+            } else [properties addObject:@(RSEBarTypography)];
+        }
         if (self.hasCornerTarget) [properties addObject:@(RSEBoxRadius)];
         if (self.picks.count) [properties addObject:@(RSEObjects)];
     }
@@ -359,8 +505,11 @@
     // shape and object menus together even on a narrow monitor.
     if ([properties.firstObject integerValue] == RSEColour) {
         CGFloat required = 8;
-        for (NSNumber *tag in properties)
-            required += tag.integerValue == RSEColour || tag.integerValue == RSEObjects ? 38 : 56;
+        for (NSNumber *tag in properties) {
+            NSInteger key = tag.integerValue;
+            required += key == RSEBarFamily ? 114 :
+                key == RSEColour || key == RSEObjects || (key >= RSEBarBold && key <= RSEBarTypography) ? 38 : 56;
+        }
         for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
             [properties insertObject:@(RSEBarSwatch) atIndex:1];
             required += 34;

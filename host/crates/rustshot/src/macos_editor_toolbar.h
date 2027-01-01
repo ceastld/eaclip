@@ -5,7 +5,8 @@
 enum { RSEToolbarMore = 48000 };
 enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparator,
        RSEBarOpen, RSEBarFit, RSEBarActual, RSEBarZoomOut, RSEBarZoomIn, RSEBarScale,
-       RSEBarReset, RSEBarDimensions, RSEBarChevron };
+       RSEBarReset, RSEBarDimensions, RSEBarChevron,
+       RSEBarFamily, RSEBarBold, RSEBarItalic, RSEBarUnderline, RSEBarStrike, RSEBarTypography };
 #ifdef RUSTSHOT_SMOKE
 static NSDictionary *rseTestToolbarSettings;
 static NSNumber *rseTestToolbarChinese;
@@ -67,6 +68,18 @@ static NSDictionary<NSNumber *,NSArray<NSString *> *> *rseDrawingTools(void) {
 extern const char *rustshot_toolbar_default(size_t index);
 extern bool rustshot_toolbar_grouped(void);
 extern bool rustshot_toolbar_rgba(const uint8_t *name, size_t count, uint8_t *out, size_t size);
+extern bool rustshot_text_glyph(size_t, bool, bool, uint8_t *, size_t);
+
+static NSString *rseGlyphName(NSInteger tag, BOOL label) {
+    uint8_t buf[32];
+    BOOL chinese = label && rsUIIsChinese();
+#ifdef RUSTSHOT_SMOKE
+    if (rseTestToolbarChinese) chinese = rseTestToolbarChinese.boolValue;
+#endif
+    if (tag < RSEBarBold || tag > RSEBarStrike ||
+        !rustshot_text_glyph(tag-RSEBarBold,label,chinese,buf,sizeof(buf))) return @"";
+    return [NSString stringWithUTF8String:(const char *)buf];
+}
 
 // The factory order comes from the same Rust declaration as ToolbarConfig.
 // Persisted Mac IDs and user-selected groups continue to take precedence.
@@ -107,7 +120,10 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEWatermark):@"watermark", @(RSECopy):@"copy", @(RSECancel):@"close",
             @(RSEToolbarMore):@"more", @(RSEComplete):@"confirm",
             @(RSEObjects):@"layers", @(RSEBarOpen):@"folder", @(RSEBarFit):@"fit",
-            @(RSEBarChevron):@"chevron-up", @(RSEApplyPin):@"confirm"
+            @(RSEBarChevron):@"chevron-up", @(RSEApplyPin):@"confirm",
+            @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),
+            @(RSEBarItalic):rseGlyphName(RSEBarItalic,NO), @(RSEBarUnderline):rseGlyphName(RSEBarUnderline,NO),
+            @(RSEBarStrike):rseGlyphName(RSEBarStrike,NO)
         };
         templates = [NSMutableDictionary dictionary];
     });

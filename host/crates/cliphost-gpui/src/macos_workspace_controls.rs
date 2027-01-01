@@ -16,14 +16,13 @@ pub(super) enum Control {
     Enter = 256,
 }
 
-// ECWorkspaceState in macos_status.m. Shortcuts are short UTF-8 labels, never
-// physical key codes or a substitute for a confirmed registration.
+// ECWorkspaceState in macos_status.m. Only bindings registered for this
+// session are present. Values use the capture action editor's chord encoding.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub(super) struct Session {
     flags: u32,
-    clipboard: [u8; 32],
-    capture: [u8; 32],
+    chords: [u8; 25],
 }
 
 #[cfg(target_os = "macos")]
@@ -52,14 +51,41 @@ impl Session {
             || self.on(Control::Return)
     }
 
-    pub(super) fn shortcut(self, capture: bool) -> Option<String> {
+    pub(super) fn shortcut(self, action: &str) -> Option<String> {
         if !self.on(Control::Keys) {
             return None;
         }
-        let bytes = if capture { self.capture } else { self.clipboard };
-        let end = bytes.iter().position(|&b| b == 0)?;
-        let s = std::str::from_utf8(&bytes[..end]).ok()?;
-        (!s.is_empty() && !s.chars().any(char::is_control)).then(|| s.to_owned())
+        // Menu tags, not positions in the editor. Quick Copy is AppKit-only.
+        let index = match action {
+            "quick-copy" => 0,
+            "clipboard" if self.chords[19] != 0 => 19,
+            "clipboard" => 1,
+            "capture" => 2,
+            "pin" => 3,
+            "edit-clipboard" => 4,
+            "shot-pins" => 5,
+            "record" => 6,
+            "all-screens" => 9,
+            "shot-gallery" => 10,
+            "quick-save" => 11,
+            "favor" => 12,
+            "clip" => 16,
+            "search" => 17,
+            "shot-save" => 18,
+            "copy-region" => 20,
+            "pin-region" => 21,
+            "ocr" => 22,
+            "copy-save" => 24,
+            _ => return None,
+        };
+        crate::macos_flows::chord(u16::from(self.chords[index]))
+    }
+
+    pub(super) fn label(self, action: &str, title: &str) -> String {
+        match self.shortcut(action) {
+            Some(keys) => format!("{title}    {keys}"),
+            None => title.to_owned(),
+        }
     }
 }
 
@@ -168,11 +194,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn macos_workspace_shortcuts_need_a_registration_and_paste_back_opt_in() {
-        assert_eq!(std::mem::size_of::<Session>(), 68);
+        assert_eq!(std::mem::size_of::<Session>(), 32);
         let mut s = Session::default();
-        let keys = "⌥⌘S".as_bytes();
-        s.capture[..keys.len()].copy_from_slice(keys);
+        s.chords[2] = 19; // ⌥⌘S
+        assert_eq!(s.shortcut("capture"), None);
         assert_eq!(s.shortcut(true), None);
         assert!(s.can_change(Control::Customize));
         assert!(s.can_change(Control::Quick));
@@ -190,12 +215,34 @@ mod tests {
         assert!(s.can_change(Control::Single));
         assert!(s.can_change(Control::Enter));
         assert!(!s.on(Control::Single) && !s.on(Control::Enter));
-        assert_eq!(s.shortcut(true).as_deref(), Some("⌥⌘S"));
-        assert_eq!(s.shortcut(false), None);
-        s.clipboard = [b'V'; 32];
-        assert_eq!(s.shortcut(false), None);
-        s.clipboard[4] = 0;
-        s.clipboard[0] = 0xff;
-        assert_eq!(s.shortcut(false), None);
+        assert_eq!(s.shortcut("capture").as_deref(), Some("⌥⌘S"));
+        assert_eq!(s.shortcut("clipboard"), None);
+        s.chords[1] = 12;
+        assert_eq!(s.shortcut("clipboard").as_deref(), Some("⌥⌘L"));
+        s.chords[19] = 22;
+        assert_eq!(s.shortcut("clipboard").as_deref(), Some("⌥⌘V"));
+        s.chords[19] = 217;
+        assert_eq!(s.shortcut("clipboard"), None);
+    }
+
+    #[test]
+    fn macos_workspace_shortcuts_tooltips_use_only_live_action_chords() {
+        let mut session = Session::default();
+        for (id, slot) in [
+            ("quick-copy", 0), ("favor", 12), ("search", 17),
+            ("pin", 3), ("edit-clipboard", 4), ("shot-pins", 5),
+            ("record", 6), ("all-screens", 9), ("shot-gallery", 10),
+            ("quick-save", 11), ("clip", 16), ("shot-save", 18),
+            ("copy-region", 20), ("pin-region", 21), ("ocr", 22), ("copy-save", 24),
+        ] {
+            session.chords[slot] = 216;
+            assert_eq!(session.label(id, "Tool"), "Tool");
+            session.flags = Control::Keys as u32;
+            assert_eq!(session.label(id, "Tool"), "Tool    ⌃⌥⇧⌘9");
+            assert_eq!(session.label("unknown", "Tool"), "Tool");
+            session.chords[slot] = 0;
+            assert_eq!(session.label(id, "Tool"), "Tool");
+            session.flags = 0;
+        }
     }
 }

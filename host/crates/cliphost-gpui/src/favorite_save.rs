@@ -157,7 +157,7 @@ impl FavoriteSavePopup {
                     return Err(tr("收藏菜单已关闭。", "The favorites menu has closed.").into());
                 }
                 this.load(window, cx);
-                this.watch(window, cx);
+                this.watch(false, window, cx);
                 cx.notify();
                 platform::set_geometry(window, Some((layout.rect.0, layout.rect.1)), None)?;
                 platform::overlay_set_regions(window, layout.initial_regions())?;
@@ -431,7 +431,7 @@ impl FavoriteSavePopup {
         .detach();
     }
 
-    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn watch(&mut self, explicit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let lease = self.lease;
         cx.spawn_in(window, async move |this, cx| loop {
             Timer::after(Duration::from_millis(50)).await;
@@ -474,6 +474,25 @@ impl FavoriteSavePopup {
                         this.cancel(cx);
                         return false;
                     };
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if explicit {
+                        // The list remains key until a deliberate search. Only
+                        // navigation keys may reach the picker in this state.
+                        while let Some(key) = platform::popup::take_key(window) {
+                            if matches!(key, "escape" | "tab") {
+                                this.cancel(cx);
+                                return false;
+                            }
+                            if !this.input_requested && !this.search.read(cx).is_composing() {
+                                this.branch_task = None;
+                                this.branch_from = None;
+                                this.navigate_key(key, false, window, cx);
+                            }
+                            if !this.current() {
+                                return false;
+                            }
+                        }
+                    }
                     // Native input permission survives keyboard navigation. Only
                     // the actual editor focus/IME protects a hover session.
                     let input = this.search.read(cx);
@@ -483,7 +502,7 @@ impl FavoriteSavePopup {
                         input.is_composing(),
                     );
                     if this.leave.observe(
-                        inside,
+                        inside || explicit,
                         explicit_input,
                         this.saving,
                         Instant::now(),
@@ -801,9 +820,24 @@ impl FavoriteSavePopup {
         if self.saving || self.loading || event.keystroke.modifiers.modified() {
             return;
         }
+        if self.navigate_key(key, event.is_held, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn navigate_key(
+        &mut self,
+        key: &str,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.current() || self.saving || self.loading {
+            return false;
+        }
         let input = self.search.read(cx).focus_handle().is_focused(window);
         if input && key != "down" && key != "up" {
-            return;
+            return false;
         }
         let index = self
             .active
@@ -819,7 +853,7 @@ impl FavoriteSavePopup {
         match key {
             "down" | "up" | "home" | "end" => {
                 if choices.is_empty() {
-                    return;
+                    return false;
                 }
                 let next = match key {
                     "home" => 0,
@@ -843,14 +877,14 @@ impl FavoriteSavePopup {
                     self.open_column(choices[position].folder.clone(), index, true, window, cx);
                 }
             }
-            "enter" | "space" if !event.is_held => {
+            "enter" | "space" if !held => {
                 if let Some(position) = position {
                     self.save(choices[position].folder.clone(), window, cx);
                 }
             }
-            _ => return,
+            _ => return false,
         }
-        cx.stop_propagation();
+        true
     }
 
     fn icon(&self, key: &str, size: f32) -> Option<crate::crisp_svg::CrispSvg> {
@@ -914,6 +948,10 @@ impl FavoriteSavePopup {
         }
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 if this.lease == lease {
+                    #[cfg(all(target_os = "macos", feature = "fusion"))]
+                    if *hovered {
+                        platform::popup::clear_keys(window);
+                    }
                     this.hover_row(
                         hover_key.clone(),
                         hover_folder.clone(),

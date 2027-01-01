@@ -14,15 +14,6 @@ static uint64_t destinationLease;
 static bool destinationQueued;
 static ECFavoriteDestination *destinationPending;
 
-bool eaclip_destination_begin(uint64_t lease) {
-    if (!NSThread.isMainThread || !lease || destinationLease) return false;
-    NSWindow *owner = NSApp.keyWindow;
-    if (!owner.visible || owner.attachedSheet) return false;
-    destinationOwner = owner;
-    destinationLease = lease;
-    return true;
-}
-
 static NSArray<NSNumber *> *matchingRows(NSArray<NSString *> *labels, NSString *text) {
     NSString *query = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSMutableArray *rows = [NSMutableArray array];
@@ -174,6 +165,8 @@ void eaclip_destination_close(uint64_t lease) {
     destinationOwner = nil;
     destinationSheet = nil;
     destinationHover = nil;
+    [destinationClick dismiss];
+    destinationClick = nil;
     [hover finish:-1];
     if (pending || sheet) dispatch_async(dispatch_get_main_queue(), ^{
         @try {
@@ -193,7 +186,8 @@ bool eaclip_pick_destination(uint64_t lease, const uint8_t *data, size_t length,
             NSWindow *owner = destinationOwner;
             ECStarHover *hover = destinationHover;
             if (!lease || destinationLease != lease || destinationQueued) return false;
-            if (!hover && (!owner || owner != NSApp.keyWindow || owner.attachedSheet)) return false;
+            if (!hover && (!owner || owner != NSApp.keyWindow || owner.attachedSheet ||
+                (destinationClick && ![destinationClick contextCurrent]))) return false;
             NSArray *labels = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:data length:length]
                 options:0 error:NULL];
             if (![labels isKindOfClass:NSArray.class] || !labels.count || labels.count > 20001) return false;
@@ -204,6 +198,10 @@ bool eaclip_pick_destination(uint64_t lease, const uint8_t *data, size_t length,
             picker.lease = lease;
             picker.context = context;
             picker.reply = reply;
+            // The native search sheet owns input for a large or truncated tree.
+            // A retired click must never be converted into a brand new sheet.
+            [destinationClick dismiss];
+            destinationClick = nil;
             destinationQueued = true;
             destinationPending = picker;
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -382,6 +380,29 @@ int main(void) {
                 starDeparture(NSZeroPoint,bottom,up,2,&left) ||
                 !starDeparture(NSZeroPoint,bottom,up,2.37,&left)) return 4;
             NSView *detached = [[NSView alloc] initWithFrame:bounds];
+            if (eaclip_destination_begin(45,NULL) ||
+                eaclip_destination_begin(45,(__bridge void *)detached) || destinationLease) return 22;
+            // No application data, active window, editor, monitor or pasteboard.
+            // Exercise lease retirement while waiting for a shared tree reply.
+            ECAttachedPopup *click = [ECAttachedPopup new];
+            click.folderPicker = YES;
+            click.context = YES;
+            click.keys = [NSMutableArray array];
+            [click enqueue:ECPopupDown repeat:YES];
+            [click enqueue:ECPopupEnter repeat:YES];
+            [click enqueue:ECPopupDelete repeat:NO];
+            [click enqueue:ECPopupCopy repeat:NO];
+            [click enqueue:ECPopupEnter repeat:NO];
+            if ([click nextKey] != ECPopupDown || [click nextKey] != ECPopupEnter ||
+                [click nextKey] || click.searchRequested) return 23;
+            destinationLease = 45;
+            destinationClick = click;
+            ECPopupAnchor missing;
+            if (eaclip_destination_anchor(45,&missing) || destinationHover) return 24;
+            eaclip_destination_close(44);
+            if (destinationClick != click || click.invalid) return 25;
+            eaclip_destination_close(45);
+            if (destinationClick || !click.invalid || destinationLease) return 26;
             if (eaclip_destination_hover(1,NULL,0,0,22,22,1) ||
                 eaclip_destination_hover(1,(__bridge void *)detached,0,0,22,22,500)) return 5;
 
@@ -457,7 +478,9 @@ int main(void) {
             dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
             for (int i=0; i<100 && !drained; ++i)
                 [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
-            return drained && !destinationPending && queued.calls == 1 && queued.index == -1 ? 0 : 14;
+            if (!drained || destinationPending || queued.calls != 1 || queued.index != -1) return 14;
+            puts("Mac favorites destination separated explicit clicks from hover and retained the sheet fallback.");
+            return 0;
         } @catch (NSException *error) { return 15; }
     }
 }

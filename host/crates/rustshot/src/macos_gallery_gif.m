@@ -1334,6 +1334,13 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 @property(nonatomic,copy) RSGRecordAgain again;
 @property(nonatomic,strong) RSGRecordingLease *againLease;
 @property(nonatomic,strong) RSGMovieSubtitles *subtitles;
+@property(nonatomic,strong) NSView *movieCanvas, *controlsView;
+@property(nonatomic,copy) NSArray<NSButton *> *transportButtons;
+@property(nonatomic) BOOL changingScreen, draggingTime, resumeAfterDrag;
+@property(nonatomic) int64_t seekTarget;
+@property(nonatomic,strong) RSGifJob *frameRead;
+@property(nonatomic,copy) NSArray<NSValue *> *frameTimes;
+@property(nonatomic) int64_t frameFrom, frameUntil;
 @property(nonatomic,copy) NSString *playbackHint;
 @property(nonatomic,strong) NSTextField *timeLabel, *status;
 @property(nonatomic,strong) NSSlider *timeline;
@@ -1356,18 +1363,23 @@ static BOOL newMovieTarget(NSURL *target, NSDictionary *entry, struct stat *fold
 - (void)openAsset:(AVURLAsset *)prepared lease:(id)source;
 - (void)offerRecordAgain:(RSGRecordAgain)again;
 - (BOOL)hasSubtitleFocus;
+- (BOOL)hasPlaybackFocus;
 - (BOOL)canPlay;
 - (BOOL)available;
 - (void)message:(NSString *)text;
 - (void)pausePlayback;
 - (void)playbackEnded;
 - (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping;
+- (void)toggleMute:(id)sender;
+- (void)changeVolume:(NSSlider *)sender;
+- (void)pulse;
 - (void)saveCopy:(id)sender;
 - (void)controls;
 - (void)dispose;
 @end
 static RSGMovieSession *movieSession;
 #import "macos_movie_subtitles.h"
+#import "macos_movie_controls.h"
 
 BOOL rsgMovieBusy(void) { return movieSession.panel != nil || movieSession.writing != nil; }
 
@@ -1410,16 +1422,17 @@ void rsgRetireRecordAgain(void) {
 - (NSButton *)button:(NSString *)title x:(CGFloat)x y:(CGFloat)y width:(CGFloat)w action:(SEL)action {
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
     button.frame = NSMakeRect(x,y,w,32);
-    [_window.contentView addSubview:button];
+    [_controlsView addSubview:button];
     return button;
 }
 - (void)controls {
     BOOL enabled = !_stale && !_writing && !_panel;
-    for (NSView *item in _window.contentView.subviews)
+    for (NSView *item in _controlsView.subviews)
         if ([item isKindOfClass:NSButton.class]) ((NSButton *)item).enabled = enabled;
     BOOL playable = [self canPlay];
     _againButton.enabled = _again && playable && !_seeking && !rsgGIFBusy();
-    _timeline.enabled = _speed.enabled = playable && !_seeking;
+    _timeline.enabled = playable && (!_seeking || _draggingTime);
+    _speed.enabled = playable && !_seeking;
     _play.enabled = playable && (!_seeking || _wantsPlay);
     _loopButton.enabled = playable;
     _volume.enabled = _mute.enabled = playable && _hasAudio;
@@ -1433,11 +1446,15 @@ void rsgRetireRecordAgain(void) {
     _finish.enabled = !_panel && !_writing.cancelled;
     _finish.keyEquivalent = _writing ? @"" : @"\r";
     [_subtitles controls];
+    [self updateTransport];
 }
 - (void)pausePlayback {
     // Revoke the intent first. An end notification or a completed rewind can
     // already be queued when the user pauses, closes or starts a recording.
     ++_transportRevision;
+    [_frameRead cancel];
+    _frameRead = nil;
+    _draggingTime = _resumeAfterDrag = NO;
     _wantsPlay = NO;
     _loopSeeking = NO;
     if (_playbackEnd) [NSNotificationCenter.defaultCenter removeObserver:_playbackEnd];
@@ -1448,6 +1465,7 @@ void rsgRetireRecordAgain(void) {
 }
 - (void)dispose {
     [_subtitles retire];
+    _frameTimes = nil;
     _againLease.expired = YES;
     _againLease = nil;
     _again = nil;
@@ -1549,8 +1567,8 @@ void rsgRetireRecordAgain(void) {
         if (!_ready) _hasAudio = [item.asset tracksWithMediaType:AVMediaTypeAudio].count != 0;
         if (!_ready && !_writing) [self message:_playbackHint];
         _ready = YES;
-        int64_t time = MAX(0,MIN(end,gifTicks(item.currentTime)));
-        if (!_seeking && ![_timeline.cell isHighlighted]) _timeline.doubleValue = (double)time/end;
+        int64_t time = _seeking && !_frameRead ? _seekTarget : MAX(0,MIN(end,gifTicks(item.currentTime)));
+        if (!_draggingTime && ![_timeline.cell isHighlighted]) _timeline.doubleValue = (double)time/end;
         _timeLabel.stringValue = [NSString stringWithFormat:@"%@ / %@",gifTime(time),gifTime(end)];
     }
     [self controls];
@@ -1619,13 +1637,11 @@ void rsgRetireRecordAgain(void) {
     [self controls];
 }
 - (void)scrub:(NSSlider *)sender {
-    if (![self canPlay] || _seeking || ![self available]) return;
-    int64_t duration = gifTicks(_player.currentItem.duration);
-    if (duration <= 0) return;
-    [self pausePlayback];
-    [self seekTick:MIN(duration-1,llround(sender.doubleValue*duration)) resume:NO looping:NO];
+    if (sender != _timeline || ([(RSGMovieTimeline *)sender trackingTime] && !_draggingTime)) return;
+    [self seekSliderResuming:!_draggingTime && _wantsPlay];
 }
 - (void)seekTick:(int64_t)tick resume:(BOOL)resume looping:(BOOL)looping {
+    _seekTarget = tick;
     _seeking = YES;
     [_subtitles suspend];
     _wantsPlay = resume;
@@ -1639,10 +1655,22 @@ void rsgRetireRecordAgain(void) {
                 RSGMovieSession *session = weak;
                 if (!session || movieSession != session || session.stale ||
                     session.transportRevision != revision) return;
+                if (![session hasPlaybackFocus] || ![session canPlay] || ![session available]) {
+                    [session pausePlayback];
+                    [session controls];
+                    return;
+                }
+                // Coalesce repeated arrows and scrub events into one pending
+                // destination. A superseded completion must never start playback.
+                BOOL play = session.wantsPlay;
+                if (!looping && session.seekTarget != tick) {
+                    [session seekTick:session.seekTarget resume:play looping:NO];
+                    return;
+                }
                 session.seeking = session.loopSeeking = session.wantsPlay = NO;
                 if (finished) {
                     session.reachedEnd = NO;
-                    if (resume && (!looping || session.loopButton.state == NSControlStateValueOn))
+                    if (play && (!looping || session.loopButton.state == NSControlStateValueOn))
                         [session beginPlayback];
                 } else [session message:gifMessage(GifDecode)];
                 [session pulse];
@@ -1792,6 +1820,13 @@ void rsgRetireRecordAgain(void) {
     [self controls];
 }
 - (void)windowDidBecomeKey:(NSNotification *)note { [_subtitles resume]; }
+- (void)windowDidResize:(NSNotification *)note { [self layoutMovie]; }
+- (void)windowWillEnterFullScreen:(NSNotification *)note { _changingScreen = YES; }
+- (void)windowWillExitFullScreen:(NSNotification *)note { _changingScreen = YES; }
+- (void)windowDidEnterFullScreen:(NSNotification *)note { [self finishScreenChange]; }
+- (void)windowDidExitFullScreen:(NSNotification *)note { [self finishScreenChange]; }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window { [self finishScreenChange]; }
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window { [self finishScreenChange]; }
 - (void)windowDidChangeOcclusionState:(NSNotification *)note {
     if (_window.occlusionState & NSWindowOcclusionStateVisible) [_subtitles resume];
     else [_subtitles suspend];
@@ -1822,13 +1857,14 @@ void rsgRetireRecordAgain(void) {
     _loopButton.toolTip = gifText(@"播完后从头播放。暂停或切换窗口会停止播放。",
         @"Replay at the end. Pausing or switching windows stops playback.");
     _volumeLabel.stringValue = _volume.accessibilityLabel = gifText(@"音量",@"Volume");
-    _volume.toolTip = gifText(@"调节预览音量并解除静音，不会改变系统音量。",
-        @"Adjust and unmute this preview without changing system volume.");
-    _mute.toolTip = gifText(@"静音时保留预览音量。",@"Muting keeps the current volume level.");
+    _volume.toolTip = gifText(@"↑ ↓ 调节预览音量 5% 并解除静音，不改变系统音量。",
+        @"↑ ↓ adjust preview volume by 5% and unmute without changing system volume.");
+    _mute.toolTip = gifText(@"M · 静音时保留预览音量。",@"M · Mute without losing the volume level.");
     _timeline.accessibilityLabel = gifText(@"播放位置",@"Playback position");
+    [self labelTransport];
     BOOL showingHint = [_status.stringValue isEqual:_playbackHint];
-    _playbackHint = gifText(@"空格播放或暂停 · ⌘C 复制视频文件 · ⌘S 另存副本",
-        @"Space to play or pause · ⌘C copy video file · ⌘S save a copy");
+    _playbackHint = gifText(@"空格播放或暂停 · ← → 跳 5 秒 · N 下一帧 · F 全屏 · ⌘C 复制 · ⌘S 另存",
+        @"Space play/pause · ← → jump 5s · N next frame · F full screen · ⌘C copy · ⌘S save");
     if (!notification || (!_ready && !_failed && !_stale && !_writing && !_status.toolTip))
         _status.stringValue = gifText(@"正在加载视频…",@"Loading video…");
     else if (showingHint) [self message:_playbackHint];
@@ -1838,9 +1874,14 @@ void rsgRetireRecordAgain(void) {
     [self openAsset:nil lease:nil];
 }
 - (void)openAsset:(AVURLAsset *)prepared lease:(id)source {
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,740,570)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+    RSGMovieWindow *window = [[RSGMovieWindow alloc] initWithContentRect:NSMakeRect(0,0,740,570)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+            NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
+    _window = window;
+    window.movie = self;
+    window.contentMinSize = NSMakeSize(740,460);
+    window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
     _window.delegate = self;
@@ -1868,13 +1909,16 @@ void rsgRetireRecordAgain(void) {
     canvas.layer = _layer;
     canvas.wantsLayer = YES;
     [_window.contentView addSubview:canvas];
+    _movieCanvas = canvas;
+    _controlsView = [[NSView alloc] initWithFrame:NSMakeRect(0,0,740,190)];
+    [_window.contentView addSubview:_controlsView];
     _subtitles = [[RSGMovieSubtitles alloc] initWithOwner:self video:canvas.frame];
     _play = [self button:@"" x:10 y:118 width:86 action:@selector(togglePlay:)];
     _play.keyEquivalent = @" ";
     _play.keyEquivalentModifierMask = 0;
     _speedLabel = [NSTextField labelWithString:@""];
     _speedLabel.frame = NSMakeRect(106,124,50,21);
-    [_window.contentView addSubview:_speedLabel];
+    [_controlsView addSubview:_speedLabel];
     _speed = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(154,120,102,28) pullsDown:NO];
     for (NSNumber *rate in @[@0.5,@1,@1.25,@1.5,@2]) {
         [_speed addItemWithTitle:[rate.stringValue stringByAppendingString:@"×"]];
@@ -1883,38 +1927,42 @@ void rsgRetireRecordAgain(void) {
     [_speed selectItemAtIndex:1];
     _speed.target = self;
     _speed.action = @selector(changeSpeed:);
-    [_window.contentView addSubview:_speed];
+    [_controlsView addSubview:_speed];
     _loopButton = [NSButton checkboxWithTitle:@"" target:self action:@selector(changeLoop:)];
     _loopButton.frame = NSMakeRect(267,122,86,25);
-    [_window.contentView addSubview:_loopButton];
+    [_controlsView addSubview:_loopButton];
     _volumeLabel = [NSTextField labelWithString:@""];
     _volumeLabel.frame = NSMakeRect(363,124,60,21);
-    [_window.contentView addSubview:_volumeLabel];
+    [_controlsView addSubview:_volumeLabel];
     _volume = [NSSlider sliderWithValue:100 minValue:0 maxValue:100 target:self action:@selector(changeVolume:)];
     _volume.continuous = YES;
     _volume.frame = NSMakeRect(423,123,156,23);
-    [_window.contentView addSubview:_volume];
+    [_controlsView addSubview:_volume];
     _volumeValue = [NSTextField labelWithString:@""];
     _volumeValue.frame = NSMakeRect(584,124,48,21);
     _volumeValue.alignment = NSTextAlignmentRight;
-    [_window.contentView addSubview:_volumeValue];
+    [_controlsView addSubview:_volumeValue];
     _mute = [self button:@"" x:638 y:118 width:94 action:@selector(toggleMute:)];
-    _timeline = [NSSlider sliderWithValue:0 minValue:0 maxValue:1 target:self action:@selector(scrub:)];
-    _timeline.frame = NSMakeRect(16,195,463,23);
-    _timeline.continuous = NO;
+    _timeline = [[RSGMovieTimeline alloc] initWithFrame:NSMakeRect(182,195,328,23)];
+    _timeline.minValue = 0;
+    _timeline.maxValue = 1;
+    _timeline.target = self;
+    _timeline.action = @selector(scrub:);
+    _timeline.continuous = YES;
     [_window.contentView addSubview:_timeline];
     _timeLabel = [NSTextField labelWithString:@""];
-    _timeLabel.frame = NSMakeRect(486,194,238,22);
+    _timeLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     _timeLabel.alignment = NSTextAlignmentRight;
     [_window.contentView addSubview:_timeLabel];
+    [self installTransport];
     _progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18,96,704,11)];
     _progress.indeterminate = NO;
     _progress.maxValue = 1;
-    [_window.contentView addSubview:_progress];
+    [_controlsView addSubview:_progress];
     _status = [NSTextField labelWithString:@""];
     _status.frame = NSMakeRect(18,62,704,23);
     _status.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [_window.contentView addSubview:_status];
+    [_controlsView addSubview:_status];
     _againButton = [self button:@"" x:554 y:57 width:178 action:@selector(recordAgain:)];
     _againButton.hidden = YES;
     _fileCopyButton = [self button:@"" x:10 y:15 width:104 action:@selector(copyFile:)];
@@ -2008,10 +2056,12 @@ static CMTime gifFixtureTime(int frame) {
 }
 
 // No window, screen permission, user media, pasteboard or live catalog.
-static BOOL gifFixture(NSURL *url, BOOL portrait) {
+typedef BOOL (*RSGMovieScene)(CVPixelBufferRef,int);
+static BOOL movieFixture(NSURL *url, BOOL portrait, RSGMovieScene draw) {
+    const size_t width = draw ? 960 : 160, height = draw ? 576 : 96;
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:NULL];
-    NSDictionary *settings = @{AVVideoCodecKey:AVVideoCodecTypeH264, AVVideoWidthKey:@160,
-        AVVideoHeightKey:@96, AVVideoCompressionPropertiesKey:@{AVVideoAllowFrameReorderingKey:@NO},
+    NSDictionary *settings = @{AVVideoCodecKey:AVVideoCodecTypeH264, AVVideoWidthKey:@(width),
+        AVVideoHeightKey:@(height), AVVideoCompressionPropertiesKey:@{AVVideoAllowFrameReorderingKey:@NO},
         AVVideoColorPropertiesKey:@{AVVideoColorPrimariesKey:AVVideoColorPrimaries_ITU_R_709_2,
             AVVideoTransferFunctionKey:AVVideoTransferFunction_ITU_R_709_2,
             AVVideoYCbCrMatrixKey:AVVideoYCbCrMatrix_ITU_R_709_2}};
@@ -2030,20 +2080,21 @@ static BOOL gifFixture(NSURL *url, BOOL portrait) {
     const uint32_t colors[] = {0xffff0000,0xff00ff00,0xff0000ff,0xffffff00,0xffff00ff,0xff00ffff};
     for (int i=0; i<6; ++i) {
         CVPixelBufferRef buffer = NULL;
-        if (CVPixelBufferCreate(NULL,160,96,kCVPixelFormatType_32BGRA,NULL,&buffer) != kCVReturnSuccess) {
+        if (CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_32BGRA,NULL,&buffer) != kCVReturnSuccess) {
             [writer cancelWriting];
             return NO;
         }
         BOOL ok = CVPixelBufferLockBaseAddress(buffer,0) == kCVReturnSuccess;
         if (ok) {
             uint8_t *base = CVPixelBufferGetBaseAddress(buffer);
-            for (size_t y=0; y<96; ++y) {
+            if (draw) ok = draw(buffer,i);
+            else for (size_t y=0; y<height; ++y) {
                 uint32_t *row = (uint32_t *)(base+y*CVPixelBufferGetBytesPerRow(buffer));
-                for (size_t x=0; x<160; ++x) row[x] = colors[i];
+                for (size_t x=0; x<width; ++x) row[x] = colors[i];
             }
             CVPixelBufferUnlockBaseAddress(buffer,0);
             for (int wait=0; wait<200 && !input.readyForMoreMediaData; ++wait) usleep(10000);
-            ok = input.readyForMoreMediaData && [adaptor appendPixelBuffer:buffer withPresentationTime:gifFixtureTime(i)];
+            ok = ok && input.readyForMoreMediaData && [adaptor appendPixelBuffer:buffer withPresentationTime:gifFixtureTime(i)];
         }
         CVPixelBufferRelease(buffer);
         if (!ok) { [writer cancelWriting]; return NO; }
@@ -2059,16 +2110,25 @@ static BOOL gifFixture(NSURL *url, BOOL portrait) {
     return writer.status == AVAssetWriterStatusCompleted;
 }
 
+static BOOL gifFixture(NSURL *url, BOOL portrait) {
+    return movieFixture(url,portrait,NULL);
+}
+
 #ifdef RUSTSHOT_SMOKE
-// The test window never becomes visible or key. Only replace the focus query:
-// use the real AVPlayer, descriptor lease, end notifications and seek callbacks.
+// The test window never becomes visible or key. Use the actual AVPlayer,
+// descriptor lease, end notifications, seek callbacks and content view.
 @interface RSGMovieProbe : RSGMovieSession
 @property(nonatomic) BOOL focused;
+@property(nonatomic) BOOL simulatedFullScreen;
 @property(nonatomic) NSUInteger completions;
 @end
 @implementation RSGMovieProbe
 - (BOOL)hasPlaybackFocus { return _focused; }
 - (BOOL)hasSubtitleFocus { return _focused; }
+// Exercise the real command, layout and subtitle overlay without opening a
+// macOS space or showing the hidden test window.
+- (BOOL)movieFullScreen { return _simulatedFullScreen; }
+- (void)toggleMovieScreen { _simulatedFullScreen = !_simulatedFullScreen; [self finishScreenChange]; }
 - (void)playbackEnded { ++_completions; [super playbackEnded]; }
 @end
 
@@ -2102,6 +2162,14 @@ static BOOL repeatWorkerMatches(RSGRecordingCurrent current, BOOL expected) {
     return !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) && valid == expected;
 }
 
+static BOOL movieProbeKey(RSGMovieProbe *s, unichar code, NSEventModifierFlags flags, BOOL repeat) {
+    NSString *text = [NSString stringWithCharacters:&code length:1];
+    NSEvent *key = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:flags timestamp:0 windowNumber:0 context:nil characters:text
+        charactersIgnoringModifiers:text isARepeat:repeat keyCode:0];
+    return [s handleMovieKey:key];
+}
+
 static int movieProbeSound(NSURL *url) {
     RSGMovieProbe *s = [RSGMovieProbe new];
     @try {
@@ -2126,6 +2194,11 @@ static int movieProbeSound(NSURL *url) {
         s.volume.integerValue = 65;
         [s changeVolume:s.volume];
         if (s.player.muted || ![s.volumeValue.stringValue isEqual:@"65%"] || s.player.rate) return 10;
+        if (!movieProbeKey(s,'m',0,NO) || !s.player.muted || movieProbeKey(s,'m',0,YES) ||
+            !movieProbeKey(s,NSUpArrowFunctionKey,NSEventModifierFlagFunction,NO) ||
+            s.player.muted || s.volume.integerValue != 70 ||
+            !movieProbeKey(s,NSDownArrowFunctionKey,NSEventModifierFlagFunction,YES) ||
+            s.volume.integerValue != 65 || s.player.rate) return 69;
         return 0;
     } @finally {
         [s dispose];
@@ -2226,6 +2299,97 @@ static int movieProbeSubtitles(RSGMovieProbe *s, NSURL *root, int dir) {
     return 0;
 }
 
+static int movieProbeControls(RSGMovieProbe *s) {
+    if (s.window.visible || !(s.window.styleMask & NSWindowStyleMaskResizable) ||
+        !(s.window.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) ||
+        ![s.timeline isKindOfClass:RSGMovieTimeline.class] || !s.timeline.continuous ||
+        s.transportButtons.count != 6) return 70;
+    for (NSButton *b in s.transportButtons) {
+        if (!b.enabled || b.target != s || b.action != @selector(transportClick:) ||
+            !b.toolTip.length || NSIntersectsRect(b.frame,s.timeline.frame) ||
+            NSIntersectsRect(b.frame,s.timeLabel.frame)) return 71;
+    }
+    for (NSView *v in s.controlsView.subviews) {
+        if (!NSContainsRect(s.controlsView.bounds,v.frame)) return 72;
+    }
+    for (NSString *token in @[@"l",@"g",@"h",@"s",@"c",@" "])
+        if (movieProbeKey(s,[token characterAtIndex:0],0,NO)) return 73;
+    for (NSNumber *flag in @[@(NSEventModifierFlagOption),@(NSEventModifierFlagShift),
+                            @(NSEventModifierFlagCommand),@(NSEventModifierFlagControl)])
+        if (movieProbeKey(s,NSRightArrowFunctionKey,flag.unsignedIntegerValue,NO)) return 74;
+    s.focused = NO;
+    if (movieProbeKey(s,'f',0,NO)) return 75;
+    s.focused = YES;
+    s.writing = [RSGifJob new];
+    if (movieProbeKey(s,'n',0,NO)) return 76;
+    s.writing = nil;
+    if (movieProbeKey(s,'n',0,YES) || movieProbeKey(s,'f',0,YES) ||
+        !movieProbeKey(s,'f',0,NO) || !s.movieFullScreen) return 77;
+    NSSize original = s.window.contentView.bounds.size;
+    [s.window setContentSize:NSMakeSize(1010,694)];
+    [s layoutMovie];
+    if (s.movieCanvas.frame.size.width <= 708 || s.timeline.frame.size.width <= 328 ||
+        !NSContainsRect(s.movieCanvas.frame,s.subtitles.overlay.frame) ||
+        ![s.layer.videoGravity isEqual:AVLayerVideoGravityResizeAspect] ||
+        s.subtitles.overlay.hidden || ![s.subtitles.overlay.stringValue isEqual:@"First\nA & B"] ||
+        fabs(NSMidX(s.controlsView.frame)-NSMidX(s.window.contentView.bounds)) > .51 ||
+        NSIntersectsRect(s.timeline.frame,s.timeLabel.frame) || s.window.visible) return 78;
+    [s.window setContentSize:original];
+    [s layoutMovie];
+    NSEventModifierFlags fn = NSEventModifierFlagFunction;
+    if (!movieProbeKey(s,27,0,NO) || s.movieFullScreen ||
+        !movieProbeKey(s,NSF11FunctionKey,fn,NO) || !s.movieFullScreen ||
+        !movieProbeKey(s,'f',0,NO) || s.movieFullScreen) return 79;
+
+    // Cancel the initial frame lookup before any worker completion can
+    // install a timestamp. A fresh N uses the source's actual 90 kHz PTS.
+    if (!movieProbeKey(s,'n',0,NO) || !s.frameRead || !s.seeking) return 80;
+    s.focused = NO;
+    [s windowDidResignKey:nil];
+    s.focused = YES;
+    [s windowDidBecomeKey:nil];
+    if (!movieProbeWait(s,^BOOL{ return !rsgMovieReadingStep; }) ||
+        s.frameRead || s.seeking || s.wantsPlay || s.frameTimes.count) return 81;
+    if (!movieProbeKey(s,'n',0,NO) || !movieProbeWait(s,^BOOL{ return !s.seeking; }) ||
+        s.seekTarget != gifTicks(gifFixtureTime(1)) || s.wantsPlay || s.player.rate ||
+        fabs(CMTimeGetSeconds(s.player.currentTime)-.2) > .02 || !s.frameTimes.count) return 82;
+    int64_t end = gifTicks(s.player.currentItem.duration);
+    if (!movieProbeKey(s,NSRightArrowFunctionKey,fn,NO) || s.seekTarget != end-1 ||
+        !movieProbeKey(s,NSLeftArrowFunctionKey,fn,YES) || s.seekTarget ||
+        !movieProbeWait(s,^BOOL{ return !s.seeking; }) || CMTimeGetSeconds(s.player.currentTime) > .05)
+        return 83;
+    if (!movieProbeKey(s,NSEndFunctionKey,fn,NO) || !movieProbeWait(s,^BOOL{ return !s.seeking; }) ||
+        s.seekTarget != end-1 || CMTimeGetSeconds(s.player.currentTime) < .9) return 84;
+    NSButton *start = s.transportButtons.firstObject;
+    if (![start sendAction:start.action to:start.target] || !movieProbeWait(s,^BOOL{ return !s.seeking; }) ||
+        s.seekTarget || s.wantsPlay || CMTimeGetSeconds(s.player.currentTime) > .05) return 85;
+
+    [s togglePlay:s.play];
+    if (![s beginTimeDrag] || !s.resumeAfterDrag || s.wantsPlay || s.player.rate) return 86;
+    s.timeline.doubleValue = .2;
+    [s scrub:s.timeline];
+    s.timeline.doubleValue = .4;
+    [s scrub:s.timeline];
+    [s endTimeDrag];
+    if (s.draggingTime || s.seekTarget != llround(.4*end) ||
+        !movieProbeWait(s,^BOOL{ return !s.seeking && s.wantsPlay && s.player.rate > 0; })) return 87;
+    if (![s beginTimeDrag]) return 88;
+    s.timeline.doubleValue = .2;
+    [s scrub:s.timeline];
+    s.focused = NO;
+    [s windowDidResignKey:nil];
+    s.focused = YES;
+    [s endTimeDrag];
+    [s windowDidBecomeKey:nil];
+    if (s.seeking || s.wantsPlay || s.player.rate || s.draggingTime ||
+        !movieProbeKey(s,NSHomeFunctionKey,fn,NO) ||
+        !movieProbeWait(s,^BOOL{ return !s.seeking; }) || s.player.rate ||
+        CMTimeGetSeconds(s.player.currentTime) > .05) return 89;
+    return 0;
+}
+
+#import "macos_movie_preview_smoke.h"
+
 int rustshot_movie_playback_smoke(void) {
     if (!NSThread.isMainThread || movieSession || gifSession || rustshot_movie_busy()) return 1;
     @autoreleasepool {
@@ -2238,7 +2402,8 @@ int rustshot_movie_playback_smoke(void) {
         BOOL wasMasked = rsgSubtitleMasked;
         @try {
             // Check both a silent AAC track and a video with no audio track.
-            if (dir < 0 || !gifFixture(input,NO)) return 3;
+            NSString *snapshot = NSProcessInfo.processInfo.environment[@"EACLIP_MOVIE_PREVIEW_PNG"];
+            if (dir < 0 || !movieFixture(input,NO,snapshot.length ? movieProbeScene : NULL)) return 3;
             int sound = movieProbeSound([root URLByAppendingPathComponent:@"with-audio.mp4"]);
             if (sound) return sound;
             s.entry = rsgVideoEntry(input);
@@ -2256,6 +2421,12 @@ int rustshot_movie_playback_smoke(void) {
                 if (!NSContainsRect(s.window.contentView.bounds,v.frame)) return 7;
             int subtitle = movieProbeSubtitles(s,root,dir);
             if (subtitle) return subtitle;
+            int transport = movieProbeControls(s);
+            if (transport) return transport;
+            if (snapshot.length) {
+                int saved = movieProbePNG(s,root,dir,snapshot);
+                if (saved) return saved;
+            }
             float initial = s.player.volume;
             s.volume.integerValue = 25;
             [s changeVolume:s.volume];
@@ -2344,6 +2515,7 @@ int rustshot_movie_playback_smoke(void) {
             if (requests != 2 || check() || !s.againButton.hidden || s.againButton.enabled) return 35;
             puts("Record Again preview rejected busy, retired and replaced recordings");
             puts("Movie subtitles checked local SRT and WebVTT, timing, seeking, masking and stale loads.");
+            puts("Movie controls checked timeline scrubbing, shortcuts, full-screen layout and real frame timestamps.");
             puts("Movie playback speed, volume, mute and loop checks passed.");
             return 0;
         } @catch (NSException *error) {
@@ -2358,6 +2530,7 @@ int rustshot_movie_playback_smoke(void) {
                 unlinkat(dir,"local.srt",0);
                 unlinkat(dir,"previous.srt",0);
                 unlinkat(dir,"local.vtt",0);
+                unlinkat(dir,"bay.vtt",0);
                 unlinkat(dir,"large.srt",0);
                 unlinkat(dir,"link.srt",0);
                 unlinkat(dir,"silent.mp4",0);

@@ -239,7 +239,80 @@ impl Offer {
 
 type Reply = oneshot::Sender<(Option<ItemAction>, Instant)>;
 
+fn command_groups() -> Groups {
+    let mut groups = Groups::default();
+    let mut global = false;
+    for (key, label) in crate::menu::history_commands() {
+        if key.is_empty() {
+            global = true;
+            continue;
+        }
+        let mut action = MenuAction::new(key, label);
+        action.danger = key == "clear-history";
+        if global {
+            groups.rows.push(action);
+        } else {
+            // The two compact commands share the same row as history's
+            // secondary actions. The destructive group has full-width labels.
+            groups.paste.push(action);
+        }
+    }
+    groups
+}
+
+fn command_choice(selection: MenuSelection) -> Option<&'static str> {
+    let MenuSelection::Action(key) = selection else { return None };
+    (!key.is_empty() && crate::menu::history_commands().iter().any(|(k, _)| *k == key))
+        .then_some(key)
+}
+
 impl ContextMenuPopup {
+    pub(crate) fn show_mac_history_commands(
+        host: &HostState,
+        lease: u64,
+        anchor: popup::ContextAnchor,
+        tokens: DesignTokens,
+        dark: bool,
+        reply: oneshot::Sender<Option<&'static str>>,
+        cx: &mut App,
+    ) -> Option<WindowHandle<Self>> {
+        let snapshot = anchor.anchor();
+        Self::present_mac_commands(host, lease, Some(anchor), snapshot, tokens, dark, reply, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_mac_commands(
+        host: &HostState,
+        lease: u64,
+        anchor: Option<popup::ContextAnchor>,
+        snapshot: popup::Anchor,
+        tokens: DesignTokens,
+        dark: bool,
+        reply: oneshot::Sender<Option<&'static str>>,
+        cx: &mut App,
+    ) -> Option<WindowHandle<Self>> {
+        let display = cx.displays().into_iter()
+            .find(|d| u32::from(d.id()) == snapshot.display)?.id();
+        let tx = RefCell::new(Some(reply));
+        let handler: HistorySelectHandler = Rc::new(move |current, selection, _| {
+            if current == lease {
+                if let Some(tx) = tx.borrow_mut().take() {
+                    let _ = tx.send(command_choice(selection));
+                }
+            }
+        });
+        let context = HistoryMenuContext {
+            title: tr("剪贴板历史", "Clipboard history").to_owned(),
+            kind_label: String::new(),
+            icon: "list".to_owned(),
+            count: 0,
+        };
+        Self::present_mac_cards(
+            host, lease, display, anchor, snapshot, command_groups(), context, tokens,
+            dark, handler, cx,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_mac_history(
         host: &HostState,
@@ -481,11 +554,73 @@ impl ContextMenuPopup {
         .unwrap();
         println!("Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.");
         Self::exercise_mac_favorites(host, tokens, cx).await;
+        Self::exercise_mac_commands(host, tokens, cx).await;
+    }
+
+    async fn exercise_mac_commands(
+        host: &HostState,
+        tokens: &DesignTokens,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        assert!(cliphost_core::is_headless());
+        let create = |app: &mut App| {
+            host.request_show();
+            let lease = crate::menu::next_lease();
+            assert!(host.acquire_native_context_menu(lease, "clipboard"));
+            let (tx, rx) = oneshot::channel();
+            let snapshot = popup::Anchor {
+                work: popup::Rect(0, 0, 990, 660),
+                trigger: popup::Rect(815, 621, 1, 1),
+                display: u32::from(app.primary_display().unwrap().id()),
+            };
+            let handle = Self::present_mac_commands(
+                host, lease, None, snapshot, tokens.clone(), false, tx, app,
+            ).unwrap();
+            gpui::AnyWindowHandle::from(handle).update(app, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            }).unwrap();
+            (handle, lease, rx)
+        };
+        let (handle, lease, mut rx) = cx.update(&create).unwrap();
+        cx.update(|app| {
+            handle.update(app, |view, window, cx| {
+                let history = view.history.as_ref().unwrap();
+                assert_eq!(history.active, Some(Target::Action("scroll-top")));
+                assert!(view.history_key("delete", window, cx));
+                assert!(!view.history.as_ref().unwrap().finished);
+                assert!(view.history_key("down", window, cx));
+                assert_eq!(view.history.as_ref().unwrap().active, Some(Target::Action("add-text")));
+            }).unwrap();
+        }).unwrap();
+        Self::exercise_card_click(
+            handle, Target::Action("add-text"), "history-commands-light.png", cx,
+        ).await;
+        assert_eq!(rx.try_recv().unwrap(), Some("add-text"));
+        assert!(host.release_native_context_menu(lease));
+        cx.update(|app| {
+            Self::hide(handle, app);
+            let (handle, lease, mut rx) = create(app);
+            assert!(host.release_native_context_menu(lease));
+            assert!(!Self::handle_history_key(handle, lease, "enter", app));
+            assert!(rx.try_recv().is_err());
+            Self::hide(handle, app);
+        }).unwrap();
+        println!("Shared GPUI history commands rendered and ignored a retired command on Metal.");
     }
 
     async fn exercise_child_click(
         handle: WindowHandle<Self>,
         key: &'static str,
+        filename: &'static str,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        Self::exercise_card_click(handle, Target::Child(key), filename, cx).await;
+    }
+
+    async fn exercise_card_click(
+        handle: WindowHandle<Self>,
+        target: Target,
         filename: &'static str,
         cx: &mut gpui::AsyncApp,
     ) {
@@ -507,9 +642,8 @@ impl ContextMenuPopup {
                 handle
                     .update(app, |view, window, _| {
                         let history = view.history.as_ref().unwrap();
-                        assert_eq!(history.card_regions.borrow().len(), 2);
-                        let rect = history.row_bounds.borrow()
-                            [&format!("{:?}", Target::Child(key))];
+                        assert_eq!(history.card_regions.borrow().len(), if target.is_child() { 2 } else { 1 });
+                        let rect = history.row_bounds.borrow()[&format!("{target:?}")];
                         assert!(rect.2 > 60. && rect.3 > 10.);
                         if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
                             let id =
@@ -569,6 +703,23 @@ impl ContextMenuPopup {
 mod tests {
     use super::*;
     use ItemAction::*;
+    #[test]
+    fn macos_history_commands_match_footer_and_reject_item_commands() {
+        let groups = command_groups();
+        assert_eq!(groups.actions().map(|a| a.key).collect::<Vec<_>>(),
+            ["scroll-top", "add-text", "distinct", "clear-history"]);
+        assert!(groups.primary.is_empty() && groups.submenus.is_empty());
+        assert_eq!(groups.paste.len(), 2);
+        for action in groups.actions() {
+            assert_eq!(command_choice(MenuSelection::Action(action.key)), Some(action.key));
+            assert_eq!(action.danger, action.key == "clear-history");
+        }
+        for key in ["", "delete", "copy-only", "favorite", "pin-toggle"] {
+            assert_eq!(command_choice(MenuSelection::Action(key)), None);
+        }
+        assert_eq!(command_choice(MenuSelection::Dismiss), None);
+    }
+
     #[test]
     fn macos_history_popup_preserves_actions_visibility_and_device_confirmation() {
         let offer = Offer::new(

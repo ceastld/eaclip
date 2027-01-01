@@ -12,6 +12,8 @@ mod geometry;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod annotation_tool;
 #[cfg(any(windows, target_os = "macos"))]
+mod text_typography;
+#[cfg(any(windows, target_os = "macos"))]
 mod parameter_values;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // GPUI also uses effect selection, cursors and text panels.
@@ -142,6 +144,11 @@ mod macos_multiscreen;
 
 #[cfg(target_os = "macos")]
 pub mod macos_gallery;
+
+#[cfg(target_os = "macos")]
+mod video_shortcuts;
+#[cfg(any(target_os = "macos", all(windows, test)))]
+mod macos_movie_controls;
 
 #[cfg(any(target_os = "macos", all(windows, test)))]
 mod macos_subtitles;

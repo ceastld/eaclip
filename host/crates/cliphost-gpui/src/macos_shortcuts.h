@@ -1,5 +1,5 @@
-// Private to macos_status.m. Only the five choices are preferences. Nothing
-// in this file installs a handler, requests access or observes key events.
+// Private to macos_status.m. A saved binding never implies registration,
+// permission to paste, or permission to start recording.
 #pragma once
 #include <string.h>
 
@@ -16,8 +16,29 @@ static const ECShortcut ecDefaults[] = {
     {ECRegion,    kVK_ANSI_S, cmdKey | optionKey,              NO, NULL, 0},
     {ECPin,       kVK_ANSI_P, cmdKey | optionKey,              NO, NULL, 0},
     {ECSearch,    kVK_ANSI_B, cmdKey | optionKey,              NO, NULL, 0},
+    // Preserve the first five positions for v1 profiles. New bindings are
+    // suggestions only, including Record, which opens the same setup dialog.
+    {ECShow,             kVK_ANSI_L, cmdKey | optionKey,              YES, NULL, 0},
+    {ECFastCopy,         kVK_ANSI_C, cmdKey | optionKey,              YES, NULL, 0},
+    // Region and clipboard image commands
+    {ECCopyRegion,       kVK_ANSI_A, cmdKey | optionKey,              YES, NULL, 0},
+    {ECPinRegion,        kVK_ANSI_I, cmdKey | optionKey,              YES, NULL, 0},
+    {ECCopyRegionText,   kVK_ANSI_O, cmdKey | optionKey,              YES, NULL, 0},
+    {ECQuickSave,        kVK_ANSI_K, cmdKey | optionKey,              YES, NULL, 0},
+    {ECCopySaveRegion,   kVK_ANSI_E, cmdKey | optionKey,              YES, NULL, 0},
+    {ECMultiscreen,      kVK_ANSI_M, cmdKey | optionKey,              YES, NULL, 0},
+    {ECAnnotate,         kVK_ANSI_T, cmdKey | optionKey,              YES, NULL, 0},
+    // Tools and workspace
+    {ECManage,           kVK_ANSI_U, cmdKey | optionKey,              YES, NULL, 0},
+    {ECGallery,          kVK_ANSI_G, cmdKey | optionKey,              YES, NULL, 0},
+    {ECRecord,           kVK_ANSI_R, cmdKey | optionKey,              YES, NULL, 0},
+    {ECStop,             kVK_ANSI_R, cmdKey | optionKey | controlKey, YES, NULL, 0},
+    {ECSavePreferences,  kVK_ANSI_Y, cmdKey | optionKey,              YES, NULL, 0},
+    {ECWorkspace,        kVK_ANSI_W, cmdKey | optionKey,              YES, NULL, 0},
+    {ECSettings,         kVK_ANSI_J, cmdKey | optionKey,              YES, NULL, 0},
 };
-enum { ECKeyCount = sizeof(ecDefaults) / sizeof(ecDefaults[0]) };
+enum { ECLegacyKeyCount = 5, ECKeyPageRows = 7, ECKeyCount = sizeof(ecDefaults) / sizeof(ecDefaults[0]) };
+_Static_assert(ECKeyCount == ECKeyPageRows * 3, "Shortcut editor pages must fit seven rows");
 static ECShortcut ecKeys[ECKeyCount];
 
 static BOOL ecShortcutWanted(ECShortcut key) {
@@ -49,6 +70,22 @@ static NSString *ecShortcutName(UInt32 action, BOOL zh) {
         case ECRegion: return zh ? @"选区截图与标注" : @"Capture Region";
         case ECPin: return zh ? @"贴出剪贴板内容" : @"Pin Clipboard";
         case ECSearch: return zh ? @"搜索历史与收藏…" : @"Search History and Favorites…";
+        case ECShow: return zh ? @"显示剪贴板历史" : @"Show Clipboard History";
+        case ECFastCopy: return zh ? @"便捷复制…" : @"Quick Copy…";
+        case ECCopyRegion: return zh ? @"框选即复制" : @"Select and Copy Image";
+        case ECPinRegion: return zh ? @"框选即贴图" : @"Select and Pin";
+        case ECCopyRegionText: return zh ? @"框选识别并复制" : @"Select and Copy Recognized Text";
+        case ECQuickSave: return zh ? @"框选后直接保存" : @"Capture Region and Save";
+        case ECCopySaveRegion: return zh ? @"框选复制并快存" : @"Copy and Quick Save Region";
+        case ECMultiscreen: return zh ? @"跨屏截图与标注" : @"Capture Across Displays";
+        case ECAnnotate: return zh ? @"标注剪贴板图片" : @"Annotate Clipboard Image";
+        case ECManage: return zh ? @"管理贴图" : @"Manage Pins";
+        case ECGallery: return zh ? @"本地图库" : @"Local Gallery";
+        case ECRecord: return zh ? @"录制屏幕…" : @"Record Display…";
+        case ECStop: return zh ? @"停止录屏" : @"Stop Recording";
+        case ECSavePreferences: return zh ? @"保存与输出…" : @"Save & Output…";
+        case ECWorkspace: return zh ? @"工作台…" : @"Workspace…";
+        case ECSettings: return zh ? @"设置…" : @"Settings…";
         default: return @"";
     }
 }
@@ -119,7 +156,8 @@ static NSString *ecShortcutProblem(const ECShortcut *keys, BOOL zh, BOOL capture
     return nil;
 }
 
-static NSString *const ecShortcutPreference = @"EaClip.GlobalShortcuts.v1";
+static NSString *const ecLegacyPreference = @"EaClip.GlobalShortcuts.v1";
+static NSString *const ecShortcutPreference = @"EaClip.GlobalShortcuts.v2";
 
 static NSArray *ecEncodeShortcuts(const ECShortcut *keys) {
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:ECKeyCount];
@@ -132,11 +170,12 @@ static NSArray *ecEncodeShortcuts(const ECShortcut *keys) {
 
 // Accept the entire typed, validated profile or none of it. Never derive
 // actions, session enablement or registration handles from a preference.
-static BOOL ecDecodeShortcuts(id saved, ECShortcut *out) {
-    if (![saved isKindOfClass:NSArray.class] || [saved count] != ECKeyCount) return NO;
+static BOOL ecReadProfile(id saved, NSUInteger count, ECShortcut *out) {
+    if ((count != ECLegacyKeyCount && count != ECKeyCount) ||
+        ![saved isKindOfClass:NSArray.class] || [saved count] != count) return NO;
     ECShortcut draft[ECKeyCount];
     memcpy(draft, ecDefaults, sizeof(draft));
-    for (int i = 0; i < ECKeyCount; ++i) {
+    for (NSUInteger i = 0; i < count; ++i) {
         NSArray *row = [saved objectAtIndex:i];
         if (![row isKindOfClass:NSArray.class] || row.count != 4) return NO;
         for (id n in row) {
@@ -154,10 +193,21 @@ static BOOL ecDecodeShortcuts(id saved, ECShortcut *out) {
     return YES;
 }
 
+static BOOL ecDecodeShortcuts(id saved, ECShortcut *out) {
+    return ecReadProfile(saved, ECKeyCount, out);
+}
+
+// Do not partially accept truncated v2 data or mutate the old preferences
+// when previewing or cancelling. Older builds can still read their own key.
+static BOOL ecLoadProfile(id profile, id legacy, ECShortcut *out) {
+    return profile ? ecDecodeShortcuts(profile, out) : ecReadProfile(legacy, ECLegacyKeyCount, out);
+}
+
 static BOOL ecWriteShortcuts(NSArray *rows) {
     @try {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        if ([defaults objectIsForcedForKey:ecShortcutPreference]) return NO;
+        if ([defaults objectIsForcedForKey:ecShortcutPreference] ||
+            [defaults objectIsForcedForKey:ecLegacyPreference]) return NO;
         [defaults setObject:rows forKey:ecShortcutPreference];
         return YES;
     } @catch (NSException *exception) {
@@ -233,6 +283,7 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
 @interface ECShortcutForm : NSObject
 @property BOOL chinese;
 @property(strong) NSView *view;
+@property(strong) NSSegmentedControl *pages;
 @property(strong) NSMutableArray<NSButton *> *boxes;
 @property(strong) NSMutableArray<NSPopUpButton *> *masks, *codes;
 @property(strong) NSTextField *feedback;
@@ -250,17 +301,24 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
     if (!(self = [super init])) return nil;
     _chinese = chinese;
     _save = save;
-    _view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 456, 250)];
+    _view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 500, 350)];
+    _pages = [NSSegmentedControl segmentedControlWithLabels:chinese ?
+        @[@"常用", @"截图与标注", @"工具与工作台"] : @[@"General", @"Capture", @"Tools & workspace"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changePage:)];
+    _pages.frame = NSMakeRect(0, 315, 500, 30);
+    _pages.selectedSegment = 0;
+    _pages.accessibilityLabel = chinese ? @"快捷键分组" : @"Shortcut group";
+    [_view addSubview:_pages];
     _boxes = [NSMutableArray array];
     _masks = [NSMutableArray array];
     _codes = [NSMutableArray array];
     for (int i = 0; i < ECKeyCount; ++i) {
         NSString *name = ecShortcutName(ecDefaults[i].action, chinese);
-        CGFloat y = 217 - i * 33;
+        CGFloat y = 281 - (i % ECKeyPageRows) * 33;
         NSButton *box = [NSButton checkboxWithTitle:name target:self action:@selector(changed:)];
-        box.frame = NSMakeRect(0, y, 233, 24);
-        NSPopUpButton *mask = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(239,y-2,126,28) pullsDown:NO];
-        NSPopUpButton *code = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(371,y-2,84,28) pullsDown:NO];
+        box.frame = NSMakeRect(0, y, 270, 24);
+        NSPopUpButton *mask = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(275,y-2,134,28) pullsDown:NO];
+        NSPopUpButton *code = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(414,y-2,84,28) pullsDown:NO];
         for (int j = 0; j < ECMaskCount; ++j) {
             [mask addItemWithTitle:ecMaskLabel(ecMasks[j])];
             mask.lastItem.tag = ecMasks[j];
@@ -281,7 +339,7 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
         [_view addSubview:code];
     }
     _feedback = [NSTextField wrappingLabelWithString:@""];
-    _feedback.frame = NSMakeRect(1, 36, 454, 43);
+    _feedback.frame = NSMakeRect(1, 36, 498, 43);
     _feedback.font = [NSFont systemFontOfSize:12];
     [_view addSubview:_feedback];
     NSButton *reset = [NSButton buttonWithTitle:chinese ? @"恢复默认" : @"Restore Defaults"
@@ -305,17 +363,23 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
         draft[i].modifiers = (UInt32)self.masks[i].selectedItem.tag;
     }
 }
+- (void)changePage:(id)sender {
+    (void)sender;
+    [self refreshCapture];
+}
 - (void)refreshCapture {
+    if (!ecCaptureEnabled && self.pages.selectedSegment == 1) self.pages.selectedSegment = 0;
+    [self.pages setEnabled:ecCaptureEnabled forSegment:1];
     int row = 0;
     for (int i = 0; i < ECKeyCount; ++i) {
-        BOOL hidden = !ecCaptureEnabled && ecCaptureAction(ecDefaults[i].action);
+        BOOL hidden = i / ECKeyPageRows != self.pages.selectedSegment ||
+            (!ecCaptureEnabled && ecCaptureAction(ecDefaults[i].action));
         self.boxes[i].hidden = self.masks[i].hidden = self.codes[i].hidden = hidden;
         if (hidden) continue;
-        CGFloat y = ecCaptureEnabled ? 217 - 33 * row : 201 - 45 * row;
-        ++row;
+        CGFloat y = 281 - 33 * row++;
         [self.boxes[i] setFrameOrigin:NSMakePoint(0, y)];
-        [self.masks[i] setFrameOrigin:NSMakePoint(239, y-2)];
-        [self.codes[i] setFrameOrigin:NSMakePoint(371, y-2)];
+        [self.masks[i] setFrameOrigin:NSMakePoint(275, y-2)];
+        [self.codes[i] setFrameOrigin:NSMakePoint(414, y-2)];
     }
     [self changed:nil];
 }
@@ -335,7 +399,8 @@ static NSString *ecApplyShortcuts(const ECShortcut *draft, BOOL active, BOOL zh,
 }
 - (void)load:(const ECShortcut *)keys {
     for (int i = 0; i < ECKeyCount; ++i) {
-        ECShortcut key = self.boxes[i].hidden ? ecKeys[i] : keys[i];
+        // A switch of pages must not drop unsaved edits or skip a reset.
+        ECShortcut key = !ecCaptureEnabled && ecCaptureAction(ecDefaults[i].action) ? ecKeys[i] : keys[i];
         self.boxes[i].state = key.disabled ? NSControlStateValueOff : NSControlStateValueOn;
         [self.masks[i] selectItemWithTag:key.modifiers];
         [self.codes[i] selectItemWithTag:key.key];

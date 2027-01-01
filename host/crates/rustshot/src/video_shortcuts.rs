@@ -2,6 +2,7 @@ use std::time::Duration;
 
 /// 视频查看窗口消费的命令；文件对话框及其它输入控件不转发按键到此处。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))] // AppKit owns file and subtitle key equivalents.
 pub(crate) enum VideoShortcut {
     TogglePlayback,
     StepForward,
@@ -24,6 +25,31 @@ pub(crate) enum VideoShortcut {
     SubtitleOffsetMillis(i32),
 }
 
+impl VideoShortcut {
+    pub(crate) fn accepts_repeat(self) -> bool {
+        matches!(self, Self::SeekSeconds(_) | Self::AdjustVolume(_))
+    }
+}
+
+pub(crate) fn playback_key(key: &str) -> Option<VideoShortcut> {
+    use VideoShortcut::*;
+    match key {
+        "space" => Some(TogglePlayback),
+        "n" => Some(StepForward),
+        "left" => Some(SeekSeconds(-5)),
+        "right" => Some(SeekSeconds(5)),
+        "up" => Some(AdjustVolume(5)),
+        "down" => Some(AdjustVolume(-5)),
+        "m" => Some(ToggleMuted),
+        "f" | "f11" => Some(ToggleFullscreen),
+        "escape" => Some(ExitFullscreen),
+        "home" => Some(ToStart),
+        "end" => Some(ToEnd),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn resolve(key: &gpui::Keystroke) -> Option<VideoShortcut> {
     let modifiers = key.modifiers;
     let bare = !modifiers.control
@@ -48,22 +74,13 @@ pub(crate) fn resolve(key: &gpui::Keystroke) -> Option<VideoShortcut> {
         "h" if bare => Some(VideoShortcut::SubtitleOffsetMillis(500)),
         "pageup" if bare => Some(VideoShortcut::PreviousFile),
         "pagedown" if bare => Some(VideoShortcut::NextFile),
-        "space" if bare => Some(VideoShortcut::TogglePlayback),
-        "n" if bare => Some(VideoShortcut::StepForward),
-        "left" if bare => Some(VideoShortcut::SeekSeconds(-5)),
-        "right" if bare => Some(VideoShortcut::SeekSeconds(5)),
-        "up" if bare => Some(VideoShortcut::AdjustVolume(5)),
-        "down" if bare => Some(VideoShortcut::AdjustVolume(-5)),
-        "m" if bare => Some(VideoShortcut::ToggleMuted),
-        "f" | "f11" if bare => Some(VideoShortcut::ToggleFullscreen),
-        "escape" if bare => Some(VideoShortcut::ExitFullscreen),
-        "home" if bare => Some(VideoShortcut::ToStart),
-        "end" if bare => Some(VideoShortcut::ToEnd),
+        key if bare => playback_key(key),
         _ => None,
     }
 }
 
 /// 内嵌预览只消费播放控制；Esc供结束拖动，不授予宿主窗口或文件操作权限。
+#[cfg(windows)]
 pub(crate) fn resolve_embedded(key: &gpui::Keystroke) -> Option<VideoShortcut> {
     resolve(key).filter(|command| {
         matches!(
@@ -81,19 +98,34 @@ pub(crate) fn resolve_embedded(key: &gpui::Keystroke) -> Option<VideoShortcut> {
 }
 
 /// 无已知时长时不发送跳转；边界跳转保持在可用时长范围内。
+pub(crate) fn seek_target(
+    position: Duration,
+    duration: Duration,
+    delta_seconds: i32,
+) -> Option<Duration> {
+    if duration.is_zero() {
+        return None;
+    }
+    let jump = Duration::from_secs(u64::from(delta_seconds.unsigned_abs()));
+    let target = if delta_seconds < 0 {
+        position.saturating_sub(jump)
+    } else {
+        position.saturating_add(jump)
+    };
+    Some(target.min(duration))
+}
+
+#[cfg(windows)]
 pub(crate) fn seek_ratio(
     position: Duration,
     duration: Duration,
     delta_seconds: i32,
 ) -> Option<f32> {
-    if duration.is_zero() {
-        return None;
-    }
-    let target =
-        (position.as_secs_f64() + f64::from(delta_seconds)).clamp(0., duration.as_secs_f64());
-    Some((target / duration.as_secs_f64()) as f32)
+    let target = seek_target(position, duration, delta_seconds)?;
+    Some((target.as_secs_f64() / duration.as_secs_f64()) as f32)
 }
 
+#[cfg(windows)]
 pub(crate) fn format_time(time: Duration) -> String {
     let seconds = time.as_secs();
     if seconds >= 3600 {
@@ -108,7 +140,7 @@ pub(crate) fn format_time(time: Duration) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
 

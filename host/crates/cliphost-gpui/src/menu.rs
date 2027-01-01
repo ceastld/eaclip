@@ -134,6 +134,8 @@ impl MenuAction {
             "pin-toggle" => "pin-top",
             "pin-snipaste" | "pin-pixpin" | "raishot-pin" | "text-pin" => "pin",
             "delete" => "delete",
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            "clear-history" => "delete",
             "edit" | "raishot-edit" => "edit",
             "reveal-file" => "file",
             "reveal-folder" => "folder-open",
@@ -186,6 +188,19 @@ pub enum MenuEntry {
     Submenu(MenuAction, Vec<MenuAction>),
     Separator,
     Label(String),
+}
+
+/// Footer and list background commands never operate on the selected row.
+/// Keep separator indices stable for the native accessibility fallback.
+pub(crate) fn history_commands() -> [(&'static str, &'static str); 5] {
+    let mac = cfg!(all(target_os = "macos", feature = "fusion"));
+    [
+        ("scroll-top", tr("回到开头", "Top")),
+        ("add-text", if mac { tr("添加文本…", "Add Text…") } else { tr("添加文本", "Add text") }),
+        ("", ""),
+        ("distinct", tr("全部历史去重", if mac { "Deduplicate All History" } else { "Deduplicate all history" })),
+        ("clear-history", if mac { tr("清空…", "Clear History…") } else { tr("清空", "Clear history") }),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq)]

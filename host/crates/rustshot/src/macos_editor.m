@@ -324,6 +324,10 @@ typedef struct {
 // Zero-initialized text keeps the original bold, left-aligned, weight-based style.
 @property CGFloat fontSize;
 @property BOOL regular, italic;
+@property BOOL underline, strike;
+// Resolve the two local faces on the UI thread. Exports and restored pin
+// layers only need immutable names, not the shared font manager.
+@property(copy) NSString *fontFamily, *plainFace, *boldFace;
 @property NSTextAlignment alignment;
 @property RSETextDecoration decoration;
 @property(strong) id mosaic;
@@ -362,6 +366,11 @@ typedef struct {
     m.fontSize = self.fontSize;
     m.regular = self.regular;
     m.italic = self.italic;
+    m.underline = self.underline;
+    m.strike = self.strike;
+    m.fontFamily = self.fontFamily;
+    m.plainFace = self.plainFace;
+    m.boldFace = self.boldFace;
     m.alignment = self.alignment;
     m.decoration = self.decoration;
     m.mosaic = self.mosaic;
@@ -539,14 +548,20 @@ static CGFloat rseFontSize(RSEMark *m) {
     return (m.tool == RSEText || m.tool == RSENumber) && m.fontSize ? m.fontSize : MAX(14, m.weight * 5);
 }
 
+#import "macos_editor_typography.h"
+
 static NSDictionary *rseLabelStyle(RSEMark *m) {
     CGFloat size = rseFontSize(m);
     if (m.tool == RSENumber)
         return @{NSFontAttributeName:[NSFont boldSystemFontOfSize:size],
                  NSForegroundColorAttributeName:NSColor.whiteColor};
-    NSFont *font = m.regular ? [NSFont systemFontOfSize:size] : [NSFont boldSystemFontOfSize:size];
+    NSString *face = m.regular ? m.plainFace : m.boldFace;
+    NSFont *font = face ? [NSFont fontWithName:face size:size] : nil;
+    if (!font) font = m.regular ? [NSFont systemFontOfSize:size] : [NSFont boldSystemFontOfSize:size];
     // Slant fallback glyphs too, including fonts without an italic face.
     return @{NSFontAttributeName:font, NSForegroundColorAttributeName:m.colour,
+             NSUnderlineStyleAttributeName:@(m.underline ? NSUnderlineStyleSingle : NSUnderlineStyleNone),
+             NSStrikethroughStyleAttributeName:@(m.strike ? NSUnderlineStyleSingle : NSUnderlineStyleNone),
              NSObliquenessAttributeName:@(m.italic ? .2 : 0)};
 }
 
@@ -1672,7 +1687,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 @property(strong) NSTextField *radiusValue, *overallValue;
 @property(strong) NSSlider *sizeSlider;
 @property(strong) NSStepper *stepper;
-@property(strong) NSButton *bold, *italic, *applyButton, *cancelButton;
+@property(strong) NSButton *bold, *italic, *underline, *strike, *applyButton, *cancelButton;
+@property(strong) NSPopUpButton *family;
 @property(strong) NSSegmentedControl *alignment;
 @property(strong) NSTextField *sizeLabel, *info;
 @property CGSize extent;
@@ -1687,7 +1703,7 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     if (!self) return nil;
     _draft = [mark copy];
 
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16,14,448,104)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16,14,448,74)];
     scroll.borderType = NSBezelBorder;
     scroll.hasVerticalScroller = YES;
     NSSize area = scroll.contentSize;
@@ -1719,20 +1735,20 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
         @"⇧↩ New line    ↩ Apply    Esc Cancel    ·    Only manual line breaks are saved.")];
     help.font = [NSFont systemFontOfSize:12];
     help.textColor = NSColor.secondaryLabelColor;
-    help.frame = NSMakeRect(16,125,448,18);
+    help.frame = NSMakeRect(16,93,448,18);
     [self addSubview:help];
 
     _sizeLabel = [NSTextField labelWithString:@""];
-    _sizeLabel.frame = NSMakeRect(16,156,55,20);
+    _sizeLabel.frame = NSMakeRect(16,122,55,20);
     [self addSubview:_sizeLabel];
     SEL update = @selector(refreshDraft:);
     _sizeSlider = [NSSlider sliderWithValue:rseFontSize(mark) minValue:RSEFontMin maxValue:RSEFontMax
                                    target:self action:update];
-    _sizeSlider.frame = NSMakeRect(68,152,106,24);
+    _sizeSlider.frame = NSMakeRect(68,118,106,24);
     _sizeSlider.continuous = YES;
     _sizeSlider.accessibilityLabel = rseBarText(@"字号（原图像素）",@"Font size in original pixels");
     [self addSubview:_sizeSlider];
-    _stepper = [[NSStepper alloc] initWithFrame:NSMakeRect(177,149,19,28)];
+    _stepper = [[NSStepper alloc] initWithFrame:NSMakeRect(177,115,19,28)];
     _stepper.minValue = RSEFontMin;
     _stepper.maxValue = RSEFontMax;
     _stepper.valueWraps = NO;
@@ -1742,11 +1758,11 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     [self addSubview:_stepper];
 
     _bold = [NSButton checkboxWithTitle:rseBarText(@"粗体",@"Bold") target:self action:update];
-    _bold.frame = NSMakeRect(205,152,56,24);
+    _bold.frame = NSMakeRect(205,118,56,24);
     _bold.state = mark.regular ? NSControlStateValueOff : NSControlStateValueOn;
     [self addSubview:_bold];
     _italic = [NSButton checkboxWithTitle:rseBarText(@"斜体",@"Italic") target:self action:update];
-    _italic.frame = NSMakeRect(264,152,56,24);
+    _italic.frame = NSMakeRect(264,118,56,24);
     _italic.state = mark.italic ? NSControlStateValueOn : NSControlStateValueOff;
     [self addSubview:_italic];
     _alignment = [NSSegmentedControl segmentedControlWithLabels:@[rseBarText(@"左",
@@ -1754,11 +1770,30 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
         @"Center"),rseBarText(@"右",
         @"Right")]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:update];
-    _alignment.frame = NSMakeRect(321,150,145,28);
+    _alignment.frame = NSMakeRect(321,116,145,28);
     _alignment.selectedSegment = mark.alignment == NSTextAlignmentRight ? 2 :
         (mark.alignment == NSTextAlignmentCenter ? 1 : 0);
     _alignment.toolTip = rseBarText(@"按最长一行对齐",@"Align text to the longest line");
     [self addSubview:_alignment];
+
+    _family = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(13,148,222,28) pullsDown:NO];
+    _family.autoenablesItems = NO;
+    _family.accessibilityLabel = rseBarText(@"字体",@"Font family");
+    [_family addItemWithTitle:rseSystemFontTitle()];
+    [_family addItemsWithTitles:rseLocalFamilies()];
+    [_family selectItemAtIndex:0];
+    if (mark.fontFamily) [_family selectItemWithTitle:mark.fontFamily];
+    _family.target = self;
+    _family.action = update;
+    [self addSubview:_family];
+    _underline = [NSButton checkboxWithTitle:rseGlyphName(RSEBarUnderline,YES) target:self action:update];
+    _underline.frame = NSMakeRect(242,150,96,24);
+    _underline.state = mark.underline ? NSControlStateValueOn : NSControlStateValueOff;
+    [self addSubview:_underline];
+    _strike = [NSButton checkboxWithTitle:rseGlyphName(RSEBarStrike,YES) target:self action:update];
+    _strike.frame = NSMakeRect(340,150,126,24);
+    _strike.state = mark.strike ? NSControlStateValueOn : NSControlStateValueOff;
+    [self addSubview:_strike];
 
     RSETextDecoration d = rseDecoration(mark);
     _outline = [[RSETextStyleRow alloc] initWithStyle:d outline:YES y:182];
@@ -1823,13 +1858,23 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
 }
 - (void)refreshDraft:(id)sender {
     if (sender == self.stepper) self.sizeSlider.doubleValue = self.stepper.doubleValue;
-    self.draft.fontSize = round(self.sizeSlider.doubleValue);
+    // Changing only the family or a glyph flag must not quantize a size
+    // entered in the numeric property panel.
+    self.draft.fontSize = sender == self.sizeSlider ? round(self.sizeSlider.doubleValue) : self.sizeSlider.doubleValue;
+    self.sizeSlider.doubleValue = self.draft.fontSize;
     self.stepper.doubleValue = self.draft.fontSize;
     self.draft.regular = self.bold.state != NSControlStateValueOn;
     self.draft.italic = self.italic.state == NSControlStateValueOn;
+    self.draft.underline = self.underline.state == NSControlStateValueOn;
+    self.draft.strike = self.strike.state == NSControlStateValueOn;
+    if (!rseSetFamily(self.draft,self.family.indexOfSelectedItem > 0 ? self.family.titleOfSelectedItem : nil)) {
+        [self.family selectItemAtIndex:0];
+        rseSetFamily(self.draft,nil);
+    }
+    self.family.toolTip = self.family.titleOfSelectedItem;
     self.draft.alignment = self.alignment.selectedSegment == 2 ? NSTextAlignmentRight :
         (self.alignment.selectedSegment == 1 ? NSTextAlignmentCenter : NSTextAlignmentLeft);
-    self.sizeLabel.stringValue = [NSString stringWithFormat:@"%.0f px",self.draft.fontSize];
+    self.sizeLabel.stringValue = [NSString stringWithFormat:@"%.5g px",self.draft.fontSize];
     if (sender == self.radius) self.background.toggle.state = NSControlStateValueOn;
     RSETextDecoration d = rseDecoration(self.draft);
     BOOL outlineOK = [self.outline readInto:&d];
@@ -5117,13 +5162,14 @@ static NSArray<RSEMark *> *rseTurned(NSArray<RSEMark *> *picks, RSEObjectAction 
         !rseTextAccessible(draft,self.marks)) return;
     if (old && (self.picked != old || self.picks.count != 1 || !rseTextAccessible(old,self.marks) ||
         ([old.label isEqual:draft.label] && rseFontSize(old) == rseFontSize(draft) &&
-          old.regular == draft.regular && old.italic == draft.italic && old.alignment == draft.alignment &&
+          rseSameTypography(old,draft) && old.alignment == draft.alignment &&
           rseSameDecoration(old,draft)))) return;
     [self change:old to:[draft copy]];
 }
 - (RSETextForm *)textFormFor:(RSEMark *)mark replacing:(BOOL)editing {
     if (mark.tool != RSEText) return nil;
-    if (editing && (self.picked != mark || self.picks.count != 1 ||
+    if (editing && (self.picked != mark || self.picks.count != 1 || mark.cut ||
+                    (self.shape && !rseSampleInside(CGRectIntegral(rseInkBounds(mark)),self.selection,self.shape)) ||
                     ![self.marks containsObject:mark] || !rseTextAccessible(mark,self.marks))) return nil;
     RSETextForm *form = [[RSETextForm alloc] initWithMark:mark];
     // change:to: assigns new objects to the open group only at commit. Give
@@ -12605,6 +12651,114 @@ static BOOL rseSmokeApplyPin(id source) {
 - (void)editParameter { self.opened = self.parameterForm; }
 @end
 
+// Exercise the installed-family picker and both property-bar paths with
+// synthetic labels. No font file, clipboard or persistent profile is opened.
+static int rseSmokeTypography(id source) {
+    RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
+    v.overlay = YES;
+    v.source = source;
+    v.toolPresets = [RSEToolPresets new];
+    [v configure];
+    v.selection = v.full;
+    v.tool = RSEText;
+    [v refresh];
+    [v layoutSubtreeIfNeeded];
+    RSEBarButton *button = (RSEBarButton *)[v visibleCommand:RSEBarUnderline];
+    if (![v visibleCommand:RSEBarFamily] || !button.enabled || !button.image ||
+        [v glyphState:RSEBarBold] != NSControlStateValueOn) return 2300;
+    [v pressStripButton:button];
+    if ([v glyphState:RSEBarUnderline] != NSControlStateValueOn || v.history.count) return 2301;
+    RSEMark *seed = rseEffectFixture(RSEText,NSMakePoint(70,50),NSMakePoint(70,50));
+    [v applyInkToMark:seed];
+    seed.colour = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:1];
+    seed.fontSize = 27.5;
+    if (!seed.underline || seed.strike || seed.fontFamily) return 2302;
+    RSETextForm *form = [v textFormFor:seed replacing:NO];
+    if (!form || form.family.indexOfSelectedItem != 0 || form.underline.state != NSControlStateValueOn ||
+        NSIntersectsRect(form.family.frame,form.underline.frame) ||
+        NSIntersectsRect(form.underline.frame,form.strike.frame)) return 2303;
+    // CI machines can have different language packs. Require an actual
+    // installed face and verify the same face was used to paint.
+    NSString *family = nil;
+    for (NSString *name in @[@"Menlo",@"Helvetica",@"Courier",@"Helvetica Neue"]) {
+        if ([form.family itemWithTitle:name] && rseSetFamily([RSEMark new],name)) { family = name; break; }
+    }
+    if (!family) return 2304;
+    [form.family selectItemWithTitle:family];
+    form.strike.state = NSControlStateValueOn;
+    form.input.string = @"Sample 123\nTest";
+    [form refreshDraft:nil];
+    if ([form result:NSModalResponseCancel] || seed.fontFamily || seed.strike || seed.label ||
+        [v.toolPresets style:RSEText][@"family"]) return 2305;
+    RSEMark *styled = [form result:NSModalResponseOK];
+    if (!styled || ![styled.fontFamily isEqual:family] || !styled.underline || !styled.strike ||
+        styled.fontSize != 27.5 || ![[rseLabelStyle(styled)[NSFontAttributeName] familyName] isEqual:family])
+        return 2306;
+    [v rememberNewText:styled seed:seed];
+    NSDictionary *saved = v.toolPresets.styles.copy;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version":@1,@"tools":saved} options:0 error:NULL];
+    NSString *encoded = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    NSDictionary *values = rsepDecode(json);
+    if (![values isEqual:saved] || [encoded containsString:@"Sample 123"] ||
+        rsepValid(RSEText,@{@"family":@"file:///font.ttf"}) || rsepValid(RSEText,@{@"family":@1}) ||
+        rsepValid(RSEArrow,@{@"family":family}) || rsepValid(RSEText,@{@"strike":@2})) return 2307;
+    RSEMark *reloaded = [RSEMark new];
+    reloaded.tool = RSEText;
+    rsepApplyText(reloaded,values[@"text"]);
+    if (!rseSameTypography(styled,reloaded) || reloaded.label) return 2308;
+    rsepApplyText(reloaded,@{@"family":@"EaClip missing fixture face 6B2B"});
+    if (reloaded.fontFamily || reloaded.underline || reloaded.strike || reloaded.regular) return 2309;
+
+    CGImageRef base = (__bridge CGImageRef)source;
+    NSData *ink = rseFinishPixels(rseRender(base,v.full,@[styled]));
+    RSEMark *withoutLine = [styled copy];
+    withoutLine.strike = NO;
+    NSData *underlined = rseFinishPixels(rseRender(base,v.full,@[withoutLine]));
+    withoutLine.underline = NO;
+    NSData *plain = rseFinishPixels(rseRender(base,v.full,@[withoutLine]));
+    if (!ink || !underlined || !plain || [ink isEqual:underlined] || [underlined isEqual:plain]) return 2310;
+    RSEPinDocument *doc = nil;
+    id flat = rsePinPixels(base,v.full,@[styled],nil,nil,(RSFStyle){0},RSEPin,NO,RSEPinDocumentLimit,&doc);
+    if (!doc || !flat || ![ink isEqual:rseFinishPixels(flat)]) return 2311;
+    RSECanvas *pin = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,840,620)];
+    pin.source = flat;
+    pin.applyToPin = ^NSString *(CGImageRef image,NSData *png,RSEPinDocument *layers,BOOL sensitive){ return nil; };
+    [pin configure];
+    if (!rseResumePin(pin,doc) || !rseSameTypography(styled,pin.marks.firstObject) ||
+        ![ink isEqual:rseFinishPixels(rseRender((__bridge CGImageRef)pin.source,pin.full,pin.marks))]) return 2312;
+
+    v.tool = RSEEdit;
+    RSEMark *second = [styled copy];
+    second.start = NSMakePoint(72,225);
+    second.strike = NO;
+    NSArray *pair = @[styled,second];
+    v.marks = v.picks = pair;
+    RSETypographyCommit stale = v.typographyCommit;
+    if ([v glyphState:RSEBarStrike] != NSControlStateValueMixed ||
+        !stale(RSEBarStrike,nil) || v.history.count != 1 || v.picks.count != 2 ||
+        !v.picks[1].strike || !v.picks[1].underline || stale(RSEBarBold,nil)) return 2313;
+    [v invoke:RSEUndo];
+    if (![v.marks isEqualToArray:pair]) return 2314;
+    [v invoke:RSERedo];
+    if (v.picks.count != 2 || !v.picks[1].strike || ![v.toolPresets.styles isEqual:saved]) return 2315;
+    RSEFontMenu *menu = [v fontMenu:YES];
+    NSMenuItem *parent = [menu itemAtIndex:0];
+    NSMenuItem *reset = [parent.submenu itemAtIndex:0];
+    [menu choose:reset];
+    if (v.picks.count != 2 || v.picks[0].fontFamily || v.picks[1].fontFamily ||
+        v.history.count != 2 || ![v.toolPresets.styles isEqual:saved]) return 2316;
+    RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(80,50),NSMakePoint(120,80));
+    v.marks = @[styled,cover];
+    v.picks = @[styled];
+    if (v.canStyleText || v.typographyCommit(RSEBarUnderline,nil) ||
+        [v textFormFor:styled replacing:YES] || v.history.count != 2) return 2317;
+    v.picks = nil;
+    v.tool = RSEText;
+    if (!v.typographyCommit(RSEBarFamily,@"") || [v.toolPresets style:RSEText][@"family"]) return 2318;
+    puts("Annotation typography shared font controls, preserved styles in layered pins and protected hidden text.");
+    return 0;
+}
+
 static int rseSmokeNumericPanel(id source) {
     RSEParameterProbe *v = [[RSEParameterProbe alloc] initWithFrame:NSMakeRect(0,0,1200,750)];
     v.overlay = YES;
@@ -12914,6 +13068,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (parameters) return parameters;
             int numeric = rseSmokeNumericPanel(source);
             if (numeric) return numeric;
+            int typography = rseSmokeTypography(source);
+            if (typography) return typography;
             int pinDocument = rseSmokePinDocument();
             if (pinDocument) return pinDocument;
             int groups = rseSmokeGroups(source);

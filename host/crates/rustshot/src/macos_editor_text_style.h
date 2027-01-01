@@ -35,11 +35,17 @@ static NSBezierPath *rseTextPath(CGRect box, CGFloat radius) {
 static CGRect rseTextBounds(RSEMark *mark) {
     RSETextDecoration d = rseDecoration(mark);
     CGFloat pad = MAX(d.outline ? d.width : 0,d.background && d.alpha ? 4 : 0);
+    // Decorative fonts can extend beyond the typographic advance. Use the
+    // same conservative box for painting, cover checks, handles and export.
+    if (mark.fontFamily) pad += ceil(rseFontSize(mark)*.25);
+    else if (mark.underline || mark.strike) pad += 1;
     return CGRectInset((CGRect){mark.start,rseTextLayout(mark,nil)},-pad,-pad);
 }
 
 static void rseDrawText(RSEMark *mark, CGPoint origin) {
     RSETextDecoration d = rseDecoration(mark);
+    if (mark.fontFamily || mark.underline || mark.strike)
+        NSRectClip(CGRectOffset(rseTextBounds(mark),origin.x-mark.start.x,origin.y-mark.start.y));
     if (d.background && d.alpha) {
         CGRect box = rseTextBackground(origin,rseTextLayout(mark,nil));
         [[rseRGBColour(d.backgroundRGB) colorWithAlphaComponent:d.alpha/100.] setFill];
