@@ -2440,7 +2440,11 @@ mod tests {
 
     fn fixture() -> Fixture {
         crate::clipboard::force_headless(true);
-        let temp_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.tmp");
+        let temp_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join(".tmp");
         std::fs::create_dir_all(&temp_root).unwrap();
         let root = tempfile::Builder::new()
             .prefix("native-surfaces-")
