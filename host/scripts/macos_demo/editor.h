@@ -725,7 +725,7 @@ int rustshot_editor_demo(void) {
         if (rotation) return rotation;
         // At a narrow width the same editor keeps the fill and ink
         // controls accessible through a choice panel and the palette.
-        [window setContentSize:NSMakeSize(400,760)];
+        [window setContentSize:NSMakeSize(480,760)];
         RSECanvas *compact = [[RSECanvas alloc] initWithFrame:window.contentView.bounds];
         compact.source = v.source;
         compact.toolPresets = [RSEToolPresets new];

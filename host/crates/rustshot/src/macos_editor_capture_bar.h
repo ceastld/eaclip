@@ -726,10 +726,18 @@
             if (rseFigure(tool)) [properties addObject:@(RSEFigures)];
         }
         if (self.hasBlendTarget) {
-            if (width >= 430) [properties addObjectsFromArray:@[@(RSEBarMultiply),@(RSEBarAlpha)]];
+            BOOL stroke = self.tool == RSEHighlight && !self.picks.count;
+            // The two full button pairs must leave room for the ink field
+            // and at least four colors, including at the image window minimum.
+            CGFloat expanded = 8 + (stroke ? 4 : 2) * 38 + 4 * 34;
+            for (NSNumber *key in properties)
+                expanded += [self stripItemWidth:key.integerValue height:42]+2;
+            if (!self.weightShowsOpacity && !self.draft) expanded += 82;
+            BOOL pairs = width >= 430 && expanded <= width-24;
+            if (pairs) [properties addObjectsFromArray:@[@(RSEBarMultiply),@(RSEBarAlpha)]];
             else [properties addObject:@(RSEBarBlend)];
-            if (self.tool == RSEHighlight && !self.picks.count) {
-                if (width >= 430) [properties addObjectsFromArray:@[@(RSEBarFreehand),@(RSEBarStraight)]];
+            if (stroke) {
+                if (pairs) [properties addObjectsFromArray:@[@(RSEBarFreehand),@(RSEBarStraight)]];
                 else [properties addObject:@(RSEBarStroke)];
             }
         }

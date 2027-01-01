@@ -52,13 +52,14 @@ static int rseSmokeChoicePanels(id source) {
         if (!field(RSEBarOutlineShape).selectedTool || !send(field(RSEBarSolidShape)) || !v.figureFilled ||
             !send(field(RSEBarOutlineShape)) || v.figureFilled || v.history.count) return 4373;
 
-        [v setFrameSize:NSMakeSize(400,760)];
+        // The standalone image header and the native window both start at 480.
+        [v setFrameSize:NSMakeSize(v.overlay ? 400 : 480,760)];
         v.tool = RSEHighlight;
         // Distinguish a missing toolbar target from a placement failure or
         // an incorrectly selected row, including which host presented it.
         int base = v.overlay ? 4400 : 4420;
         RSEBarButton *stroke = field(RSEBarStroke);
-        if (!stroke || stroke.hidden) return base;
+        if (bar.legacy || v.imageControls == v.overlay || !stroke || stroke.hidden) return base;
         if (!stroke.enabled || bar.flyout || bar.properties.hidden) return base+1;
         if (![[stroke.cell representedObject] isEqual:v.annotationContext]) return base+2;
         if (NSIsEmptyRect([v propertyPopupFrame:stroke kind:RSEPopupChoice])) return base+3;
