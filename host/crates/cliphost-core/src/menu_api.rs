@@ -87,6 +87,8 @@ impl LazySessionBits {
 
     fn to_build_context(&self) -> MenuBuildContext {
         MenuBuildContext {
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            macos_list_menu: false,
             file_menu: self.file_menu.clone(),
             file_cfg: self.file_cfg.clone(),
             menu_cfg: self.menu_cfg.clone(),
@@ -138,6 +140,8 @@ pub struct MenuItemNode {
 #[derive(Debug, Clone)]
 pub struct MenuSession {
     pub id: String,
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    macos_list_menu: bool,
     pub action: String,
     pub style: Value,
     pub message: String,
@@ -212,6 +216,8 @@ impl MenuNodesLoad {
 }
 
 pub struct MenuBuildContext {
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    pub macos_list_menu: bool,
     pub file_menu: FileMenuPaths,
     pub file_cfg: FileMenuSettings,
     pub menu_cfg: MenuGlobalSettings,
@@ -245,6 +251,8 @@ impl MenuBuildContext {
 impl Default for MenuBuildContext {
     fn default() -> Self {
         Self {
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            macos_list_menu: false,
             file_menu: FileMenuPaths::default(),
             file_cfg: FileMenuSettings::default(),
             menu_cfg: MenuGlobalSettings::default(),
@@ -277,6 +285,17 @@ impl MenuRegistry {
     }
 
     pub fn create_from_context(&mut self, action: &str, style: Value, ctx: &MenuBuildContext) -> Value {
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        if ctx.macos_list_menu {
+            // Build only the local collection tree. The normal root also evaluates
+            // application rules, expands external commands and adds shell menus.
+            let (items, extra) = if action == "favor" {
+                build_favor_level(&ctx.favors, None, ctx)
+            } else {
+                Default::default()
+            };
+            return self.insert_session(action, style, items, extra, "", ctx);
+        }
         let (items, extra, message) = match action {
             "window" => (window_root(ctx, true), HashMap::new(), String::new()),
             "file" => file_root(ctx),
@@ -331,6 +350,8 @@ impl MenuRegistry {
             id.clone(),
             MenuSession {
                 id: id.clone(),
+                #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+                macos_list_menu: ctx.macos_list_menu,
                 action: action.to_string(),
                 style: style.clone(),
                 message: message.to_string(),
@@ -383,6 +404,8 @@ impl MenuRegistry {
 
     pub fn set_session_handles(&mut self, session_id: &str, source: i64, target: i64) {
         if let Some(session) = self.sessions.get_mut(session_id) {
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            if session.macos_list_menu { return; }
             if source != 0 {
                 session.source_window_handle = source;
             }
@@ -606,6 +629,10 @@ impl MenuRegistry {
     fn ensure_context(&mut self, session_id: &str, node_id: &str) -> Result<(), String> {
         let (role, payload, existing, custom_paths, target, clipboard_path) = {
             let session = self.sessions.get(session_id).ok_or_else(|| "Session not found".to_string())?;
+            // A caller can explicitly request context commands even if the
+            // rendered row did not advertise them.
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            if session.macos_list_menu { return Ok(()); }
             let node = session.nodes.get(node_id).ok_or_else(|| "Node not found".to_string())?;
             (
                 node.role.clone(),
@@ -687,6 +714,8 @@ impl MenuRegistry {
     /// file nodes, folders and context menus the file category uses.
     pub fn register_clip_files(&mut self, session_id: &str, clip_id: &str, paths: Vec<String>) -> Result<Value, String> {
         let session = self.sessions.get_mut(session_id).ok_or("Session not found")?;
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        if session.macos_list_menu { return Err(tr("此菜单仅支持复制。", "This menu only supports copying.").into()); }
         let existing = session.nodes.values().find(|node| {
             node.role.as_deref() == Some(CLIP_FILES_ROLE) && node.payload["clipId"].as_str() == Some(clip_id)
                 && matches!(&node.lazy, Some(LazyKind::ClipFiles { paths: old }) if *old == paths)
@@ -1915,12 +1944,52 @@ fn text_menu_root_folder_node(item: &FavorRecord) -> MenuItemNode {
 /// Use the same ordered Children plus ParentId fallback as the favorites panel
 /// at every depth. Shared folders are valid, so a global visited set would
 /// incorrectly hide them on the second path.
+// Mac list menus always copy a whole favorite. In particular, a file list
+// stays one item and a URL never turns into an external browser command.
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+fn macos_list_favorite(item: &FavorRecord, children: Vec<String>) -> Option<MenuItemNode> {
+    let (role, icon, fallback) = if item.is_folder {
+        ("favor-folder", "fa:Light_Folder", tr("收藏夹", "Folder"))
+    } else {
+        let (icon, label) = match item.kind {
+            ClipKind::TextClipItem | ClipKind::HtmlClipItem | ClipKind::QQRichTextItem =>
+                ("fa:Light_Text", tr("文本", "Text")),
+            ClipKind::LinkClipItem => ("fa:Light_Link", tr("链接", "Link")),
+            ClipKind::FileClipItem => ("fa:Light_File", tr("文件", "Files")),
+            ClipKind::ImageClipItem => ("fa:Light_Image", tr("图片", "Image")),
+            _ => return None,
+        };
+        ("favor", icon, label)
+    };
+    // No remote icons, raw paths, HTML, clipboard bodies or hover summaries.
+    let title = item.name.trim().lines().next().unwrap_or(fallback);
+    let mut node = command_icon(title, role, json!({"favorId": item.id, "macosListMenu": true}), icon);
+    if item.is_folder {
+        node.kind = "Folder".into();
+        node.invoke_mode = "None".into();
+        node.keep_open_on_invoke = true;
+        node.has_children = !children.is_empty();
+        node.child_ids = children;
+        node.is_enabled = node.has_children;
+    } else {
+        node.description = tr("复制", "Copy").into();
+    }
+    Some(node)
+}
+
 fn build_favor_level(
     favors: &[FavorRecord],
     parent: Option<&str>,
     ctx: &MenuBuildContext,
 ) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
     let by_id: HashMap<_, _> = favors.iter().map(|item| (item.id.as_str(), item)).collect();
+    let folder_node = |item: &FavorRecord, children: Vec<String>| {
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        if ctx.macos_list_menu {
+            return macos_list_favorite(item, children).expect("folder node");
+        }
+        favor_folder_node(item, children, &ctx.user_icon, ctx.favorite_capture)
+    };
     let children = crate::panel::effective_children(favors);
     let children_of = |id: &str| {
         children.get(id).into_iter().flatten()
@@ -1930,7 +1999,11 @@ fn build_favor_level(
     let roots = if let Some(id) = parent {
         children_of(id)
     } else {
-        let referenced: std::collections::HashSet<_> = children.values().flatten().collect();
+        // A malformed self-edge does not give a folder a parent. Keep its
+        // original root position and let the traversal drop the back edge.
+        let referenced: std::collections::HashSet<_> = children.iter()
+            .flat_map(|(id, edges)| edges.iter().filter(move |child| *child != id))
+            .collect();
         favors.iter().filter(|item| item.parent_id.as_deref().is_none_or(str::is_empty)
             && !referenced.contains(&item.id)).collect()
     };
@@ -1948,12 +2021,17 @@ fn build_favor_level(
     loop {
         if let Some(item) = remaining.next() {
             if !item.is_folder {
+                #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+                if ctx.macos_list_menu {
+                    nodes.extend(macos_list_favorite(item, Vec::new()));
+                    continue;
+                }
                 nodes.extend(favor_leaf_nodes(item, ctx));
                 continue;
             }
             match pages.get(item.id.as_str()) {
                 Some(None) => continue,
-                Some(Some(ids)) => nodes.push(favor_folder_node(item, ids.clone(), &ctx.user_icon, ctx.favorite_capture)),
+                Some(Some(ids)) => nodes.push(folder_node(item, ids.clone())),
                 None => {
                     pages.insert(&item.id, None);
                     stack.push((item, remaining, nodes));
@@ -1969,7 +2047,7 @@ fn build_favor_level(
         let ids: Vec<_> = nodes.iter().map(|child| child.id.clone()).collect();
         extra.extend(nodes.into_iter().map(|child| (child.id.clone(), child)));
         pages.insert(&folder.id, Some(ids.clone()));
-        level.push(favor_folder_node(folder, ids, &ctx.user_icon, ctx.favorite_capture));
+        level.push(folder_node(folder, ids));
         remaining = siblings;
         nodes = level;
     }
@@ -3939,6 +4017,114 @@ mod tests {
             icon: String::new(),
             execute_param: String::new(),
         }
+    }
+
+    #[test]
+    fn macos_super_menu_favorites_keep_folders_and_copy_whole_records_without_shell_commands() {
+        let mut file = rec("files", Some("folder"), false, "两份文件", &[]);
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec!["/private/first".into(), "/private/second".into()];
+        file.icon = "https://example.invalid/icon".into();
+        let mut link = rec("link", Some("folder"), false, "帮助", &[]);
+        link.kind = ClipKind::LinkClipItem;
+        link.body_text = Some("https://example.invalid/secret".into());
+        let mut ctx = MenuBuildContext {
+            macos_list_menu: true,
+            favors: vec![
+                rec("folder", None, true, "目录", &["files", "link", "folder"]),
+                file, link,
+            ],
+            ..Default::default()
+        };
+        for (id, kind) in [
+            ("text", ClipKind::TextClipItem), ("html", ClipKind::HtmlClipItem),
+            ("rich", ClipKind::QQRichTextItem), ("image", ClipKind::ImageClipItem),
+            ("action", ClipKind::ActionClipItem), ("command", ClipKind::CmdClipItem),
+            ("steps", ClipKind::StepClipItem),
+        ] {
+            let mut item = rec(id, None, false, id, &[]);
+            item.kind = kind;
+            item.body_text = Some("private-body".into());
+            ctx.favors.push(item);
+        }
+        let mut registry = MenuRegistry::default();
+        let view = registry.create_from_context("favor", json!({}), &ctx);
+        let session = view["sessionId"].as_str().unwrap();
+        let roots = view["root"]["items"].as_array().unwrap();
+        assert_eq!(roots.len(), 5);
+        assert_eq!(roots.iter().map(|item| item["payload"]["favorId"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["folder", "text", "html", "rich", "image"]);
+        assert!(!view.to_string().contains("private-body"));
+        assert_eq!(roots[0]["role"], "favor-folder");
+        assert_eq!(roots[0]["invokeMode"], "None");
+        let folder = roots[0]["id"].as_str().unwrap();
+        let nested = registry.get_nodes(session, folder, CollectionKind::Children, None).unwrap();
+        assert_eq!(nested["items"].as_array().unwrap().len(), 2);
+        assert_eq!(nested["hasMore"], false);
+        assert_eq!(nested["nextCursor"], Value::Null);
+        assert_eq!(nested["items"][0]["payload"]["favorId"], "files");
+        assert_eq!(nested["items"][1]["payload"]["favorId"], "link");
+        assert!(!nested.to_string().contains("/private/"));
+        assert!(!nested.to_string().contains("example.invalid"));
+        for item in roots.iter().chain(nested["items"].as_array().unwrap()) {
+            assert_eq!(item["hasContextMenu"], false);
+            if item["kind"] != "Folder" {
+                assert_eq!(item["role"], "favor");
+                assert_eq!(item["invokeMode"], "Invoke");
+                assert_eq!(item["hasChildren"], false);
+            }
+            let id = item["id"].as_str().unwrap();
+            let ctx = registry.get_nodes(session, id, CollectionKind::ContextMenu, None).unwrap();
+            assert_eq!(ctx["items"], json!([]));
+        }
+        registry.set_session_handles(session, 300, 301);
+        assert_eq!(registry.session_target_handle(session), 0);
+        assert!(registry.register_clip_files(session, "files", vec!["/private/first".into()]).is_err());
+    }
+
+    #[test]
+    fn macos_super_menu_folder_pages_ignore_cycles_and_keep_stable_ids_on_reset() {
+        let mut ctx = MenuBuildContext {
+            macos_list_menu: true,
+            favors: vec![
+                rec("home", None, true, "home", &["home", "folder"]),
+                rec("folder", Some("home"), true, "folder",
+                    &["a", "b", "folder", "c", "missing", "d", "branch", "e", "f"]),
+                rec("branch", Some("folder"), true, "branch", &["folder", "a"]),
+            ],
+            ..Default::default()
+        };
+        ctx.menu_cfg.quick_load_submenu = false;
+        ctx.menu_cfg.max_single_load_count = 5;
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            ctx.favors.push(rec(id, Some("folder"), false, id, &[]));
+        }
+        let mut registry = MenuRegistry::default();
+        let view = registry.create_from_context("favor", json!({}), &ctx);
+        let session = view["sessionId"].as_str().unwrap();
+        let roots = view["root"]["items"].as_array().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0]["title"], "home");
+        let mut page = |node: &Value, cursor: Option<&str>| registry.get_nodes(
+            session, node["id"].as_str().unwrap(), CollectionKind::Children, cursor,
+        ).unwrap();
+        let titles = |page: &Value| page["items"].as_array().unwrap().iter()
+            .map(|item| item["title"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let home = page(&roots[0], None);
+        assert_eq!(titles(&home), ["folder"]);
+        let folder = &home["items"][0];
+        let first = page(folder, None);
+        assert_eq!(titles(&first), ["a", "b", "c", "d", "branch"]);
+        assert_eq!(first["hasMore"], true);
+        assert_eq!(first["nextCursor"], CONTINUE_CURSOR);
+        let branch = page(&first["items"][4], None);
+        assert_eq!(titles(&branch), ["a"]);
+        let tail = page(folder, first["nextCursor"].as_str());
+        assert_eq!(titles(&tail), ["e", "f"]);
+        assert_eq!(tail["hasMore"], false);
+        assert_eq!(tail["nextCursor"], Value::Null);
+        assert_eq!(page(folder, None), first);
+        assert_eq!(page(folder, Some(CONTINUE_CURSOR)), tail);
     }
 
     #[test]

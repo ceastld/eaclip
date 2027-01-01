@@ -245,7 +245,8 @@
     } else if (item.tag == RSEToolbarMore) {
         [[self captureMoreMenu] popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:item];
     } else if (item.tag == RSEBarSwatch) {
-        if (!self.allowsCustomColour) return;
+        if (!self.allowsCustomColour || item.superview != bar.properties || bar.properties.hidden ||
+            ![[item.cell representedObject] isEqual:self.annotationContext]) return;
         RSEColourForm *form = [[RSEColourForm alloc] initWithColour:self.activeInk
             opacity:self.currentOpacity cover:self.tool == RSECover];
         form.hex.stringValue = [NSString stringWithFormat:@"#%06X",rseColourRGB(item.swatch)];
@@ -264,6 +265,7 @@
 }
 - (RSEBarButton *)stripButton:(NSInteger)tag size:(CGFloat)size {
     RSEBarButton *item = tag == RSEBarDeleteVertex ? [[RSEVertexButton alloc] initWithFrame:NSZeroRect] :
+        tag == RSEColour ? [[RSEInkButton alloc] initWithFrame:NSZeroRect] :
         (tag == RSEBarAngle || tag == RSEBarOpacity) ? [[RSEValueButton alloc] initWithFrame:NSZeroRect] :
         [[RSEBarButton alloc] initWithFrame:NSZeroRect];
     item.target = self;
@@ -438,6 +440,7 @@
                        @"Click for colors. Right-click or press ⇧⌘K for custom color and opacity.")];
         item.swatch = source.contentTintColor;
         item.image = nil;
+        item.title = @"";
         __weak RSECanvas *weak = self;
         item.secondaryClick = ^{ [weak.captureBar dismiss]; [weak editColour]; };
     }
@@ -462,26 +465,49 @@
 
 // The main toolbar, the selection row and the active tool's properties
 // have independent hit areas. The canvas between them remains editable.
-- (void)fillStrip:(RSEStrip *)panel tags:(NSArray<NSNumber *> *)tags height:(CGFloat)height {
+- (void)fillStrip:(RSEStrip *)panel tags:(NSArray<NSNumber *> *)tags height:(CGFloat)height
+        colourWidth:(CGFloat)colourWidth {
     // Reuse buttons during a press. Rebuilding the hierarchy on every
     // tracking/layout pass would discard hover and mouse-up events.
     CGFloat x = 5, side = height-6;
+    BOOL knownColour = NO;
+    RSEInkMetrics ink = rustshot_ink_metrics();
     NSUInteger index = 0;
     for (NSNumber *entry in tags) {
         NSInteger tag = entry.integerValue;
         RSEBarButton *item = [self stripButton:tag size:16];
         CGFloat width = [self stripItemWidth:tag height:height];
         if (tag == RSEBarSwatch) {
-            NSUInteger i = index-1;
+            NSUInteger i = index;
+            [item.cell setRepresentedObject:self.annotationContext];
             item.swatch = rseRGBColour(rustshot_property_swatch((uint32_t)i));
             item.enabled = self.allowsCustomColour;
             item.selectedTool = rseColourRGB(item.swatch) == rseColourRGB([self commandForTag:RSEColour].contentTintColor);
             item.toolTip = [NSString stringWithFormat:@"#%06X",rseColourRGB(item.swatch)];
             item.accessibilityLabel = item.toolTip;
-            width = side-4;
+            knownColour |= item.selectedTool;
+            width = ink.swatch;
+            item.frame = NSMakeRect(x,(height-width)/2,width,width);
+        } else if (tag == RSEColour) {
+            RSEInkButton *button = (RSEInkButton *)item;
+            button.collapsed = index == 0;
+            button.customRGB = !button.collapsed && !knownColour;
+            button.selectedTool = button.customRGB;
+            width = colourWidth;
+            if (button.collapsed && width > ink.field) {
+                BOOL mixed = NO;
+                RSEParameterSpec spec = {0};
+                float seed = 0;
+                if ([self parameterSpec:&spec value:&seed mixed:&mixed kind:RSEWheelOpacity] && (mixed || seed < 100)) {
+                    button.title = mixed ? @"—" : [NSString stringWithFormat:@"%.0f%%",seed];
+                    button.accessibilityLabel = [NSString stringWithFormat:@"%@  %@",rseBarText(@"颜色",@"Color"),button.title];
+                }
+            }
+            item.frame = NSMakeRect(x,(height-28)/2,width,28);
+        } else {
+            item.frame = [item isKindOfClass:RSEValueButton.class] ?
+                NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         }
-        item.frame = [item isKindOfClass:RSEValueButton.class] ?
-            NSMakeRect(x,(height-28)/2,width,28) : NSMakeRect(x,3,width,side);
         RSEBarButton *old = index < panel.subviews.count ? (RSEBarButton *)panel.subviews[index] : nil;
         id previous = [old.cell representedObject], current = [item.cell representedObject];
         if (old && old.tag == tag && (previous == current || [previous isEqual:current]) && (tag != RSEBarDeleteVertex ||
@@ -492,13 +518,17 @@
             old.toolTip = item.toolTip;
             old.image = item.image;
             old.swatch = item.swatch;
+            if (tag == RSEColour) {
+                ((RSEInkButton *)old).collapsed = ((RSEInkButton *)item).collapsed;
+                ((RSEInkButton *)old).customRGB = ((RSEInkButton *)item).customRGB;
+            }
             old.accessibilityLabel = item.accessibilityLabel;
             old.selectedTool = item.selectedTool || (self.captureBar.flyout.propertyContext && self.captureBar.flyoutOwner == old);
             old.needsDisplay = YES;
         } else if (old) [panel replaceSubview:old with:item];
         else [panel addSubview:item];
         index++;
-        x += width+2;
+        x += width + (tag == RSEBarSwatch ? 0 : 2);
     }
     while (panel.subviews.count > index) [panel.subviews.lastObject removeFromSuperview];
     [panel setFrameSize:index ? NSMakeSize(x+3,height) : NSZeroSize];
@@ -713,6 +743,7 @@
         if (!self.watermarkRow) [bar.properties setFrameSize:NSZeroSize];
         return;
     }
+    RSEInkMetrics ink = rustshot_ink_metrics();
     NSMutableArray *properties = [NSMutableArray array];
     if (valid) {
         RSETool tool = self.picked ? self.picked.tool : self.tool;
@@ -727,9 +758,9 @@
         }
         if (self.hasBlendTarget) {
             BOOL stroke = self.tool == RSEHighlight && !self.picks.count;
-            // The two full button pairs must leave room for the ink field
-            // and at least four colors, including at the image window minimum.
-            CGFloat expanded = 8 + (stroke ? 4 : 2) * 38 + 4 * 34;
+            // As with the other segment groups, collapse both pairs before
+            // taking space from the full color row and the percentage field.
+            CGFloat expanded = 8 + (stroke ? 4 : 2) * 38 + (ink.row - 36);
             for (NSNumber *key in properties)
                 expanded += [self stripItemWidth:key.integerValue height:42]+2;
             if (!self.weightShowsOpacity && !self.draft) expanded += 82;
@@ -769,6 +800,8 @@
         [properties removeObject:@(RSEBarAngle)];
         required -= [self stripItemWidth:RSEBarAngle height:42]+2;
     }
+    CGFloat colourWidth = 36;
+    const CGFloat fullPaletteExtra = ink.row - colourWidth;
     if ([properties.firstObject integerValue] == RSEColour) {
         // Keep object actions reachable at the minimum width. The shape
         // menu always retains both fill commands and independent corners.
@@ -776,7 +809,7 @@
         RSETool tool = self.picked ? self.picked.tool : self.tool;
         if (line != NSNotFound && !self.draft && self.picks.count <= 1 && rseFigure(tool) &&
             tool != RSEHighlightBox && tool != RSEPolyline && required+38 <= width-24) {
-            if (required+76+82+8*34 <= width-24) {
+            if (required+76+82+fullPaletteExtra <= width-24) {
                 [properties insertObject:@(RSEBarSolidShape) atIndex:line];
                 [properties insertObject:@(RSEBarOutlineShape) atIndex:line];
                 required += 76;
@@ -792,13 +825,22 @@
             [properties insertObject:@(RSEBarOpacity) atIndex:weight == NSNotFound ? 1 : weight+1];
             required += 82;
         }
-        for (NSUInteger i=0; i<self.palette.count && i<8 && required+34 <= width-24; ++i) {
-            [properties insertObject:@(RSEBarSwatch) atIndex:1];
-            required += 34;
+        // Windows shows either eight complete presets followed by the
+        // custom wheel, or one color field. Never repeat the first color.
+        CGFloat room = width - 24 - required;
+        if (room >= fullPaletteExtra) {
+            colourWidth = ink.swatch;
+            for (NSUInteger i=0;i<ink.count;i++) [properties insertObject:@(RSEBarSwatch) atIndex:0];
+        } else {
+            BOOL withOpacity = self.hasInkOpacity && !self.weightShowsOpacity && !self.draft &&
+                ![properties containsObject:@(RSEBarOpacity)] && self.effectTool != RSESpotlight;
+            CGFloat available = room + colourWidth;
+            if (withOpacity && available >= 82) colourWidth = 82;
+            else colourWidth = MIN(ink.field, MAX(36, available));
         }
     }
     RSEStrip *props = bar.properties;
-    [self fillStrip:props tags:properties height:42];
+    [self fillStrip:props tags:properties height:42 colourWidth:colourWidth];
     if (bar.flyout && (!bar.flyoutOwner || !bar.flyoutOwner.superview)) [bar dismiss];
 }
 - (void)layoutCaptureStrips:(NSArray<NSButton *> *)ordered {
@@ -834,7 +876,7 @@
     if (valid) [controls addObjectsFromArray:@[@(RSEBarSize),@(RSEBarSeparator),@(RSEFinish),
         @(RSEBarStyle),@(RSEBarSeparator)]];
     [controls addObjectsFromArray:@[@(RSEPolygon),@(RSERegions),@(RSEToolbarMore)]];
-    [self fillStrip:selection tags:controls height:34];
+    [self fillStrip:selection tags:controls height:34 colourWidth:0];
     CGFloat sx = MAX(12,MIN(valid ? NSMinX(crop) : NSMaxX(bar.frame)-NSWidth(selection.frame),
                             width-NSWidth(selection.frame)-12));
     CGFloat sy = valid ? NSMinY(crop)-40 : NSMinY(bar.frame)-42;

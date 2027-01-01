@@ -10,53 +10,6 @@ enum { RSWBind, RSWPreviewText, RSWFinish, RSWCommitText, RSWCommitStyle };
 enum { RSWInvalid, RSWUnchanged, RSWRecord, RSWMerge };
 typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkStyle;
 
-// In a full strip this is the ninth, custom swatch. In a compact strip
-// it shows the active RGB with a disclosure arrow, including legacy colours.
-@interface RSEWatermarkColourButton : RSEBarButton
-@property BOOL collapsed;
-@end
-
-@implementation RSEWatermarkColourButton
-- (void)drawRect:(NSRect)dirty {
-    NSRect bounds = self.bounds;
-    BOOL hot = self.hovered || [self.cell isHighlighted];
-    if (self.collapsed || hot) {
-        [rseBarColour(self,self.collapsed ? (hot ? RSETrackHover : RSETrack) : RSEHover) setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:6 yRadius:6] fill];
-    }
-    if (self.collapsed) {
-        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(6,5,18,18)];
-        [self.swatch setFill]; [dot fill];
-        [rseBarColour(self,RSEBorder) setStroke]; [dot stroke];
-        rseDrawIcon(rseSharedIcon(@(RSEBarAngleCaret)),NSMakeRect(NSWidth(bounds)-15,9,9,9),
-            rseBarColour(self,RSEMuted));
-        return;
-    }
-    NSPoint center = NSMakePoint(NSMidX(bounds),NSMidY(bounds));
-    const uint32_t stops[] = {0,2,3,4,5,6,0};
-    for (int i=0;i<6;i++) {
-        NSColor *a = rseRGBColour(rustshot_property_colour(stops[i]));
-        NSColor *b = rseRGBColour(rustshot_property_colour(stops[i+1]));
-        for (int j=0;j<7;j++) {
-            CGFloat angle = (7*i+j)*360./42-90;
-            NSBezierPath *slice = [NSBezierPath bezierPath];
-            [slice moveToPoint:center];
-            [slice appendBezierPathWithArcWithCenter:center radius:9 startAngle:angle-.72 endAngle:angle+360./42+.72];
-            [[a blendedColorWithFraction:j/7. ofColor:b] setFill];
-            [slice fill];
-        }
-    }
-    [rseBarColour(self,RSEBackground) setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,self.selectedTool ? 15 : 10)] fill];
-    if (self.selectedTool) {
-        [self.swatch setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,12)] fill];
-        [rseBarColour(self,RSEAccent) setStroke];
-        [[NSBezierPath bezierPathWithOvalInRect:rseDab(center,24)] stroke];
-    }
-}
-@end
-
 @interface RSEWatermarkRow : NSView <NSTextFieldDelegate> {
     void *_session;
     const void *_source;
@@ -73,7 +26,7 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     BOOL _updating, _composing;
     RSWatermark *_preview;
     RSEBarButton *_clear, *_size, *_opacity, *_angle, *_more;
-    RSEWatermarkColourButton *_color;
+    RSEInkButton *_color;
     NSArray<RSEBarButton *> *_swatches;
 }
 @property(weak) RSECanvas *canvas;
@@ -90,7 +43,7 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     return rustshot_watermark_event(_session,event,buffer,line.length,time);
 }
 - (RSEBarButton *)button:(SEL)action {
-    RSEBarButton *b = action == @selector(showColour:) ? [RSEWatermarkColourButton new] : [RSEBarButton new];
+    RSEBarButton *b = action == @selector(showColour:) ? [RSEInkButton new] : [RSEBarButton new];
     b.compact = YES;
     b.bordered = NO;
     b.refusesFirstResponder = YES;
@@ -127,9 +80,10 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     _clear = [self button:@selector(clearText:)];
     _clear.image = rseSharedIcon(@(RSECancel));
     _clear.glyphSize = 14;
-    _color = (RSEWatermarkColourButton *)[self button:@selector(showColour:)];
+    _color = (RSEInkButton *)[self button:@selector(showColour:)];
     NSMutableArray *swatches = [NSMutableArray array];
-    for (uint32_t i=0;i<8;i++) {
+    uint32_t count = rustshot_ink_metrics().count;
+    for (uint32_t i=0;i<count;i++) {
         uint32_t rgb = rustshot_property_swatch(i);
         RSEBarButton *b = [self button:@selector(pick:)];
         b.swatch = rseRGBColour(rgb);
@@ -176,22 +130,23 @@ typedef struct { uint32_t rgb; NSInteger size, opacity, angle; } RSEWatermarkSty
     _field.frame = NSMakeRect(6,8,input,26);
     _clear.frame = NSMakeRect(8+input,7,28,28);
     CGFloat x = input+38;
-    BOOL full = x + (_swatches.count+1)*26 + 2 + 162 <= width;
+    RSEInkMetrics ink = rustshot_ink_metrics();
+    BOOL full = x + ink.row + 2 + 162 <= width;
     BOOL known = NO;
     for (RSEBarButton *b in _swatches) {
         b.hidden = !full;
         b.selectedTool = rseColourRGB(b.swatch) == _style.rgb;
         known |= b.selectedTool;
         if (full) {
-            b.frame = NSMakeRect(x,8,26,26);
-            x += 26;
+            b.frame = NSMakeRect(x,8,ink.swatch,ink.swatch);
+            x += ink.swatch;
         }
     }
     _color.collapsed = !full;
     _color.selectedTool = full && !known;
     NSString *label = full ? rseBarText(@"自定义颜色",@"Custom color") : rseBarText(@"颜色",@"Color");
     _color.toolTip = _color.accessibilityLabel = [NSString stringWithFormat:@"%@  #%06X",label,_style.rgb];
-    _color.frame = NSMakeRect(x,7,full ? 26 : narrow ? 40 : 45,28);
+    _color.frame = NSMakeRect(x,7,full ? ink.swatch : narrow ? 40 : ink.field,28);
     x = NSMaxX(_color.frame)+2;
     _size.frame = NSMakeRect(x,5,narrow ? 30 : 32,32);
     _opacity.frame = NSMakeRect(x+(narrow ? 31 : 34),5,narrow ? 39 : 44,32);

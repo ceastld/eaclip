@@ -121,6 +121,9 @@ pub use macos_quick_paste::{MacQuickRow, MacQuickSession};
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_list_paste.rs"]
 mod macos_list_paste;
+#[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+#[path = "macos_super_menu.rs"]
+mod macos_super_menu;
 #[cfg(target_os = "macos")]
 pub use macos_list_paste::{MacDragExport, MacHistoryOrder, MacHistoryShortcut, MacListPaste};
 #[path = "reopen_host.rs"]
@@ -1079,6 +1082,12 @@ fn release_native_context_menu_locked(inner: &mut HostInner, id: u64) -> bool {
 
 struct SuperMenuRuntime {
     native_keyboard: NativeSuperMenuKeyboard,
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    macos_owner: Option<macos_super_menu::ListOwner>,
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    macos_page: Option<macos_list_paste::MacHistoryShortcut>,
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    macos_mask_epoch: u64,
     visible: bool,
     loading: bool,
     generation: i32,
@@ -1767,6 +1776,12 @@ impl HostState {
                 },
                 super_menu: SuperMenuRuntime {
                     native_keyboard: NativeSuperMenuKeyboard::default(),
+                    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+                    macos_owner: None,
+                    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+                    macos_page: None,
+                    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+                    macos_mask_epoch: 0,
                     visible: false,
                     loading: false,
                     generation: 0,
@@ -10707,6 +10722,8 @@ impl HostState {
         let foreground = foreground.filter(|&hwnd| self.is_external_menu_target(hwnd));
         let (generation, target) = {
             let mut inner = self.inner.lock();
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            self.retire_macos_list_menu(&mut inner);
             inner.super_menu.native_keyboard.retire_presentation();
             inner.super_menu.generation = inner.super_menu.generation.wrapping_add(1);
             inner.super_menu.loading = true;
@@ -10741,6 +10758,8 @@ impl HostState {
         let action = normalize_menu_action(action);
         let generation = {
             let mut inner = self.inner.lock();
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            self.retire_macos_list_menu(&mut inner);
             inner.super_menu.native_keyboard.retire_presentation();
             inner.super_menu.generation = inner.super_menu.generation.wrapping_add(1);
             inner.super_menu.loading = false;
@@ -10765,6 +10784,12 @@ impl HostState {
             if !inner.super_menu.visible || inner.super_menu.generation != generation
                 || inner.super_menu.session_id.as_deref() != Some(session_id) {
                 return Err("Menu session has ended.".into());
+            }
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            if inner.super_menu.macos_owner.is_some() {
+                let next = self.reserve_macos_category(&mut inner, action)?;
+                drop(inner);
+                return self.load_macos_list_menu(next);
             }
             inner.super_menu.native_keyboard.retire_presentation();
             inner.super_menu.generation = inner.super_menu.generation.wrapping_add(1);
@@ -10815,33 +10840,39 @@ impl HostState {
                 self.menus.close(created["sessionId"].as_str().unwrap());
                 return created;
             }
-            inner.super_menu.visible = true;
-            inner.super_menu.loading = false;
-            inner.native_fifo_keyboard.retire_binding();
-            inner.native_context_menu_keyboard.retire();
-            inner.super_menu.session_id = created
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            inner.super_menu.snapshot = Some(created.clone());
-            inner.super_menu.last_action = Some("show".into());
-            inner.super_menu.captured_anchor = anchor;
-            inner.super_menu.overlay_work = Some(overlay.work);
-            inner.super_menu.dpi_scale_x = overlay.dpi_scale_x;
-            inner.super_menu.dpi_scale_y = overlay.dpi_scale_y;
-            inner.super_menu.shown_at = Some(Instant::now());
-            inner.super_menu.content_suppress_until = None;
-            // A dedicated command can still open a hidden menu without taking
-            // over the next hotkey or dock invocation.
-            if let Some(category) = super_menu_category(action).filter(|id| {
-                crate::extra_settings::menu_categories(&inner.extras.menu_global.visible_categories).contains(id)
-            }) {
-                inner.super_menu.last_category = Some(category);
-            }
-            push_chrome(&mut inner, ChromeCommand::ShowSuperMenu);
-            inner.capture.push("superMenuState", super_menu_detail_unlocked(&inner));
+            Self::publish_super_menu(&mut inner, &created, action, (anchor, overlay));
         }
         created
+    }
+
+    fn publish_super_menu(inner: &mut HostInner, created: &Value, action: &str,
+        (anchor, overlay): SuperMenuPlacement) {
+        inner.super_menu.visible = true;
+        inner.super_menu.loading = false;
+        inner.native_fifo_keyboard.retire_binding();
+        inner.native_context_menu_keyboard.retire();
+        inner.super_menu.session_id = created["sessionId"].as_str().map(str::to_owned);
+        inner.super_menu.snapshot = Some(created.clone());
+        inner.super_menu.last_action = Some("show".into());
+        inner.super_menu.captured_anchor = anchor;
+        inner.super_menu.overlay_work = Some(overlay.work);
+        inner.super_menu.dpi_scale_x = overlay.dpi_scale_x;
+        inner.super_menu.dpi_scale_y = overlay.dpi_scale_y;
+        inner.super_menu.shown_at = Some(Instant::now());
+        inner.super_menu.content_suppress_until = None;
+        // A dedicated command can still open a hidden menu without taking
+        // over the next hotkey or dock invocation.
+        let categories = &inner.extras.menu_global.visible_categories;
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        let categories = inner.super_menu.macos_owner.as_ref()
+            .map_or(categories, |owner| &owner.settings.visible_categories);
+        if let Some(category) = super_menu_category(action).filter(|id| {
+            crate::extra_settings::menu_categories(categories).contains(id)
+        }) {
+            inner.super_menu.last_category = Some(category);
+        }
+        push_chrome(inner, ChromeCommand::ShowSuperMenu);
+        inner.capture.push("superMenuState", super_menu_detail_unlocked(inner));
     }
 
     fn resolve_menu_conditions(&self, ctx: &mut crate::menu_api::MenuBuildContext) {
@@ -10955,6 +10986,14 @@ impl HostState {
     }
 
     fn super_menu_hide_session(&self) {
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        {
+            let mut inner = self.inner.lock();
+            if inner.super_menu.macos_owner.is_some() {
+                self.retire_macos_list_menu(&mut inner);
+                return;
+            }
+        }
         let session_id = {
             let inner = self.inner.lock();
             inner.super_menu.session_id.clone()
@@ -11020,13 +11059,24 @@ impl HostState {
     /// Avoid copying every root row and its JSON payload on each mouse move.
     pub fn super_menu_session_is_current(&self, session_id: &str, generation: i32) -> bool {
         let inner = self.inner.lock();
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        if inner.super_menu.macos_owner.is_some()
+            && (inner.super_menu.loading || !inner.macos_list_super_menu_owner_current())
+        {
+            return false;
+        }
         inner.super_menu.visible && inner.super_menu.generation == generation
             && inner.super_menu.session_id.as_deref() == Some(session_id)
     }
 
     /// Current display settings, without rebuilding the active menu or copying its rows.
     pub fn super_menu_style(&self) -> Value {
-        crate::menu_api::style_from_config(&self.inner.lock().extras.menu_global)
+        let inner = self.inner.lock();
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        if let Some(owner) = &inner.super_menu.macos_owner {
+            return crate::menu_api::style_from_config(&owner.settings);
+        }
+        crate::menu_api::style_from_config(&inner.extras.menu_global)
     }
 
     /// WebView `kind=clipSuperMenu` messages (C# overlay postMessage).
@@ -11230,6 +11280,10 @@ impl HostState {
         let mut inner = self.inner.lock();
         if inner.ui.clipboard_route != route {
             drop_queued_clipboard_list_input(&mut inner);
+            #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+            if !is_clipboard_chrome_route(&route) {
+                self.retire_macos_list_menu(&mut inner);
+            }
         }
         inner.ui.clipboard_route = route.clone();
         inner.ui.last_command = Some("clipboardHostChrome".into());
@@ -11442,6 +11496,16 @@ impl HostState {
         collection: &str,
         cursor: Option<&str>,
     ) -> Result<Value, String> {
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        {
+            let inner = self.inner.lock();
+            if inner.super_menu.macos_owner.is_some()
+                && inner.super_menu.session_id.as_deref() == Some(session_id)
+                && (inner.super_menu.loading || !inner.macos_list_super_menu_owner_current())
+            {
+                return Err("Menu session has ended.".into());
+            }
+        }
         let kind = if collection.eq_ignore_ascii_case("context-menu")
             || collection.eq_ignore_ascii_case("contextmenu")
         {
@@ -11739,6 +11803,12 @@ impl HostState {
     fn menu_invoke_node(&self, session_id: &str, node_id: &str,
         node: crate::menu_api::MenuItemNode, source: i64, target: i64,
         native: Option<&NativeSuperMenuPasteRequest>) -> Result<Value, String> {
+        // List commands require the Mac clipboard version and the displayed
+        // database snapshot. Never downgrade them to the generic shell/paste path.
+        #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+        if node.payload["macosListMenu"] == true {
+            return Err(tr("请在当前菜单中复制。", "Copy from the current menu.").into());
+        }
         // Several file/window roles dispatch directly without using Shell open.
         // Replayed menus may edit the candidate or output marked clipboard data.
         if !matches!(node.role.as_deref(), None | Some("favor" | "favor-folder" |
@@ -16446,8 +16516,8 @@ fn super_menu_current_placement(inner: &HostInner) -> Option<SuperMenuPlacement>
     }))
 }
 
-fn super_menu_capture_overlay() -> SuperMenuPlacement {
-    let empty = crate::window_place::OverlayWorkArea {
+fn empty_menu_overlay() -> crate::window_place::OverlayWorkArea {
+    crate::window_place::OverlayWorkArea {
         work: crate::edge_hide::Rect {
             left: 0.0,
             top: 0.0,
@@ -16456,7 +16526,11 @@ fn super_menu_capture_overlay() -> SuperMenuPlacement {
         },
         dpi_scale_x: 1.0,
         dpi_scale_y: 1.0,
-    };
+    }
+}
+
+fn super_menu_capture_overlay() -> SuperMenuPlacement {
+    let empty = empty_menu_overlay();
     let anchor = crate::window_place::cursor_pos();
     let overlay = match anchor {
         Some((x, y)) => crate::window_place::overlay_work_area_from_point(x, y).unwrap_or(empty),
@@ -16479,6 +16553,12 @@ fn super_menu_clear_session(inner: &mut HostInner) {
     inner.super_menu.native_keyboard.retire_dismissed_presentation(
         closing_generation, closing_session.as_deref(), inner.super_menu_hwnd,
     );
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    if inner.super_menu.macos_owner.take().is_some() {
+        inner.super_menu_hwnd = 0;
+        inner.super_menu.macos_page = None;
+        inner.super_menu.macos_mask_epoch = 0;
+    }
     inner.super_menu.generation = inner.super_menu.generation.wrapping_add(1);
     inner.super_menu.visible = false;
     inner.super_menu.loading = false;
@@ -16497,6 +16577,12 @@ fn super_menu_clear_session(inner: &mut HostInner) {
 
 fn super_menu_detail_unlocked(inner: &HostInner) -> Value {
     let snapshot = inner.super_menu.snapshot.clone().unwrap_or(json!({}));
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    let snapshot = if inner.super_menu.macos_owner.is_some() && !inner.macos_list_super_menu_owner_current() {
+        Value::Null
+    } else {
+        snapshot
+    };
     let visible = inner.super_menu.visible;
     let (anchor_x, anchor_y) = if visible {
         inner.super_menu.captured_anchor.unwrap_or((0, 0))
@@ -16528,7 +16614,7 @@ fn super_menu_detail_unlocked(inner: &HostInner) -> Value {
     } else {
         1.0
     };
-    json!({
+    let state = json!({
         "visible": visible,
         "generation": inner.super_menu.generation,
         "sessionId": inner.super_menu.session_id,
@@ -16549,7 +16635,15 @@ fn super_menu_detail_unlocked(inner: &HostInner) -> Value {
         "overlayHeightPx": work.height,
         "hostDpiScaleX": dpi_x,
         "hostDpiScaleY": dpi_y,
-    })
+    });
+    #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
+    if let Some(owner) = &inner.super_menu.macos_owner {
+        let mut state = state;
+        state["macosListMenu"] = json!(true);
+        state["macosListGeneration"] = json!(owner.opening);
+        return state;
+    }
+    state
 }
 
 fn paste_options_from_config(cfg: &ClipConfigDto) -> PasteOptions {

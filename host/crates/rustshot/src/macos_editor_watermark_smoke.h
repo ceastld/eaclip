@@ -10,10 +10,10 @@ static int rseSmokeWatermarkColours(RSECanvas *v) {
     NSUInteger index = v.colourIndex;
     [v invoke:RSEWatermark];
     RSEWatermarkRow *row = v.watermarkRow;
-    RSEWatermarkColourButton *colour = nil;
+    RSEInkButton *colour = nil;
     NSMutableArray<RSEBarButton *> *buttons = [NSMutableArray array];
     for (NSView *child in row.subviews) {
-        if ([child isKindOfClass:RSEWatermarkColourButton.class]) colour = (id)child;
+        if ([child isKindOfClass:RSEInkButton.class]) colour = (id)child;
         else if ([child isKindOfClass:RSEBarButton.class] && [(RSEBarButton *)child action] == @selector(pick:))
             [buttons addObject:(RSEBarButton *)child];
     }

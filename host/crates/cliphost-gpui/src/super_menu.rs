@@ -33,6 +33,79 @@ use serde_json::{json, Value};
 use crate::{motion, native_content, platform, preview::DesignTokens};
 use crate::text_action_launcher::{TextActionLauncher, TextActionLauncherEvent};
 
+#[cfg(all(target_os = "macos", feature = "fusion"))]
+#[path = "macos_super_menu.rs"]
+pub(crate) mod list;
+
+#[cfg(any(test, all(target_os = "macos", feature = "fusion")))]
+fn list_popup_frame(
+    (x, y, width, height): (i32, i32, i32, i32),
+    (click_x, click_y): (i32, i32),
+) -> Option<((i32, i32, i32, i32), (f32, f32))> {
+    let right = x.checked_add(width)?;
+    let bottom = y.checked_add(height)?;
+    if width < 320 || height < 220 || !(x..right).contains(&click_x) || !(y..bottom).contains(&click_y) {
+        return None;
+    }
+    // Cover enough of the work area for the hub and adjacent folder
+    // columns without allocating an entire ultra-wide Retina framebuffer.
+    let w = width.min(1240);
+    let h = height.min(800);
+    let left = click_x.saturating_sub(w / 3).clamp(x, right - w);
+    let top = click_y.saturating_sub(h / 3).clamp(y, bottom - h);
+    Some(((left, top, w, h), ((click_x - left) as f32, (click_y - top) as f32)))
+}
+
+#[test]
+fn macos_super_menu_bounds_follow_the_opening_display_and_work_area() {
+    assert_eq!(list_popup_frame((10, 35, 920, 690), (510, 685)),
+               Some(((10, 35, 920, 690), (500., 650.))));
+    assert_eq!(list_popup_frame((-2100, -60, 2000, 990), (-101, -59)),
+               Some(((-1340, -60, 1240, 800), (1239., 1.))));
+    assert!(list_popup_frame((20, 0, 600, 500), (19, 80)).is_none());
+    assert!(list_popup_frame((20, 0, 600, 500), (620, 80)).is_none());
+    assert!(list_popup_frame((1, 1, i32::MAX, 700), (1, 1)).is_none());
+}
+
+const LIST_COPY: bool = cfg!(all(target_os = "macos", feature = "fusion"));
+
+fn primary_clip_command() -> &'static str {
+    if LIST_COPY { "copy" } else { "paste" }
+}
+
+fn primary_clip_label() -> &'static str {
+    if LIST_COPY { tr("复制", "Copy") } else { tr("粘贴", "Paste") }
+}
+
+fn closes_clip_menu(action: &str) -> bool {
+    matches!(action, "paste" | "open" | "simulate") || (LIST_COPY && action == "copy")
+}
+
+fn supports_list_copy(item: &Value) -> bool {
+    matches!(item["kind"].as_str(), Some("TextClipItem" | "HtmlClipItem" | "QQRichTextItem"
+        | "LinkClipItem" | "FileClipItem" | "ImageClipItem"))
+}
+
+#[test]
+fn macos_super_menu_preview_only_rows_never_trigger_copy() {
+    for kind in ["TextClipItem", "HtmlClipItem", "QQRichTextItem", "LinkClipItem", "FileClipItem", "ImageClipItem"] {
+        assert!(supports_list_copy(&json!({ "kind":kind })));
+    }
+    for kind in ["CmdClipItem", "StepClipItem", "ActionClipItem", "FavoriteClipItem", ""] {
+        assert!(!supports_list_copy(&json!({ "kind":kind })));
+    }
+    assert!(!supports_list_copy(&Value::Null));
+}
+
+#[test]
+fn macos_super_menu_primary_history_command_matches_its_label_and_scope() {
+    assert_eq!(primary_clip_command(), if LIST_COPY { "copy" } else { "paste" });
+    assert_eq!(primary_clip_label(), if LIST_COPY { tr("复制", "Copy") } else { tr("粘贴", "Paste") });
+    assert!(closes_clip_menu(primary_clip_command()));
+    assert_eq!(closes_clip_menu("copy"), LIST_COPY);
+    assert!(!closes_clip_menu("delete"));
+}
+
 #[path = "super_menu_file_preview.rs"]
 mod file_preview;
 
@@ -102,6 +175,26 @@ impl SessionKey {
 
     fn is_current(&self, host: &HostState) -> bool {
         host.super_menu_session_is_current(&self.id, self.generation)
+    }
+
+    fn page_current(&self, host: &HostState) -> bool {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        { host.macos_list_super_menu_page_current(&self.id, self.generation) }
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        { self.is_current(host) }
+    }
+
+    fn read<T>(&self, host: &HostState, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.page_current(host) { return Err("Session not found".to_owned()); }
+        let result = load()?;
+        if LIST_COPY && !self.page_current(host) { return Err("Session not found".to_owned()); }
+        Ok(result)
+    }
+
+    fn history_page(&self, host: &HostState, skip: usize) -> Result<Value, String> {
+        self.read(host, || host.search_items(&json!({
+            "webSessionId": self.id, "type": "all", "query": "", "skip": skip, "take": HUB_TAKE
+        })))
     }
 }
 
@@ -890,10 +983,7 @@ fn load_menu_column(
     whole_column: bool,
 ) -> Result<Value, String> {
     let load = |cursor: Option<&str>| {
-        if !key.is_current(host) {
-            return Err("Session not found".into());
-        }
-        host.menu_nodes_ex(&key.id, parent, collection, cursor)
+        key.read(host, || host.menu_nodes_ex(&key.id, parent, collection, cursor))
     };
     let mut page = load(cursor)?;
     // Keep the full set of window commands or opacity presets together,
@@ -1542,6 +1632,10 @@ fn clip_thumb_source(item: &Value) -> Option<ClipThumbSource> {
     }
 }
 
+fn readable_thumbnail(item: &Value) -> Option<ClipThumbSource> {
+    clip_thumb_source(item).filter(|source| !LIST_COPY || matches!(source, ClipThumbSource::Clip))
+}
+
 /// Decode with bounded allocation on a worker; GPUI receives a small PNG.
 fn hub_thumbnail(bytes: Vec<u8>) -> Option<HubThumb> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -1711,7 +1805,7 @@ fn load_preview(host: &HostState, item: &Value) -> Result<Preview, String> {
     let mut parts = Vec::new();
     for segment in array(&detail, "imRichSegments") {
         let path = text(&segment, "path");
-        let image = if segment["kind"].as_str() == Some("image") {
+        let image = if !LIST_COPY && segment["kind"].as_str() == Some("image") {
             host.local_image_bytes(&path)
                 .and_then(|(bytes, _)| clip_preview_image(bytes, &mut remaining))
         } else {
@@ -1719,6 +1813,7 @@ fn load_preview(host: &HostState, item: &Value) -> Result<Preview, String> {
         };
         let value = match segment["kind"].as_str() {
             Some("file") => path,
+            Some("image") if LIST_COPY => tr("[图片]", "[Image]").to_string(),
             Some("image") if image.is_none() => {
                 tr("[图片加载失败]", "[Image failed to load]").to_string()
             }
@@ -1753,6 +1848,8 @@ pub struct SuperMenuWindow {
     tokens: DesignTokens,
     dark: bool,
     session: Option<SessionKey>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    opening: Option<list::Opening>,
     state: Value,
     category: Category,
     visible_categories: Vec<Category>,
@@ -1771,6 +1868,8 @@ pub struct SuperMenuWindow {
     action_task: Option<Task<()>>,
     category_task: Option<Task<()>>,
     selected: usize,
+    /// A keyboard selection is valid for one displayed column only.
+    favorite_cursor: Option<(u64, usize)>,
     /// Node icon specs resolved to images, keyed by (spec, dark). `None` is
     /// pending or failed; the row keeps its generic glyph either way.
     node_icons: HashMap<(String, bool), Option<HubImage>>,
@@ -1872,6 +1971,8 @@ impl SuperMenuWindow {
             tokens,
             dark,
             session: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            opening: None,
             state: Value::Null,
             category: Category::Favor,
             visible_categories: Category::ALL.to_vec(),
@@ -1890,6 +1991,7 @@ impl SuperMenuWindow {
             action_task: None,
             category_task: None,
             selected: 0,
+            favorite_cursor: None,
             node_icons: HashMap::new(),
             bookmark_icons: HashMap::new(),
             bookmark_icon_task: None,
@@ -1985,6 +2087,24 @@ impl SuperMenuWindow {
         cx.notify();
     }
 
+    fn create_window(
+        options: WindowOptions,
+        host: Arc<HostState>,
+        tokens: DesignTokens,
+        dark: bool,
+        cx: &mut App,
+    ) -> Result<WindowHandle<Self>, String> {
+        cx.open_window(options, |window, cx| {
+            let close_host = host.clone();
+            window.on_window_should_close(cx, move |_, _| {
+                close_host.dismiss_native_window("super-menu");
+                false
+            });
+            cx.new(|cx| Self::new(host, tokens, dark, cx))
+        }).map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
     pub fn show(
         existing: &mut Option<WindowHandle<Self>>,
         host: Arc<HostState>,
@@ -2001,27 +2121,9 @@ impl SuperMenuWindow {
         let handle = if let Some(handle) = existing {
             *handle
         } else {
-            let handle = cx
-                .open_window(
-                    WindowOptions {
-                        titlebar: None,
-                        focus: false,
-                        show: false,
-                        is_resizable: false,
-                        is_minimizable: false,
-                        window_background: gpui::WindowBackgroundAppearance::Transparent,
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        let close_host = host.clone();
-                        window.on_window_should_close(cx, move |_, _| {
-                            close_host.dismiss_native_window("super-menu");
-                            false
-                        });
-                        cx.new(|cx| Self::new(host.clone(), tokens.clone(), dark, cx))
-                    },
-                )
-                .map_err(|error| error.to_string())?;
+            let handle = Self::create_window(
+                platform::popup::passive_options(), host.clone(), tokens.clone(), dark, cx,
+            )?;
             *existing = Some(handle);
             handle
         };
@@ -2033,7 +2135,7 @@ impl SuperMenuWindow {
                 menu.set_design_tokens(tokens, dark, cx);
                 #[cfg(windows)]
                 {
-                    menu.source_hwnd = platform::hwnd(window)?.0 as i64;
+                    menu.source_hwnd = platform::host_window_id(window)? as i64;
                     host.set_super_menu_hwnd(menu.source_hwnd as isize);
                 }
                 menu.sync(state, cx);
@@ -2057,6 +2159,8 @@ impl SuperMenuWindow {
 
     pub fn maintain(handle: WindowHandle<Self>, cx: &mut App) {
         let _ = handle.update(cx, |menu, window, cx| {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if menu.opening.is_some() { return; } // The child owns its input and close watch.
             // An unchanged menu needs input maintenance, but no JSON snapshot
             // of every root row on the UI thread at each host tick.
             if menu.session.is_none() && !menu.host.super_menu_active() {
@@ -2122,6 +2226,11 @@ impl SuperMenuWindow {
     /// pending replies; a close for an older id cannot close a newer core menu.
     pub fn hide(handle: WindowHandle<Self>, cx: &mut App) {
         let _ = handle.update(cx, |menu, window, cx| {
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            if menu.opening.is_some() {
+                menu.close_attached(window, cx);
+                return;
+            }
             menu.hide_inactive(window, cx);
         });
     }
@@ -2209,6 +2318,7 @@ impl SuperMenuWindow {
     }
 
     fn bind_native_keyboard(&mut self) {
+        if LIST_COPY { return; } // Keys arrive through the nonactivating child, never an input hook.
         // Cards that only appeared under a resting pointer leave typing alone.
         if self.dock_waiting() { return; }
         if let Some(request) = &self.keyboard_request {
@@ -2227,6 +2337,10 @@ impl SuperMenuWindow {
         &self,
         key: &SessionKey,
     ) -> Result<NativeSuperMenuPasteRequest, String> {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if !self.host.macos_list_super_menu_current(&key.id, key.generation) {
+            return Err(tr("记录暂不可用，请重试。", "This entry is unavailable. Try again.").into());
+        }
         if let Some(request) = &self.native_key_request {
             // Preserve the private keyboard epoch through background actions.
             if self.host.native_super_menu_request_is_current(request) {
@@ -2265,6 +2379,7 @@ impl SuperMenuWindow {
         self.serial = self.serial.wrapping_add(1);
         self.category_request = self.category_request.wrapping_add(1);
         self.columns.clear();
+        self.favorite_cursor = None;
         self.cascade = cascade::Cascade::default();
         self.hints.cancel(cx);
         self.hint_rect.set(None);
@@ -2463,7 +2578,7 @@ impl SuperMenuWindow {
         }
         self.status = text(&state, "message");
         self.state = state;
-        self.keyboard_request = self.session.as_ref().and_then(|key| {
+        self.keyboard_request = self.session.as_ref().filter(|_| !LIST_COPY).and_then(|key| {
             self.host
                 .capture_native_super_menu_action(
                     &key.id,
@@ -2617,6 +2732,7 @@ impl SuperMenuWindow {
     }
 
     fn change_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        if LIST_COPY && !self.visible_categories.contains(&category) { return; }
         self.hints.cancel(cx);
         self.cascade.cancel();
         self.cancel_file_preview();
@@ -3373,7 +3489,8 @@ impl SuperMenuWindow {
 
     fn activate(&mut self, cx: &mut Context<Self>) {
         if self.category == Category::Clipboard {
-            self.clip_action("paste", cx);
+            if LIST_COPY && !self.clips.get(self.selected).is_some_and(supports_list_copy) { return; }
+            self.clip_action(primary_clip_command(), cx);
         }
     }
 
@@ -3387,9 +3504,9 @@ impl SuperMenuWindow {
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let load_key = key.clone();
             let result = cx.background_executor().spawn(async move {
-                if !load_key.is_current(&host) { return Err("Session not found".to_string()); }
-                let page = host.search_items(&json!({ "webSessionId": load_key.id, "type": "all", "query": "", "skip": 0, "take": HUB_TAKE }))?;
-                Ok((page, host.pin_overlay_status()))
+                let page = load_key.history_page(&host, 0)?;
+                let pin = if LIST_COPY { Value::Null } else { host.pin_overlay_status() };
+                Ok::<_, String>((page, pin))
             }).await;
             let _ = this.update(cx, |menu, cx| {
                 if !menu.current(&key) || menu.value_presentation != presentation || menu.category != Category::Clipboard { return; }
@@ -3428,8 +3545,7 @@ impl SuperMenuWindow {
         self.clips_more_task = Some(cx.spawn(async move |this, cx| {
             let load_key = key.clone();
             let result = cx.background_executor().spawn(async move {
-                if !load_key.is_current(&host) { return Err("Session not found".to_string()); }
-                host.search_items(&json!({ "webSessionId": load_key.id, "type": "all", "query": "", "skip": skip, "take": HUB_TAKE }))
+                load_key.history_page(&host, skip)
             }).await;
             let _ = this.update(cx, |menu, cx| {
                 if !menu.current(&key) || menu.value_presentation != presentation
@@ -3485,9 +3601,10 @@ impl SuperMenuWindow {
         let presentation = self.value_presentation;
         let host = self.host.clone();
         self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let load_key = key.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { load_preview(&host, &item) })
+                .spawn(async move { load_key.read(&host, || load_preview(&host, &item)) })
                 .await;
             let _ = this.update(cx, |menu, cx| {
                 if !menu.current(&key)
@@ -3515,6 +3632,7 @@ impl SuperMenuWindow {
         self.column_tasks.retain(|index, _| *index == 0);
         self.clip_files = None;
         self.clip_files_task = None;
+        if LIST_COPY { return; } // Keep Mac files as one copyable history item.
         let Some(key) = self.session.clone() else {
             return;
         };
@@ -3555,6 +3673,7 @@ impl SuperMenuWindow {
     }
 
     fn clip_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if LIST_COPY && action != "copy" { return; }
         let Some(key) = self.session.clone() else {
             return;
         };
@@ -3629,6 +3748,9 @@ impl SuperMenuWindow {
                             &id,
                             paste.as_ref().expect("captured menu input"),
                         ),
+                        #[cfg(all(target_os = "macos", feature = "fusion"))]
+                        "copy" => host.macos_super_menu_copy_history(&id, &action_request),
+                        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
                         "copy" => host.copy_items(&json!({ "ids": [id] })),
                         "delete" => host.delete_item(&json!({ "id": id })),
                         "pin" => match pin_provider {
@@ -3672,7 +3794,7 @@ impl SuperMenuWindow {
                 if menu.current(&key)
                     && menu.value_presentation == presentation
                     && result.is_ok()
-                    && matches!(action, "paste" | "open" | "simulate")
+                    && closes_clip_menu(action)
                     && menu
                         .host
                         .native_super_menu_close_reply_is_current(&reply_request)
@@ -3693,7 +3815,7 @@ impl SuperMenuWindow {
                     return;
                 }
                 match result {
-                    Ok(_) if action == "paste" || action == "open" || action == "simulate" => {
+                    Ok(_) if closes_clip_menu(action) => {
                         menu.dismiss(cx)
                     }
                     Ok(_) if action == "delete" => {
@@ -4082,7 +4204,7 @@ impl SuperMenuWindow {
                 .absolute()
                 .size_full(),
             )
-            .when(expanded, |item| item.bg(color(&t.selected)))
+            .when(expanded || self.favorite_cursor == Some((row_entry, row)), |item| item.bg(color(&t.selected)))
             .opacity(if active {
                 node["visual"]["opacity"].as_f64().unwrap_or(1.0) as f32
             } else {
@@ -4130,6 +4252,7 @@ impl SuperMenuWindow {
                     menu.leave_file_preview(row_entry, row);
                     return;
                 }
+                if menu.favorite_cursor.take().is_some() { cx.notify(); }
                 // The hub's own file list never opens or closes submenus on
                 // hover; the disclosure button and right-click are explicit.
                 if menu.category == Category::Clipboard && index == 1 {
@@ -5073,6 +5196,8 @@ impl SuperMenuWindow {
 
     /// Pointer position when the menu opened, in overlay DIPs.
     fn overlay_anchor(&self) -> (f32, f32) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if let Some(opening) = &self.opening { return opening.point; }
         let scale_x = self.state["hostDpiScaleX"].as_f64().unwrap_or(1.0).max(0.1);
         let scale_y = self.state["hostDpiScaleY"].as_f64().unwrap_or(1.0).max(0.1);
         (
@@ -5099,6 +5224,12 @@ impl SuperMenuWindow {
             StripMode::Hidden => 0.0,
             mode => strip_width(&self.visible_categories, mode == StripMode::Icons),
         };
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.opening.is_some() {
+            // Keep the strip in place across tabs, leaving room for the
+            // clipboard preview even when invoked from the bottom toolbar.
+            return category_layout(self.overlay_anchor(), size, Some(10), CLIPBOARD_PANEL_SIZE, width);
+        }
         category_layout(self.overlay_anchor(), size, self.state["style"]["showMenuLocation"].as_i64(), self.opening_size, width)
     }
 
@@ -5375,6 +5506,7 @@ impl SuperMenuWindow {
             }));
         for category in self.visible_categories.iter().copied() {
             let active = category == self.category;
+            let tab_key = self.session.clone();
             let mut tab = rsx! {
                 <div flex flex_none items_center gap={px(STRIP_LABEL_GAP)} h={px(STRIP_TAB_HEIGHT)}
                     rounded={px(7.0)} cursor_pointer />
@@ -5389,6 +5521,7 @@ impl SuperMenuWindow {
                     cx.stop_propagation();
                 }))
                 .on_click(cx.listener(move |menu, _, _, cx| {
+                    if !menu.render_current(&tab_key, presentation) || (LIST_COPY && menu.category == category) { return; }
                     menu.category_wheel.clear_pending();
                     menu.change_category(category, cx);
                 }))
@@ -5397,6 +5530,7 @@ impl SuperMenuWindow {
                     menu.content_pointer();
                     cx.stop_propagation();
                     menu.category_wheel.clear_pending();
+                    if LIST_COPY { return; }
                     menu.open_settings();
                     if menu.category != category {
                         menu.change_category(category, cx);
@@ -5419,7 +5553,16 @@ impl SuperMenuWindow {
             pill = pill.child(tab);
         }
         pill.child(rsx! { <div flex_none w={px(1.0)} h={px(18.0)} mx={px(4.0)} bg={color(&t.border)} /> })
-            .child(self.settings_gear(cx))
+            .child(if LIST_COPY {
+                rsx! {
+                    <div id={"super-close"} flex flex_none items_center justify_center
+                        size={px(STRIP_GEAR)} rounded={px(7.0)} cursor_pointer />
+                }.hover(move |style| style.bg(hover))
+                    .children(self.icon("close", 16.0))
+                    .on_hover(self.hint_button(None, tr("关闭", "Close"), cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|menu, _, _, cx| menu.dismiss(cx))).into_any_element()
+            } else { self.settings_gear(cx) })
             .into_any_element()
     }
 
@@ -5773,12 +5916,22 @@ impl SuperMenuWindow {
     /// One history row. Images lead with a thumbnail, files with their names,
     /// links with their domain and text with up to two lines of content; raw
     /// image file names are never the row title.
+    fn clip_matches(&self, session: &Option<SessionKey>, presentation: u64, index: usize, id: &str) -> bool {
+        !self.busy && self.category == Category::Clipboard && self.render_current(session, presentation)
+            && !id.is_empty() && self.clips.get(index).and_then(|item| item["id"].as_str()) == Some(id)
+    }
+
     fn clip_row(&self, index: usize, item: &Value, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let presentation = self.value_presentation;
+        let key = self.session.clone();
+        let hover_key = key.clone();
+        let id = text(item, "id");
+        let hover_id = id.clone();
         let t = self.tokens.theme(self.dark);
         let muted = color(&t.text_muted);
         let hover = color(&t.hover);
         let row_view = clip_row_view(item);
-        let thumb = clip_thumb_source(item)
+        let thumb = readable_thumbnail(item)
             .map(|_| self.clip_thumbs.get(&text(item, "id")).and_then(Option::as_ref));
         let mut title = row_view.title;
         if let (Some(Some(thumb)), "ImageClipItem") = (&thumb, item["kind"].as_str().unwrap_or("")) {
@@ -5823,17 +5976,19 @@ impl SuperMenuWindow {
             .px(px(8.0))
             .py(px(6.0))
             .rounded(px(6.0))
-            .cursor_pointer()
+            .when(!LIST_COPY || supports_list_copy(item), |row| row.cursor_pointer())
             .on_hover(cx.listener(move |menu, hovered, _, cx| {
-                if *hovered && menu.selected != index {
+                if *hovered && menu.selected != index && menu.clip_matches(&hover_key, presentation, index, &hover_id) {
                     menu.selected = index;
                     menu.load_clip_preview(cx);
                     cx.notify();
                 }
             }))
             .on_click(cx.listener(move |menu, _, _, cx| {
+                if !menu.clip_matches(&key, presentation, index, &id) { return; }
                 menu.selected = index;
-                menu.clip_action("paste", cx);
+                if LIST_COPY { menu.load_clip_preview(cx); cx.notify(); }
+                menu.activate(cx);
             }))
             .child(leading)
             .child(
@@ -5895,7 +6050,7 @@ impl SuperMenuWindow {
             .filter_map(|item| {
                 let id = text(item, "id");
                 (!self.clip_thumbs.contains_key(&id))
-                    .then(|| clip_thumb_source(item).map(|source| (id, source)))
+                    .then(|| readable_thumbnail(item).map(|source| (id, source)))
                     .flatten()
             })
             .take(6)
@@ -5913,14 +6068,11 @@ impl SuperMenuWindow {
                     wanted
                         .into_iter()
                         .map(|(id, source)| {
-                            let thumb = load_key
-                                .is_current(&host)
-                                .then(|| match &source {
-                                    ClipThumbSource::Clip => host.image_bytes(&id).ok(),
-                                    ClipThumbSource::Path(path) => host.local_image_bytes(path),
-                                })
-                                .flatten()
-                                .and_then(|(bytes, _)| hub_thumbnail(bytes));
+                            let thumb = load_key.read(&host, || Ok(match &source {
+                                ClipThumbSource::Clip => host.image_bytes(&id).ok(),
+                                ClipThumbSource::Path(path) if !LIST_COPY => host.local_image_bytes(path),
+                                _ => None,
+                            })).ok().flatten().and_then(|(bytes, _)| hub_thumbnail(bytes));
                             (id, thumb)
                         })
                         .collect::<Vec<_>>()
@@ -6099,7 +6251,7 @@ impl SuperMenuWindow {
                     .child(self.keycap("↓", false))
                     .child(tr("选择", "Select"))
                     .child(self.keycap("Enter", false).ml(px(6.0)))
-                    .child(tr("粘贴", "Paste"))
+                    .child(primary_clip_label())
                     .child(self.keycap("Esc", false).ml(px(6.0)))
                     .child(tr("关闭", "Close")),
             );
@@ -6171,7 +6323,7 @@ impl SuperMenuWindow {
                 .overflow_y_scroll()
                 .text_size(px(13.0))
                 .line_height(px(21.0));
-            if kind == "FileClipItem" {
+            if !LIST_COPY && kind == "FileClipItem" {
                 preview = preview.gap(px(1.0)).px(px(8.0)).py(px(8.0));
                 let files = self
                     .columns
@@ -6254,6 +6406,10 @@ impl SuperMenuWindow {
                 preview = preview.text_color(muted).child(tr("加载中…", "Loading…"));
             }
 
+            let key = self.session.clone();
+            let presentation = self.value_presentation;
+            let index = self.selected;
+            let preview_only = LIST_COPY && !supports_list_copy(item);
             let disabled = self.busy || self.clips.is_empty();
             let accent = color(&t.accent);
             let mut actions = div()
@@ -6266,10 +6422,17 @@ impl SuperMenuWindow {
                 .border_t_1()
                 .border_color(color(&t.border))
                 .bg(color(&t.surface))
-                .opacity(if disabled { 0.5 } else { 1.0 })
-                .child(
+                .opacity(if disabled { 0.5 } else { 1.0 });
+            if preview_only {
+                detail = detail.child(head).child(preview).child(actions.child(
+                    div().text_size(px(12.0)).text_color(muted)
+                        .child(tr("此类型仅支持预览", "Preview only for this type")),
+                ));
+                return hub.child(list).child(detail).into_any_element();
+            }
+            actions = actions.child(
                     div()
-                        .id("super-clip-paste")
+                        .id(if LIST_COPY { "super-clip-copy" } else { "super-clip-paste" })
                         .flex()
                         .flex_none()
                         .items_center()
@@ -6284,60 +6447,71 @@ impl SuperMenuWindow {
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .cursor_pointer()
                         .hover(move |style| style.bg(accent.opacity(0.88)))
-                        .children(self.tinted_icon("paste", 14.0, gpui::white()))
-                        .child(tr("粘贴", "Paste"))
+                        .children(self.tinted_icon(primary_clip_command(), 14.0, gpui::white()))
+                        .child(primary_clip_label())
                         .child(self.keycap("Enter", true))
-                        .on_click(cx.listener(|menu, _, _, cx| menu.clip_action("paste", cx))),
+                        .on_click(cx.listener(move |menu, _, _, cx| {
+                            if menu.selected == index && menu.clip_matches(&key, presentation, index, &id) {
+                                menu.activate(cx);
+                            }
+                        })),
                 );
-            let mut entries = vec![("copy", "copy", tr("复制", "Copy"))];
-            if !matches!(kind, "FileClipItem" | "ImageClipItem")
-                && !row_text(item).trim().is_empty()
-                && row_text(item).trim() != "…"
-            {
-                entries.push(("simulate", "keyboard", tr("模拟输入", "Type text")));
-            }
-            if let Some(provider) = selected_pin_provider(item, self.pin_provider, self.host.capture_enabled()) {
-                entries.push(("pin", "pin", crate::overlay::actions::pin_label(provider)));
-            }
-            if open_target(item).is_some() {
-                entries.push(("open", "open-panel", tr("打开", "Open")));
-            }
-            for (action, icon, label) in entries {
+            if LIST_COPY {
                 actions = actions.child(
+                    div().text_size(px(11.0)).text_color(muted)
+                        .child(tr("复制后按 ⌘V 粘贴", "Press ⌘V to paste after copying")),
+                );
+            } else {
+                let mut entries = vec![("copy", "copy", tr("复制", "Copy"))];
+                if !matches!(kind, "FileClipItem" | "ImageClipItem")
+                    && !row_text(item).trim().is_empty()
+                    && row_text(item).trim() != "…"
+                {
+                    entries.push(("simulate", "keyboard", tr("模拟输入", "Type text")));
+                }
+                if let Some(provider) = selected_pin_provider(item, self.pin_provider, self.host.capture_enabled()) {
+                    entries.push(("pin", "pin", crate::overlay::actions::pin_label(provider)));
+                }
+                if open_target(item).is_some() {
+                    entries.push(("open", "open-panel", tr("打开", "Open")));
+                }
+                for (action, icon, label) in entries {
+                    actions = actions.child(
+                        div()
+                            .id(SharedString::from(format!("super-clip-{action}")))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(color(&t.text_secondary))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .children(self.tinted_icon(icon, 14.0, color(&t.text_secondary)))
+                            .child(label)
+                            .on_click(cx.listener(move |menu, _, _, cx| menu.clip_action(action, cx))),
+                    );
+                }
+                let danger = color(&t.error);
+                actions = actions.child(div().flex_1()).child(
                     div()
-                        .id(SharedString::from(format!("super-clip-{action}")))
+                        .id("super-clip-delete")
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.0))
-                        .h(px(28.0))
-                        .px(px(10.0))
+                        .justify_center()
+                        .size(px(28.0))
                         .rounded(px(6.0))
-                        .text_size(px(12.0))
-                        .text_color(color(&t.text_secondary))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .children(self.tinted_icon(icon, 14.0, color(&t.text_secondary)))
-                        .child(label)
-                        .on_click(cx.listener(move |menu, _, _, cx| menu.clip_action(action, cx))),
+                        .hover(move |style| style.bg(danger.opacity(0.12)))
+                        .on_hover(self.hint_button(None, tr("删除", "Delete"), cx))
+                        .children(self.tinted_icon("delete", 14.0, muted))
+                        .on_click(cx.listener(|menu, _, _, cx| menu.clip_action("delete", cx))),
                 );
             }
-            let danger = color(&t.error);
-            actions = actions.child(div().flex_1()).child(
-                div()
-                    .id("super-clip-delete")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(28.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(danger.opacity(0.12)))
-                    .on_hover(self.hint_button(None, tr("删除", "Delete"), cx))
-                    .children(self.tinted_icon("delete", 14.0, muted))
-                    .on_click(cx.listener(|menu, _, _, cx| menu.clip_action("delete", cx))),
-            );
             detail = detail.child(head).child(preview).child(actions);
         } else {
             detail = detail
@@ -6511,13 +6685,15 @@ impl SuperMenuWindow {
 
 impl Render for SuperMenuWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.request_bookmark_sources(cx);
+        if !LIST_COPY { self.request_bookmark_sources(cx); }
         self.column_rects.borrow_mut().clear();
         self.hint_rect.set(None);
         self.bind_native_keyboard();
-        self.request_node_icons(cx);
-        self.request_bookmark_icons(cx);
-        self.request_window_thumbs(cx);
+        if !LIST_COPY {
+            self.request_node_icons(cx);
+            self.request_bookmark_icons(cx);
+            self.request_window_thumbs(cx);
+        }
         window.set_window_title(tr("EaClip · 超级菜单", "EaClip · Super menu"));
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
@@ -6705,7 +6881,7 @@ impl Render for SuperMenuWindow {
                     cx.stop_propagation();
                 }
             }));
-        if self.session.is_none() {
+        if self.session.is_none() || (LIST_COPY && !self.session.as_ref().is_some_and(|key| self.current(key))) {
             return root;
         }
         // One hit-test surface at a time. Neither cascades, hover cards,
