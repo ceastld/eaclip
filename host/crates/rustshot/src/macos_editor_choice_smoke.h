@@ -54,7 +54,19 @@ static int rseSmokeChoicePanels(id source) {
 
         [v setFrameSize:NSMakeSize(400,760)];
         v.tool = RSEHighlight;
-        if (!open(RSEBarStroke) || !option(0).selectedTool || option(1).tag != RSEBarStraight) return 4374;
+        // Distinguish a missing toolbar target from a placement failure or
+        // an incorrectly selected row, including which host presented it.
+        int base = v.overlay ? 4400 : 4420;
+        RSEBarButton *stroke = field(RSEBarStroke);
+        if (!stroke || stroke.hidden) return base;
+        if (!stroke.enabled || bar.flyout || bar.properties.hidden) return base+1;
+        if (![[stroke.cell representedObject] isEqual:v.annotationContext]) return base+2;
+        if (NSIsEmptyRect([v propertyPopupFrame:stroke kind:RSEPopupChoice])) return base+3;
+        if (!send(stroke) || bar.flyoutOwner != stroke || !bar.flyout) return base+4;
+        if (![v currentPropertyPopup:bar.flyout]) return base+5;
+        if (bar.flyout.propertyKind != RSEPopupChoice || bar.flyout.subviews.count != 2) return base+6;
+        if (!option(0) || !option(1)) return base+7;
+        if (!option(0).selectedTool || option(1).tag != RSEBarStraight) return 4374;
         [v keyDown:rseSmokeReturn(125,0,NO)];
         if (!option(1).keyboardFocus || !option(0).selectedTool || option(1).selectedTool) return 4375;
         [v keyDown:rseSmokeReturn(36,0,NO)];

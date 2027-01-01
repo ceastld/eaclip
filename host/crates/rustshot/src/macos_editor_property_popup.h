@@ -7,7 +7,10 @@
 - (NSRect)propertyPopupFrame:(NSButton *)anchor kind:(uint32_t)kind {
     RSEStrip *bar = self.captureBar;
     NSRect p = bar.frame, a = bar.properties.frame;
-    NSPoint center = [anchor convertPoint:NSMakePoint(NSMidX(anchor.bounds),NSMidY(anchor.bounds)) toView:self];
+    // Property buttons are direct children of the flipped strip. Use its
+    // logical frame throughout, including during a window resize.
+    if (anchor.superview != bar.properties || bar.properties.superview != self) return NSZeroRect;
+    NSPoint center = NSMakePoint(NSMinX(a)+NSMidX(anchor.frame),NSMinY(a)+NSMidY(anchor.frame));
     float main[] = {p.origin.x,p.origin.y,p.size.width,p.size.height};
     float properties[] = {a.origin.x,a.origin.y,a.size.width,a.size.height};
     float out[4];

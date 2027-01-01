@@ -65,6 +65,7 @@
         row.glyphSize = rect[7];
         row.tag = entry.tag;
         row.bordered = NO;
+        row.imagePosition = NSImageLeft;
         row.refusesFirstResponder = YES;
         row.compact = YES;
         row.enabled = entry.enabled;
@@ -79,7 +80,7 @@
             row.image = rseSharedIcon(@(i ? RSEBarLineDash : RSEBarLineSolid));
         } else {
             row.title = entry.title;
-            row.image = entry.image;
+            row.image = rseSharedIcon(@(entry.tag)) ?: entry.image;
         }
         row.accessibilityLabel = row.title;
         row.toolTip = entry.toolTip ?: entry.title;
