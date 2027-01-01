@@ -38,18 +38,18 @@ bool ec_quick_panel_row(uint64_t session, uint64_t revision, uint32_t index,
 void ec_quick_panel_language(uint64_t session, bool english);
 bool ec_quick_panel_contains_pointer(uint64_t session);
 void ec_quick_panel_image(uint64_t session, uint32_t index, const uint8_t *png, size_t len);
+// Page callbacks can request another preview of the same row only.
+typedef bool (*ECQuickPageRequest)(uint64_t session, uint32_t index, size_t page);
 // Only for a user-expanded file row. Borrowed unpremultiplied RGBA or NULL
 // to revoke this preview without changing the file selection.
-void ec_quick_panel_file(uint64_t session, uint32_t index, uint32_t width, uint32_t height,
-                         const uint8_t *rgba, size_t len);
+void ec_quick_panel_file(uint64_t session, uint32_t index, size_t page, uint32_t width, uint32_t height,
+                         const uint8_t *rgba, size_t len, ECQuickPageRequest request);
 // Session zero retires the tool in whichever gesture is currently visible.
 void ec_quick_panel_disable_pin(uint64_t session);
 void ec_quick_panel_rich(uint64_t session, uint32_t index, const uint8_t *runs, size_t len);
-// Text is borrowed for this call. The page callback carries no pointers to
-// Rust data and requests a preview only, never a new row or an action.
-typedef bool (*ECQuickTextRequest)(uint64_t session, uint32_t index, size_t page);
+// Text is borrowed for this call.
 void ec_quick_panel_text(uint64_t session, uint32_t index, size_t page, size_t pages,
-                         const uint8_t *text, size_t len, ECQuickTextRequest request);
+                         const uint8_t *text, size_t len, ECQuickPageRequest request);
 void ec_quick_panel_close(uint64_t session);
 
 #ifdef __cplusplus

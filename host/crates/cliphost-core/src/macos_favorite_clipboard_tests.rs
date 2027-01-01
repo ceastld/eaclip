@@ -107,6 +107,148 @@ fn png(value: u8) -> Vec<u8> {
     data.into_inner()
 }
 
+fn panel_fixture(host: &HostState, folder: &str) {
+    let mut inner = host.inner.lock();
+    inner.panel_hwnd = 202;
+    inner.panel_web_view_ready = true;
+    inner.ui.panel_visible = true;
+    inner.ui.panel_folder_id = Some(folder.into());
+    inner.ui.panel_spa_overlay_open = true;
+    // The independent panel does not own the hidden clipboard window.
+    inner.window_visible = false;
+    inner.clipboard_web_view_ready = false;
+}
+
+fn panel_plan(
+    host: &HostState,
+    board: &Board,
+    version: i64,
+    folder: &str,
+    text: bool,
+) -> Result<MacClipboardFavorite, String> {
+    let selection = Selection::panel(
+        host,
+        host.capture_native_picker_window(202)?,
+        folder,
+        &host.favorite_drag_revision()?,
+    )?;
+    host.read_favorite_clipboard(FavoriteBoard::private(board.0), version, selection, text)
+}
+
+#[test]
+fn macos_panel_clipboard_draft_waits_for_user_and_preserves_the_edited_text_once() {
+    fn shared<T: Send + Sync>() {}
+    shared::<MacClipboardFavorite>();
+    let (_root, host, board) = fixture();
+    let folder = host.favor_folder_create(&json!({"title":"Panel"})).unwrap();
+    let id = folder["id"].as_str().unwrap();
+    let wrong_window = host.capture_native_picker_window(101).unwrap();
+    let version = board.set(&png(2), &[], false, None);
+    let baseline = host.favorite_drag_revision().unwrap();
+    panel_fixture(&host, id);
+    assert!(Selection::panel(&host, wrong_window, id, &baseline).is_err());
+    assert!(panel_plan(&host, &board, version, "wrong", true).is_err());
+    assert!(host.macos_prepare_panel_clipboard(
+        host.capture_native_picker_window(202).unwrap(), id, &baseline, version, true
+    ).is_err(), "tests must never select the general pasteboard");
+    // The protected text reader supplies the draft separately. Only its
+    // confirmed edits may reach SQLite, never media from this private board.
+    let draft = panel_plan(&host, &board, version, id, true).unwrap();
+    assert_eq!((draft.kind(), draft.count()), ("text", 0));
+    assert!(host.macos_commit_clipboard_favorite(draft).is_err());
+    let draft = panel_plan(&host, &board, version, id, true).unwrap();
+    assert!(host.macos_commit_panel_clipboard_text(&draft, "  ".into()).is_err());
+    assert!(host.macos_commit_panel_clipboard_text(&draft, "a\0b".into()).is_err());
+    assert!(host.macos_commit_panel_clipboard_text(&draft, "🦀".repeat(51201)).is_err());
+    assert_eq!(host.favorite_drag_revision().unwrap(), baseline);
+    let body = "  changed 甲 🦀\n第二行  ";
+    let reply = host.macos_commit_panel_clipboard_text(&draft, body.into()).unwrap();
+    assert!(host.macos_commit_panel_clipboard_text(&draft, "again".into()).is_err());
+    let value = host.store().lock().get_favor(reply["createdIds"][0].as_str().unwrap()).unwrap();
+    assert_eq!(value.kind, ClipKind::TextClipItem);
+    assert_eq!(value.parent_id.as_deref(), Some(id));
+    assert_eq!(value.body_text.as_deref(), Some(body));
+    assert!(value.source_clip_id.is_none());
+    assert!(host.store().lock().list_clips().unwrap().is_empty());
+    assert!(published(&host).is_empty());
+}
+
+#[test]
+fn macos_panel_clipboard_private_media_save_images_and_finder_references() {
+    let (root, host, board) = fixture();
+    let folder = host.favor_folder_create(&json!({"title":"Here"})).unwrap();
+    let id = folder["id"].as_str().unwrap();
+    panel_fixture(&host, id);
+    let version = board.set(&png(5), &png(6), false, None);
+    let checked = || host.macos_check_clipboard_favorite(panel_plan(&host, &board, version, id, false).unwrap()).unwrap();
+    drop(checked());
+    assert!(published(&host).is_empty());
+    let images = checked();
+    assert_eq!((images.kind(), images.count()), ("image", 2));
+    assert!(host.macos_commit_panel_clipboard_text(&images, "wrong".into()).is_err());
+    let result = host.macos_commit_clipboard_favorite(images).unwrap();
+    assert_eq!(result["count"], 2);
+    assert_eq!(json!(host.store().lock().get_favor(id).unwrap().children), result["createdIds"]);
+    assert_eq!(published(&host).len(), 2);
+    let detached = crate::panel::DETACHED_ORPHANS_FOLDER_ID;
+    panel_fixture(&host, detached);
+    let path = root.path().join("reference.jpg");
+    fs::write(&path, b"file only").unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let version = board.set(url.as_str().as_bytes(), &[], true, None);
+    let plan = panel_plan(&host, &board, version, detached, false).unwrap();
+    let checked = host.macos_check_clipboard_favorite(plan).unwrap();
+    assert_eq!((checked.kind(), checked.count()), ("file", 1));
+    let saved = host.macos_commit_clipboard_favorite(checked).unwrap();
+    let row = host.store().lock().get_favor(saved["createdIds"][0].as_str().unwrap()).unwrap();
+    assert!(row.parent_id.is_none());
+    assert_eq!(row.file_paths, [path.to_str().unwrap()]);
+    assert_eq!(published(&host).len(), 2);
+    assert!(host.store().lock().list_clips().unwrap().is_empty());
+    assert!(FavoriteBoard::private(board.0).current(version));
+}
+
+#[test]
+fn macos_panel_clipboard_rejects_retired_folder_window_policy_and_replaced_contents() {
+    let (_root, host, board) = fixture();
+    let folder = host.favor_folder_create(&json!({"title":"Here"})).unwrap();
+    let id = folder["id"].as_str().unwrap();
+    panel_fixture(&host, id);
+    let baseline = host.favorite_drag_revision().unwrap();
+    let concealed = board.set(&png(7), &[], false, Some("org.nspasteboard.ConcealedType"));
+    assert!(panel_plan(&host, &board, concealed, id, false).is_err());
+    let version = board.set(&png(3), &[], false, None);
+    assert!(panel_plan(&host, &board, concealed, id, true).is_err());
+    for change in ["folder", "hide", "dialog", "window", "input", "mask", "presentation"] {
+        panel_fixture(&host, id);
+        let raw = panel_plan(&host, &board, version, id, false).unwrap();
+        let plan = host.macos_check_clipboard_favorite(raw).unwrap();
+        let result = plan.save(&host, || {
+            let mut inner = host.inner.lock();
+            match change {
+                "folder" => inner.ui.panel_folder_id = Some("gone".into()),
+                "hide" => inner.ui.panel_visible = false,
+                "dialog" => inner.ui.panel_spa_overlay_open = false,
+                "window" => inner.chrome_input_epochs[1].window += 1,
+                "input" => inner.chrome_input_epochs[1].list += 1,
+                "mask" => inner.macos_mask_epoch += 1,
+                _ => inner.chrome_presentation_epochs[1] += 1,
+            }
+        });
+        assert!(result.is_err(), "{change}");
+        assert_eq!(host.favorite_drag_revision().unwrap(), baseline);
+        assert!(published(&host).is_empty());
+    }
+    let draft = panel_plan(&host, &board, version, id, true).unwrap();
+    let replacement = board.set(&png(8), &[], false, None);
+    assert!(host.macos_commit_panel_clipboard_text(&draft, "expired".into()).is_err());
+    let draft = panel_plan(&host, &board, replacement, id, true).unwrap();
+    host.favor_folder_create(&json!({"title":"Changed"})).unwrap();
+    assert!(host.macos_commit_panel_clipboard_text(&draft, "stale".into()).is_err());
+    assert!(host.store().lock().get_favor(id).unwrap().children.is_empty());
+    assert!(published(&host).is_empty());
+}
+
 #[test]
 fn macos_collect_text_draft_opens_once_and_waits_for_confirmation() {
     let (_root, host, _board) = fixture();

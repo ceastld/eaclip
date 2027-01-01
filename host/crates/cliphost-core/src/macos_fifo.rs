@@ -21,10 +21,10 @@ const BUSY: crate::i18n::Text = crate::i18n::Text(
 pub(super) struct Entry {
     pub(super) id: String,
     revision: blake3::Hash,
-    // Only a Finder image explicitly inspected in Quick Paste binds a file
-    // version. Ordinary file queues keep their existing path semantics.
+    // Pin versions only for Finder images explicitly inspected in Quick
+    // Paste. Indices refer to the original list, including non-image files.
     #[cfg(target_os = "macos")]
-    pub(super) previewed_file: Option<macos_local_paths::Stamp>,
+    pub(super) previewed_files: Vec<(usize, macos_local_paths::Stamp)>,
 }
 
 impl Entry {
@@ -57,7 +57,7 @@ impl Entry {
             id: record.id.clone(),
             revision: hasher.finalize(),
             #[cfg(target_os = "macos")]
-            previewed_file: None,
+            previewed_files: Vec::new(),
         })
     }
 
@@ -69,10 +69,8 @@ impl Entry {
         // Step::load calls this on the worker both before preparing the
         // pasteboard and after the AX checks. Never reopen image contents.
         #[cfg(target_os = "macos")]
-        if let Some(stamp) = &self.previewed_file {
-            let [path] = record.file_paths.as_slice() else {
-                return Err(CHANGED.get().into());
-            };
+        for (member, stamp) in &self.previewed_files {
+            let path = record.file_paths.get(*member).ok_or(CHANGED.get())?;
             stamp.verify(Path::new(path)).map_err(|_| CHANGED.get())?;
         }
         Ok(())
@@ -440,7 +438,7 @@ mod native {
             item.usage_count = usage.usage_count;
             item.last_access = usage.last_use_time;
             let mut entry = Entry::new(&item).ok()?;
-            entry.previewed_file = self.entry.previewed_file.clone();
+            entry.previewed_files.clone_from(&self.entry.previewed_files);
             Some(entry)
         }
 

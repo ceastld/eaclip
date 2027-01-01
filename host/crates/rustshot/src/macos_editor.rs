@@ -2,6 +2,9 @@
 //! use the same top-left, half-open physical pixel coordinates as RustShot.
 pub use crate::macos_table::recognize_table;
 use crate::{
+    crop_resize::{
+        crop_corner_aspect, crop_edges, crop_outside_edges, crop_resize, crop_resize_inside_point,
+    },
     geometry::{aspect_point, pen_line_point, snap_angle, Point, Rect},
     image_tool_geometry::ContentRect,
     save_options::{file_name, FilenameTemplate, SaveFormat, SaveMoment, DATE_FORMATS},
@@ -167,6 +170,106 @@ extern "C" fn rustshot_editor_wheel_crop(
 struct Endpoint {
     x: f64,
     y: f64,
+}
+
+// Stay within the range in which Point represents each physical pixel
+// exactly. Reject fractional, empty or off-canvas inputs at the ABI boundary.
+fn checked_crop(frame: Frame, canvas: Rect) -> Option<Rect> {
+    if canvas.width.max(canvas.height) > 1 << 24
+        || [frame.x, frame.y, frame.width, frame.height]
+            .iter()
+            .any(|&v| v.fract() != 0. || v < 0. || v > f64::from(1 << 24))
+    {
+        return None;
+    }
+    let crop = Rect {
+        x: frame.x as u32,
+        y: frame.y as u32,
+        width: frame.width as u32,
+        height: frame.height as u32,
+    };
+    crop.valid(canvas.width, canvas.height).then_some(crop)
+}
+
+impl Endpoint {
+    fn crop_point(self, canvas: Rect) -> Option<(i32, i32)> {
+        (self.x.is_finite() && self.y.is_finite()).then(|| {
+            (
+                self.x.clamp(0., canvas.width.into()).round() as i32,
+                self.y.clamp(0., canvas.height.into()).round() as i32,
+            )
+        })
+    }
+}
+
+#[no_mangle]
+extern "C" fn rustshot_editor_crop_edges(
+    frame: Frame,
+    down: Endpoint,
+    width: u32,
+    height: u32,
+    tolerance: f64,
+) -> u32 {
+    let canvas = Rect::full(width, height);
+    let (Some(crop), Some(p)) = (checked_crop(frame, canvas), down.crop_point(canvas)) else {
+        return 0;
+    };
+    if !tolerance.is_finite() || tolerance < 0. {
+        return 0;
+    }
+    let near = crop_edges(crop, p, tolerance.min(f64::from(width.max(height))) as f32);
+    u32::from(if near == 0 && !crop.contains(p) {
+        crop_outside_edges(crop, p)
+    } else {
+        near
+    })
+}
+
+#[no_mangle]
+extern "C" fn rustshot_editor_resize_crop(
+    frame: Frame,
+    edges: u32,
+    down: Endpoint,
+    current: Endpoint,
+    width: u32,
+    height: u32,
+    shift: bool,
+) -> Frame {
+    let canvas = Rect::full(width, height);
+    let (Some(crop), Some(start), Some(p)) = (
+        checked_crop(frame, canvas),
+        down.crop_point(canvas),
+        current.crop_point(canvas),
+    ) else {
+        return Frame::default();
+    };
+    if !matches!(edges, 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10) {
+        return Frame::default();
+    }
+    if start == p {
+        return frame; // A click in the dimmed area alone never expands the crop.
+    }
+    let edges = edges as u8;
+    // Starting just inside a border preserves the grab offset. Outside the
+    // selection the pointer itself is the new edge, even across the anchor.
+    let mut edge = if crop.contains(start) {
+        crop_resize_inside_point(crop, edges, start, p)
+    } else {
+        p
+    };
+    if shift && edges & 3 != 0 && edges & 12 != 0 {
+        edge = crop_corner_aspect(crop, edges, Point::from_tuple(edge), canvas).rounded();
+    }
+    let r = crop_resize(crop, edges, edge, canvas);
+    if !r.valid(width, height) {
+        return Frame::default();
+    }
+    Frame {
+        x: r.x.into(),
+        y: r.y.into(),
+        width: r.width.into(),
+        height: r.height.into(),
+    }
 }
 
 // AppKit supplies original image pixels. Snap a vector relative to zero so
@@ -861,6 +964,45 @@ mod tests {
         assert_eq!(
             rustshot_editor_snap(crop, start, Endpoint { x: 999., y: 72. }, 3),
             Endpoint { x: 170., y: 110. }
+        );
+    }
+
+    #[test]
+    fn shared_crop_resize_ffi_validates_inputs_and_keeps_clicks_stationary() {
+        let crop = Frame {
+            x: 80.,
+            y: 60.,
+            width: 160.,
+            height: 80.,
+        };
+        let down = Endpoint { x: 380., y: 140. };
+        let drag = |frame, mask, point| {
+            rustshot_editor_resize_crop(frame, mask, down, point, 400, 300, true)
+        };
+        assert_eq!(rustshot_editor_crop_edges(crop, down, 400, 300, 12.), 10);
+        assert_eq!(drag(crop, 10, down), crop);
+        let end = Endpoint { x: 360., y: 150. };
+        assert_eq!(
+            drag(crop, 10, end),
+            Frame {
+                width: 280.,
+                height: 140.,
+                ..crop
+            }
+        );
+        for bad in [0, 3, 7, 12, 16, u32::MAX] {
+            assert_eq!(drag(crop, bad, end), Frame::default());
+        }
+        for x in [f64::NAN, f64::INFINITY, -1., 1.25, 300.] {
+            let bad = Frame { x, ..crop };
+            assert_eq!(rustshot_editor_crop_edges(bad, down, 400, 300, 6.), 0);
+            assert_eq!(drag(bad, 10, end), Frame::default());
+        }
+        let bad = Endpoint { x: f64::NAN, ..end };
+        assert_eq!(drag(crop, 10, bad), Frame::default());
+        assert_eq!(
+            rustshot_editor_crop_edges(crop, down, 400, 300, f64::NAN),
+            0
         );
     }
 

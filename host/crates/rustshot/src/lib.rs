@@ -64,6 +64,8 @@ mod macos_pin_paragraph;
 mod macos_pin_title;
 #[cfg(any(windows, target_os = "macos"))]
 mod pin_title_rules;
+#[cfg(any(windows, target_os = "macos"))]
+mod pin_group_visibility;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -73,6 +75,8 @@ mod capture_image;
 use capture_image as capture;
 #[cfg(any(windows, target_os = "macos"))]
 mod crop_mask;
+#[cfg(any(windows, target_os = "macos"))]
+mod crop_resize;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_tools;
 #[cfg(any(windows, target_os = "macos"))]

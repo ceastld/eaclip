@@ -101,6 +101,20 @@ pub(super) struct Prepared {
     board: Board,
     version: i64,
     items: Vec<Item>,
+    #[cfg(test)]
+    expected_files: Vec<String>,
+}
+
+#[cfg(test)]
+impl PreparedClipboard {
+    // The normal write consumes the prepared payload and drops its private
+    // board. Check the actual AppKit items before that board is released.
+    pub(crate) fn expect_private_file_order(&mut self, paths: &[String]) {
+        let prepared = self.macos.as_mut().unwrap();
+        assert_ne!(prepared.board.0, 0);
+        assert!(!paths.is_empty());
+        prepared.expected_files = paths.to_vec();
+    }
 }
 
 fn prepare(build: impl FnOnce() -> Result<Vec<Item>, String>) -> Result<PreparedClipboard, String> {
@@ -139,6 +153,8 @@ fn prepare_on_board(
             board,
             version,
             items,
+            #[cfg(test)]
+            expected_files: Vec::new(),
         }),
     })
 }
@@ -579,6 +595,14 @@ impl Prepared {
             )
             .into()),
             _ => {
+                #[cfg(test)]
+                for (index, path) in self.expected_files.iter().enumerate() {
+                    let part = WritePart::new(index, FILE, path.as_bytes());
+                    assert!(
+                        unsafe { eaclip_write_test_matches(self.board.0, self.expected_files.len(), &part) },
+                        "unexpected file URL at pasteboard position {index}"
+                    );
+                }
                 #[cfg(not(test))]
                 clipboard::mark_macos_self_write(version);
                 Ok(version)
@@ -615,6 +639,7 @@ mod tests {
             board,
             version,
             items,
+            expected_files: Vec::new(),
         }
     }
 

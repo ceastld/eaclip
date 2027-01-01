@@ -94,6 +94,142 @@ static BOOL pinShowLocation(RSPinShelf *owner, RSPinPanel *pin) {
     return marker.visible;
 }
 
+// The direction matches pin_workspace.rs. A button is issued for the exact
+// filtered list it labels. Don't retain windows, content or OCR across refreshes.
+extern int32_t rustshot_pin_group_visibility(size_t members, size_t visible);
+
+@interface RSPinGroupMember : NSObject
+@property(nonatomic,weak) RSPinPanel *pin;
+@property(nonatomic) NSUInteger epoch;
+@property(nonatomic) BOOL visible;
+@end
+@implementation RSPinGroupMember
+@end
+
+@interface RSPinGroupButton : NSButton
+@property(nonatomic,weak) RSPinShelf *owner;
+@property(nonatomic) NSUInteger generation;
+@property(nonatomic) NSInteger group;
+@property(nonatomic) BOOL hidePins;
+@property(nonatomic,copy) NSArray<RSPinGroupMember *> *members;
+- (void)toggleGroup:(NSButton *)sender;
+@end
+
+static void pinUpdateGroupButton(RSPinShelf *owner) {
+    [owner.groupButton removeFromSuperview];
+    owner.groupButton = nil;
+    NSInteger group = pinOpenGroup(owner);
+    if (owner.pages.selectedSegment != 0 || group == AllPinGroups) return;
+    NSMutableArray<RSPinGroupMember *> *members = [NSMutableArray array];
+    NSUInteger visible = 0;
+    for (RSPinPanel *pin in owner.pins) {
+        if (pin.pinGroup != group) continue;
+        RSPinGroupMember *member = [RSPinGroupMember new];
+        member.pin = pin;
+        member.epoch = pin.contentEpoch;
+        member.visible = pin.visible;
+        if (member.visible) ++visible;
+        [members addObject:member];
+    }
+    int32_t direction = rustshot_pin_group_visibility(members.count,visible);
+    RSPinGroupButton *toggle = [[RSPinGroupButton alloc] initWithFrame:NSMakeRect(272,4,116,30)];
+    toggle.bezelStyle = NSBezelStyleRounded;
+    toggle.owner = owner;
+    toggle.group = group;
+    toggle.generation = owner.generation;
+    toggle.members = members;
+    toggle.hidePins = direction == 1;
+    toggle.title = toggle.hidePins ? label(@"隐藏本组",@"Hide Group") : label(@"原位显示本组",@"Show Group");
+    toggle.toolTip = label(@"只切换所选分组。只要还有可见贴图就先整组隐藏，再按原位置和缩放显示。",
+                           @"Hide the selected group if any pin is visible. Show the group in place with its original zoom.");
+    toggle.target = toggle;
+    toggle.action = @selector(toggleGroup:);
+    toggle.enabled = direction >= 0;
+    owner.groupButton = toggle;
+    [owner.manager.contentView addSubview:toggle];
+}
+
+@implementation RSPinGroupButton
+- (BOOL)current {
+    RSPinShelf *owner = self.owner;
+    if (!owner || owner != pinShelf || owner.groupButton != self || !owner.managerOpen ||
+        self.window != owner.manager || self.superview != owner.manager.contentView || self.hidden ||
+        owner.manager.miniaturized || owner.pages.selectedSegment != 0 ||
+        owner.openGroup.hidden || pinOpenGroup(owner) != self.group ||
+        owner.generation != self.generation) return NO;
+#ifdef RUSTSHOT_SMOKE
+    if (pinDirectFixture) return YES;
+#endif
+    return owner.manager.visible;
+}
+- (BOOL)ready {
+    RSPinShelf *owner = self.owner;
+    return self.current && !owner.confirming && !owner.batchActive && !owner.pending &&
+        !owner.recent.restoring && !owner.recent.terminating && !owner.manager.attachedSheet;
+}
+- (BOOL)validMember:(RSPinGroupMember *)member {
+    RSPinPanel *pin = member.pin;
+    if (!pin || pin.pinGroup != self.group || pin.contentEpoch != member.epoch ||
+        pin.visible != member.visible || pin.miniaturized || pin.finishingPin || pin.working ||
+        pin.input || pin.titleUI.field || pin.scan || pin.editingAccess || pin.attachedSheet ||
+        pin.comparison || pin.redacting || pin.privacy.current ||
+        ![pin.contentView isKindOfClass:RSPinCanvas.class]) return NO;
+    RSPinCanvas *view = (RSPinCanvas *)pin.contentView;
+    return !view.tool && !view.find && !view.readingRequest && !view.reading && !view.draggingCrop && !view.textTracking;
+}
+- (BOOL)preflight {
+    if (!self.ready || !self.members.count) return NO;
+    NSUInteger i = 0;
+    for (RSPinPanel *pin in self.owner.pins) {
+        if (pin.pinGroup != self.group) continue;
+        if (i >= self.members.count || self.members[i].pin != pin || ![self validMember:self.members[i]]) return NO;
+        ++i;
+    }
+    return i == self.members.count;
+}
+- (void)toggleGroup:(NSButton *)sender {
+    if (sender != self || !self.enabled || !self.current) return;
+    RSPinShelf *owner = self.owner;
+    self.enabled = NO;
+    if (![self preflight]) {
+        [owner renderList];
+        pinManagerNotice(owner,label(@"贴图已变化或正在操作、受保护，请检查本组。",
+                                     @"Group changed, busy or protected. Check the pins first."));
+        return;
+    }
+    pinEndLocation(owner);
+    // AppKit may deliver window callbacks during ordering. Check each
+    // remaining target and undo partial reveals, never re-show a hidden pin
+    // to roll back a failed hide. Neither path tiles, refits or unlocks pins.
+    BOOL complete = YES;
+    NSMutableArray<RSPinGroupMember *> *revealed = [NSMutableArray array];
+    @try {
+        for (RSPinGroupMember *member in self.members) {
+            RSPinPanel *pin = member.pin;
+            if (!self.ready || ![self validMember:member] || ![owner.pins containsObject:pin]) {
+                complete = NO;
+                break;
+            }
+            if (member.visible != self.hidePins) continue;
+            if (self.hidePins) [pin orderOut:nil];
+            else {
+                [revealed addObject:member];
+                [pin orderFrontRegardless];
+            }
+            if (pin.visible == self.hidePins) { complete = NO; break; }
+        }
+    } @catch (NSException *exception) { complete = NO; }
+    if (!complete) for (RSPinGroupMember *member in revealed) {
+        RSPinPanel *pin = member.pin;
+        if (pin.visible && pin.contentEpoch == member.epoch && pin.pinGroup == self.group &&
+            [owner.pins containsObject:pin]) [pin orderOut:nil];
+    }
+    if (!self.current) return;
+    [owner renderList];
+    if (!complete) pinManagerNotice(owner,label(@"未能切换整组，请检查贴图。",@"Could not switch every pin. Check the group."));
+}
+@end
+
 enum { RSPinRowLocate = 1, RSPinRowLock, RSPinRowThrough, RSPinRowGroup = 10 };
 
 @interface RSPinRowButton : NSButton

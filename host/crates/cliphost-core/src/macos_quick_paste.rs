@@ -340,12 +340,23 @@ mod native {
         access: Vec<Access>,
     }
 
+    struct FilePreview {
+        member: usize,
+        stamp: macos_local_paths::Stamp,
+        requested: AtomicBool,
+    }
+
     #[derive(Default)]
     struct Access {
         row_image: Option<macos_local_paths::Stamp>,
-        file: Option<macos_local_paths::Stamp>,
+        files: Vec<FilePreview>,
         reveal: Option<macos_local_paths::Stamp>,
-        requested: AtomicBool,
+    }
+
+    impl Access {
+        fn requested_files(&self) -> impl Iterator<Item = &FilePreview> {
+            self.files.iter().filter(|file| file.requested.load(Ordering::Acquire))
+        }
     }
 
     fn idle(inner: &HostInner) -> bool {
@@ -413,6 +424,17 @@ mod native {
                     if can_reveal_member(path) {
                         access.reveal = macos_local_paths::Stamp::read(pin).ok();
                     }
+                }
+                // The panel displays one base name per line. A hostile name
+                // must not shift the correspondence between lines and files.
+                if item.file_paths.iter().any(|path| {
+                    Path::new(path).file_name().and_then(|n| n.to_str()).is_none_or(|name| {
+                        name.is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                    })
+                }) {
+                    return Some(access);
+                }
+                for (member, (path, pin)) in item.file_paths.iter().zip(&pins).enumerate() {
                     if classify(path) == Some(Kind::Image)
                         && pin.metadata().is_ok_and(|m| {
                             m.is_file()
@@ -420,7 +442,9 @@ mod native {
                                     .contains(&m.len())
                         })
                     {
-                        access.file = macos_local_paths::Stamp::read(pin).ok();
+                        if let Ok(stamp) = macos_local_paths::Stamp::read(pin) {
+                            access.files.push(FilePreview { member, stamp, requested: AtomicBool::new(false) });
+                        }
                     }
                 }
                 true
@@ -550,7 +574,7 @@ mod native {
                     let mut access = eligible(&paths, &item).ok_or(CHANGED.get())?;
                     // Retain any file identity captured before arming. A
                     // queue preview must not acquire new Finder permissions.
-                    access.file = None;
+                    access.files.clear();
                     access.reveal = None;
                     let mut row = summary(&item).ok_or(CHANGED.get())?;
                     row.number = rows.len() as i32 + 1;
@@ -662,8 +686,8 @@ mod native {
 
         /// This explicit click never consumes the copy/paste operation. The
         /// original file identity remains binding even after collapsing it.
-        pub fn macos_quick_request_file(&self, session: &MacQuickSession, index: usize) -> bool {
-            session.request_file(self, index, pasteboard_version)
+        pub fn macos_quick_request_file(&self, session: &MacQuickSession, index: usize, page: usize) -> bool {
+            session.request_file(self, index, page, pasteboard_version)
         }
 
         /// Main thread. No file I/O, database access or blocking lock.
@@ -677,17 +701,18 @@ mod native {
             &self,
             session: &MacQuickSession,
             index: usize,
+            page: usize,
             current: impl Fn() -> bool,
         ) -> Option<(u32, u32, Vec<u8>)> {
             self.allow_local_preview().ok()?;
-            session.file_pixels(self, index, pasteboard_version, current)
+            session.file_pixels(self, index, page, pasteboard_version, current)
         }
 
         /// Worker only. Recheck an already visible snapshot without reading
         /// file contents or granting access to a replacement path.
-        pub fn macos_quick_file_unchanged(&self, session: &MacQuickSession, index: usize) -> bool {
+        pub fn macos_quick_file_unchanged(&self, session: &MacQuickSession, index: usize, page: usize) -> bool {
             self.allow_local_preview().is_ok()
-                && session.file_unchanged(self, index, pasteboard_version)
+                && session.file_unchanged(self, index, page, pasteboard_version)
         }
 
         /// Worker only, for an explicit Reveal click or armed slot. Unlike
@@ -1113,10 +1138,19 @@ mod native {
         pub fn can_preview_file(&self, index: usize) -> bool {
             self.queue_token().is_none() && !self.ticket.mask_sensitive
                 && !self.mask_sensitive
-                && self.access.get(index).is_some_and(|a| a.file.is_some())
+                && self.access.get(index).is_some_and(|a| !a.files.is_empty())
                 && self.rows.get(index).is_some_and(|row| {
                     row.kind == "FileClipItem" && !row.truncated && !row.preview_truncated
                 })
+        }
+
+        /// Ordered offsets within the original record. Only the row's
+        /// display labels and these offsets are shared with the panel.
+        pub fn file_preview_members(&self, index: usize) -> Vec<usize> {
+            if !self.can_preview_file(index) {
+                return Vec::new();
+            }
+            self.access[index].files.iter().map(|f| f.member).collect()
         }
 
         fn file_current(
@@ -1138,28 +1172,31 @@ mod native {
             &self,
             host: &HostState,
             index: usize,
+            page: usize,
             board: impl Fn() -> Option<i64>,
         ) -> bool {
             if !self.file_current(host, index, board) {
                 return false;
             }
-            self.access[index].requested.store(true, Ordering::Release);
+            let Some(file) = self.access[index].files.get(page) else { return false };
+            file.requested.store(true, Ordering::Release);
             true
         }
 
-        fn file_source(&self, host: &HostState, index: usize) -> Option<String> {
-            if !self.access.get(index)?.requested.load(Ordering::Acquire) {
+        fn file_source(&self, host: &HostState, index: usize, page: usize) -> Option<String> {
+            let file = self.access.get(index)?.files.get(page)?;
+            if !file.requested.load(Ordering::Acquire) {
                 return None;
             }
             let item = self.load_source(host, index).ok()?;
             crate::clipboard_payload::require_output_projection(&item).ok()?;
-            let [path] = item.file_paths.as_slice() else {
-                return None;
-            };
+            let path = item.file_paths.get(file.member)?;
+            let row = self.rows.get(index)?;
             if item.kind != ClipKind::FileClipItem
                 || self.storage_revisions.get(index)? != &storage_revision(&item)
                 || classify(path) != Some(Kind::Image)
-                || Path::new(path).file_name()?.to_str()? != self.rows.get(index)?.preview.as_str()
+                || item.file_paths.len() != usize::from(row.file_count)
+                || Path::new(path).file_name()?.to_str()? != row.preview.split('\n').nth(file.member)?
             {
                 return None;
             }
@@ -1184,18 +1221,16 @@ mod native {
             &self,
             host: &HostState,
             index: usize,
+            page: usize,
             board: impl Fn() -> Option<i64>,
         ) -> bool {
             if !self.file_worker_current(host, index, &board) {
                 return false;
             }
-            let Some(path) = self.file_source(host, index) else {
+            let Some(path) = self.file_source(host, index, page) else {
                 return false;
             };
-            self.access[index]
-                .file
-                .as_ref()
-                .is_some_and(|stamp| stamp.verify(Path::new(&path)).is_ok())
+            self.access[index].files[page].stamp.verify(Path::new(&path)).is_ok()
                 && self.file_worker_current(host, index, board)
         }
 
@@ -1203,6 +1238,7 @@ mod native {
             &self,
             host: &HostState,
             index: usize,
+            page: usize,
             board: impl Fn() -> Option<i64>,
             current: impl Fn() -> bool,
         ) -> Option<(u32, u32, Vec<u8>)> {
@@ -1210,9 +1246,9 @@ mod native {
             if !active() {
                 return None;
             }
-            let raw = self.file_source(host, index)?;
+            let raw = self.file_source(host, index, page)?;
             let path = Path::new(&raw);
-            let stamp = self.access[index].file.as_ref()?;
+            let stamp = &self.access[index].files.get(page)?.stamp;
             let pin = macos_local_paths::pin_paths(std::slice::from_ref(&raw), Some(false))
                 .ok()?
                 .pop()?;
@@ -1228,7 +1264,7 @@ mod native {
                 return None;
             }
             let pixels = decode::still_pixels(bytes, path, 640)?;
-            if !current() || !self.file_unchanged(host, index, &board) || !current() {
+            if !current() || !self.file_unchanged(host, index, page, &board) || !current() {
                 return None;
             }
             Some((pixels.width(), pixels.height(), pixels.into_raw()))
@@ -1322,11 +1358,10 @@ mod native {
                     }
                     for (handle, path) in handles.iter().zip(&item.file_paths) {
                         macos_local_paths::verify_pin(path, handle).map_err(|_| CHANGED.get())?;
-                        let access = &self.access[index];
-                        if access.requested.load(Ordering::Acquire)
-                            && Some(&macos_local_paths::Stamp::read(handle)?)
-                                != access.file.as_ref()
-                        {
+                    }
+                    for file in self.access[index].requested_files() {
+                        let handle = handles.get(file.member).ok_or(CHANGED.get())?;
+                        if macos_local_paths::Stamp::read(handle)? != file.stamp {
                             return Err(CHANGED.get().into());
                         }
                     }
@@ -1429,11 +1464,11 @@ mod native {
                 let access = eligible(&paths, &item).ok_or(CHANGED.get())?;
                 let mut entry = self.entries[position].clone();
                 let original = &self.access[position];
-                if original.requested.load(Ordering::Acquire) {
-                    if access.file.is_none() || access.file != original.file {
+                for file in original.requested_files() {
+                    if !access.files.iter().any(|f| f.member == file.member && f.stamp == file.stamp) {
                         return Err(CHANGED.get().into());
                     }
-                    entry.previewed_file = access.file;
+                    entry.previewed_files.push((file.member, file.stamp.clone()));
                 }
                 entries.push(entry);
             }
@@ -1696,6 +1731,10 @@ mod native {
         }
 
         fn file_fixture() -> (tempfile::TempDir, tempfile::TempDir, HostState, ClipRecord) {
+            finder_fixture(false)
+        }
+
+        fn finder_fixture(group: bool) -> (tempfile::TempDir, tempfile::TempDir, HostState, ClipRecord) {
             // Keep the isolated host under the required repository .tmp.
             // Only the synthetic Finder image needs a non-hidden directory.
             let (data, host) = fixture();
@@ -1717,6 +1756,15 @@ mod native {
             let mut item = ClipRecord::new_text("", "fixture");
             item.kind = ClipKind::FileClipItem;
             item.file_paths = vec![path.to_string_lossy().into_owned()];
+            if group {
+                let other = root.path().join("second");
+                std::fs::create_dir(&other).unwrap();
+                let twin = other.join(path.file_name().unwrap());
+                image::RgbaImage::new(8, 13).save(&twin).unwrap();
+                let notes = root.path().join("notes.txt");
+                std::fs::write(&notes, "notes").unwrap();
+                item.file_paths = [notes, path, other, twin].map(|p| p.to_string_lossy().into_owned()).to_vec();
+            }
             host.store().lock().insert_clip(&item, true).unwrap();
             (root, data, host, item)
         }
@@ -1736,7 +1784,7 @@ mod native {
                 assert_eq!(session.row_actions(0), [3, 0]);
                 assert_eq!(session.row_actions(1), [0, 0]);
                 assert!(session.can_reveal_file(0));
-                assert!(!session.access[0].requested.load(Ordering::Acquire));
+                assert_eq!(session.access[0].requested_files().count(), 0);
                 assert!(host.macos_quick_reveal(&session, 0, Instant::now()).is_err());
                 let mut calls = 0;
                 session.reveal_with(&host, 0, Instant::now(), board, || {}, |command| {
@@ -1800,6 +1848,81 @@ mod native {
         }
 
         #[test]
+        fn macos_quick_file_group_pages_use_original_indices_and_publish_all_files() {
+            let (_root, _data, host, item) = finder_fixture(true);
+            let (mut prepared, version) = private_search_record(&item).unwrap();
+            prepared.expect_private_file_order(&item.file_paths);
+            let session = open(&host, version);
+            let board = || Some(version);
+            assert_eq!(session.file_preview_members(0), [1, 3]);
+            assert_eq!(session.rows[0].file_count, 4);
+            assert!(!session.can_reveal_file(0));
+            assert!(!session.request_file(&host, 0, 2, board));
+            assert!(!session.request_file(&host, 0, 1, || Some(version + 1)));
+            assert!(session.request_file(&host, 0, 1, board));
+            assert!(session.file_pixels(&host, 0, 0, board, || true).is_none());
+            assert!(session.file_pixels(&host, 0, 1, board, || false).is_none());
+            let (w, h, _) = session.file_pixels(&host, 0, 1, board, || true).unwrap();
+            assert_eq!((w, h), (8, 13));
+            assert_eq!(session.access[0].requested_files().count(), 1);
+            assert!(session.request_file(&host, 0, 0, board));
+            let (w, h, _) = session.file_pixels(&host, 0, 0, board, || true).unwrap();
+            assert_eq!((w, h), (640, 12));
+            let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
+            session.claim(&host, 0, true).unwrap();
+            assert_eq!(session.load(&host, 0).unwrap().file_paths, item.file_paths);
+            session.publish(&host, 0, Instant::now(), prepared, &handles, None).unwrap();
+        }
+
+        #[test]
+        fn macos_quick_file_group_guards_previously_viewed_images_after_switch_and_queue() {
+            for queued in [false, true] {
+                let (_root, _data, host, item) = finder_fixture(true);
+                let (prepared, version) = private_search_record(&item).unwrap();
+                let board = || Some(version);
+                let session = open(&host, version);
+                for page in [1, 0] {
+                    assert!(session.request_file(&host, 0, page, board));
+                    assert!(session.file_pixels(&host, 0, page, board, || true).is_some());
+                }
+                session.claim(&host, 0, !queued).unwrap();
+                if queued {
+                    session.arm(&host, 0, board).unwrap();
+                }
+                // The previous page had the same name, but a different path.
+                image::RgbaImage::new(2, 4).save(&item.file_paths[3]).unwrap();
+                if queued {
+                    let token = host.inner.lock().macos_fifo.test_token();
+                    assert!(host.test_queue_load(token, version, Arc::new(AtomicBool::new(false))).is_err());
+                } else {
+                    let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
+                    assert!(session.publish(&host, 0, Instant::now(), prepared, &handles, None).is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn macos_quick_file_group_mask_and_queue_never_grant_new_image_access() {
+            let (_root, _data, host, item) = finder_fixture(true);
+            host.inner.lock().config.mask_sensitive_text = true;
+            let masked = open(&host, VERSION);
+            assert!(masked.file_preview_members(0).is_empty());
+            assert!(!masked.request_file(&host, 0, 1, || Some(VERSION)));
+            host.inner.lock().config.mask_sensitive_text = false;
+            let session = open(&host, VERSION);
+            assert!(session.request_file(&host, 0, 1, || Some(VERSION)));
+            session.claim(&host, 0, false).unwrap();
+            session.arm(&host, 0, || Some(VERSION)).unwrap();
+            let token = host.inner.lock().macos_fifo.test_token();
+            let queue = host.test_queue_load(token, VERSION, Arc::new(AtomicBool::new(false))).unwrap();
+            assert!(queue.file_preview_members(0).is_empty());
+            assert!(!queue.request_file(&host, 0, 0, || Some(VERSION)));
+            assert_eq!(queue.load_source(&host, 0).unwrap().file_paths, item.file_paths);
+            assert_eq!(queue.entries[0].previewed_files.len(), 1);
+            assert_eq!(queue.entries[0].previewed_files[0].0, 3);
+        }
+
+        #[test]
         fn macos_quick_file_explicit_thumbnail_preserves_the_private_board_file_action() {
             let (_root, _data, host, item) = file_fixture();
             let (prepared, version) = private_search_record(&item).unwrap();
@@ -1812,18 +1935,18 @@ mod native {
             assert!(!session.can_preview_file(1));
             assert_eq!(session.rows[0].preview, "青屿 海报.png");
             assert_eq!(session.rows[0].kind, "FileClipItem");
-            assert!(session.file_pixels(&host, 0, board, || true).is_none());
-            assert!(!session.request_file(&host, 0, || Some(version + 1)));
-            assert!(session.request_file(&host, 0, board));
+            assert!(session.file_pixels(&host, 0, 0, board, || true).is_none());
+            assert!(!session.request_file(&host, 0, 0, || Some(version + 1)));
+            assert!(session.request_file(&host, 0, 0, board));
             // The public reader is still unavailable in tests and isolation.
-            assert!(host.macos_quick_file_pixels(&session, 0, || true).is_none());
-            let (w, h, pixels) = session.file_pixels(&host, 0, board, || true).unwrap();
+            assert!(host.macos_quick_file_pixels(&session, 0, 0, || true).is_none());
+            let (w, h, pixels) = session.file_pixels(&host, 0, 0, board, || true).unwrap();
             assert_eq!((w, h, pixels.len()), (640, 12, 640 * 12 * 4));
-            assert!(session.file_unchanged(&host, 0, board));
-            assert!(!session.file_unchanged(&host, 0, || Some(version + 1)));
+            assert!(session.file_unchanged(&host, 0, 0, board));
+            assert!(!session.file_unchanged(&host, 0, 0, || Some(version + 1)));
             let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
             session.claim(&host, 0, true).unwrap();
-            assert!(!session.file_unchanged(&host, 0, board));
+            assert!(!session.file_unchanged(&host, 0, 0, board));
             session
                 .publish(&host, 0, Instant::now(), prepared, &handles, None)
                 .unwrap();
@@ -1841,16 +1964,16 @@ mod native {
                 let (prepared, version) = private_search_record(&item).unwrap();
                 let session = open(&host, version);
                 let board = || Some(version);
-                assert!(session.request_file(&host, 0, board));
-                assert!(session.file_pixels(&host, 0, board, || true).is_some());
+                assert!(session.request_file(&host, 0, 0, board));
+                assert!(session.file_pixels(&host, 0, 0, board, || true).is_some());
                 if replace {
                     std::fs::rename(path, root.path().join("prior.png")).unwrap();
                     std::fs::write(path, &bytes).unwrap();
                 } else {
                     image::RgbaImage::new(2, 4).save(path).unwrap();
                 }
-                assert!(!session.file_unchanged(&host, 0, board));
-                assert!(session.file_pixels(&host, 0, board, || true).is_none());
+                assert!(!session.file_unchanged(&host, 0, 0, board));
+                assert!(session.file_pixels(&host, 0, 0, board, || true).is_none());
                 // Even fresh write handles must not publish a replacement
                 // for the file that the user inspected.
                 let handles = macos_local_paths::pin_paths(&item.file_paths, None).unwrap();
@@ -1866,7 +1989,7 @@ mod native {
             let (root, _data, host, item) = file_fixture();
             let path = Path::new(&item.file_paths[0]);
             let session = open(&host, VERSION);
-            assert!(session.request_file(&host, 0, || Some(VERSION)));
+            assert!(session.request_file(&host, 0, 0, || Some(VERSION)));
             session.claim(&host, 0, false).unwrap();
             session.arm(&host, 0, || Some(VERSION)).unwrap();
             let token = host.inner.lock().macos_fifo.test_token();
@@ -1876,7 +1999,7 @@ mod native {
             assert!(!queue.can_reveal_file(0));
             assert_eq!(queue.row_actions(0), [0, 0]);
             assert!(queue.reveal_with(&host, 0, Instant::now(), || Some(VERSION), || {}, |_| panic!()).is_err());
-            assert!(!queue.request_file(&host, 0, || Some(VERSION)));
+            assert!(!queue.request_file(&host, 0, 0, || Some(VERSION)));
             assert!(queue.claim(&host, 0, true).is_err());
             let old = root.path().join("old.png");
             std::fs::rename(path, &old).unwrap();
@@ -1893,8 +2016,8 @@ mod native {
                 let board = || Some(VERSION);
                 let session = open(&host, VERSION);
                 if preview {
-                    assert!(session.request_file(&host, 0, board));
-                    assert!(session.file_pixels(&host, 0, board, || true).is_some());
+                    assert!(session.request_file(&host, 0, 0, board));
+                    assert!(session.file_pixels(&host, 0, 0, board, || true).is_some());
                 }
                 session.claim(&host, 0, false).unwrap();
                 if arm_first {
@@ -1925,14 +2048,14 @@ mod native {
             let (_root, _data, host, item) = file_fixture();
             let board = || Some(VERSION);
             let session = open(&host, VERSION);
-            assert!(session.request_file(&host, 0, board));
+            assert!(session.request_file(&host, 0, 0, board));
             let polls = std::cell::Cell::new(0);
-            let stale = session.file_pixels(&host, 0, board, || {
+            let stale = session.file_pixels(&host, 0, 0, board, || {
                 polls.set(polls.get() + 1);
                 polls.get() < 4
             });
             assert!(stale.is_none() && polls.get() >= 4);
-            assert!(session.file_pixels(&host, 0, board, || false).is_none());
+            assert!(session.file_pixels(&host, 0, 0, board, || false).is_none());
             for on in [true, false] {
                 let mut inner = host.inner.lock();
                 let mut config = inner.config.clone();
@@ -1940,42 +2063,42 @@ mod native {
                 inner.macos_config_changing(&config);
                 inner.config = config;
             }
-            assert!(!session.file_unchanged(&host, 0, board));
+            assert!(!session.file_unchanged(&host, 0, 0, board));
             host.inner.lock().config.mask_sensitive_text = true;
             let masked = open(&host, VERSION);
-            assert!(!masked.can_preview_file(0) && !masked.request_file(&host, 0, board));
+            assert!(!masked.can_preview_file(0) && !masked.request_file(&host, 0, 0, board));
             host.inner.lock().config.mask_sensitive_text = false;
             let old = open(&host, VERSION);
-            assert!(old.request_file(&host, 0, board));
+            assert!(old.request_file(&host, 0, 0, board));
             let next = open(&host, VERSION);
-            assert!(!old.file_unchanged(&host, 0, board));
-            assert!(next.request_file(&host, 0, board));
+            assert!(!old.file_unchanged(&host, 0, 0, board));
+            assert!(next.request_file(&host, 0, 0, board));
             next.ticket.cancelled.store(true, Ordering::Release);
-            assert!(!next.file_unchanged(&host, 0, board));
+            assert!(!next.file_unchanged(&host, 0, 0, board));
             let latest = open(&host, VERSION);
-            assert!(latest.request_file(&host, 0, board));
+            assert!(latest.request_file(&host, 0, 0, board));
             let mut edited = host.store().lock().get_clip(&item.id).unwrap();
             edited.title = Some("new".into());
             host.store().lock().save_clip(&edited).unwrap();
-            assert!(!latest.file_unchanged(&host, 0, board));
+            assert!(!latest.file_unchanged(&host, 0, 0, board));
         }
 
         #[test]
-        fn macos_quick_file_skips_groups_unsafe_paths_and_bad_or_oversized_images() {
+        fn macos_quick_file_rejects_unsafe_paths_bad_and_oversized_images() {
             use std::fs;
             let (root, _data, host, mut item) = file_fixture();
             let path = root.path().join("bad.png");
             fs::write(&path, b"not a PNG").unwrap();
             let paths = host.inner.lock().paths.clone();
             item.file_paths.push(path.to_string_lossy().into_owned());
-            assert!(eligible(&paths, &item).unwrap().file.is_none());
+            assert_eq!(eligible(&paths, &item).unwrap().files.len(), 2);
             assert!(eligible(&paths, &item).unwrap().reveal.is_none());
             for name in [".hidden.png", "notes.txt", "credentials/key.png"] {
                 let file = root.path().join(name);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 fs::copy(&path, &file).unwrap();
                 item.file_paths = vec![file.to_string_lossy().into_owned()];
-                assert!(eligible(&paths, &item).is_none_or(|access| access.file.is_none()));
+                assert!(eligible(&paths, &item).is_none_or(|access| access.files.is_empty()));
                 if name != "notes.txt" {
                     assert!(eligible(&paths, &item).is_none_or(|access| access.reveal.is_none()));
                 }
@@ -1989,9 +2112,9 @@ mod native {
             let original = root.path().join("青屿 海报.png");
             fs::copy(&path, &original).unwrap();
             let session = open(&host, VERSION);
-            assert!(session.request_file(&host, 0, || Some(VERSION)));
+            assert!(session.request_file(&host, 0, 0, || Some(VERSION)));
             assert!(session
-                .file_pixels(&host, 0, || Some(VERSION), || true)
+                .file_pixels(&host, 0, 0, || Some(VERSION), || true)
                 .is_none());
             fs::File::create(&original)
                 .unwrap()

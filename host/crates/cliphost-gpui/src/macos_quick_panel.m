@@ -43,7 +43,7 @@ typedef NS_ENUM(NSInteger, ECWheelTarget) {
 @property(nonatomic, copy) NSString *pageText;
 @property(nonatomic) NSUInteger page, pages, requestedPage;
 @property(nonatomic) BOOL loadingPage, pagerPainted;
-@property(nonatomic) ECQuickTextRequest requestPage;
+@property(nonatomic) ECQuickPageRequest requestPage;
 @property(nonatomic, strong) NSTrackingArea *tracking;
 @property(nonatomic) uint64_t imageRevision;
 @property(nonatomic, strong) NSData *pendingImage;
@@ -102,6 +102,33 @@ static BOOL linkRow(NSDictionary *item) {
 
 static BOOL richNumber(id value, NSUInteger maximum);
 
+// The non-empty page list, when present, consists of original positions
+// in the bounded list of base names. Never infer membership by extension.
+static BOOL validFileButtons(NSDictionary *item) {
+    NSNumber *count = item[@"fileCount"];
+    if (count && (![item[@"kind"] isEqual:@"file"] || !richNumber(count, 50) ||
+                  !count.unsignedIntegerValue)) return NO;
+    BOOL preview = [item[@"canPreviewFile"] boolValue];
+    BOOL reveal = [item[@"canReveal"] boolValue];
+    NSArray *pages = item[@"filePages"];
+    if (!preview && pages) return NO;
+    if (!preview && !reveal) return YES;
+    NSString *text = item[@"preview"];
+    if (![item[@"kind"] isEqual:@"file"] || [item[@"canOpen"] boolValue] ||
+        [item[@"previewTruncated"] boolValue] || !text.length || [text containsString:@"/"] ||
+        [text containsString:@"\r"] || (reveal && count.unsignedIntegerValue != 1)) return NO;
+    NSArray<NSString *> *names = [text componentsSeparatedByString:@"\n"];
+    if (names.count != (count ? count.unsignedIntegerValue : 1) || [names containsObject:@""]) return NO;
+    if (!pages) return names.count == 1;
+    if (![pages isKindOfClass:NSArray.class] || !pages.count || pages.count > names.count) return NO;
+    NSUInteger firstAllowed = 0;
+    for (NSNumber *n in pages) {
+        if (!richNumber(n, names.count-1) || n.unsignedIntegerValue < firstAllowed) return NO;
+        firstAllowed = n.unsignedIntegerValue + 1;
+    }
+    return YES;
+}
+
 static NSString *actionLabel(NSNumber *number) {
     NSUInteger vk = number.unsignedIntegerValue;
     if (vk >= 'A' && vk <= 'Z') return [NSString stringWithFormat:@"%c", (int)vk];
@@ -158,17 +185,8 @@ static NSDictionary *readModel(const uint8_t *json, size_t len) {
         if (item[@"rowImage"] && (!isFlag(item[@"rowImage"]) ||
             ([item[@"rowImage"] boolValue] && (![item[@"kind"] isEqual:@"image"] ||
                 [item[@"preview"] length] || [item[@"title"] length])))) return nil;
-        if (item[@"fileCount"] && (![item[@"kind"] isEqual:@"file"] ||
-            !richNumber(item[@"fileCount"], 50) || ![item[@"fileCount"] unsignedIntegerValue] ||
-            ([item[@"canPreviewFile"] boolValue] && [item[@"fileCount"] unsignedIntegerValue] != 1))) return nil;
         BOOL reveal = [item[@"canReveal"] boolValue];
-        if (reveal && (next || [item[@"fileCount"] unsignedIntegerValue] != 1)) return nil;
-        if ((reveal || [item[@"canPreviewFile"] boolValue]) &&
-            (![item[@"kind"] isEqual:@"file"] || [item[@"canOpen"] boolValue] ||
-             [item[@"previewTruncated"] boolValue] || ![item[@"preview"] length] ||
-             [item[@"preview"] containsString:@"/"] || [item[@"preview"] containsString:@"\n"] ||
-             [item[@"preview"] containsString:@"\r"]))
-            return nil;
+        if (!validFileButtons(item) || (next && reveal)) return nil;
         NSArray *slots = item[@"rowActions"];
         if (slots) {
             if (![slots isKindOfClass:NSArray.class] || slots.count != 2) return nil;
@@ -774,7 +792,21 @@ static NSString *kindSymbol(NSString *type) {
             if (destination == _page) return;
             _loadingPage = YES;
             _requestedPage = destination;
-            if (!_requestPage(_session,(uint32_t)_selected,destination)) [self clearPage];
+            if (_fileExpanded) {
+                [self clearImage];
+                _unavailable = NO;
+            }
+            if (!_requestPage(_session,(uint32_t)_selected,destination)) {
+                if (_fileExpanded) {
+                    // Keep the failed page's name and navigation. A busy
+                    // worker must not relabel this member as the first one.
+                    _page = destination;
+                    _loadingPage = _pagerPainted = NO;
+                    _unavailable = YES;
+                } else {
+                    [self clearPage];
+                }
+            }
             self.needsDisplay = YES;
             return;
         }
@@ -1027,6 +1059,18 @@ static NSString *kindSymbol(NSString *type) {
     [NSGraphicsContext restoreGraphicsState];
 }
 
+- (NSString *)fileCaption {
+    NSDictionary *item = _items[_selected];
+    NSArray<NSNumber *> *members = item[@"filePages"];
+    if ([item[@"fileCount"] unsignedIntegerValue] <= 1) return item[@"preview"];
+    NSUInteger page = _loadingPage ? _requestedPage : _page;
+    if (page >= members.count) return @"";
+    NSUInteger offset = members[page].unsignedIntegerValue;
+    NSArray<NSString *> *names = [item[@"preview"] componentsSeparatedByString:@"\n"];
+    return offset < names.count ?
+        [NSString stringWithFormat:@"#%lu   %@", (unsigned long)offset+1, names[offset]] : @"";
+}
+
 - (void)drawPreview:(NSRect)area link:(NSAttributedString *)link {
     NSDictionary *item = _items[_selected];
     fillRound(area, 9, NSColor.controlBackgroundColor);
@@ -1042,7 +1086,7 @@ static NSString *kindSymbol(NSString *type) {
         inside.size.height -= 26;
     }
     if (_fileExpanded && self.fileRow && NSHeight(inside) > 72) {
-        drawLine(item[@"preview"], NSMakeRect(NSMinX(inside),NSMaxY(inside)-18,NSWidth(inside),18),
+        drawLine(self.fileCaption, NSMakeRect(NSMinX(inside),NSMaxY(inside)-18,NSWidth(inside),18),
                  [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor, NSTextAlignmentCenter);
         inside.size.height -= 24;
     }
@@ -1363,7 +1407,7 @@ bool ec_quick_panel_contains_pointer(uint64_t session) {
 }
 
 void ec_quick_panel_text(uint64_t session, uint32_t index, size_t page, size_t pages,
-                         const uint8_t *text, size_t len, ECQuickTextRequest request) {
+                         const uint8_t *text, size_t len, ECQuickPageRequest request) {
     if (!NSThread.isMainThread) return;
     ECQuickSurface *view = surface();
     if (!view || session != view.session || index != view.selected) return;
@@ -1496,13 +1540,20 @@ bool ec_quick_panel_row(uint64_t session, uint64_t revision, uint32_t index,
     return true;
 }
 
-void ec_quick_panel_file(uint64_t session, uint32_t index, uint32_t width, uint32_t height,
-                         const uint8_t *rgba, size_t len) {
+void ec_quick_panel_file(uint64_t session, uint32_t index, size_t page, uint32_t width, uint32_t height,
+                         const uint8_t *rgba, size_t len, ECQuickPageRequest request) {
     if (!NSThread.isMainThread) return;
     ECQuickSurface *view = surface();
     if (!view || session != view.session || index != view.selected ||
         !view.fileRow || !view.fileExpanded) return;
+    NSUInteger pages = MAX(1u, [view.items[index][@"filePages"] count]);
+    if (page >= pages || (pages > 1 && !request) ||
+        page != (view.loadingPage ? view.requestedPage : view.page)) return;
     [view clearImage];
+    view.page = page;
+    view.pages = pages;
+    view.loadingPage = view.pagerPainted = NO;
+    view.requestPage = request;
     view.preview = rgbaImage(width, height, rgba, len, 640);
     view.unavailable = !view.preview;
     view.needsDisplay = YES;
@@ -1892,41 +1943,41 @@ static int checkFilePreviews(void) {
         ECQuickSurface *view = surface();
         NSPoint button = fixturePoint(view.fileRect);
         CHECK(view.fileRow && !view.fileExpanded && !view.filePainted);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(!view.preview && paintFixture(view,NSAppearanceNameAqua));
         CHECK(testCount == calls && [view hit:button] == fileHit);
         [view pressAt:button];
         [view releaseAt:button];
         CHECK(view.fileExpanded && !view.preview && testCount == ++calls &&
               testAction == ECQuickPanelPreviewFile && testSession == session && testIndex == 0);
-        ec_quick_panel_file(session+1,0,2,1,rgba,sizeof(rgba));
-        ec_quick_panel_file(session,1,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session+1,0,0,2,1,rgba,sizeof(rgba),NULL);
+        ec_quick_panel_file(session,1,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(!view.preview && !view.unavailable);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba)-1);
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba)-1,NULL);
         CHECK(!view.preview && view.unavailable);
-        ec_quick_panel_file(session,0,641,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,641,1,rgba,sizeof(rgba),NULL);
         CHECK(!view.preview && view.unavailable);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(view.preview && view.preview.size.width == 2 && !view.canPin && !view.unavailable);
         ec_quick_panel_language(session,mode != 0);
         CHECK(paintFixture(view,NSAppearanceNameDarkAqua) && view.fileExpanded && view.preview);
         [view pressAt:button];
         [view releaseAt:button];
         CHECK(testCount == ++calls && testAction == ECQuickPanelHideFile && !view.preview && !view.fileExpanded);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(!view.preview);
         [view pressAt:button];
         CHECK(testCount == ++calls && testAction == ECQuickPanelPreviewFile);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(view.preview);
-        ec_quick_panel_file(session,0,0,0,NULL,0);
+        ec_quick_panel_file(session,0,0,0,0,NULL,0,NULL);
         CHECK(!view.preview && view.unavailable);
         CHECK(ec_quick_panel_select(session,1) && !view.fileExpanded && !view.unavailable);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(!view.preview && paintFixture(view,NSAppearanceNameAqua) && [view hit:button] == noHit);
         CHECK(ec_quick_panel_select(session,2) && !view.fileRow);
         CHECK(ec_quick_panel_select(session,0) && !view.fileExpanded);
-        ec_quick_panel_file(session,0,2,1,rgba,sizeof(rgba));
+        ec_quick_panel_file(session,0,0,2,1,rgba,sizeof(rgba),NULL);
         CHECK(!view.preview && paintFixture(view,NSAppearanceNameAqua));
         CHECK(ec_quick_panel_select(session,1));
         [view pressAt:button];
@@ -2275,6 +2326,78 @@ static bool fixtureTextRequest(uint64_t session, uint32_t index, size_t page) {
 static void fixtureTextReply(uint64_t session, uint32_t index, size_t page, size_t pages, NSString *value) {
     NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
     ec_quick_panel_text(session,index,page,pages,data.bytes,data.length,fixtureTextRequest);
+}
+
+static bool rejectFinderPage(uint64_t session, uint32_t index, size_t page) {
+    return false;
+}
+
+static int checkFinderPages(void) {
+    NSDictionary *row = @{@"kind":@"file", @"title":@"notes.txt", @"pinned":@NO, @"fileCount":@4,
+        @"preview":@"notes.txt\n同名.png\nsecond\n同名.png", @"canPreviewFile":@YES, @"filePages":@[@1,@3]};
+    NSDictionary *other = @{@"kind":@"text", @"title":@"other", @"preview":@"other", @"pinned":@NO};
+    for (NSDictionary *patch in @[@{@"filePages":@[]}, @{@"filePages":@[@3,@1]}, @{@"filePages":@[@1,@1]},
+              @{@"filePages":@[@4]}, @{@"filePages":@[@YES]}, @{@"filePages":@"one"},
+              @{@"canReveal":@YES}, @{@"previewTruncated":@YES}, @{@"canPreviewFile":@NO},
+              @{@"preview":@"one\ntwo"}, @{@"preview":@"a\nb\nc\n/private/pic"}]) {
+        NSMutableDictionary *invalid = row.mutableCopy;
+        [invalid addEntriesFromDictionary:patch];
+        NSData *wire = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":@[invalid]}
+                                                        options:0 error:NULL];
+        CHECK(!readModel(wire.bytes,wire.length));
+    }
+    NSData *wire = [NSJSONSerialization dataWithJSONObject:@{@"selected":@0, @"items":@[row,other]}
+                                                    options:0 error:NULL];
+    const uint8_t bytes[] = {10,60,130,255, 90,110,210,255};
+    NSWindow *key = NSApp.keyWindow;
+    for (int mode=0; mode<2; ++mode) @autoreleasepool {
+        uint64_t session = 361 + mode;
+        uint32_t calls = testCount;
+        fixturePages = 0;
+        CHECK(ec_quick_panel_show(session,wire.bytes,wire.length,mode == 0,mode != 0,fixtureEvent));
+        ECQuickSurface *view = surface();
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && testCount == calls && !view.preview);
+        CHECK(!view.revealRow && !view.fileExpanded && view.fileRow && !view.pages);
+        NSPoint button = fixturePoint(view.fileRect);
+        [view pressAt:button];
+        [view releaseAt:button];
+        CHECK(testCount == ++calls && testAction == ECQuickPanelPreviewFile && !view.preview);
+        ec_quick_panel_file(session,0,1,2,1,bytes,sizeof(bytes),fixtureTextRequest);
+        CHECK(!view.preview);
+        ec_quick_panel_file(session,0,0,2,1,bytes,sizeof(bytes),fixtureTextRequest);
+        CHECK(view.preview && view.pages == 2 && [view.fileCaption isEqual:@"#2   同名.png"]);
+        CHECK(paintFixture(view,NSAppearanceNameAqua) && view.pagerPainted);
+        NSPoint next = fixturePoint([view pageButton:2]);
+        [view pressAt:next];
+        [view releaseAt:next];
+        CHECK(view.loadingPage && !view.preview && fixturePages == 1 && requestedFixturePage == 1);
+        CHECK(view.selected == 0 && testCount == calls && [view.fileCaption isEqual:@"#4   同名.png"]);
+        ec_quick_panel_file(session,0,0,2,1,bytes,sizeof(bytes),fixtureTextRequest);
+        ec_quick_panel_file(session+1,0,1,2,1,bytes,sizeof(bytes),fixtureTextRequest);
+        CHECK(!view.preview && view.loadingPage);
+        ec_quick_panel_file(session,0,1,1,2,bytes,sizeof(bytes),fixtureTextRequest);
+        CHECK(view.preview.size.height == 2 && !view.loadingPage && view.page == 1);
+        CHECK(paintFixture(view,NSAppearanceNameDarkAqua));
+        [view pressAt:fixturePoint([view pageButton:0])];
+        CHECK(fixturePages == 2 && requestedFixturePage == 0 && !view.preview);
+        ec_quick_panel_file(session,0,0,0,0,NULL,0,fixtureTextRequest);
+        CHECK(view.unavailable && view.pages == 2 && !view.loadingPage && testCount == calls);
+        CHECK(paintFixture(view,NSAppearanceNameDarkAqua));
+        view.requestPage = rejectFinderPage;
+        [view pressAt:next];
+        CHECK(view.unavailable && !view.loadingPage && !view.preview && view.pages == 2 &&
+              [view.fileCaption isEqual:@"#4   同名.png"] && testCount == calls);
+        view.requestPage = fixtureTextRequest;
+        CHECK(paintFixture(view,NSAppearanceNameAqua));
+        [view pressAt:fixturePoint([view pageButton:0])];
+        CHECK(view.loadingPage && fixturePages == 3);
+        [view pressAt:button];
+        CHECK(!view.fileExpanded && !view.pages && testAction == ECQuickPanelHideFile && testCount == ++calls);
+        ec_quick_panel_file(session,0,1,1,2,bytes,sizeof(bytes),fixtureTextRequest);
+        CHECK(!view.preview && !view.pages && !view.requestPage && !view.selected && NSApp.keyWindow == key);
+        ec_quick_panel_close(session);
+    }
+    return 0;
 }
 
 static int checkPagedTextAndSwatches(void) {
@@ -2643,6 +2766,8 @@ int main(void) {
         CHECK(checkTablePreviews() == 0);
         puts("Quick Copy and Paste table previews preserved cells, scrolling and masked fallbacks.");
         CHECK(checkFilePreviews() == 0);
+        CHECK(checkFinderPages() == 0);
+        puts("Quick Copy and Paste paged mixed Finder images by original position and rejected stale frames.");
         puts("Quick Copy and Paste file thumbnails required an explicit click and expired on selection changes.");
         CHECK(checkRowImages() == 0);
         CHECK(checkRowActions() == 0);
