@@ -19,8 +19,7 @@
 //!    `render_history_content_with_raster_scale` for files and local path previews,
 //!    passing the current window scale. Fixed chips and inline images keep their
 //!    existing logical sizes.
-//! 4. The OpenHandler dispatches `execute_open` on a background executor and
-//!    sends its Result back to the parent's existing error presentation.
+//! 4. The parent checks the original list session and handles the Open result.
 //!
 //! The content wrappers are passive: parent selection, context menus and drag
 //! keep working. Only the small hover Open button stops left-button propagation,
@@ -74,6 +73,7 @@ use gpui::{
     ImageFormat, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, ObjectFit, Pixels,
     RenderImage, StyledText, UnderlineStyle, Window,
 };
+#[cfg(not(target_os = "macos"))]
 use serde_json::json;
 
 use crate::{preview::DesignTokens, view::color};
@@ -147,6 +147,38 @@ pub fn render_loaded_html(
 pub struct ContentOpenRequest {
     pub item_id: String,
     pub target: OpenTarget,
+    #[cfg(target_os = "macos")]
+    address: Option<cliphost_core::macos_link::MacListAddress>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos_inline_open.rs"]
+pub(crate) mod inline_open;
+
+impl ContentOpenRequest {
+    pub(crate) fn file(item_id: &str, path: &str) -> Self {
+        Self {
+            item_id: item_id.to_owned(),
+            target: OpenTarget::ShellPath(path.to_owned()),
+            #[cfg(target_os = "macos")]
+            address: None,
+        }
+    }
+
+    fn inline(item_id: &str, text: &str, link: &links::InlineLink) -> Option<Self> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = text;
+        Some(Self {
+            item_id: item_id.to_owned(),
+            target: link.target.clone(),
+            #[cfg(target_os = "macos")]
+            address: Some(inline_open::display_address(text, link)?),
+        })
+    }
+
+    fn unmasked(cx: &App) -> bool {
+        !cfg!(target_os = "macos") || cx.try_global::<gpui::TextPaintMask>().is_none()
+    }
 }
 
 /// The parent owns asynchronous dispatch, stale-session checks and errors.
@@ -170,6 +202,7 @@ pub type HistoryThumbnailWrapper =
 /// Existing core actions perform target validation and Shell opening. Call on a
 /// background worker, then report its error through the parent; never paste the
 /// row or substitute a rendered summary as the action payload.
+#[cfg(not(target_os = "macos"))]
 pub fn execute_open(host: &HostState, request: &ContentOpenRequest) -> Result<(), String> {
     match &request.target {
         OpenTarget::Http(uri) => host.shell_open_uri(&json!({ "uri": uri })),
@@ -1811,17 +1844,16 @@ impl Element for LinkedText {
             }
             let mut button = None;
             let mut button_bounds = None;
-            if let Some(index) = state.hovered.get() {
-                if let Some(link) = self.projection.links.get(index) {
+            if let Some(index) = state.hovered.get().filter(|_| ContentOpenRequest::unmasked(cx)) {
+                if let Some((link, request)) = self.projection.links.get(index).and_then(|link| {
+                    ContentOpenRequest::inline(&self.item_id, &self.projection.text, link)
+                        .map(|request| (link, request))
+                }) {
                     if let Some(origin) = self.text.layout().position_for_index(link.range.start) {
                         let height = self.text.layout().line_height().max(px(18.0));
                         let width = px(40.0).min(bounds.size.width);
                         let area = Bounds::new(point(origin.x, origin.y), size(width, height));
                         if bounds.intersects(&area) {
-                            let request = ContentOpenRequest {
-                                item_id: self.item_id.clone(),
-                                target: link.target.clone(),
-                            };
                             let on_open = self.on_open.clone();
                             let mut open = rsx! {
                                 <div id={("open-inline-link", index)} w={width} h={height} flex

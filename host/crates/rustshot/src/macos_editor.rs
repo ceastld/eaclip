@@ -11,6 +11,8 @@ use crate::{
 };
 use std::{ffi::c_void, fmt};
 
+#[path = "editor_text_wrap.rs"]
+mod text_wrap;
 #[path = "guide_gesture.rs"]
 mod gesture;
 #[path = "macos_save_profile.rs"]

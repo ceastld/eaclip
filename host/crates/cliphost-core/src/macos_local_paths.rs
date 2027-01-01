@@ -84,7 +84,7 @@ pub(super) fn cloud_path(path: &Path) -> bool {
     })
 }
 
-fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File> {
+pub(super) fn open_local(path: &Path, directory: bool, metadata_only: bool) -> Option<File> {
     if !path.is_absolute()
         || path.file_name().is_none()
         || cloud_path(path)

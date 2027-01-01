@@ -2,7 +2,7 @@ use super::*;
 use std::ffi::OsStr;
 use std::{fs, os::unix::fs::symlink};
 
-fn fixture() -> (tempfile::TempDir, HostState) {
+pub(super) fn fixture() -> (tempfile::TempDir, HostState) {
     crate::clipboard::force_headless(true);
     // /var is a symlink and dot directories must fail the real preview policy.
     let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,11 +29,11 @@ fn fixture() -> (tempfile::TempDir, HostState) {
     (root, host)
 }
 
-fn path_str(path: &Path) -> String {
+pub(super) fn path_str(path: &Path) -> String {
     path.to_str().unwrap().to_owned()
 }
 
-fn files(host: &HostState, paths: Vec<String>) -> ClipRecord {
+pub(super) fn files(host: &HostState, paths: Vec<String>) -> ClipRecord {
     let mut item = ClipRecord::new_text("https://example.invalid/", "finder-test");
     item.kind = ClipKind::FileClipItem;
     item.file_paths = paths;
@@ -45,7 +45,7 @@ fn reject(_: Command) -> Result<(), String> {
     panic!("invalid requests must not reach Finder")
 }
 
-fn favorite_ref(host: &HostState, paths: Vec<String>, parent: Option<&str>) -> String {
+pub(super) fn favorite_ref(host: &HostState, paths: Vec<String>, parent: Option<&str>) -> String {
     let row = FavorRecord::from_clip(&files(host, paths), parent.map(str::to_owned));
     host.store().lock().insert_favor(&row).unwrap();
     row.id

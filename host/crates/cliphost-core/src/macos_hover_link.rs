@@ -8,6 +8,11 @@ mod document;
 #[cfg(target_os = "macos")]
 pub use document::MacHoverDocument;
 
+#[path = "macos_inline_url.rs"]
+mod list;
+#[cfg(target_os = "macos")]
+pub use list::MacListItem;
+
 #[path = "macos_menu_url.rs"]
 mod menu;
 #[cfg(target_os = "macos")]
@@ -130,6 +135,34 @@ impl Source {
                     .try_lock()
                     .is_some_and(|items| !items.contains(&self.id))
         }
+    }
+
+    /// The worker has already verified the body. Only check the writer
+    /// versions and the owner on the UI thread, then let AppKit take focus.
+    fn dispatch_address(
+        &self,
+        host: &HostState,
+        store: &std::sync::Weak<Mutex<AppStore>>,
+        stamp: (u64, i64),
+        address: &str,
+        eligible: impl FnOnce(&HostInner) -> bool,
+        open: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        {
+            let store = store.upgrade().ok_or_else(stale)?;
+            let db = store.try_lock().ok_or_else(stale)?;
+            if db.change_stamp().ok() != Some(stamp) {
+                return Err(stale());
+            }
+            let inner = host.inner.try_lock().ok_or_else(stale)?;
+            if !Arc::ptr_eq(&store, &inner.store)
+                || !self.current(host, &inner)
+                || !eligible(&inner)
+            {
+                return Err(stale());
+            }
+        }
+        open(address)
     }
 }
 

@@ -228,8 +228,6 @@ int rustshot_compare_demo(void) {
                     down = i == 98 || i == 99;
                     if (i == 99) {
                         [fit sendAction:fit.action to:view];
-                        gold = position([view mapForSide:1],CGPointMake(600,432));
-                        coral = position([view mapForSide:0],CGPointMake(600,432));
                     }
                 } else if (i >= 101 && i <= 107) {
                     mouse = ecCompareMove(reset,pick,(i-100)/5.);
@@ -237,6 +235,9 @@ int rustshot_compare_demo(void) {
                     if (i == 107) {
                         tools.selectedSegment = InspectPick;
                         [tools sendAction:tools.action to:view];
+                        [view layoutSubtreeIfNeeded];
+                        gold = position([view mapForSide:1],CGPointMake(600,432));
+                        coral = position([view mapForSide:0],CGPointMake(600,432));
                     }
                 } else if (i >= 108 && i <= 127) {
                     mouse = ecCompareMove(pick,gold,(i-107)/8.);

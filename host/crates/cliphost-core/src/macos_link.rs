@@ -1,8 +1,7 @@
-//! Validate complete HTTP(S) destinations. Only the plain-text hover reader
-//! can also offer individual addresses found inside a paragraph.
+//! Validate complete HTTP(S) destinations and individual addresses in visible text.
 #[path = "macos_inline_links.rs"]
 mod inline;
-pub use inline::{hover_addresses, MacInlineAddress};
+pub use inline::{hover_addresses, MacInlineAddress, MacListAddress};
 use url::{Host, Url};
 
 const MAX_URL_BYTES: usize = 2048;

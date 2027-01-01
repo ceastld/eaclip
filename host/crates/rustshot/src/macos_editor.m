@@ -1,6 +1,7 @@
 // The document is immutable source pixels plus a bounded stack of vector marks.
 // All geometry (including pen width) lives in unscaled, top-left image pixels.
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -329,6 +330,7 @@ typedef struct {
 @property(copy) NSString *label;
 // Zero-initialized text keeps the original bold, left-aligned, weight-based style.
 @property CGFloat fontSize;
+@property CGFloat wrapWidth; // source pixels, zero for auto width and legacy labels
 @property BOOL regular, italic;
 @property BOOL underline, strike;
 // Resolve the two local faces on the UI thread. Exports and restored pin
@@ -373,6 +375,7 @@ typedef struct {
     m.cutTransform = self.cutTransform;
     m.label = self.label;
     m.fontSize = self.fontSize;
+    m.wrapWidth = self.wrapWidth;
     m.regular = self.regular;
     m.italic = self.italic;
     m.underline = self.underline;
@@ -580,22 +583,52 @@ static NSString *rseTextLines(NSString *text) {
             componentsJoinedByString:@"\n"];
 }
 
-// Layout is in source pixels. Only explicit line breaks survive the sheet.
+// Soft breaks are strictly a layout decision. Keep every character, including
+// spaces and hard breaks, at its original UTF-16 offset for the text editor.
+static NSArray<NSString *> *rseWrappedRows(NSArray<NSString *> *paragraphs, NSDictionary *style, CGFloat width) {
+    NSMutableArray<NSString *> *rows = [NSMutableArray arrayWithCapacity:paragraphs.count];
+    for (NSString *text in paragraphs) {
+        if (!text.length) { [rows addObject:text]; continue; }
+        NSAttributedString *line = [[NSAttributedString alloc] initWithString:text attributes:style];
+        CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)line);
+        if (!typesetter) { [rows addObject:text]; continue; }
+        for (NSUInteger start=0; start<text.length;) {
+            CFIndex count = CTTypesetterSuggestLineBreak(typesetter,(CFIndex)start,width);
+            if (count <= 0) count = CTTypesetterSuggestClusterBreak(typesetter,(CFIndex)start,width);
+            NSUInteger end = count > 0 ? start+MIN((NSUInteger)count,text.length-start) : start;
+            // Never split an emoji sequence, even in a box narrower than one glyph.
+            if (end > start && end < text.length) {
+                NSRange last = [text rangeOfComposedCharacterSequenceAtIndex:end-1];
+                if (NSMaxRange(last) > end) end = last.location;
+            }
+            if (end <= start) end = NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:start]);
+            [rows addObject:[text substringWithRange:NSMakeRange(start,end-start)]];
+            start = end;
+        }
+        CFRelease(typesetter);
+    }
+    return rows;
+}
+
+// Layout is in source pixels. The draft preview, caret map, hit tests,
+// protection checks and final compositing all use these very same rows.
 // Each draw (including background export) owns its own immutable font/style.
 typedef void (^RSETextLine)(NSString *line, NSDictionary *style, CGRect local);
 static CGSize rseTextRows(RSEMark *m, BOOL includeEmpty, RSETextLine visit) {
     NSDictionary *style = rseLabelStyle(m);
     NSFont *font = style[NSFontAttributeName];
     CGFloat overhang = m.italic ? ceil(font.pointSize*.2) : 0;
-    if (![m.label containsString:@"\n"]) {
+    if (!m.wrapWidth && ![m.label containsString:@"\n"]) {
         NSSize size = [m.label sizeWithAttributes:style];
         size.width += overhang;
         if (visit) visit(m.label,style,(CGRect){CGPointZero,size});
         return size;
     }
     NSArray<NSString *> *lines = [m.label componentsSeparatedByString:@"\n"];
+    CGFloat box = MAX(0,m.wrapWidth-overhang);
+    if (m.wrapWidth > 0) lines = rseWrappedRows(lines,style,MAX(1,box));
     NSMutableArray<NSNumber *> *widths = visit ? [NSMutableArray arrayWithCapacity:lines.count] : nil;
-    CGFloat width = 0, height = ceil(font.ascender-font.descender+font.leading);
+    CGFloat width = box, height = ceil(font.ascender-font.descender+font.leading);
     for (NSString *line in lines) {
         NSSize size = line.length ? [line sizeWithAttributes:style] : NSZeroSize;
         width = MAX(width,size.width);
@@ -1807,8 +1840,12 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     scroll.documentView = _input;
     [self addSubview:scroll];
 
-    NSTextField *help = [NSTextField labelWithString:rseBarText(@"⇧↩ 插入换行    ↩ 确认    Esc 取消    ·    输入框自动折行不计入成图",
-        @"⇧↩ New line    ↩ Apply    Esc Cancel    ·    Only manual line breaks are saved.")];
+    NSString *hint = mark.wrapWidth > 0 ?
+        [NSString stringWithFormat:rseBarText(@"⇧↩ 换行    ↩ 确认    Esc 取消    ·    成图按 %.0f px 自动换行",
+            @"⇧↩ New line    ↩ Apply    Esc Cancel    ·    Wrap at %.0f px"),mark.wrapWidth] :
+        rseBarText(@"⇧↩ 插入换行    ↩ 确认    Esc 取消    ·    输入框自动折行不计入成图",
+            @"⇧↩ New line    ↩ Apply    Esc Cancel    ·    Only manual line breaks are saved.");
+    NSTextField *help = [NSTextField labelWithString:hint];
     help.font = [NSFont systemFontOfSize:12];
     help.textColor = NSColor.secondaryLabelColor;
     help.frame = NSMakeRect(16,93,448,18);
@@ -1849,7 +1886,8 @@ static RSETextKey rseTextKey(unsigned short code, NSEventModifierFlags flags, BO
     _alignment.frame = NSMakeRect(321,116,145,28);
     _alignment.selectedSegment = mark.alignment == NSTextAlignmentRight ? 2 :
         (mark.alignment == NSTextAlignmentCenter ? 1 : 0);
-    _alignment.toolTip = rseBarText(@"按最长一行对齐",@"Align text to the longest line");
+    _alignment.toolTip = mark.wrapWidth > 0 ? rseBarText(@"按指定宽度对齐",@"Align within the text box") :
+        rseBarText(@"按最长一行对齐",@"Align text to the longest line");
     [self addSubview:_alignment];
 
     _family = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(13,148,222,28) pullsDown:NO];
@@ -3232,8 +3270,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         @[@"circle", rseBarText(@"圆形",@"Ellipse"),
           rseBarText(@"椭圆 · ⇧ 画正圆",@"Ellipse · Hold ⇧ to draw a circle")],
         @[@"textformat", rseBarText(@"文字",@"Text"),
-          rseBarText(@"文字 X · ⇧↩ 换行，V 双击或单选后按 F2 修改文字、字号和样式",
-              @"Text X · ⇧↩ adds a line. In V, double-click or select a label and press F2 to edit.")],
+          rseBarText(@"文字 X · 单击自动宽度，拖动指定换行宽度。⇧↩ 换行，V 双击或单选后按 F2 编辑",
+              @"Text X · Click for auto width or drag to wrap. ⇧↩ adds a line. In V, double-click or press F2 to edit.")],
         @[@"1.circle", rseBarText(@"序号",@"Number"),
           rseBarText(@"连续编号 N · 可设置字体、字号和粗体",@"Number N · Set font, size and bold for sequential numbers")],
         @[@"square.grid.3x3.fill", rseBarText(@"马赛克",@"Mosaic"),
@@ -3793,8 +3831,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             self.shape ? (double)self.shape.info.outputWidth : NSWidth(self.selection),
             self.shape ? (double)self.shape.info.outputHeight : NSHeight(self.selection)];
     if (valid && !draft && self.tool == RSEText)
-        self.hint.stringValue = rseBarText(@"点击空白添加文字    点击原文定位或拖选修改    ⇧↩ 换行    ↩ 确认",
-            @"Click to add text    Click or drag on text to edit    ⇧↩ New line    ↩ Apply");
+        self.hint.stringValue = rseBarText(@"点击空白添加文字    拖动定宽换行    点击原文定位或拖选修改    ⇧↩ 换行    ↩ 确认",
+            @"Click to add text    Drag to wrap    Click or drag on text to edit    ⇧↩ New line    ↩ Apply");
     if (valid && !draft && self.tool == RSEHighlight)
         self.hint.stringValue = [[self.toolPresets style:RSEHighlight][@"stroke"] boolValue] ?
             rseBarText(@"拉直    拖动绘制直线    ⇧ 吸附 45°    V 调整端点",
@@ -5463,12 +5501,13 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)applyText:(RSEMark *)draft replacing:(RSEMark *)old press:(RSETextPress *)press {
     if (press && !old) return;
     if (draft.tool != RSEText || draft.label.length > RSETextLimit || !rseValidDecoration(rseDecoration(draft)) ||
+        !isfinite(draft.wrapWidth) || draft.wrapWidth < 0 ||
         ![draft.label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
         !(rseFontSize(draft) >= RSEFontMin && rseFontSize(draft) <= RSEFontMax) ||
         !rseTextAccessible(draft,self.marks)) return;
     if (old && (!rseTextOwner(self,old,press) || !rseTextAccessible(old,self.marks) ||
         ([old.label isEqual:draft.label] && rseFontSize(old) == rseFontSize(draft) &&
-          rseSameTypography(old,draft) && old.alignment == draft.alignment &&
+          rseSameTypography(old,draft) && old.alignment == draft.alignment && old.wrapWidth == draft.wrapWidth &&
           rseSameDecoration(old,draft)))) return;
     [self change:old to:[draft copy]];
 }
@@ -5651,6 +5690,13 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             return;
         }
         [self.textPress dragTo:p scale:self.scale];
+        if (self.textPress.creating) {
+            CGFloat width = self.textPress.mark.wrapWidth;
+            self.hint.stringValue = width > 0 ?
+                [NSString stringWithFormat:rseBarText(@"文字换行宽度 %.0f px    松开输入文字    Esc 取消",
+                    @"Wrap at %.0f px    Release to type    Esc to cancel"),width] :
+                rseBarText(@"自动宽度    横向拖动指定换行宽度",@"Auto width    Drag horizontally to wrap");
+        }
         self.needsDisplay = YES;
         return;
     }
@@ -5753,8 +5799,11 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         self.textPress = nil;
         self.editingDrag = NO;
         self.needsDisplay = YES;
-        if (commit && [press current:self] && NSEqualRects(press.frame,self.frameForImage))
-            [self editText:press.mark replacing:YES press:press];
+        BOOL valid = commit && [press current:self] && NSEqualRects(press.frame,self.frameForImage);
+        if (press.creating) {
+            [self refresh];
+            if (valid) [self editText:press.mark replacing:NO];
+        } else if (valid) [self editText:press.mark replacing:YES press:press];
         return;
     }
     if (self.marquee) {
@@ -6202,7 +6251,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         if (rseTouchesMask(CGRectMake(floor(p.x),floor(p.y),1,1),self.marks,nil)) return;
         RSEMark *label = rseTextBodyAt(self,p);
         if (label) {
-            RSETextPress *press = [[RSETextPress alloc] initWithView:self mark:label point:p];
+            RSETextPress *press = [[RSETextPress alloc] initWithView:self mark:label point:p creating:NO];
             if (![press current:self]) {
                 self.hint.stringValue = rseBarText(@"请先进入组合，并确认文字完整位于选区内且未被遮挡",
                     @"Enter the group and make sure the entire label is visible and unprotected.");
@@ -6222,7 +6271,12 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self applyInkToMark:mark];
     mark.start = mark.end = p;
     if (self.tool == RSEText) {
-        [self editText:mark replacing:NO];
+        if (!NSPointInRect(viewPoint,self.frameForImage) ||
+            rseTouchesMask(CGRectMake(floor(p.x),floor(p.y),1,1),self.marks,nil)) return;
+        RSETextPress *press = [[RSETextPress alloc] initWithView:self mark:mark point:p creating:YES];
+        if (![press current:self]) return;
+        self.textPress = press;
+        self.editingDrag = YES;
     } else if (self.tool == RSENumber) {
         NSInteger n = 1;
         for (RSEMark *m in self.marks) if (m.tool == RSENumber) n = MAX(n,m.label.integerValue+1);
@@ -7921,6 +7975,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     NSUInteger keyStart = text.length;
     row(NO,[keys componentsJoinedByString:@"     "]);
     [text addAttribute:RSEShortcutPairs value:keys.copy range:NSMakeRange(keyStart,text.length-keyStart-1)];
+    row(NO,rseBarText(@"X  点击添加文字，拖动指定换行宽度    ⇧↩  手动换行    拖选原文  选字编辑",
+        @"X  Click to add text or drag to wrap    ⇧↩  New line    Drag on text to select"));
     row(YES,rseBarText(@"V · 编辑标注",@"V · Edit annotations"));
     row(NO,rseBarText(@"拖框或 ⇧ 点选  多选    ⌘A  全选标注    F2  编辑单条文字    方向键  微调",
         @"Marquee or ⇧ click  Multi-select    ⌘A  Select annotations    F2  Edit one label    Arrows  Nudge"));
@@ -11191,8 +11247,121 @@ static int rseSmokeTextSelection(id source) {
     [v mouseUp:mouse(NSEventTypeLeftMouseUp,b)];
     if (v.request || v.creating || v.history.count) return 2827;
     [v mouseDown:mouse(NSEventTypeLeftMouseDown,NSMakePoint(-32,-32))];
+    if (v.creating || !v.textPress.creating || !v.editingDrag) return 2828;
+    [v mouseUp:mouse(NSEventTypeLeftMouseUp,NSMakePoint(-32,-32))];
     if (!v.creating || v.textPress) return 2828;
     puts("Text tool positioned carets and selected complete graphemes on rotated labels without exposing protected text.");
+    return 0;
+}
+
+// Intercept the sheet presentation only. The actual canvas gesture, layout,
+// text form and output paths remain in use in the offscreen check and demo.
+@interface RSEWrapProbe : RSECanvas
+@property(strong) RSETextForm *wrapForm;
+@end
+@implementation RSEWrapProbe
+- (void)editText:(RSEMark *)mark replacing:(BOOL)editing press:(RSETextPress *)press {
+    self.wrapForm = [self textFormFor:mark replacing:editing press:press];
+    if (editing) rseSelectTextInput(self.wrapForm.input,press);
+}
+@end
+
+static int rseSmokeTextWrap(id source) {
+    RSEWrapProbe *v = [[RSEWrapProbe alloc] initWithFrame:NSMakeRect(0,0,940,720)];
+    v.source = source;
+    [v configure];
+    [v invoke:RSEText];
+    [v layoutSubtreeIfNeeded];
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,290,75)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,126,169)];
+    if (v.wrapForm || v.marks.count || !v.textPress.creating ||
+        fabs(v.textPress.mark.wrapWidth-164)>.01) return 3600;
+    [v finishDrag:NO];
+    if (v.wrapForm || v.editingDrag || v.history.count) return 3601;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,290,75)];
+    [v mouseDragged:rseLassoEvent(v,NSEventTypeLeftMouseDragged,126,169)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,288,120)];
+    if (!v.wrapForm || v.wrapForm.draft.wrapWidth || fabs(v.wrapForm.draft.start.x-290)>.01 ||
+        [v.wrapForm result:NSModalResponseCancel]) return 3602;
+    v.wrapForm = nil;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,290,75)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,126,169)];
+    RSETextForm *form = v.wrapForm;
+    if (!form || fabs(form.draft.start.x-126)>.01 || fabs(form.draft.start.y-75)>.01 ||
+        fabs(form.draft.wrapWidth-164)>.01 || v.history.count) return 3603;
+    NSString *input = @"青屿设计周 Design Week 👩‍💻 e\u0301\n\n展厅 A";
+    form.input.string = input;
+    form.sizeSlider.integerValue = 20;
+    [form refreshDraft:nil];
+    [v applyText:[form result:NSModalResponseOK] replacing:nil];
+    RSEMark *m = v.marks.firstObject;
+    if (!m || v.history.count != 1 || ![m.label isEqual:input] || m.wrapWidth != form.draft.wrapWidth ||
+        !CGSizeEqualToSize(form.extent,rseInkBounds(m).size)) return 3604;
+    RSEMark *autoWidth = [m copy];
+    autoWidth.wrapWidth = 0;
+    if (rseTextLayout(autoWidth,nil).height >= rseTextLayout(m,nil).height) return 3605;
+    __attribute__((objc_precise_lifetime)) NSData *data = rseTextStops(m);
+    const RSETextStop *stops = data.bytes;
+    NSUInteger n = data.length/sizeof(RSETextStop), soft = 0;
+    for (NSUInteger i=1; i<n; ++i) {
+        NSUInteger at = stops[i].index;
+        if (at < stops[i-1].index || at > input.length ||
+            (at < input.length && [input rangeOfComposedCharacterSequenceAtIndex:at].location != at)) return 3606;
+        if (at == stops[i-1].index && !soft) soft = i;
+    }
+    if (!soft || stops[soft-1].y >= stops[soft].y || stops[n-1].index != input.length) return 3607;
+    // The next visual row starts at the same string index, with no synthetic LF.
+    NSPoint hit = NSMakePoint(m.start.x+stops[soft].x+.25,m.start.y+stops[soft].y+3);
+    if (!rseHit(m,hit,0) || rseTextBodyAt(v,hit) != m) return 3608;
+    v.wrapForm = nil;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,hit.x,hit.y)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,hit.x,hit.y)];
+    if (!v.wrapForm || !NSEqualRanges(v.wrapForm.input.selectedRange,NSMakeRange(stops[soft].index,0)) ||
+        ![v.wrapForm.input.string isEqual:input] || v.wrapForm.draft.wrapWidth != m.wrapWidth) return 3609;
+    RSEMark *tiny = [m copy];
+    tiny.wrapWidth = 1;
+    tiny.label = @"👩‍💻a\u0301甲";
+    __block NSUInteger rows = 0;
+    NSMutableString *joined = [NSMutableString string];
+    rseTextRows(tiny,YES,^(NSString *row,NSDictionary *style,CGRect rect) {
+        if (row.length && NSMaxRange([row rangeOfComposedCharacterSequenceAtIndex:0]) == row.length) ++rows;
+        [joined appendString:row];
+    });
+    if (rows != 3 || ![joined isEqual:tiny.label] || !rseTextStops(tiny)) return 3610;
+    RSEMark *scaled = rseScaledMark(m,m.start,2,2,YES,NO);
+    if (scaled.fontSize != 40 || scaled.wrapWidth != 2*m.wrapWidth) return 3611;
+    CGImageRef base = (__bridge CGImageRef)source;
+    CGRect crop = CGRectMake(40,20,550,410);
+    NSData *ink = rseFinishPixels(rseRender(base,crop,v.marks));
+    if (!ink || [ink isEqual:rseFinishPixels(rseRender(base,crop,@[autoWidth]))]) return 3612;
+    RSEPinDocument *doc = nil;
+    id flat = rsePinPixels(base,crop,v.marks,nil,nil,(RSFStyle){0},RSEPin,NO,RSEPinDocumentLimit,&doc);
+    if (!flat || !doc || ![ink isEqual:rseFinishPixels(flat)]) return 3613;
+    RSEWrapProbe *pin = [[RSEWrapProbe alloc] initWithFrame:v.frame];
+    pin.source = flat;
+    pin.applyToPin = ^NSString *(CGImageRef image,NSData *png,RSEPinDocument *layers,BOOL sensitive){ return nil; };
+    [pin configure];
+    if (!rseResumePin(pin,doc) || pin.marks.firstObject.wrapWidth != m.wrapWidth ||
+        ![ink isEqual:rseFinishPixels(rseRender((__bridge CGImageRef)pin.source,pin.full,pin.marks))]) return 3614;
+    RSEMark *layer = pin.marks.firstObject;
+    [pin pickAt:NSMakePoint(hit.x-crop.origin.x,hit.y-crop.origin.y) doubleClick:YES];
+    if (!pin.wrapForm || pin.picked != layer || pin.wrapForm.draft.wrapWidth != m.wrapWidth) return 3615;
+    pin.wrapForm.input.string = @"继续编辑 Updated";
+    [pin.wrapForm refreshDraft:nil];
+    [pin applyText:[pin.wrapForm result:NSModalResponseOK] replacing:layer];
+    RSEMark *edited = pin.marks.firstObject;
+    if (edited == layer || edited.wrapWidth != m.wrapWidth || pin.history.count != 2) return 3616;
+    [pin invoke:RSEUndo];
+    if (pin.marks.firstObject != layer || ![layer.label isEqual:input]) return 3617;
+    [pin invoke:RSERedo];
+    if (pin.marks.firstObject != edited) return 3618;
+    RSEMark *cover = rseEffectFixture(RSECover,hit,NSMakePoint(hit.x+8,hit.y+8));
+    v.marks = @[m,cover];
+    v.wrapForm = nil;
+    [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,hit.x,hit.y)];
+    [v mouseUp:rseLassoEvent(v,NSEventTypeLeftMouseUp,hit.x,hit.y)];
+    if (v.textPress || v.wrapForm || rseTextAccessible(m,v.marks)) return 3619;
+    puts("Text wrap passed drag width, Unicode selection, re-editing and layered pin export.");
     return 0;
 }
 
@@ -14896,6 +15065,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (multiline) return multiline;
             int textSelection = rseSmokeTextSelection(source);
             if (textSelection) return textSelection;
+            int textWrap = rseSmokeTextWrap(source);
+            if (textWrap) return textWrap;
             int textStyle = rseSmokeTextStyle(source);
             if (textStyle) return textStyle;
             int arrows = rseSmokeArrows(source);

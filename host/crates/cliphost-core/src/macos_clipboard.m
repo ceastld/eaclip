@@ -54,6 +54,66 @@ int eaclip_open_local_child(int parent, const char *name, bool file, bool metada
     return fd;
 }
 
+// A list chip names a local object, never a URL supplied by the clipboard.
+// Keep the file reference (not a path URL) so a replacement at that path
+// cannot become the document sent to the user's chosen application.
+static bool ecInlineMatches(NSURL *reference, int fd, const char *name, bool directory) {
+    struct stat held, current, resolved;
+    if (!reference.isFileReferenceURL || fd < 0 || !name || *name != '/' ||
+        fstat(fd, &held) || !availableLocalEntry(&held, !directory) ||
+        (!directory && (held.st_mode & 0111)) ||
+        lstat(name, &current) || current.st_dev != held.st_dev || current.st_ino != held.st_ino)
+        return false;
+    NSURL *url = reference.filePathURL;
+    NSString *spelling = [NSString stringWithUTF8String:name];
+    if (!url.isFileURL || !url.fileSystemRepresentation ||
+        ![url.path.precomposedStringWithCanonicalMapping
+             isEqual:spelling.precomposedStringWithCanonicalMapping] ||
+        lstat(url.fileSystemRepresentation, &resolved) ||
+        resolved.st_dev != held.st_dev || resolved.st_ino != held.st_ino) return false;
+    return true;
+}
+
+void *eaclip_inline_file_reference(int fd, const char *name, bool directory) {
+    @autoreleasepool {
+        @try {
+            if (!name || *name != '/' || fd < 0) return NULL;
+            NSString *path = [NSString stringWithUTF8String:name];
+            if (!path.length) return NULL;
+            NSURL *url = [NSURL fileURLWithPath:path isDirectory:directory];
+            NSURL *reference = url.fileReferenceURL;
+            if (!ecInlineMatches(reference, fd, name, directory)) return NULL;
+            // Finder aliases and packages can be ordinary files/directories at
+            // the POSIX layer. Reject them before involving Launch Services.
+            NSArray *keys = @[NSURLIsAliasFileKey, NSURLIsSymbolicLinkKey,
+                              NSURLIsPackageKey, NSURLIsApplicationKey, NSURLIsHiddenKey];
+            NSDictionary *values = [url resourceValuesForKeys:keys error:nil];
+            for (NSString *key in keys) {
+                if (![values[key] isEqual:@NO]) return NULL;
+            }
+            return (void *)CFBridgingRetain(reference);
+        } @catch (NSException *exception) {
+            return NULL;
+        }
+    }
+}
+
+void eaclip_inline_file_release(void *reference) {
+    if (reference) CFRelease(reference);
+}
+
+bool eaclip_inline_file_open(const void *reference, int fd, const char *name) {
+    @autoreleasepool {
+        @try {
+            NSURL *document = (__bridge NSURL *)reference;
+            if (!ecInlineMatches(document, fd, name, false)) return false;
+            return [NSWorkspace.sharedWorkspace openURL:document];
+        } @catch (NSException *exception) {
+            return false;
+        }
+    }
+}
+
 // History retention is stricter than an explicit Finder action. Only ENOENT
 // for the final name on the startup disk counts as a missing local file.
 int eaclip_history_leaf_presence(int parent, const char *leaf) {

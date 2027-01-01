@@ -2,6 +2,7 @@
 use crate::image_tools::{ToolError, ToolResult};
 
 const MAX_TEXT_BYTES: usize = 256;
+pub(super) const MAX_SAMPLES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ColorFormat {

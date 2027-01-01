@@ -296,6 +296,8 @@ pub(crate) struct RadiusSelection {
 mod group_scope;
 #[path = "editor_rectangle_radius.rs"]
 mod rectangle_radius;
+#[path = "editor_text_wrap.rs"]
+mod text_wrap;
 pub(crate) use rectangle_radius::{RectangleCornerDraft, RectangleCornerSelection};
 
 pub struct Editor {
@@ -2130,11 +2132,9 @@ impl Editor {
                 let start = *start;
                 if let Some(d) = self.text_draft.as_mut().filter(|d| d.id.is_none()) {
                     let a = &mut d.annotation;
-                    let dx = point.x - start.x;
-                    if dx.abs() >= 4. {
-                        // 拖出的横向距离即换行宽度；不足一个字宽时按一个字宽。
-                        let width = dx.abs().max(a.style.font_size);
-                        let left = start.x.min(point.x);
+                    if let Some((left, width)) =
+                        text_wrap::drag(start.x, point.x, a.style.font_size)
+                    {
                         a.points[0].x = left;
                         a.points[1].x = left + width;
                         self.text_auto_width = false;
