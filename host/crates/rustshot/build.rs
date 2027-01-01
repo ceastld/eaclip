@@ -66,6 +66,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos_editor_vertices_smoke.h");
         println!("cargo:rerun-if-changed=src/macos_editor_lasso.h");
         println!("cargo:rerun-if-changed=src/macos_editor_toolbar.h");
+        println!("cargo:rerun-if-changed=src/macos_editor_help.h");
         println!("cargo:rerun-if-changed=src/macos_editor_strip.h");
         println!("cargo:rerun-if-changed=src/macos_editor_capture_bar.h");
         println!("cargo:rerun-if-changed=src/macos_editor_image_bar.h");

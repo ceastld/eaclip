@@ -6,6 +6,7 @@ enum { RSEToolbarMore = 48000 };
 enum { RSEBarDeleteVertex = 48100, RSEBarEditText, RSEBarClearMarks };
 enum { RSEBarMultiply = 48110, RSEBarAlpha, RSEBarBlend };
 enum { RSEBarFreehand = 48120, RSEBarStraight, RSEBarStroke };
+enum { RSEViewGuides = 48130, RSEViewHints, RSEViewHelp };
 static BOOL rseHighlighterCommand(NSInteger tag) {
     return (tag >= RSEBarMultiply && tag <= RSEBarBlend) ||
         (tag >= RSEBarFreehand && tag <= RSEBarStroke);
@@ -17,6 +18,7 @@ enum { RSEBarGrip = 48002, RSEBarSize, RSEBarStyle, RSEBarSwatch, RSEBarSeparato
 #ifdef RUSTSHOT_SMOKE
 static NSDictionary *rseTestToolbarSettings;
 static NSNumber *rseTestToolbarChinese;
+static NSNumber *rseTestKeyHints;
 #endif
 
 static NSString *rseBarText(NSString *zh, NSString *en) {
@@ -131,6 +133,7 @@ static NSImage *rseSharedIcon(NSNumber *tag) {
             @(RSEBarSmooth):@"smooth",
             @(RSEBarDeleteVertex):@"delete-vertex",
             @(RSEBarEditText):@"pen", @(RSEBarClearMarks):@"eraser",
+            @(RSEViewGuides):@"guides", @(RSEViewHelp):@"keyboard",
             @(RSEBarMultiply):@"blend-multiply", @(RSEBarAlpha):@"blend-alpha",
             @(RSEBarFreehand):@"smooth", @(RSEBarStraight):@"line",
             @(RSEBarTypography):@"text-style", @(RSEBarBold):rseGlyphName(RSEBarBold,NO),
@@ -199,6 +202,8 @@ static NSString *rseFamilyLabel(NSNumber *first) {
 @property(copy) NSArray<NSNumber *> *order;
 @property BOOL grouped;
 @property(strong) NSMutableDictionary<NSNumber *,NSNumber *> *recent;
++ (BOOL)keyHints;
++ (void)setKeyHints:(BOOL)visible;
 + (instancetype)loadLayout;
 + (instancetype)fromProfile:(id)value;
 - (NSDictionary *)profile;
@@ -213,6 +218,22 @@ static NSString *rseFamilyLabel(NSNumber *first) {
 @end
 
 @implementation RSEToolLayout
++ (BOOL)keyHints {
+#ifdef RUSTSHOT_SMOKE
+    id value = rseTestKeyHints;
+#else
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:@"cc.alinko.rustshot.editor.keyHints"];
+#endif
+    return ![value isKindOfClass:NSNumber.class] || [value boolValue];
+}
++ (void)setKeyHints:(BOOL)visible {
+#ifdef RUSTSHOT_SMOKE
+    rseTestKeyHints = @(visible);
+#else
+    // Independent of the order/grouping draft, just like the GPUI F1 preference.
+    [NSUserDefaults.standardUserDefaults setBool:visible forKey:@"cc.alinko.rustshot.editor.keyHints"];
+#endif
+}
 + (instancetype)loadLayout {
 #ifdef RUSTSHOT_SMOKE
     return [self fromProfile:rseTestToolbarSettings];

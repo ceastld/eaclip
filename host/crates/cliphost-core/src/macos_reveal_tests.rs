@@ -377,6 +377,41 @@ fn macos_hover_files_reveal_rejects_retired_cards_changed_rows_and_replaced_targ
 }
 
 #[test]
+fn macos_hover_panel_files_require_an_explicit_choice_and_retire_with_the_card() {
+    let (root, host) = fixture();
+    let folder = crate::panel::DETACHED_ORPHANS_FOLDER_ID;
+    let note = root.path().join("文档.md");
+    let paths = vec![path_str(&root.path().join("missing.txt")), path_str(&note)];
+    let id = favorite_ref(&host, paths.clone(), None);
+    {
+        let mut inner = host.inner.lock();
+        inner.panel_hwnd = 303;
+        inner.panel_web_view_ready = true;
+        inner.ui.panel_visible = true;
+        inner.ui.panel_folder_id = Some(folder.into());
+        inner.ui.panel_spa_overlay_open = false;
+        inner.window_visible = false;
+        inner.clipboard_web_view_ready = false;
+        inner.config.mask_sensitive_text = false;
+    }
+    let revision = host.favorite_drag_revision().unwrap();
+    let ticket = host.capture_macos_panel_hover(folder, &id, &revision).unwrap();
+    let group = host.macos_hover_files(&id, true, 2, &paths, false, &ticket).unwrap();
+    assert_eq!(group.paths(), paths);
+    assert!(host.macos_hover_files(&id, false, 2, &paths, false, &ticket).is_err());
+    // Neither file existed when the card opened. Only read the clicked one.
+    fs::write(&note, "only after click").unwrap();
+    assert!(matches!(host.preview_group_member(&group, 1), Ok(FileContents::Text(t)) if t == "only after click"));
+    host.reveal_hover_with(&group, 1, || {}, |cmd| {
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new("-R"), note.as_os_str()]);
+        Ok(())
+    }).unwrap();
+    assert!(host.reveal_hover_with(&group, 1, || ticket.retire(), reject).is_err());
+    assert!(host.preview_group_member(&group, 1).is_err());
+    assert_eq!(host.inner.lock().native_reveal_in_flight, 0);
+}
+
+#[test]
 fn macos_hover_files_bind_single_and_favorite_rows_before_explicit_read() {
     let (root, host) = fixture();
     let ticket = host.capture_native_clipboard_action(None).unwrap();

@@ -1,5 +1,7 @@
 //! The split preview and the saved rows use the same integer boundaries as
 //! Windows. AppKit owns its input snapshots and encodes one output at a time.
+#[path = "image_batch_dimensions.rs"]
+mod dimensions;
 use crate::{
     image_split::{parse_weights, AxisSplit, SplitOptions, SplitPlan},
     image_tools::ToolLimits,
@@ -9,6 +11,47 @@ use std::ffi::c_char;
 
 const MAX_ITEMS: usize = 128;
 const MIB: usize = 1024 * 1024;
+
+// Same layout as ToolSize in macos_image_adjust.h. A zero pair in exact mode
+// always rejects the draft, never falls back to the original dimensions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExactSize {
+    width: u32,
+    height: u32,
+}
+
+fn exact_size(width: &str, height: &str, count: usize) -> Option<ExactSize> {
+    if !(2..=MAX_ITEMS).contains(&count) {
+        return None;
+    }
+    let (width, height) = dimensions::parse_dimensions(width, height).ok()?;
+    // Match BatchLimits::max_processed_pixels independently of input size.
+    (u64::from(width) * u64::from(height) <= 256_000_000 / count as u64)
+        .then_some(ExactSize { width, height })
+}
+
+// AppKit supplies two bounded, NUL-terminated UTF-8 field values.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+unsafe extern "C" fn rustshot_batch_exact_size(
+    width: *const c_char,
+    height: *const c_char,
+    count: usize,
+) -> ExactSize {
+    if width.is_null() || height.is_null() {
+        return ExactSize::default();
+    }
+    let (Ok(width), Ok(height)) = (unsafe {
+        (
+            std::ffi::CStr::from_ptr(width).to_str(),
+            std::ffi::CStr::from_ptr(height).to_str(),
+        )
+    }) else {
+        return ExactSize::default();
+    };
+    exact_size(width, height, count).unwrap_or_default()
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -256,6 +299,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn rustshot_batch_naming_test() -> i32;
     #[cfg(test)]
+    fn rustshot_batch_exact_test() -> i32;
+    #[cfg(test)]
     fn rustshot_batch_webp_test() -> i32;
 }
 
@@ -310,6 +355,46 @@ pub(crate) unsafe fn open_with_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_batch_exact_dimensions_share_limits_and_check_total_pixels() {
+        for (width, height, count) in [
+            (1024, 768, 128),
+            (1920, 1080, 123),
+            (65_535, 1, 2),
+            (8000, 4000, 8),
+            (901, 603, 5),
+        ] {
+            assert_eq!(
+                exact_size(&format!(" {width} "), &height.to_string(), count),
+                Some(ExactSize { width, height })
+            );
+        }
+        for (width, height, count) in [
+            ("1920", "1080", 124),
+            ("8000", "4000", 9),
+            ("8000", "4001", 2),
+            ("1", "65536", 2),
+            ("4294967296", "1", 2),
+            ("-3", "1", 2),
+            (" ", "1", 2),
+            ("1", "0", 2),
+            ("4.5", "2", 2),
+            ("1", "12\0px", 2),
+            ("1", "1", 0),
+            ("1", "1", 1),
+            ("1", "1", 129),
+            ("1", "1", usize::MAX),
+        ] {
+            assert_eq!(exact_size(width, height, count), None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_batch_exact_export_matches_preview_names_and_watermark() {
+        assert_eq!(unsafe { rustshot_batch_exact_test() }, 0);
+    }
 
     #[test]
     fn macos_batch_naming_uses_shared_templates_and_verified_source_leaves() {

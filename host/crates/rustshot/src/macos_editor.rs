@@ -11,6 +11,8 @@ use crate::{
 };
 use std::{ffi::c_void, fmt};
 
+#[path = "guide_gesture.rs"]
+mod gesture;
 #[path = "macos_save_profile.rs"]
 mod save_configuration;
 #[cfg(debug_assertions)]

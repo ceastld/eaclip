@@ -1,4 +1,7 @@
 //! 批处理窗口：左侧选截图与参数，右侧逐项结果；来源与参数按次冻结，逐项处理直接交给批处理模型。
+#[path = "image_batch_dimensions.rs"]
+mod dimensions;
+use self::dimensions::parse_dimensions;
 use crate::{
     image_batch::{
         watermark::WatermarkOptions, BatchItemResult, BatchLimits, BatchNaming, BatchOptions,
@@ -9,7 +12,7 @@ use crate::{
         host::{self, HostedTool, ToolEvent, ToolHost},
         strip::{self, ThumbHost, Thumbs},
     },
-    image_tools::{validate_output, ToolError},
+    image_tools::ToolError,
     image_transform::{
         color::ColorAdjustments, sharpen::SharpenOptions, ResizeOptions, TransformOptions,
     },
@@ -1970,23 +1973,6 @@ impl Render for ImageBatchView {
             .child(chrome::footer(status, tone, actions, c))
             .into_any_element()
     }
-}
-
-fn parse_dimensions(width: &str, height: &str) -> std::result::Result<(u32, u32), ToolError> {
-    let dimensions = match (width.trim().parse::<u32>(), height.trim().parse::<u32>()) {
-        (Ok(width), Ok(height)) if width != 0 && height != 0 => (width, height),
-        _ => {
-            return Err(ToolError::Invalid(
-                tr!(
-                    "宽度和高度须为大于 0 的整数",
-                    "Width and height must be positive integers"
-                )
-                .into(),
-            ));
-        }
-    };
-    validate_output(dimensions.0, dimensions.1, BatchLimits::default().image)?;
-    Ok(dimensions)
 }
 
 fn page_count(count: usize) -> usize {

@@ -12,7 +12,7 @@ pub struct MacHoverDocument {
 }
 
 fn text_record(db: &AppStore, source: &Source, rich: bool) -> Option<(String, blake3::Hash)> {
-    if db.is_core_store() {
+    if db.is_core_store() || !source.ticket.matches_store(db) {
         return None;
     }
     let eligible = |kind: ClipKind, body: Option<&str>| {
@@ -49,7 +49,7 @@ impl MacHoverDocument {
         favorite: bool,
         rich: bool,
         masked: bool,
-        ticket: &NativeClipboardActionRequest,
+        ticket: impl Into<MacHoverRequest>,
     ) -> Option<(Self, String)> {
         let (source, store) = {
             let inner = host.inner.lock();
@@ -58,6 +58,9 @@ impl MacHoverDocument {
                 inner.store.clone(),
             )
         };
+        if !source.ticket.authorize(host, id, favorite) {
+            return None;
+        }
         let (body, revision) = text_record(&store.lock(), &source, rich)?;
         let doc = Self {
             source,
@@ -163,7 +166,7 @@ impl HostState {
         favorite: bool,
         rich: bool,
         masked: bool,
-        ticket: &NativeClipboardActionRequest,
+        ticket: &MacHoverRequest,
     ) -> Option<(MacHoverDocument, String)> {
         self.require_external_effects("preview clipboard text")
             .ok()?;
@@ -179,6 +182,92 @@ mod tests {
     use super::super::tests::{fixture, URL};
     use super::*;
     use crate::macos_link::hover_addresses;
+
+    #[test]
+    fn macos_hover_panel_reads_the_exact_visible_favorite_with_the_main_window_hidden() {
+        let (_dir, host, row, favorite) = fixture();
+        let folder = crate::panel::DETACHED_ORPHANS_FOLDER_ID;
+        show_panel(&host, folder);
+        let revision = host.favorite_drag_revision().unwrap();
+        assert!(host.capture_native_clipboard_action(None).is_err());
+        assert!(host
+            .capture_macos_panel_hover("other", &favorite.id, &revision)
+            .is_none());
+        let ticket = host
+            .capture_macos_panel_hover(folder, &favorite.id, &revision)
+            .unwrap();
+        assert!(ticket.list().is_none());
+        assert_eq!(ticket.presentation(&host).0, 202);
+        let capture =
+            |id, saved| MacHoverDocument::capture(&host, id, saved, false, false, &ticket);
+        assert!(capture(&row.id, false).is_none());
+        assert!(capture(&row.id, true).is_none());
+        let (doc, text) = capture(&favorite.id, true).unwrap();
+        assert_eq!(text, URL);
+        assert_eq!(doc.read(&host).as_deref(), Some(URL));
+        let link = host
+            .macos_hover_link(&favorite.id, true, URL, false, &ticket)
+            .unwrap();
+        assert_eq!(link.address(), URL);
+        ticket.retire();
+        assert!(doc.read(&host).is_none());
+        assert!(link
+            .dispatch(&host, |_| panic!("retired panel opened a link"))
+            .is_err());
+    }
+
+    fn show_panel(host: &HostState, folder: &str) {
+        let mut inner = host.inner.lock();
+        inner.window_visible = false;
+        inner.clipboard_web_view_ready = false;
+        inner.panel_hwnd = 202;
+        inner.panel_web_view_ready = true;
+        inner.ui.panel_visible = true;
+        inner.ui.panel_folder_id = Some(folder.into());
+        inner.ui.panel_spa_overlay_open = false;
+        inner.last_non_host_fg = 0;
+    }
+
+    #[test]
+    fn macos_hover_panel_rejects_wrong_members_replacements_and_mask_round_trips() {
+        let (_dir, host, _, mut favorite) = fixture();
+        let folder = HostState::new_favor_folder("Project".into(), None);
+        host.store().lock().insert_favor(&folder).unwrap();
+        show_panel(&host, &folder.id);
+        let revision = host.favorite_drag_revision().unwrap();
+        let offer = |revision: &str| {
+            host.capture_macos_panel_hover(&folder.id, &favorite.id, revision)
+                .unwrap()
+        };
+        let capture = |ticket: &MacHoverRequest| {
+            MacHoverDocument::capture(&host, &favorite.id, true, false, false, ticket)
+        };
+        assert!(capture(&offer(&revision)).is_none()); // valid tree, wrong folder
+        favorite.parent_id = Some(folder.id.clone());
+        host.store().lock().save_favor(&favorite).unwrap();
+        assert!(capture(&offer(&revision)).is_none()); // old tree
+        let revision = host.favorite_drag_revision().unwrap();
+        let (doc, _) = capture(&offer(&revision)).unwrap();
+        host.inner.lock().macos_mask_epoch += 2;
+        assert!(!doc.current(&host));
+        host.inner.lock().config.mask_sensitive_text = true;
+        assert!(host
+            .capture_macos_panel_hover(&folder.id, &favorite.id, &revision)
+            .is_none());
+        host.inner.lock().config.mask_sensitive_text = false;
+        let (doc, _) = capture(&offer(&revision)).unwrap();
+        host.inner.lock().chrome_presentation_epochs[1] += 1;
+        assert!(doc.read(&host).is_none());
+        let (doc, _) = capture(&offer(&revision)).unwrap();
+        favorite.body_text = Some("replaced".into());
+        host.store().lock().save_favor(&favorite).unwrap();
+        assert!(doc.read(&host).is_none());
+        assert!(capture(&offer(&revision)).is_none());
+        let ticket = offer(&host.favorite_drag_revision().unwrap());
+        assert_eq!(capture(&ticket).unwrap().1, "replaced");
+        host.inner.lock().ui.panel_folder_id = Some("elsewhere".into());
+        assert!(!ticket.current(&host));
+    }
 
     #[test]
     fn macos_hover_document_binds_pages_and_chosen_link_to_history_and_favorites() {

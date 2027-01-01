@@ -10,6 +10,17 @@ pub struct MacDragExport {
     accepted_until: Option<Instant>,
 }
 
+/// A single panel gesture owns this ordered selection. It is neither a
+/// clipboard window ticket nor an authority to paste into another app.
+pub struct MacPanelDragTicket {
+    source: NativePanelPasteRequest,
+    lease: u64,
+    mask_epoch: u64,
+    ids: Vec<String>,
+    revision: String,
+    deadline: Instant,
+}
+
 // The target chooses a directory only. Never publish to our data tree, even
 // via a differently cased APFS path. Check ancestors using the same local-only,
 // component-wise descriptor walk used for the source files.
@@ -34,6 +45,12 @@ fn drag_external_folder(folder: &Path, root: &Path) -> Result<Arc<File>, String>
 }
 
 impl MacDragExport {
+    fn roots_current(&self) -> bool {
+        self.selection.origin.panel_source().is_none_or(|panel| {
+            PanelSource::root_order(&panel.paths).is_ok_and(|roots| roots == panel.roots)
+        })
+    }
+
     pub fn items(&self) -> &[Vec<(&'static std::ffi::CStr, Vec<u8>)>] {
         &self.items
     }
@@ -56,13 +73,19 @@ impl MacDragExport {
     }
 
     fn promise_current(&self) -> Result<(), String> {
-        let Origin::Drag { mask_epoch, .. } = &self.selection.origin else {
-            return Err(retired());
+        let mask_epoch = match &self.selection.origin {
+            Origin::Drag { mask_epoch, .. } | Origin::PanelDrag { mask_epoch, .. } => *mask_epoch,
+            _ => return Err(retired()),
         };
         let valid = || {
             let inner = self.host.inner.lock();
             self.accepted_until.is_some_and(|until| Instant::now() < until)
-                && !inner.config.mask_sensitive_text && inner.macos_mask_epoch == *mask_epoch
+                && !inner.config.mask_sensitive_text && inner.macos_mask_epoch == mask_epoch
+                // Mouse-up may already have released the drag lease. A new
+                // panel presentation or a different folder must still retire it.
+                && self.selection.origin.panel_source().is_none_or(|panel| {
+                    self.host.macos_panel_source_folder_locked(&inner, &panel.request).is_some()
+                })
                 && Arc::ptr_eq(&inner.store, &self.selection.store)
                 && inner.macos_list_generation == self.selection.generation
                 && (self.selection.favorite || inner.deferred_hidden.try_lock().is_some_and(|hidden| {
@@ -70,7 +93,7 @@ impl MacDragExport {
                         && !inner.pending_clear.as_ref().is_some_and(|clear| clear.ids.contains(id)))
                 }))
         };
-        if !valid() || verify_pins(&self.pins).is_err() {
+        if !valid() || !self.roots_current() || verify_pins(&self.pins).is_err() {
             return Err(retired());
         }
         let stamp = self.selection.store.lock().change_stamp().ok();
@@ -110,7 +133,7 @@ impl MacDragExport {
     /// Worker only. Never hold a business lock while walking filesystem entries.
     pub fn verify(&self) -> bool {
         let valid = || self.selection.valid(&self.host, &self.host.inner.lock());
-        if !valid() || verify_pins(&self.pins).is_err() {
+        if !valid() || !self.roots_current() || verify_pins(&self.pins).is_err() {
             return false;
         }
         let stamp = self.selection.store.lock().change_stamp().ok();
@@ -133,14 +156,7 @@ impl HostState {
             .then_some((ticket, inner.macos_mask_epoch))
     }
 
-    pub fn prepare_macos_drag_out(
-        &self,
-        ids: &[String],
-        history: Option<&MacHistoryShortcut>,
-        favorite_revision: Option<&str>,
-        lease: u64,
-        (ticket, mask_epoch): (NativeClipboardActionRequest, u64),
-    ) -> Result<MacDragExport, String> {
+    fn require_drag_output(&self) -> Result<(), String> {
         #[cfg(not(test))]
         {
             self.require_external_effects("drag to another application")?;
@@ -151,6 +167,87 @@ impl HostState {
                 return Err(retired());
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn panel_drag_source_current(
+        &self,
+        inner: &HostInner,
+        source: &NativePanelPasteRequest,
+        lease: u64,
+        mask_epoch: u64,
+    ) -> bool {
+        !inner.ole_drag_active
+            && !inner.macos_isolated_core
+            && inner.native_reveal_in_flight == 0
+            && inner.native_context_menu.is_none()
+            && inner.macos_mask_epoch == mask_epoch
+            && inner.native_incoming_drag.is_some_and(|drag| drag.owner == "panel" && drag.id == lease)
+            && self.macos_panel_source_folder_locked(inner, source).is_some()
+    }
+
+    /// UI thread, immediately after acquiring the panel's own drag lease.
+    pub fn macos_panel_drag_ticket(
+        &self,
+        lease: u64,
+        folder: &str,
+        ids: &[String],
+        revision: &str,
+    ) -> Option<MacPanelDragTicket> {
+        if !distinct_batch(ids) || revision.is_empty() {
+            return None;
+        }
+        let source = self.capture_macos_panel_source().ok()?;
+        let inner = self.inner.lock();
+        let mask_epoch = inner.macos_mask_epoch;
+        if !output_idle(&inner)
+            || !self.panel_drag_source_current(&inner, &source, lease, mask_epoch)
+            || self.macos_panel_source_folder_locked(&inner, &source) != Some(folder)
+        {
+            return None;
+        }
+        Some(MacPanelDragTicket {
+            source,
+            lease,
+            mask_epoch,
+            ids: ids.to_vec(),
+            revision: revision.into(),
+            deadline: Instant::now() + Duration::from_secs(90),
+        })
+    }
+
+    /// Worker only. Resolve the panel tree once and keep its counters and
+    /// root order for all subsequent AppKit provider and promise checks.
+    pub fn prepare_macos_panel_drag_out(
+        &self,
+        ticket: MacPanelDragTicket,
+    ) -> Result<MacDragExport, String> {
+        self.require_drag_output()?;
+        let MacPanelDragTicket { source, lease, mask_epoch, ids, revision, deadline } = ticket;
+        let store = {
+            let inner = self.inner.lock();
+            if Instant::now() >= deadline
+                || !self.panel_drag_source_current(&inner, &source, lease, mask_epoch)
+            {
+                return Err(retired());
+            }
+            inner.store.clone()
+        };
+        let panel = PanelSource::capture(self, &ids, &revision, &source, true)?;
+        let changes = panel.changes;
+        let origin = Origin::PanelDrag { panel: Box::new(panel), lease, mask_epoch };
+        self.prepare_drag_payload(&ids, true, origin, deadline, store, changes)
+    }
+
+    pub fn prepare_macos_drag_out(
+        &self,
+        ids: &[String],
+        history: Option<&MacHistoryShortcut>,
+        favorite_revision: Option<&str>,
+        lease: u64,
+        (ticket, mask_epoch): (NativeClipboardActionRequest, u64),
+    ) -> Result<MacDragExport, String> {
+        self.require_drag_output()?;
         validate_batch(ids, false)?;
         let origin = Origin::Drag {
             ticket,
@@ -176,14 +273,22 @@ impl HostState {
             }
             _ => return Err(retired()),
         };
-        let (selection, rows) = Selection::capture_origin(
-            self,
-            ids,
-            favorite,
-            false,
-            origin,
-            Instant::now() + Duration::from_secs(90),
-        )?;
+        self.prepare_drag_payload(
+            ids, favorite, origin, Instant::now() + Duration::from_secs(90), store, changes,
+        )
+    }
+
+    fn prepare_drag_payload(
+        &self,
+        ids: &[String],
+        favorite: bool,
+        origin: Origin,
+        deadline: Instant,
+        store: Arc<Mutex<AppStore>>,
+        changes: (u64, i64),
+    ) -> Result<MacDragExport, String> {
+        let (selection, rows) =
+            Selection::capture_origin(self, ids, favorite, false, origin, deadline)?;
         if !Arc::ptr_eq(&selection.store, &store) || selection.changes != changes.0 {
             return Err(retired());
         }

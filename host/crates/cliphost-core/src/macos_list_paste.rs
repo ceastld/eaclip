@@ -164,7 +164,7 @@ pub(in crate::host) struct PanelSource {
     request: NativePanelPasteRequest,
     paths: AppPaths,
     roots: Vec<String>,
-    changes: (u64, i64),
+    pub(in crate::host) changes: (u64, i64),
 }
 
 impl PanelSource {
@@ -202,11 +202,12 @@ impl PanelSource {
             && edges.get(folder).is_some_and(|children| ids.iter().all(|id| children.contains(id)))
     }
 
-    fn capture(
+    pub(in crate::host) fn capture(
         host: &HostState,
         ids: &[String],
         revision: &str,
         request: &NativePanelPasteRequest,
+        continuous: bool,
     ) -> Result<Self, String> {
         if !distinct_batch(ids) || revision.is_empty() {
             return Err(retired());
@@ -214,9 +215,11 @@ impl PanelSource {
         let _settings = host.settings_operation.try_lock().ok_or_else(retired)?;
         let (folder, paths, store) = {
             let inner = host.inner.lock();
-            let folder = host
-                .macos_panel_copy_folder_locked(&inner, request)
-                .ok_or_else(retired)?;
+            let folder = if continuous {
+                host.macos_panel_source_folder_locked(&inner, request)
+            } else {
+                host.macos_panel_copy_folder_locked(&inner, request)
+            }.ok_or_else(retired)?;
             (folder, inner.paths.clone(), inner.store.clone())
         };
         let db = store.lock();
@@ -245,6 +248,12 @@ impl PanelSource {
 
 enum Origin {
     Panel(Box<PanelSource>),
+    #[cfg(target_os = "macos")]
+    PanelDrag {
+        panel: Box<PanelSource>,
+        lease: u64,
+        mask_epoch: u64,
+    },
     TextResult(Box<MacTextPreview>),
     Notice {
         card: Arc<MacCopyNotice>,
@@ -271,8 +280,21 @@ enum Origin {
 }
 
 impl Origin {
+    fn panel_source(&self) -> Option<&PanelSource> {
+        match self {
+            Self::Panel(panel) => Some(panel),
+            #[cfg(target_os = "macos")]
+            Self::PanelDrag { panel, .. } => Some(panel),
+            _ => None,
+        }
+    }
+
     fn current(&self, host: &HostState, inner: &HostInner) -> bool {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::PanelDrag { panel, lease, mask_epoch } => {
+                host.panel_drag_source_current(inner, &panel.request, *lease, *mask_epoch)
+            }
             Self::Panel(panel) => {
                 !inner.ole_drag_active
                     && inner.native_incoming_drag.is_none()
@@ -416,7 +438,7 @@ impl Selection {
         request: &NativePanelPasteRequest,
     ) -> Result<(Self, Vec<ClipRecord>), String> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let source = PanelSource::capture(host, ids, revision, request)?;
+        let source = PanelSource::capture(host, ids, revision, request, false)?;
         Self::capture_origin(
             host,
             ids,
@@ -632,7 +654,7 @@ impl Selection {
         // A history drag concurrently reads the favorites tree for internal
         // drops. Only its background export worker may wait for that read.
         #[cfg(target_os = "macos")]
-        if matches!(self.origin, Origin::Drag { .. }) {
+        if matches!(self.origin, Origin::Drag { .. } | Origin::PanelDrag { .. }) {
             let valid = self.valid(host, &host.inner.lock());
             return valid && self.store.lock().connection().local_change_count() == self.changes;
         }
@@ -663,7 +685,7 @@ impl Selection {
         // Bind each re-read to the complete checked tree, including changes
         // from another connection and root ordering outside SQLite. No need
         // to serialize the entire favorites library on every write guard.
-        if let Origin::Panel(panel) = &self.origin {
+        if let Some(panel) = self.origin.panel_source() {
             if !self.favorite
                 || before != panel.changes
                 || PanelSource::root_order(&panel.paths)? != panel.roots
@@ -1035,7 +1057,7 @@ mod native {
             begin: impl FnOnce() -> Result<(), String>,
             target: impl Fn(i64, bool, &dyn Fn() -> bool) -> Result<(), String>,
         ) -> Result<(), String> {
-            if matches!(self.selection.origin, Origin::Panel(_)) {
+            if self.selection.origin.panel_source().is_some() {
                 return Err(retired());
             }
             let Self {

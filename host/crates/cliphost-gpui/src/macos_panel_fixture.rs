@@ -87,6 +87,33 @@ fn check_option_drop(host: &HostState, root: &str, folder: &str, note: &str) {
     println!("Mac panel Option-drop copied to a separate folder without moving the original and undo restored both.");
 }
 
+fn check_drag_source(view: &mut PanelWindow, folder: &str, note: &str, cx: &mut Context<PanelWindow>) {
+    assert!(cliphost_core::is_headless() && !crate::favorite_drag::macos_interactive());
+    let index = view.items.iter().position(|item| item["id"].as_str() == Some(note)).unwrap();
+    let selected = (view.selected.clone(), view.index, view.anchor);
+    view.select(index, false, false, cx);
+    let revision = text(&view.tree, "dragRevision");
+    let drag = ContentDrag::favorite(
+        Some(folder.into()), view.selected_ids(true), vec![vec![folder.into(), note.into()]],
+        revision.clone(), view.page_generation, view.native_session, "海岸艺术中心".into(),
+    );
+    view.begin_content_drag(&drag, cx);
+    assert!(view.dragging && panel_export_matches(
+        &drag, &view.tree, folder, &view.selected_ids(true), view.page_generation, view.native_session,
+    ));
+    // Do not start an NSDraggingSession. Verify the exact source transition
+    // up to the system boundary in the same order as the live panel.
+    let lease = view.host.acquire_native_incoming_drag("panel", view.hwnd).unwrap();
+    let ticket = view.host.macos_panel_drag_ticket(lease, folder, &drag.item_ids, &revision).unwrap();
+    assert!(view.host.prepare_macos_panel_drag_out(ticket).is_err(), "isolation must block export");
+    assert!(view.host.release_native_incoming_drag(lease));
+    assert!(view.host.macos_panel_drag_ticket(lease, folder, &drag.item_ids, &revision).is_none());
+    view.finish_drag(cx);
+    assert!(!drag.active() && !view.dragging);
+    (view.selected, view.index, view.anchor) = selected;
+    println!("GPUI panel drag acquired its own lease on Metal and retired without accessing another application.");
+}
+
 pub async fn exercise_mac_panel(
     host: Arc<HostState>,
     tokens: DesignTokens,
@@ -104,12 +131,34 @@ pub async fn exercise_mac_panel(
         .unwrap();
     let handle = existing.unwrap();
     ready(handle, &host, ORPHANS, cx).await;
+    let hover = handle.update(cx, |view, _, cx| {
+        let row = panel_hover_item(&view.items[0], &view.tree).unwrap();
+        assert_eq!(row.summary, "志愿者签到表");
+        assert!(view.macos_hover_current(&row.id, 0, view.page_generation, view.native_session, false, cx));
+        let binding = view.macos_hover.favorite(
+            view.host.clone(),
+            crate::view::macos_hover::Page::Panel(cx.weak_entity()),
+            &row, (0, view.page_generation, view.native_session), true,
+            view.tokens.theme(view.dark),
+        );
+        assert!(binding.is_some());
+        let ticket = view.macos_hover_request(&row.id).unwrap();
+        assert!(ticket.current(&view.host));
+        (ticket, row.id)
+    }).unwrap();
+    let worker = host.clone();
+    let hover = cx.background_executor().spawn(async move {
+        assert!(hover.0.authorize(&worker, &hover.1, true));
+        hover.0
+    }).await;
     let (id, stamp) = handle
         .update(cx, |view, _, _| (view.hwnd, view.lifetime()))
         .unwrap();
     host.dismiss_native_window("panel");
     cx.update(|app| PanelWindow::hide(handle, app)).unwrap();
     assert!(host.capture_native_panel_action(None).is_err());
+    assert!(!hover.current(&host));
+    println!("GPUI panel hover bound a short favorite on Metal and retired its own ticket on hide.");
     Timer::after(Duration::from_millis(100)).await;
     handle
         .update(cx, |view, window, _| {
@@ -142,6 +191,11 @@ pub async fn exercise_mac_panel(
     cx.update(|app| open(&host, &tokens, &mut existing, root, app))
         .unwrap();
     ready(handle, &host, root, cx).await;
+    if smoke {
+        handle.update(cx, |view, _, cx| {
+            check_drag_source(view, root, added["createdIds"][0].as_str().unwrap(), cx);
+        }).unwrap();
+    }
     let searched = handle
         .update(cx, |view, _, cx| {
             assert_eq!(view.hwnd, id);

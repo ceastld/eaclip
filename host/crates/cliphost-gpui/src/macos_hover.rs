@@ -226,6 +226,7 @@ fn project(
     images: bool,
     file_count: i32,
     position: (usize, u64, u64),
+    include_short_text: bool,
 ) -> Option<Row> {
     if input.id.is_empty() {
         return None;
@@ -244,7 +245,7 @@ fn project(
         "LinkClipItem" | "Link" => false,
         "TextClipItem" | "HtmlClipItem" | "QQRichTextItem" | "Text" | "Html" | "QQRichText" => {
             // Even short rows can carry meaningful formatting.
-            if !rich && length.unwrap_or_default() <= 36
+            if !include_short_text && !rich && length.unwrap_or_default() <= 36
                 && ![input.summary, input.display_text].iter().any(|s| {
                     s.contains(['\n', '\r']) || s.ends_with("...") || s.chars().nth(36).is_some()
                         || s.contains("://")
@@ -548,7 +549,7 @@ mod ui {
     };
     use cliphost_core::{
         dto::{ClipboardItemDto, FavorItemDto},
-        host::{HostState, NativeClipboardActionRequest},
+        host::{HostState, MacHoverRequest},
         i18n::tr,
     };
     use gpui::{
@@ -567,6 +568,7 @@ mod ui {
     pub(crate) enum Page {
         Clipboard(WeakEntity<ClipboardPreview>),
         Favorites(WeakEntity<NativeFavoritesView>),
+        Panel(WeakEntity<crate::panel::PanelWindow>),
     }
 
     impl Page {
@@ -580,7 +582,19 @@ mod ui {
                         view.phrase_enabled().then_some(view.phrases.content_generation),
                     ))
                 }
-                Self::Favorites(_) => Some((row.generation, None)),
+                Self::Favorites(_) | Self::Panel(_) => Some((row.generation, None)),
+            }
+        }
+
+        fn capture(&self, row: &Row, host: &HostState, cx: &App) -> Option<MacHoverRequest> {
+            match self {
+                Self::Panel(view) => {
+                    let view = view.upgrade()?;
+                    view.read(cx).macos_hover_request(&row.id)
+                }
+                Self::Clipboard(_) | Self::Favorites(_) => {
+                    host.capture_native_clipboard_action(None).ok().as_ref().map(Into::into)
+                }
             }
         }
 
@@ -608,6 +622,11 @@ mod ui {
                             },
                             &row.id,
                         )
+                }),
+                Self::Panel(view) => row.favorite && view.upgrade().is_some_and(|view| {
+                    view.read(cx).macos_hover_current(
+                        &row.id, row.index, row.generation, row.session, row.image, cx,
+                    )
                 }),
                 Self::Favorites(view) => {
                     row.favorite
@@ -647,7 +666,7 @@ mod ui {
         session: HoverSession,
         switch: Rc<Cell<Switch>>,
         bounds: Bounds<Pixels>,
-        ticket: Arc<NativeClipboardActionRequest>,
+        ticket: Arc<MacHoverRequest>,
         _task: Task<()>,
         card: Option<Entity<Card>>,
         file_group: Option<std::sync::Weak<cliphost_core::macos_file_preview::FileGroup>>,
@@ -662,6 +681,7 @@ mod ui {
 
     impl Drop for Pending {
         fn drop(&mut self) {
+            self.ticket.retire();
             // A rendered tooltip may outlive the row for another frame.
             // Revoke its file requests as soon as the owner clears the row.
             if let Some(group) = self.file_group.as_ref().and_then(std::sync::Weak::upgrade) {
@@ -737,6 +757,7 @@ mod ui {
                 images,
                 item.file_count,
                 position,
+                false,
             )?;
             Some(self.bind(host, page, row, theme))
         }
@@ -769,6 +790,7 @@ mod ui {
                 images,
                 item.file_count,
                 position,
+                matches!(&page, Page::Panel(_)),
             )?;
             Some(self.bind(host, page, row, theme))
         }
@@ -791,7 +813,7 @@ mod ui {
                     if let Some(p) = state.as_ref().filter(|p| p.row == row) {
                         if p.bounds != bounds
                             || !available(window, cx)
-                            || !host.is_native_clipboard_action_current(&p.ticket)
+                            || !p.ticket.current(&host)
                             || p.session.masked != cx.try_global::<gpui::TextPaintMask>().is_some()
                         {
                             owner.switch.set(Switch::default());
@@ -917,7 +939,7 @@ mod ui {
                 return;
             }
             if let Some(previous) = self.pending.borrow_mut().take() {
-                if host.is_native_clipboard_action_current(&previous.ticket) {
+                if previous.ticket.current(host) {
                     previous.remember_visible();
                 } else {
                     self.switch.set(Switch::default());
@@ -930,7 +952,7 @@ mod ui {
             {
                 return;
             }
-            let Ok(request) = host.capture_native_clipboard_action(None) else {
+            let Some(request) = page.capture(row, host, cx) else {
                 self.switch.set(Switch::default());
                 return;
             };
@@ -947,7 +969,7 @@ mod ui {
                 return;
             };
             let session = HoverSession {
-                presentation: host.native_clipboard_presentation_stamp(),
+                presentation: ticket.presentation(host),
                 session: row.session,
                 generations,
                 masked,
@@ -973,7 +995,7 @@ mod ui {
                     available(window, cx)
                         && bounds.contains(&window.mouse_position())
                         && masked == cx.try_global::<gpui::TextPaintMask>().is_some()
-                        && session.presentation == host.native_clipboard_presentation_stamp()
+                        && session.presentation == request.presentation(&host)
                         && page.current(&key, cx)
                         && state.upgrade().is_some_and(|s| {
                             s.borrow().as_ref().is_some_and(|p| {
@@ -981,7 +1003,7 @@ mod ui {
                                     && key.still_bound(&p.row, Arc::ptr_eq(&p.ticket, &request))
                             })
                         })
-                        && host.is_native_clipboard_action_current(&request)
+                        && request.current(&host)
                 };
                 if !cx.update(|window, cx| current(window, cx)).unwrap_or(false) {
                     return;
@@ -993,12 +1015,15 @@ mod ui {
                     .background_executor()
                     .spawn(async move {
                         if let Some(list) = source.files {
+                            if !token.authorize(&worker, &source.id, source.favorite) {
+                                return None;
+                            }
                             // Only read names from the original record. Disk
                             // access requires a subsequent, explicit click.
                             let snapshot = if cfg!(feature = "fusion") && !list.prefix.is_empty() {
                                 worker.macos_hover_files(
                                     &source.id, source.favorite, list.count as usize,
-                                    &list.prefix, masked, &token,
+                                    &list.prefix, masked, token.as_ref(),
                                 ).ok().map(|group| files::Snapshot::new(group, masked))
                             } else {
                                 None
@@ -1014,7 +1039,7 @@ mod ui {
                         }
                         if source.image {
                             let bytes = worker
-                                .macos_rustshot_item(&source.id, source.favorite, true, &token)
+                                .macos_hover_item(&source.id, source.favorite, true, &token)
                                 .ok()?;
                             let digest = blake3::hash(&bytes);
                             return Some((decode(bytes, true)?, Some(digest), None, None, None, None));
@@ -1042,7 +1067,7 @@ mod ui {
                         };
                         let link = match &preview {
                             Preview::Text(text, count) if source.link_body(text, *count) => worker
-                                .macos_hover_link(&source.id, source.favorite, text, masked, &token),
+                                .macos_hover_link(&source.id, source.favorite, text, masked, token.as_ref()),
                             _ => None,
                         };
                         let reader = Reader {
@@ -1117,7 +1142,7 @@ mod ui {
 
         fn follow_side(
             state: Weak<RefCell<Option<Pending>>>,
-            ticket: Arc<NativeClipboardActionRequest>,
+            ticket: Arc<MacHoverRequest>,
             window: &mut Window,
             cx: &mut App,
         ) {
@@ -1164,7 +1189,7 @@ mod ui {
         capture_epoch: u64,
         state: Weak<RefCell<Option<Pending>>>,
         host: Arc<HostState>,
-        ticket: Arc<NativeClipboardActionRequest>,
+        ticket: Arc<MacHoverRequest>,
         row: Row,
         page: Page,
         digest: Option<blake3::Hash>,
@@ -1217,7 +1242,7 @@ mod ui {
                     })
                 })
                 && self.page.current(&self.row, cx)
-                && self.host.is_native_clipboard_action_current(&self.ticket)
+                && self.ticket.current(&self.host)
                 && self.reader.as_ref().is_none_or(|r| {
                     self.masked == cx.try_global::<gpui::TextPaintMask>().is_some()
                         && r.document.current(&self.host)
@@ -1281,7 +1306,7 @@ mod ui {
             let (image, _) = self.image.as_ref()?;
             if !available(window, cx)
                 || cx.try_global::<gpui::TextPaintMask>().is_some()
-                || !self.source.host.is_native_clipboard_action_current(&self.source.ticket)
+                || !self.source.ticket.current(&self.source.host)
                 || !self.source.page.current(&self.source.row, cx)
             {
                 return None;
@@ -1544,7 +1569,7 @@ mod ui {
                             if !crate::macos_capture_feature::current(capture_epoch) {
                                 return Err(tr("截图不可用", "Capture unavailable").into());
                             }
-                            let bytes = host.macos_rustshot_item(
+                            let bytes = host.macos_hover_item(
                                 &row.id,
                                 row.favorite,
                                 row.image,
@@ -2105,6 +2130,7 @@ mod tests {
                 true,
                 0,
                 (0, 1, 2),
+                false,
             )
         };
         assert!(candidate("TextClipItem", "title only").is_none());
@@ -2182,6 +2208,38 @@ mod tests {
     }
 
     #[test]
+    fn macos_hover_panel_includes_short_text_and_preserves_favorite_identity() {
+        let tile = |kind, images, compact| {
+            project(
+                RowHoverInput {
+                    id: "panel-a",
+                    kind,
+                    title: "同名条目",
+                    summary: "蓝色",
+                    display_text: "蓝色",
+                    file_paths: &[],
+                    im_rich_segments: &[],
+                },
+                RowHoverSource::Favorite,
+                Some(2),
+                images,
+                0,
+                (7, 11, 31),
+                compact,
+            )
+        };
+        assert!(tile("Text", true, false).is_none());
+        let text = tile("Text", true, true).unwrap();
+        assert_eq!(text.copy_request(), ("panel-a", true, false));
+        assert_eq!((text.index, text.generation, text.session), (7, 11, 31));
+        assert!(tile("Image", false, true).is_none());
+        assert!(tile("Image", true, true).unwrap().image);
+        assert!(tile("Html", false, true).unwrap().rich);
+        assert!(tile("Cmd", true, true).is_none());
+        assert!(tile("Favorite", true, true).is_none());
+    }
+
+    #[test]
     fn macos_hover_only_projects_long_text_and_enabled_managed_images() {
         let files = vec!["/never/read/me.png".to_owned()];
         let segments =
@@ -2202,6 +2260,7 @@ mod tests {
                 images,
                 0,
                 (1, generation, 9),
+                false,
             )
         };
         for (source, image, text) in [
@@ -2368,6 +2427,7 @@ mod tests {
                 false,
                 12,
                 (0, 2, 3),
+                false,
             )
             .unwrap()
         };

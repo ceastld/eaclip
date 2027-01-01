@@ -2045,6 +2045,7 @@ typedef struct {
 
 @class RSEMarquee, RSETextPress, RSEVertexChoice;
 #import "macos_editor_loupe.h"
+#import "macos_editor_help.h"
 
 @interface RSECanvas : NSView <NSWindowDelegate>
 @property(strong) id source;
@@ -2078,6 +2079,20 @@ typedef struct {
 @property(strong) NSTrackingArea *vertexTracking;
 @property(strong) NSTrackingArea *eraseTracking;
 @property(strong) NSTrackingArea *loupeTracking;
+@property(strong) RSEKeyCard *keyCard;
+@property(strong) RSEHelpOverlay *shortcutHelp;
+@property(strong) NSTrackingArea *guideTracking;
+@property(strong) RSEGuideLine *guideX, *guideY;
+@property RSEGuideGesture optionGesture;
+@property BOOL guides, temporaryGuides;
+- (void)cancelGuideGesture;
+- (void)moveGuides:(NSPoint)point;
+- (void)syncGuides;
+- (void)layoutKeyCard;
+- (void)appendViewCommands:(NSMenu *)menu;
+- (NSAttributedString *)shortcutText;
+- (void)guideFlags:(NSEvent *)event;
+- (BOOL)routeHelp:(NSEvent *)event;
 @property(strong) RSELoupe *loupe;
 @property BOOL loupeDisabled, loupeHex, loupeDesktop, loupeShift;
 @property NSRect loupeScreen;
@@ -2302,6 +2317,20 @@ bool rustshot_macos_editor_active(void) {
 @implementation RSEWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
+- (void)sendEvent:(NSEvent *)event {
+    // A toolbar click may never reach the canvas. Only its own window's
+    // event type is needed to disarm a pending Option tap.
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown:
+        case NSEventTypeOtherMouseDown: case NSEventTypeKeyDown:
+        case NSEventTypeScrollWheel: case NSEventTypeMagnify:
+            if ([self.contentView isKindOfClass:RSECanvas.class])
+                [(RSECanvas *)self.contentView cancelGuideGesture];
+            break;
+        default: break;
+    }
+    [super sendEvent:event];
+}
 @end
 
 #import "macos_pin_ocr.h"
@@ -2604,6 +2633,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 - (void)hideLoupe {
     [self.loupe removeFromSuperview];
     self.loupe = nil;
+    if (!self.shortcutHelp && !self.selecting) self.keyCard.hidden = NO;
 }
 - (BOOL)canTrackLoupe {
     // No direct-output workflows, post-edit reselections, protected pixels,
@@ -2625,7 +2655,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (BOOL)showLoupeAt:(NSPoint)point {
     NSRect image = self.frameForImage;
-    if (self.loupeDisabled || !self.canTrackLoupe || self.captureBar.flyout || self.captureBar.moving ||
+    if (self.shortcutHelp || self.loupeDisabled || !self.canTrackLoupe || self.captureBar.flyout || self.captureBar.moving ||
         [self overCaptureUI:point] || !CGRectContainsPoint(image,point) ||
         NSWidth(self.bounds)<210 || NSHeight(self.bounds)<242) {
         [self hideLoupe];
@@ -2667,6 +2697,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         self.loupe = card;
         [self addSubview:card positioned:NSWindowBelow relativeTo:self.bar];
     }
+    if (self.keyCard) self.keyCard.hidden = NSIntersectsRect(card.frame,self.keyCard.frame) ||
+        NSPointInRect(point,self.keyCard.frame);
     return YES;
 }
 - (void)updateLoupe {
@@ -2681,6 +2713,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if ([key isEqual:@"i"]) {
         if (!event.isARepeat) {
             self.loupeDisabled = !self.loupeDisabled;
+            self.needsLayout = YES;
             [self updateLoupe];
             if (self.loupeDisabled) self.hint.stringValue = rseBarText(
                 @"拖动框选    I 显示放大镜    Esc 取消",@"Drag to select    I Show loupe    Esc Cancel");
@@ -2713,6 +2746,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return YES;
 }
 - (void)windowDidBecomeKey:(NSNotification *)note {
+    self.optionGesture = (RSEGuideGesture){0,!!(NSEvent.modifierFlags & NSEventModifierFlagOption)};
+    [self syncGuides];
     if (self.loupeTracking) {
         self.loupeShift = !!(NSEvent.modifierFlags & NSEventModifierFlagShift);
         [self updateLoupe];
@@ -2747,6 +2782,9 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.bar.hidden = self.hint.hidden = NO;
 }
 - (void)windowDidResignKey:(NSNotification *)note {
+    self.optionGesture = (RSEGuideGesture){0};
+    self.temporaryGuides = NO;
+    self.guideX.hidden = self.guideY.hidden = YES;
     self.parameterWheel = nil;
     self.wheelRemainder = 0;
     [self hideLoupe];
@@ -2787,6 +2825,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)windowWillClose:(NSNotification *)note {
     RSEWindow *owner = note.object;
+    if (self.guideTracking) [self removeTrackingArea:self.guideTracking];
+    self.guideTracking = nil;
+    [self.shortcutHelp removeFromSuperview];
+    self.shortcutHelp = nil;
     [self hideLoupe];
     if (self.loupeTracking) [self removeTrackingArea:self.loupeTracking];
     self.loupeTracking = nil;
@@ -2869,12 +2911,15 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                                      (point.y-NSMinY(from))/NSHeight(from)+(NSMidY(v)-point.y)/height);
     self.zoom = z;
     [self.window invalidateCursorRectsForView:self];
+    if (self.guides) [self syncGuides];
     if (self.imageControls) self.needsLayout = YES;
     self.hint.stringValue = [NSString stringWithFormat:rseBarText(@"%.0f%%    滚动平移    ⌘0 适合窗口    ⌘1 原始像素",
         @"%.0f%%    Scroll to pan    ⌘0 Fit to window    ⌘1 Actual size"),100*z/self.pixelZoom];
     self.needsDisplay = YES;
 }
 - (void)magnifyWithEvent:(NSEvent *)event {
+    [self cancelGuideGesture];
+    if (self.shortcutHelp) return;
     [self zoomTo:self.zoom*(1+event.magnification) at:[self convertPoint:event.locationInWindow fromView:nil]];
 }
 // Consume inertia from a tool gesture even if Option was released first.
@@ -2901,6 +2946,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return consumed;
 }
 - (void)scrollWheel:(NSEvent *)event {
+    [self cancelGuideGesture];
+    if (self.shortcutHelp) return;
     self.finishClick = (RSEFinishClick){0};
     NSEventModifierFlags flags = event.modifierFlags;
     BOOL option = (flags & NSEventModifierFlagOption) != 0;
@@ -2943,6 +2990,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (NSHeight(from) <= NSHeight(v) && NSWidth(from) > NSWidth(v) && !dx) dx = dy;
     self.focusFraction = NSMakePoint((NSMidX(v)-NSMinX(from)-dx)/NSWidth(from),
                                      (NSMidY(v)-NSMinY(from)-dy)/NSHeight(from));
+    if (self.guides) [self syncGuides];
     if (self.tool == RSESelect) [self.window invalidateCursorRectsForView:self];
     self.needsDisplay = YES;
 }
@@ -3305,6 +3353,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     if (self.stitchBase) self.stitchBase.title = rseEditorTitle(NO,self.stitchBase.origin.applyToPin != nil);
     if (self.stitchJob) self.stitchJob.title = rseEditorTitle(NO,self.applyToPin != nil);
     [self refreshControlsResuming:[self matchesStitch:owner.parked.stitchBase]];
+    if (self.shortcutHelp) [self.shortcutHelp reload:self.shortcutText];
+    self.keyCard.needsDisplay = YES;
 }
 - (void)inheritCapture:(RSECanvas *)origin {
     self.flowOutput = origin.flowOutput;
@@ -3423,6 +3473,14 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)layout {
     [super layout];
+    [self layoutEditorBars];
+    [self layoutKeyCard];
+    if (self.shortcutHelp && !NSEqualRects(self.shortcutHelp.frame,self.bounds)) self.shortcutHelp.frame = self.bounds;
+    if (self.window.isKeyWindow && (self.guides || self.temporaryGuides) &&
+        !self.selecting && !self.editingDrag && !self.draft)
+        [self syncGuides];
+}
+- (void)layoutEditorBars {
     if (!self.bar) return;
     NSInteger capacity = MAX(1,(NSInteger)((NSWidth(self.bounds)-32)/36));
     NSInteger span = self.stitchButton.hidden ? 0 : MIN(3,capacity);
@@ -3872,6 +3930,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
         [self removeTrackingArea:self.loupeTracking];
         self.loupeTracking = nil;
     }
+    [self syncGuides];
     self.needsLayout = YES;
     self.needsDisplay = YES;
 }
@@ -5734,6 +5793,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 }
 - (void)beginRectangleAt:(NSPoint)p {
     NSRect s = self.selection;
+    self.keyCard.hidden = YES;
     self.anchor = self.cropPointer = p;
     self.cropEdges = 0;
     if (self.canAdjustRectangle) {
@@ -5906,6 +5966,10 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if (self.shortcutHelp) return;
+    if (self.keyCard && !self.loupe) self.keyCard.hidden = NSPointInRect(
+        [self convertPoint:event.locationInWindow fromView:nil],self.keyCard.frame);
+    if (self.guides || self.temporaryGuides) [self moveGuides:[self convertPoint:event.locationInWindow fromView:nil]];
     if (self.loupeTracking && self.loupeHasFocus && self.canTrackLoupe) {
         [self showLoupeAt:[self convertPoint:event.locationInWindow fromView:nil]];
         return;
@@ -5920,6 +5984,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
                    shift:inside && (event.modifierFlags & NSEventModifierFlagShift) clickCount:0];
 }
 - (void)mouseExited:(NSEvent *)event {
+    self.guideX.hidden = self.guideY.hidden = YES;
+    if (!self.shortcutHelp && !self.selecting) self.keyCard.hidden = NO;
     self.parameterWheel = nil;
     if (self.loupeTracking) [self hideLoupe];
     if (self.eraseTracking) {
@@ -5999,6 +6065,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     self.needsDisplay = YES;
 }
 - (void)flagsChanged:(NSEvent *)event {
+    [self guideFlags:event];
+    if (self.shortcutHelp) return;
     self.finishClick = (RSEFinishClick){0};
     BOOL shift = !!(event.modifierFlags & NSEventModifierFlagShift);
     BOOL pressed = shift && !self.loupeShift;
@@ -6020,6 +6088,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     } else [super flagsChanged:event];
 }
 - (void)mouseDown:(NSEvent *)event {
+    [self cancelGuideGesture];
+    if (self.shortcutHelp) return;
     self.parameterWheel = nil;
     self.wheelRemainder = 0;
     [self hideLoupe];
@@ -6184,6 +6254,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
 }
 - (void)mouseDragged:(NSEvent *)event {
+    if (self.shortcutHelp) return;
+    if (self.guides || self.temporaryGuides) [self moveGuides:[self convertPoint:event.locationInWindow fromView:nil]];
     if (event.type == NSEventTypeLeftMouseDragged) self.finishClick = (RSEFinishClick){0};
     NSPoint p = [self point:event];
     if (self.eraseJob) { [self eraseTo:p]; return; }
@@ -6281,6 +6353,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     [self refresh];
 }
 - (void)rightMouseDown:(NSEvent *)event {
+    [self cancelGuideGesture];
+    if (self.shortcutHelp) return;
     self.finishClick = (RSEFinishClick){0};
     if (self.eraseJob) { [self finishErase:NO]; return; }
     if (rseFigure(self.draft.tool) || self.draft.tool == RSEHighlight) { [self invoke:RSECancel]; return; }
@@ -7550,6 +7624,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
 #import "macos_editor_image_bar.h"
 
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    [self cancelGuideGesture];
+    if (self.shortcutHelp) return [self routeHelp:event];
     if (self.window.attachedSheet || (self.window && self.window.firstResponder != self) ||
         !(event.modifierFlags & NSEventModifierFlagCommand))
         return [super performKeyEquivalent:event];
@@ -7663,15 +7739,276 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     }
     return YES;
 }
-- (void)cycleDrawingSlot:(NSUInteger)index {
-    NSArray *slots = self.toolLayout.slots;
-    if (index >= slots.count || !self.canArrangeTools || NSIsEmptyRect(self.selection)) return;
-    NSNumber *slot = slots[index];
+- (NSArray<NSNumber *> *)enabledSlotMembers:(NSNumber *)slot {
     NSMutableArray<NSNumber *> *options = [NSMutableArray array];
     for (NSNumber *tool in [self.toolLayout members:slot]) {
         NSButton *button = (NSButton *)[self.bar viewWithTag:tool.integerValue];
         if (button.enabled) [options addObject:tool];
     }
+    return options;
+}
+- (BOOL)helpFocused {
+    return self.window.isKeyWindow && self.window.visible && !self.window.attachedSheet &&
+        self.window.contentView == self && (self.shortcutHelp || self.window.firstResponder == self);
+}
+- (BOOL)beforeCapture {
+    return self.overlay && NSIsEmptyRect(self.selection) && !self.regionAction && !self.automatic &&
+        !self.shapeDraft && !self.shape && !self.selecting;
+}
+- (BOOL)canUseViewCommands {
+    return self.source && self.canArrangeTools && !self.stitchJob && !self.rendering && !self.automatic &&
+        !self.captureBar.moving && !self.pinAccess.revoked;
+}
+- (void)layoutKeyCard {
+    if (!self.beforeCapture || !RSEToolLayout.keyHints || self.shortcutHelp || self.bar.hidden ||
+        self.working || NSWidth(self.bounds)<304 || NSHeight(self.bounds)<190) {
+        [self.keyCard removeFromSuperview];
+        self.keyCard = nil;
+        return;
+    }
+    NSRect box = NSMakeRect(12,NSHeight(self.bounds)-88,278,76);
+    for (int i=0; i<4; ++i) {
+        box.origin.x = i&1 ? NSWidth(self.bounds)-290 : 12;
+        box.origin.y = i&2 ? 12 : NSHeight(self.bounds)-88;
+        if (NSIntersectsRect(box,self.bar.frame) || NSIntersectsRect(box,self.hint.frame) ||
+            (!self.captureBar.selectionStrip.hidden && NSIntersectsRect(box,self.captureBar.selectionStrip.frame)))
+            continue;
+        if (!self.keyCard) {
+            self.keyCard = [[RSEKeyCard alloc] initWithFrame:box];
+            self.keyCard.wantsLayer = YES;
+            [self addSubview:self.keyCard positioned:NSWindowBelow relativeTo:self.bar];
+        }
+        if (!NSEqualRects(box,self.keyCard.frame)) self.keyCard.frame = box;
+        BOOL loupe = self.canTrackLoupe && !self.loupeDisabled;
+        if (self.keyCard.loupe != loupe) {
+            self.keyCard.loupe = loupe;
+            self.keyCard.needsDisplay = YES;
+        }
+        self.keyCard.hidden = self.loupe && NSIntersectsRect(box,self.loupe.frame);
+        return;
+    }
+    [self.keyCard removeFromSuperview];
+    self.keyCard = nil;
+}
+- (void)moveGuides:(NSPoint)point {
+    // Move two small transparent layers, never rasterize the desktop on pointer motion.
+    NSRect clip = NSIntersectionRect(self.viewport,self.frameForImage);
+    if (!(self.guides || self.temporaryGuides) || !self.helpFocused || self.shortcutHelp ||
+        self.working || self.rendering || self.saving || self.scrolling || self.captureBar.moving ||
+        !NSPointInRect(point,clip) || [self overCaptureUI:point]) {
+        self.guideX.hidden = self.guideY.hidden = YES;
+        return;
+    }
+    if (!self.guideX) {
+        self.guideX = [[RSEGuideLine alloc] initWithFrame:NSZeroRect];
+        self.guideY = [[RSEGuideLine alloc] initWithFrame:NSZeroRect];
+        for (RSEGuideLine *line in @[self.guideX,self.guideY]) {
+            line.wantsLayer = YES;
+            [self addSubview:line positioned:NSWindowBelow relativeTo:self.captureBar.selectionStrip];
+        }
+    }
+    CGFloat scale = MAX(1,self.window.backingScaleFactor);
+    CGFloat x = floor(point.x*scale)/scale, y = floor(point.y*scale)/scale;
+    NSRect vertical = NSIntersectionRect(clip,NSMakeRect(x-1,NSMinY(clip),2,NSHeight(clip)));
+    NSRect horizontal = NSIntersectionRect(clip,NSMakeRect(NSMinX(clip),y-1,NSWidth(clip),2));
+    if (!NSEqualRects(self.guideX.frame,vertical)) self.guideX.frame = vertical;
+    if (!NSEqualRects(self.guideY.frame,horizontal)) self.guideY.frame = horizontal;
+    self.guideX.hidden = self.guideY.hidden = NO;
+}
+- (void)syncGuides {
+    BOOL active = (self.guides || self.temporaryGuides) && !self.shortcutHelp && !self.working;
+    // AppKit sends the same mouse-moved event for each overlapping area.
+    BOOL ownArea = active && !self.loupeTracking && !self.eraseTracking && !self.vertexTracking;
+    if (ownArea && !self.guideTracking) {
+        self.guideTracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:
+            NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+            owner:self userInfo:nil];
+        [self addTrackingArea:self.guideTracking];
+    } else if (!ownArea && self.guideTracking) {
+        [self removeTrackingArea:self.guideTracking];
+        self.guideTracking = nil;
+    }
+    if (active && self.helpFocused && (!self.window || self.window.isKeyWindow)) [self moveGuides:self.loupePoint];
+    else self.guideX.hidden = self.guideY.hidden = YES;
+}
+- (void)cancelGuideGesture {
+    self.optionGesture = (RSEGuideGesture){0,self.optionGesture.held};
+    if (!self.temporaryGuides) return;
+    self.temporaryGuides = NO;
+    [self syncGuides];
+}
+- (void)guideFlags:(NSEvent *)event {
+    BOOL held = (event.modifierFlags & NSEventModifierFlagOption) != 0;
+    BOOL alone = !(event.modifierFlags & (NSEventModifierFlagShift|NSEventModifierFlagCommand|
+                                           NSEventModifierFlagControl|NSEventModifierFlagFunction));
+    BOOL allowed = alone && self.helpFocused && self.canUseViewCommands &&
+        !self.shortcutHelp && !self.captureBar.flyout && !self.regionAction;
+    RSEGuideReply step = rustshot_editor_option(self.optionGesture,event.keyCode,held,allowed);
+    self.optionGesture = step.state;
+    if (self.overlay) {
+        if (!step.toggle) return;
+        self.guides = !self.guides;
+    } else {
+        BOOL show = allowed && held && step.state.pending != 0;
+        if (self.temporaryGuides == show) return;
+        self.temporaryGuides = show;
+    }
+    [self syncGuides];
+}
+- (NSAttributedString *)shortcutText {
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] initWithString:@""];
+    NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+    paragraph.paragraphSpacing = 5;
+    paragraph.lineSpacing = 2;
+    void (^row)(BOOL,NSString *) = ^(BOOL section, NSString *line) {
+        NSString *value = [NSString stringWithFormat:@"%@%@\n",section && text.length ? @"\n" : @"",line];
+        [text appendAttributedString:[[NSAttributedString alloc] initWithString:value attributes:@{
+            NSFontAttributeName:section ? [NSFont boldSystemFontOfSize:14] : [NSFont systemFontOfSize:13],
+            NSForegroundColorAttributeName:rseBarColour(self,RSEForeground),NSParagraphStyleAttributeName:paragraph}]];
+    };
+    BOOL selected = !NSIsEmptyRect(self.selection);
+    row(YES,self.overlay ? rseBarText(@"截图与选区",@"Capture and selection") :
+        rseBarText(@"图片标注",@"Image editor"));
+    if (self.regionAction) {
+        row(NO,rseRegionHint(self.regionAction.output));
+        return text;
+    }
+    row(NO,self.overlay ? rseBarText(@"F1  框选前显示或隐藏提示，框选后打开帮助    ⇧F1  快捷键帮助",
+        @"F1  Toggle tips before selecting or open help after selection    ⇧F1  Shortcuts") :
+        rseBarText(@"F1 / ⇧F1  快捷键帮助    ⌘0  适应窗口    ⌘1  原始大小    ⌘±  缩放",
+        @"F1 / ⇧F1  Shortcuts    ⌘0  Fit    ⌘1  Actual size    ⌘±  Zoom"));
+    row(NO,self.overlay ? rseBarText(@"单按 ⌥  切换十字辅助线    空格  隐藏或显示工具栏",
+        @"Tap ⌥  Toggle guides    Space  Hide or show toolbar") :
+        rseBarText(@"按住 ⌥  临时显示十字辅助线    空格  隐藏或显示工具栏",
+        @"Hold ⌥  Show guides temporarily    Space  Hide or show toolbar"));
+    if (self.canTrackLoupe) {
+        row(NO,rseBarText(@"I  切换放大镜",@"I  Toggle loupe"));
+        if (!self.loupeDisabled) row(NO,rseBarText(@"放大镜内    C  复制颜色    P  切换坐标    ⇧  切换颜色格式",
+            @"With loupe    C  Copy color    P  Toggle coordinates    ⇧  Switch color format"));
+    }
+    if (!self.shape) row(NO,rseBarText(@"⌘K  精确选区    ⇧ 拖动  正方形    ⇧ 拖角  保持比例",
+        @"⌘K  Set size    ⇧ drag  Square    ⇧ drag a corner  Keep proportions"));
+    row(NO,rseBarText(@"右键  重新框选    Esc  取消操作或关闭",@"Right-click  Reselect    Esc  Cancel or close"));
+    if (self.stitchBase || (self.shape && !self.shape.info.polygon && !self.shape.lasso))
+        row(NO,rseBarText(@"⌘J  拼接并编辑或返回原图",@"⌘J  Stitch and edit or return to original"));
+    if (self.imageControls) row(NO,rseBarText(@"⌘O  打开图片",@"⌘O  Open image"));
+    row(YES,selected ? rseBarText(@"当前工具栏",@"Current toolbar") :
+        rseBarText(@"框选后可用的工具栏",@"Toolbar after selection"));
+    NSArray *slots = self.toolLayout.slots;
+    if (self.toolLayout.grouped && slots.count) row(NO,rseBarText(@"重复按数字切换同组工具，悬停查看分组。",
+        @"Repeat a number to cycle its group. Hover to see all members."));
+    for (NSUInteger i=0; i<slots.count; ++i) {
+        NSArray *members = selected ? [self enabledSlotMembers:slots[i]] : [self.toolLayout members:slots[i]];
+        if (!members.count) continue;
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSNumber *tool in members) [names addObject:rseToolLabel(tool)];
+        NSString *digit = i < 9 ? @(i+1).stringValue : @"•";
+        row(NO,[NSString stringWithFormat:@"%@     %@",digit,[names componentsJoinedByString:@"  /  "]]);
+    }
+    if (!slots.count) row(NO,rseBarText(@"在“更多”中选择绘制工具。",@"Choose drawing tools from More."));
+    row(YES,rseBarText(@"绘制与识别",@"Drawing and recognition"));
+    NSMutableArray *keys = [NSMutableArray arrayWithObject:rseBarText(@"0  选择 / 编辑",@"0  Select / Edit")];
+    for (NSArray *pair in rseDrawingShortcuts()) {
+        NSNumber *tag = pair.lastObject;
+        NSButton *button = [self commandForTag:tag.integerValue];
+        if (!button || (selected && !button.enabled)) continue;
+        if ((tag.integerValue == RSEMovie || tag.integerValue == RSEScroll) &&
+            (!self.overlay || !self.displayID || self.shape || self.marks.count || self.watermark ||
+             rsfEnabled(self.finishStyle))) continue;
+        NSString *name = rseDrawingTools()[tag] ? rseToolLabel(tag) : button.accessibilityLabel ?: button.title;
+        [keys addObject:[NSString stringWithFormat:@"%@  %@",pair.firstObject,name]];
+    }
+    row(NO,[keys componentsJoinedByString:@"     "]);
+    row(YES,rseBarText(@"V · 编辑标注",@"V · Edit annotations"));
+    row(NO,rseBarText(@"拖框或 ⇧ 点选  多选    ⌘A  全选标注    F2  编辑单条文字    方向键  微调",
+        @"Marquee or ⇧ click  Multi-select    ⌘A  Select annotations    F2  Edit one label    Arrows  Nudge"));
+    row(NO,rseBarText(@"⌘D  复制一份    ⇧⌘C / ⇧⌘V  画布内复制 / 粘贴    ⌘G / ⇧⌘G  组合 / 拆分",
+        @"⌘D  Duplicate    ⇧⌘C / ⇧⌘V  Copy / paste in canvas    ⌘G / ⇧⌘G  Group / ungroup"));
+    row(NO,rseBarText(@"⌘[ / ⌘]  调层    ⌥[ / ⌥]  旋转    ⌥0  复位    ⌫  删除    ⇧⌫  清空普通标注",
+        @"⌘[ / ⌘]  Reorder    ⌥[ / ⌥]  Rotate    ⌥0  Reset    ⌫  Delete    ⇧⌫  Clear annotations"));
+    row(YES,rseBarText(@"撤销与输出",@"History and output"));
+    row(NO,rseBarText(@"⌘Z / ⇧⌘Z  撤销 / 重做    ⌘C  复制图片    ⌘P  贴图",
+        @"⌘Z / ⇧⌘Z  Undo / redo    ⌘C  Copy image    ⌘P  Pin"));
+    row(NO,rseBarText(@"⌘S  另存为    ⌃⌘S  快速保存    ⇧⌘↩  复制并快存",
+        @"⌘S  Save as    ⌃⌘S  Quick save    ⇧⌘↩  Copy and quick save"));
+    if (self.applyToPin) row(NO,rseBarText(@"⌘↩  应用到原贴图",@"⌘↩  Apply to original pin"));
+    NSString *finish = self.flowOutput ? rseFlowName(self.flowOutput) : rseCompletionName(self.onFinish);
+    if (finish.length) row(NO,[NSString stringWithFormat:@"↩  %@",finish]);
+    return text;
+}
+- (void)closeShortcutHelp:(id)sender {
+    [self.shortcutHelp removeFromSuperview];
+    self.shortcutHelp = nil;
+    [self.window makeFirstResponder:self];
+    [self syncGuides];
+    [self updateLoupe];
+    self.needsLayout = YES;
+}
+- (void)showShortcutHelp {
+    if (self.shortcutHelp || !self.canUseViewCommands) return;
+    [self.captureBar dismiss];
+    [self hideLoupe];
+    self.keyCard.hidden = YES;
+    self.finishClick = (RSEFinishClick){0};
+    RSEHelpOverlay *panel = [[RSEHelpOverlay alloc] initWithFrame:self.bounds];
+    panel.closeButton.target = self;
+    panel.closeButton.action = @selector(closeShortcutHelp:);
+    [panel reload:self.shortcutText];
+    self.shortcutHelp = panel;
+    [self syncGuides];
+    [self addSubview:panel];
+}
+- (void)chooseViewCommand:(NSMenuItem *)item {
+    if (!item.enabled || item.representedObject != self.toolLayout || !self.canUseViewCommands ||
+        self.shortcutHelp || !self.helpFocused) return;
+    [self cancelGuideGesture];
+    [self.captureBar dismiss];
+    if (item.tag == RSEViewGuides) {
+        self.guides = !self.guides;
+        [self syncGuides];
+    } else if (item.tag == RSEViewHints && self.overlay) {
+        [RSEToolLayout setKeyHints:!RSEToolLayout.keyHints];
+        self.needsLayout = YES;
+    } else if (item.tag == RSEViewHelp) [self showShortcutHelp];
+}
+- (void)appendViewCommands:(NSMenu *)menu {
+    [menu addItem:NSMenuItem.separatorItem];
+    for (NSInteger tag=RSEViewGuides; tag<=RSEViewHelp; ++tag) {
+        if (tag == RSEViewHints && !self.overlay) continue;
+        NSString *title = tag == RSEViewHelp ? rseBarText(@"快捷键帮助    ⇧F1",@"Shortcut Help    ⇧F1") :
+            tag == RSEViewHints ? rseBarText(@"框选前显示快捷键提示",@"Show Tips Before Selection") :
+            self.overlay ? rseBarText(@"十字辅助线    ⌥",@"Crosshair Guides    ⌥") :
+            rseBarText(@"十字辅助线",@"Crosshair Guides");
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(chooseViewCommand:) keyEquivalent:@""];
+        item.tag = tag;
+        item.target = self;
+        item.representedObject = self.toolLayout;
+        item.enabled = self.canUseViewCommands && !self.regionAction;
+        item.image = rseSharedIcon(@(tag));
+        if ((tag == RSEViewGuides && self.guides) || (tag == RSEViewHints && RSEToolLayout.keyHints))
+            item.state = NSControlStateValueOn;
+    }
+}
+- (BOOL)routeHelp:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown || (!self.shortcutHelp && event.keyCode != 122) || !self.helpFocused) return NO;
+    NSEventModifierFlags f = event.modifierFlags;
+    uint32_t action = rustshot_editor_help_key(event.keyCode,(f & NSEventModifierFlagShift) != 0,
+        (f & (NSEventModifierFlagCommand|NSEventModifierFlagOption|NSEventModifierFlagControl)) != 0,
+        event.isARepeat,self.shortcutHelp != nil,self.beforeCapture);
+    if (action == 3) [self closeShortcutHelp:nil];
+    else if (action == 2) [self showShortcutHelp];
+    else if (action == 1 && self.canUseViewCommands) {
+        [self.captureBar dismiss];
+        [RSEToolLayout setKeyHints:!RSEToolLayout.keyHints];
+        self.needsLayout = YES;
+    }
+    return action != 0;
+}
+- (void)cycleDrawingSlot:(NSUInteger)index {
+    NSArray *slots = self.toolLayout.slots;
+    if (index >= slots.count || !self.canArrangeTools || NSIsEmptyRect(self.selection)) return;
+    NSNumber *slot = slots[index];
+    NSArray *options = [self enabledSlotMembers:slot];
     if (!options.count) return;
     NSUInteger active = [options indexOfObject:@(self.tool)];
     NSNumber *next;
@@ -7699,24 +8036,18 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             return YES;
         }
     }
+    BOOL shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
     RSETool tool;
-    if ([key isEqual:@"v"]) tool = RSEEdit;
-    else if ([key isEqual:@"r"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSESmart : RSERecognize;
-    else if ([key isEqual:@"e"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSEEraser : RSEPixelEraser;
-    else if ([key isEqual:@"m"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSEMosaicBrush : RSEMosaic;
-    else if ([key isEqual:@"b"]) tool = event.modifierFlags & NSEventModifierFlagShift ? RSEBlurBrush : RSEBlur;
-    else if ([key isEqual:@"l"] && (event.modifierFlags & NSEventModifierFlagShift)) tool = RSELasso;
-    else if (event.modifierFlags & NSEventModifierFlagShift) return NO;
-    else if ([key isEqual:@"0"]) tool = self.tool == RSEEdit ? RSESelect : RSEEdit;
-    else if ([key isEqual:@"x"]) tool = RSEText;
-    else if ([key isEqual:@"f"]) tool = RSEFillBrush;
-    else if ([key isEqual:@"n"]) tool = RSENumber;
-    else if ([key isEqual:@"h"]) tool = RSEHighlight;
-    else if ([key isEqual:@"s"]) tool = RSESpotlight;
-    else if ([key isEqual:@"z"]) tool = RSELens;
-    else if ([key isEqual:@"l"]) tool = RSEScroll;
-    else if ([key isEqual:@"g"]) tool = RSEMovie;
-    else return NO;
+    if (!shift && [key isEqual:@"0"]) tool = self.tool == RSEEdit ? RSESelect : RSEEdit;
+    else {
+        NSString *binding = key.uppercaseString;
+        if (shift && binding && ![key isEqual:@"v"]) binding = [@"⇧" stringByAppendingString:binding];
+        NSNumber *command = nil;
+        for (NSArray *pair in rseDrawingShortcuts())
+            if ([pair.firstObject isEqual:binding]) { command = pair.lastObject; break; }
+        if (!command) return NO;
+        tool = (RSETool)command.integerValue;
+    }
     if (event.isARepeat || self.working || self.draft || self.editingDrag || self.selecting ||
         self.shapeDraft || self.saving || self.scrolling || self.window.attachedSheet) return YES;
     if (NSIsEmptyRect(self.selection) && tool != RSELasso) {
@@ -7736,6 +8067,8 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
     return YES;
 }
 - (void)keyDown:(NSEvent *)event {
+    [self cancelGuideGesture];
+    if ([self routeHelp:event]) return;
     BOOL dismissOnly = self.captureBar.flyout && event.keyCode == 53;
     BOOL hadFlyout = self.captureBar.flyout != nil;
     [self.captureBar dismiss];
@@ -7846,6 +8179,7 @@ static NSCursor *rseCropCornerCursor(BOOL reverse) {
             if (!self.selecting && !self.editingDrag && !self.draft) {
                 self.bar.hidden = !self.bar.hidden;
                 self.hint.hidden = self.bar.hidden;
+                self.needsLayout = YES;
             }
             break;
         default: [super keyDown:event];
@@ -14186,6 +14520,139 @@ static int rseSmokeParameterWheel(id source) {
     return 0;
 }
 
+@interface RSEHelpFixture : RSECanvas
+@property BOOL unfocused;
+@end
+@implementation RSEHelpFixture
+- (BOOL)helpFocused { return !self.unfocused; }
+- (NSPoint)loupePoint { return NSMakePoint(NSMidX(self.viewport),NSMidY(self.viewport)); }
+@end
+
+static NSEvent *rseHelpEvent(unsigned short key, NSEventModifierFlags flags, BOOL repeat) {
+    NSString *s = key == 122 ? @"\uf704" : key == 53 ? @"\033" : @"";
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:0 windowNumber:0 context:nil characters:s charactersIgnoringModifiers:s
+        isARepeat:repeat keyCode:key];
+}
+
+static int rseSmokeCaptureHelp(id source) {
+    NSNumber *saved = rseTestKeyHints, *language = rseTestToolbarChinese;
+    NSDictionary *layout = rseTestToolbarSettings;
+    @try {
+        rseTestToolbarChinese = @NO;
+        rseTestKeyHints = nil;
+        rseTestToolbarSettings = @{@"tools":@[@"text",@"pen",@"line"],@"grouped":@YES};
+        RSEHelpFixture *v = [[RSEHelpFixture alloc] initWithFrame:NSMakeRect(0,0,800,600)];
+        v.overlay = YES;
+        v.source = source;
+        [v configure];
+        [v layoutSubtreeIfNeeded];
+        if (!v.keyCard || v.keyCard.hidden || !NSContainsRect(v.bounds,v.keyCard.frame) ||
+            [v.keyCard hitTest:v.keyCard.frame.origin]) return 3500;
+        NSEvent *f1 = rseHelpEvent(122,NSEventModifierFlagFunction,NO);
+        NSEvent *help = rseHelpEvent(122,NSEventModifierFlagFunction|NSEventModifierFlagShift,NO);
+        NSEvent *esc = rseHelpEvent(53,0,NO);
+        [v keyDown:f1];
+        [v keyDown:rseHelpEvent(122,0,YES)];
+        [v layoutSubtreeIfNeeded];
+        if (v.keyCard || v.shortcutHelp || RSEToolLayout.keyHints || ![rseTestToolbarSettings isEqual:v.toolLayout.profile])
+            return 3501;
+        [v keyDown:help];
+        [v layoutSubtreeIfNeeded];
+        RSEHelpOverlay *panel = v.shortcutHelp;
+        NSString *body = panel.body.text.string;
+        if (!panel || !NSContainsRect(v.bounds,panel.card) ||
+            ![body containsString:@"1     Text"] || ![body containsString:@"2     Pen"] ||
+            ![body containsString:@"3     Arrow"] || ![body containsString:@"⇧F1"] ||
+            ![body containsString:@"⇧M"] || [body containsString:@"4     "]) return 3502;
+        [v setFrameSize:NSMakeSize(380,270)];
+        [v layoutSubtreeIfNeeded];
+        [panel layoutSubtreeIfNeeded];
+        if (!NSContainsRect(v.bounds,panel.card) || !NSContainsRect(panel.card,panel.closeButton.frame) ||
+            NSHeight(panel.body.frame) <= NSHeight(panel.scroll.frame)) return 3503;
+        NSEvent *all = rseSmokeDigit(@"a",NSEventModifierFlagCommand,NO);
+        if (![v performKeyEquivalent:all] || !NSIsEmptyRect(v.selection)) return 3504;
+        rseTestToolbarChinese = @YES;
+        [v editorLanguageChanged:nil];
+        if (![panel.body.text.string containsString:@"1     文字"] ||
+            ![panel.body.text.string containsString:@"快捷键"]) return 3505;
+        [v keyDown:esc];
+        if (v.shortcutHelp || v.renderCancelled || RSEToolLayout.keyHints) return 3506;
+        [v setFrameSize:NSMakeSize(800,600)];
+        [v keyDown:f1];
+        [v layoutSubtreeIfNeeded];
+        if (!v.keyCard || !RSEToolLayout.keyHints) return 3507;
+        [v commitRectangle:NSMakeRect(144,124,128,96)];
+        [v refresh];
+        [v layoutSubtreeIfNeeded];
+        [v keyDown:f1];
+        if (v.keyCard || !v.shortcutHelp || ![v.shortcutHelp.body.text.string containsString:@"当前工具栏"])
+            return 3508;
+        [v keyDown:f1];
+        [v keyDown:rseSmokeDigit(@"1",0,NO)];
+        if (v.shortcutHelp || v.tool != RSEText) return 3509;
+        [v keyDown:rseSmokeDigit(@"1",0,NO)];
+        if (v.tool != RSENumber) return 3510;
+        [v invoke:RSESelect];
+        [v layoutSubtreeIfNeeded];
+        NSEvent *down = rseHelpEvent(58,NSEventModifierFlagOption,NO);
+        NSEvent *up = rseHelpEvent(58,0,NO);
+        [v flagsChanged:down];
+        [v flagsChanged:rseHelpEvent(56,NSEventModifierFlagOption|NSEventModifierFlagShift,NO)];
+        [v flagsChanged:up];
+        [v flagsChanged:down];
+        [v mouseDown:rseLassoEvent(v,NSEventTypeLeftMouseDown,208,172)];
+        [v flagsChanged:up];
+        [v invoke:RSECancel];
+        if (v.guides || v.selecting) return 3511;
+        [v flagsChanged:down];
+        v.unfocused = YES;
+        [v windowDidResignKey:nil];
+        v.unfocused = NO;
+        [v flagsChanged:up];
+        if (v.guides) return 3512;
+        RSEMark *cover = rseEffectFixture(RSECover,NSMakePoint(160,140),NSMakePoint(183,162));
+        v.marks = @[cover];
+        CGImageRef input = (__bridge CGImageRef)source;
+        NSData *before = rseFinishPixels(rseFinalPixels(input,v.selection,v.marks,nil,nil,(RSFStyle){0},RSECopy));
+        [v flagsChanged:down];
+        [v flagsChanged:up];
+        [v mouseMoved:rseLassoEvent(v,NSEventTypeMouseMoved,480,340)];
+        NSRect image = v.frameForImage;
+        if (!v.guides || !v.guideTracking || !v.guideX || !v.guideY || v.guideX.hidden || v.guideY.hidden ||
+            [v.guideX hitTest:NSZeroPoint] || NSHeight(v.guideX.frame) != NSHeight(image) ||
+            NSWidth(v.guideY.frame) != NSWidth(image) || fabs(NSMidX(v.guideX.frame)-600)>1 ||
+            fabs(NSMidY(v.guideY.frame)-425)>1) return 3513;
+        NSMenuItem *guides = [v.captureMoreMenu itemWithTag:RSEViewGuides];
+        if (!guides.enabled || guides.state != NSControlStateValueOn) return 3514;
+        id savedImage = rseFinalPixels(input,v.selection,v.marks,nil,nil,(RSFStyle){0},RSESave);
+        if (![before isEqual:rseFinishPixels(rseDecode(rseEncode(savedImage)))] ||
+            !rseEffectPixel(before,24,24,0,0,0) || !rseEffectPixel(before,88,70,255,255,255)) return 3515;
+        [v chooseViewCommand:[v.captureMoreMenu itemWithTag:RSEViewHelp]];
+        if (!v.shortcutHelp || !v.guideX.hidden || !v.guideY.hidden) return 3516;
+        [v keyDown:esc];
+        [v chooseViewCommand:guides];
+        if (v.guides || v.guideTracking || !v.guideX.hidden || v.history.count) return 3517;
+        RSEHelpFixture *file = [[RSEHelpFixture alloc] initWithFrame:NSMakeRect(0,0,880,640)];
+        file.source = source;
+        [file configure];
+        [file layoutSubtreeIfNeeded];
+        [file flagsChanged:down];
+        if (!file.temporaryGuides || file.guides || !file.guideX || file.guideX.hidden) return 3518;
+        [file flagsChanged:up];
+        if (file.temporaryGuides || !file.guideX.hidden || file.guideTracking) return 3519;
+        [file keyDown:f1];
+        if (!file.shortcutHelp || file.keyCard || ![file.shortcutHelp.body.text.string containsString:@"⌘0"] ||
+            [file.shortcutHelp.body.text.string containsString:@"录屏"]) return 3520;
+        puts("Capture help and guides passed custom shortcuts, bilingual overlays, chord cancellation and clean export.");
+        return 0;
+    } @finally {
+        rseTestToolbarSettings = layout;
+        rseTestToolbarChinese = language;
+        rseTestKeyHints = saved;
+    }
+}
+
 static int rseSmokeCropResize(id source) {
     RSECanvas *v = [[RSECanvas alloc] initWithFrame:NSMakeRect(0,0,320,240)];
     v.overlay = YES;
@@ -14357,6 +14824,8 @@ int rustshot_macos_canvas_smoke(void) {
             if (!rseSmokeApplyPin(source)) return 31;
             int cropResize = rseSmokeCropResize(source);
             if (cropResize) return cropResize;
+            int captureHelp = rseSmokeCaptureHelp(source);
+            if (captureHelp) return captureHelp;
             int wheel = rseSmokeSelectionWheel(source);
             if (wheel) return wheel;
             int parameters = rseSmokeParameterWheel(source);

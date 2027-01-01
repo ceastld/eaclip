@@ -218,6 +218,149 @@ mod panel_copy {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_drag_out_panel_owns_its_lease_and_projects_visible_members_in_order() {
+        let (_root, host) = fixture();
+        let mut folder = HostState::new_favor_folder("Panel".into(), None);
+        let other = HostState::new_favor_folder("Other".into(), None);
+        let first = text("甲", Some(&folder.id));
+        let shared = text("乙", Some(&other.id));
+        let hidden = text("丙", Some(&other.id));
+        for item in [&folder, &other, &first, &shared, &hidden] {
+            host.store().lock().insert_favor(item).unwrap();
+        }
+        folder = host.store().lock().get_favor(&folder.id).unwrap();
+        folder.children = vec![shared.id.clone()];
+        host.store().lock().save_favor(&folder).unwrap();
+        page(&host, &folder.id);
+        host.set_clipboard_ui_runner(|_| panic!("drag must not write to the clipboard"));
+        let revision = host.favorite_drag_revision().unwrap();
+        let ids = [shared.id.clone(), first.id.clone()];
+        let lease = host.acquire_native_incoming_drag("panel", 909).unwrap();
+        assert!(host.macos_drag_ticket().is_none(), "the clipboard is hidden");
+        assert!(host.capture_macos_panel_source().unwrap().target.is_none());
+        assert!(host.macos_panel_drag_ticket(lease, &other.id, &ids, &revision).is_none());
+        assert!(host.macos_panel_drag_ticket(lease + 1, &folder.id, &ids, &revision).is_none());
+        assert!(capture_page(&host, &ids, &revision).is_err(), "drag cannot authorize panel copy");
+        let prepare = |ids: &[String], rev: &str| {
+            let ticket = host.macos_panel_drag_ticket(lease, &folder.id, ids, rev).ok_or_else(retired)?;
+            host.prepare_macos_panel_drag_out(ticket)
+        };
+        assert!(prepare(&ids, "obsolete").is_err());
+        assert!(prepare(&[first.id.clone(), hidden.id], &revision).is_err());
+        assert!(prepare(&[folder.id.clone()], &revision).is_err());
+        assert!(prepare(&[first.id.clone(), first.id], &revision).is_err());
+        let export = prepare(&ids, &revision).unwrap();
+        assert!(export.verify());
+        assert!(export.items()[0].iter().any(|(kind, bytes)| {
+            *kind == c"public.utf8-plain-text" && bytes == "乙\r\n甲".as_bytes()
+        }));
+        assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+        assert!(host.release_native_incoming_drag(lease));
+        assert!(!export.current() && !export.verify());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_drag_out_panel_rejects_retired_folders_masks_displays_and_records() {
+        let (_root, host) = fixture();
+        let mut row = text("original", None);
+        host.store().lock().insert_favor(&row).unwrap();
+        let ids = [row.id.clone()];
+        page(&host, ORPHANS);
+        let revision = host.favorite_drag_revision().unwrap();
+        for reason in ["mask", "switched", "presentation", "new drag", "database"] {
+            let lease = host.acquire_native_incoming_drag("panel", 909).unwrap();
+            let ticket = || host.macos_panel_drag_ticket(lease, ORPHANS, &ids, &revision).unwrap();
+            let export = host.prepare_macos_panel_drag_out(ticket()).unwrap();
+            let pending = ticket();
+            assert!(export.verify());
+            match reason {
+                "mask" => {
+                    host.inner.lock().config.mask_sensitive_text = true;
+                    assert!(host.macos_panel_drag_ticket(lease, ORPHANS, &ids, &revision).is_none());
+                    let mut inner = host.inner.lock();
+                    inner.config.mask_sensitive_text = false;
+                    inner.macos_mask_epoch += 2;
+                }
+                "switched" => {
+                    let generation = host.inner.lock().chrome_presentation_epochs[1];
+                    assert!(host.apply_native_panel_page(generation, 909, false, "elsewhere"));
+                    assert!(host.apply_native_panel_page(generation, 909, false, ORPHANS));
+                }
+                "presentation" => host.inner.lock().chrome_presentation_epochs[1] += 1,
+                "new drag" => {
+                    let next = host.acquire_native_incoming_drag("panel", 909).unwrap();
+                    assert!(!host.release_native_incoming_drag(lease));
+                    assert!(host.release_native_incoming_drag(next));
+                }
+                _ => {
+                    row.body_text = Some("changed".into());
+                    host.store().lock().save_favor(&row).unwrap();
+                }
+            }
+            assert!(!export.verify(), "{reason}");
+            assert!(host.prepare_macos_panel_drag_out(pending).is_err(), "{reason}");
+            host.release_native_incoming_drag(lease);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_drag_out_panel_promises_copy_once_and_recheck_file_and_image_identity() {
+        use std::fs;
+        let (root, host) = fixture();
+        page(&host, ORPHANS);
+        let receiver = tempfile::tempdir_in(root.path().parent().unwrap()).unwrap();
+        let path = receiver.path().join("note.txt");
+        fs::write(&path, "original").unwrap();
+        let mut file = text("file", None);
+        file.kind = ClipKind::FileClipItem;
+        file.file_paths = vec![path.to_string_lossy().into_owned()];
+        let mut image = text("image", None);
+        image.kind = ClipKind::ImageClipItem;
+        let asset = host.inner.lock().paths.image_temp.join("drag.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(5, 3).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        fs::write(&asset, &bytes).unwrap();
+        image.image_path = Some(asset.to_string_lossy().into_owned());
+        host.store().lock().insert_favor(&file).unwrap();
+        host.store().lock().insert_favor(&image).unwrap();
+        let ids = [file.id, image.id];
+        let revision = host.favorite_drag_revision().unwrap();
+        let start = || {
+            let lease = host.acquire_native_incoming_drag("panel", 909).unwrap();
+            let ticket = host.macos_panel_drag_ticket(lease, ORPHANS, &ids, &revision).unwrap();
+            let export = host.prepare_macos_panel_drag_out(ticket).unwrap();
+            let out = receiver.path().join(export.promise_name(1).unwrap().to_str().unwrap());
+            (lease, export, out)
+        };
+        let (lease, mut export, out) = start();
+        assert!(export.verify());
+        assert_eq!(export.items()[0][0].0, c"public.file-url");
+        assert_eq!(export.items()[1][0].0, c"public.png");
+        assert!(!out.exists() && export.accept_promises());
+        assert!(host.release_native_incoming_drag(lease));
+        export.write_promise(1, &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), bytes);
+        assert!(export.write_promise(1, &out).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        let (lease, mut stale, out) = start();
+        assert!(stale.accept_promises());
+        assert!(host.release_native_incoming_drag(lease));
+        fs::rename(&path, receiver.path().join("old")).unwrap();
+        fs::write(&path, "original").unwrap();
+        assert!(stale.write_promise(1, &out).is_err() && !out.exists());
+        let (lease, mut changed, out) = start();
+        fs::write(&asset, "changed").unwrap();
+        assert!(!changed.verify());
+        assert!(host.release_native_incoming_drag(lease));
+        assert!(!changed.accept_promises() && !out.exists());
+        assert_eq!(host.favorite_drag_revision().unwrap(), revision);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_panel_copy_private_board_does_not_paste_or_follow_a_new_page() {
         let (_root, host) = fixture();
         let a = text("first", None);
