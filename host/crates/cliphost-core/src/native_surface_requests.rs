@@ -3303,6 +3303,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn window_action_digits_follow_the_opening_foreground_with_or_without_the_workbench() {
+        let f = fixture();
+        for visible in [false, true, false] {
+            for docked in [false, true] {
+                {
+                    let mut inner = f.host.inner.lock();
+                    inner.ui.main_visible = visible;
+                    inner.ui.panel_visible = false;
+                    inner.last_fg = 43;
+                }
+                let created = f.host.request_super_menu_loading_action("window", Some(42), docked, |_, _| Default::default())
+                    .unwrap().join().unwrap();
+                let session = created["sessionId"].as_str().unwrap();
+                let generation = f.host.inner.lock().super_menu.generation;
+                let request = f.host.capture_native_super_menu_action(session, generation, 200).unwrap();
+                let actions = NativeSuperMenuKeyScope::WindowActions { entry: 10, digits: 1 << 1 };
+                f.host.bind_native_super_menu_keyboard(&request, actions.clone()).unwrap();
+                for vk in [0x31, 0x61] {
+                    for down in [true, false] {
+                        assert!(f.host.dispatch_low_level_key_for_foreground(menu_key(vk, down), 43),
+                            "visible={visible}, docked={docked}, vk={vk}, down={down}");
+                        let event = f.host.take_native_super_menu_key().unwrap();
+                        assert_eq!(event.key(), "1");
+                        assert_eq!(event.down(), down);
+                        assert_eq!(event.scope(), &actions);
+                        assert_eq!(event.request().registry_target, 42);
+                    }
+                }
+                assert!(!f.host.dispatch_low_level_key_for_foreground(menu_key(0x31, true), 44));
+                assert!(!f.host.dispatch_low_level_key_for_foreground(menu_key(0x31, false), 44));
+                assert!(f.host.bind_native_super_menu_keyboard(&request, actions).is_err());
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn window_switch_keys_do_not_extend_clipboard_input_or_survive_foreground_round_trip() {
