@@ -220,12 +220,12 @@ impl Panel {
                 .clone()
                 .zip(menu.cards(&self.entries, &labels))
                 .and_then(|(tokens, cards)| {
-                    let anchor = crate::platform::popup::ContextAnchor::capture(window)?;
+                    let anchor = crate::menu::InlineAnchor::capture(window, cx)?;
                     Some((anchor, tokens, self.dark, cards))
                 });
             self.begin_menu(menu, cx);
-            // Capture the native fallback at the original point, too. Failure
-            // after attachment is cancellation, not a second menu elsewhere.
+            // Use the native fallback only when the original click has no
+            // usable inline presentation. Later invalidation just closes it.
             let fallback = presentation.is_none().then(|| popup(&labels));
             cx.spawn(async move |this, cx| {
                 use crate::menu::ContextMenuPopup;
@@ -240,8 +240,11 @@ impl Panel {
                 let picked = if let Some((anchor, tokens, dark, cards)) = presentation {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let handle = if live(cx) {
-                        cx.update(|app| {
-                            ContextMenuPopup::show_mac_gallery(
+                        this.update(cx, |panel, app| {
+                            if !panel.menu_current(lease, app) {
+                                return None;
+                            }
+                            let handle = ContextMenuPopup::show_mac_gallery(
                                 &host,
                                 lease,
                                 window_owner,
@@ -252,7 +255,10 @@ impl Panel {
                                 dark,
                                 tx,
                                 app,
-                            )
+                            )?;
+                            panel.inline_menu = Some(handle.clone());
+                            app.notify();
+                            Some(handle)
                         })
                         .ok()
                         .flatten()
@@ -313,6 +319,8 @@ impl Panel {
         let Some(menu) = self.menu.take_if(|m| m.lease == lease) else {
             return;
         };
+        // An expired command must never dismiss a later gallery menu.
+        self.clear_menu(cx);
         cx.notify();
         if !live || !window.is_window_active() {
             return;

@@ -241,6 +241,63 @@ impl Layout {
         }
     }
 
+    /// The trigger and every hit box are already in the owner's logical
+    /// coordinates. Never reserve a new screen-sized window for a submenu.
+    #[cfg(any(test, all(target_os = "macos", feature = "fusion")))]
+    pub(super) fn in_window(
+        viewport: (f32, f32),
+        trigger: Rect,
+        button: bool,
+        root_height: f32,
+        child_height: f32,
+    ) -> Option<Self> {
+        let (w, h) = viewport;
+        let (x, y, bw, bh) = trigger;
+        if ![w, h, x, y, bw, bh, root_height, child_height].into_iter().all(f32::is_finite)
+            || w < 96. || h < 64. || bw <= 0. || bh <= 0. || root_height <= 0.
+            || x < 0. || y < 0. || x >= w || y >= h
+            || (button && (x + bw > w + 0.5 || y + bh > h + 0.5))
+        {
+            return None;
+        }
+        let margin = SHADOW;
+        let width = ROOT_WIDTH.min(w - 2. * margin);
+        let side = |start: f32, extent: f32, limit: f32| {
+            start.clamp(margin, (limit - extent - margin).max(margin))
+        };
+        let left = if button {
+            side(x + bw - width, width, w)
+        } else {
+            side(if x + width + margin > w && x - width >= margin { x - width } else { x }, width, w)
+        };
+        let mut height = root_height.min(h - 2. * margin);
+        let top = if button {
+            let below = h - margin - (y + bh + 4.);
+            let above = y - 4. - margin;
+            let up = below < height && above > below;
+            height = height.min(if up { above } else { below });
+            if height < 32. { return None; }
+            if up { y - 4. - height } else { y + bh + 4. }
+        } else {
+            side(if y + height + margin > h && y - height >= margin { y - height } else { y }, height, h)
+        };
+        let child_width = CHILD_WIDTH.min(w - 2. * margin);
+        let right = w - left - width - margin;
+        let opens_left = right < child_width + 4. && left - margin > right;
+        let child_left = if opens_left { left - child_width - 4. } else { left + width + 4. };
+        Some(Self {
+            window: (0, 0, w.ceil() as i32, h.ceil() as i32),
+            scale: 1.,
+            root: (left, top, width, height),
+            child_x: side(child_left, child_width, w),
+            child_width,
+            max_child_height: child_height.clamp(0., h - 2. * margin),
+            work_top: margin,
+            work_bottom: h - margin,
+            opens_left,
+        })
+    }
+
     pub fn child(&self, row_top: f32, height: f32) -> Rect {
         let height = height.min(self.max_child_height);
         (
@@ -270,6 +327,29 @@ pub(super) fn shadow(rect: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macos_inline_menu_buttons_open_at_their_edges_and_limit_scrolling() {
+        let button = (486., 18., 30., 30.);
+        let first = Layout::in_window((540., 600.), button, true, 180., 220.).unwrap();
+        assert_eq!(first.root, (236., 52., ROOT_WIDTH, 180.));
+        let footer = Layout::in_window((540., 360.), (486., 310., 30., 30.), true, 640., 0.).unwrap();
+        assert_eq!(footer.root, (236., SHADOW, ROOT_WIDTH, 298.));
+        assert!(Layout::in_window((540., 360.), (512., 310., 30., 30.), true, 64., 0.).is_none());
+        assert!(Layout::in_window((540., 360.), (f32::NAN, 0., 1., 1.), false, 64., 0.).is_none());
+    }
+
+    #[test]
+    fn macos_inline_menu_right_clicks_and_submenus_use_owner_points() {
+        let at = |x, y| Layout::in_window((960., 700.), (x, y, 1., 1.), false, 160., 200.).unwrap();
+        assert_eq!(at(37.5, 49.25).root, (37.5, 49.25, ROOT_WIDTH, 160.));
+        let edge = at(940., 676.);
+        assert_eq!(edge.root, (660., 516., ROOT_WIDTH, 160.));
+        assert!(edge.opens_left);
+        assert_eq!(edge.child(666., 200.), (432., 492., CHILD_WIDTH, 200.));
+        let tiny = Layout::in_window((260., 240.), (10., 90., 1., 1.), false, 580., 900.).unwrap();
+        assert_eq!(tiny.root, (8., 8., 244., 224.));
+        assert_eq!(tiny.child(190., 900.), (28., 8., CHILD_WIDTH, 224.));
+    }
     #[test]
     fn history_menu_groups_merge_native_alias_and_preserve_scope_order() {
         let groups = Groups::new(vec![

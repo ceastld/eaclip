@@ -18,7 +18,7 @@ use crate::{platform, preview::DesignTokens};
 #[path = "menu_history.rs"]
 mod history;
 #[cfg(all(target_os = "macos", feature = "fusion"))]
-pub(crate) use history::mac::image_menu_key;
+pub(crate) use history::mac::{image_menu_key, InlineAnchor, MacMenu};
 #[cfg(all(windows, debug_assertions))]
 pub use history::fixture as history_fixture;
 pub use history::{HistoryMenuContext, HistoryMenuPeer, HistorySelectHandler, MenuSelection};
@@ -600,6 +600,12 @@ impl Render for ContextMenuPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.history.is_some() {
             return self.render_history(window, cx);
+        }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        // A dismissed inline menu may still be in the owner's previous frame.
+        // An empty presentation must never rename the list or paint a card.
+        if self.lease == 0 {
+            return div().into_any_element();
         }
         window.set_window_title(tr("EaClip · 菜单", "EaClip · Menu"));
         let t = self.tokens.theme(self.dark).clone();

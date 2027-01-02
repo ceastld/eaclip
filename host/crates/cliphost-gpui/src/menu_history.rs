@@ -196,9 +196,62 @@ pub(super) struct HistoryMenu {
     child_scroll: ScrollHandle,
     tweens: motion::Tweens<Target>,
     on_select: HistorySelectHandler,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    inline: Option<mac::InlineAnchor>,
 }
 
 impl HistoryMenu {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        host: HostState, scope: MenuScope, context: HistoryMenuContext,
+        peers: Vec<HistoryMenuPeer>, groups: Groups, layout: Layout, focus: FocusHandle,
+        on_select: HistorySelectHandler,
+    ) -> Self {
+        let active = groups
+            .primary
+            .first()
+            .or_else(|| groups.actions().next())
+            .map(|action| Target::Action(action.key));
+        Self {
+            host,
+            scope,
+            context,
+            peers,
+            groups,
+            layout,
+            focus,
+            focus_epoch: 0,
+            active,
+            hovered: None,
+            submenu: None,
+            child_generation: 0,
+            open_task: None,
+            outside_since: None,
+            keyboard_pointer: None,
+            finished: false,
+            opening_foreground: cliphost_core::window_menu::foreground_hwnd(),
+            row_bounds: Rc::new(RefCell::new(BTreeMap::new())),
+            card_regions: Rc::new(RefCell::new(BTreeMap::new())),
+            previous_regions: Rc::new(RefCell::new(Vec::new())),
+            root_scroll: ScrollHandle::new(),
+            root_scroll_y: 0.0,
+            child_scroll: ScrollHandle::new(),
+            tweens: motion::Tweens::default(),
+            on_select,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            inline: None,
+        }
+    }
+
+    fn cursor(&self, window: &Window) -> Option<(i32, i32)> {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline.is_some() {
+            let p = window.mouse_position();
+            return Some((f32::from(p.x) as i32, f32::from(p.y) as i32));
+        }
+        history_cursor(window)
+    }
+
     fn trigger_rect(&self, key: &'static str) -> Option<Rect> {
         let id = if key == "lan-share" {
             "lan-row".to_owned()
@@ -351,38 +404,9 @@ impl ContextMenuPopup {
             dark,
             cx,
             |this, window, cx| {
-                let active = groups
-                    .primary
-                    .first()
-                    .or_else(|| groups.actions().next())
-                    .map(|action| Target::Action(action.key));
-                this.history = Some(HistoryMenu {
-                    host: host.clone(),
-                    scope,
-                    context,
-                    peers,
-                    groups,
-                    layout,
-                    focus: cx.focus_handle(),
-                    focus_epoch: 0,
-                    active,
-                    hovered: None,
-                    submenu: None,
-                    child_generation: 0,
-                    open_task: None,
-                    outside_since: None,
-                    keyboard_pointer: None,
-                    finished: false,
-                    opening_foreground: cliphost_core::window_menu::foreground_hwnd(),
-                    row_bounds: Rc::new(RefCell::new(BTreeMap::new())),
-                    card_regions: Rc::new(RefCell::new(BTreeMap::new())),
-                    previous_regions: Rc::new(RefCell::new(Vec::new())),
-                    root_scroll: ScrollHandle::new(),
-                    root_scroll_y: 0.0,
-                    child_scroll: ScrollHandle::new(),
-                    tweens: motion::Tweens::default(),
-                    on_select,
-                });
+                this.history = Some(HistoryMenu::new(
+                    host.clone(), scope, context, peers, groups, layout, cx.focus_handle(), on_select,
+                ));
                 window.focus(&this.history.as_ref().unwrap().focus);
                 #[cfg(windows)]
                 {
@@ -494,7 +518,11 @@ impl ContextMenuPopup {
         };
         history.focus_epoch = history.focus_epoch.wrapping_add(1);
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        platform::popup::clear_keys(window);
+        if let Some(anchor) = &history.inline {
+            anchor.clear_keys();
+        } else {
+            platform::popup::clear_keys(window);
+        }
         #[cfg(windows)]
         if let Ok(hwnd) = platform::hwnd(window) {
             history.host.register_native_context_menu_keyboard(
@@ -531,7 +559,7 @@ impl ContextMenuPopup {
             history.root_scroll_y = f32::from(history.root_scroll.offset().y);
         }
         history.keyboard_pointer = if keyboard && submenu.is_some() {
-            history_cursor(window)
+            history.cursor(window)
         } else {
             None
         };
@@ -609,13 +637,19 @@ impl ContextMenuPopup {
                     }
                     #[cfg(all(target_os = "macos", feature = "fusion"))]
                     {
-                        if platform::popup::local_pointer(window).is_none() {
+                        let live = match &this.history.as_ref().unwrap().inline {
+                            Some(anchor) => anchor.current(window),
+                            None => platform::popup::local_pointer(window).is_some(),
+                        };
+                        if !live {
                             this.select_history(lease, MenuSelection::Dismiss, cx);
                             return false;
                         }
-                        // The owner stays key so the user's original paste
-                        // destination survives opening a context menu.
-                        while let Some(key) = platform::popup::take_key(window) {
+                        // The owner stays key, including when the menu is in its tree.
+                        while let Some(key) = match &this.history.as_ref().unwrap().inline {
+                            Some(anchor) => anchor.take_key(),
+                            None => platform::popup::take_key(window),
+                        } {
                             this.history_key(key, window, cx);
                             if !this.history_current() { return false; }
                         }
@@ -655,7 +689,7 @@ impl ContextMenuPopup {
                         this.history_submenu(None, false, window, cx);
                         return true;
                     }
-                    let cursor = history_cursor(window);
+                    let cursor = history.cursor(window);
                     // A keyboard-opened submenu has no pointer-leave event.
                     // Keep its keyboard path until the pointer actually moves.
                     if history.keyboard_pointer.is_some() && history.keyboard_pointer == cursor {
@@ -713,7 +747,10 @@ impl ContextMenuPopup {
         cx: &mut Context<Self>,
     ) {
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        if !cliphost_core::is_headless() && platform::popup::local_pointer(window).is_none() {
+        if !cliphost_core::is_headless() && !match &self.history.as_ref().unwrap().inline {
+            Some(anchor) => anchor.current(window),
+            None => platform::popup::local_pointer(window).is_some(),
+        } {
             self.select_history(self.lease, MenuSelection::Dismiss, cx);
             return;
         }
@@ -836,10 +873,16 @@ impl ContextMenuPopup {
         history.active = Some(targets[next].clone());
         history.hovered = None;
         if active_child.is_some() {
-            history.keyboard_pointer = history_cursor(window);
+            history.keyboard_pointer = history.cursor(window);
             history.outside_since = None;
         }
-        history.focus.focus(window);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let focus_menu = history.inline.is_none();
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let focus_menu = true;
+        if focus_menu {
+            history.focus.focus(window);
+        }
         self.history_reveal_active();
         cx.notify();
         true
@@ -1284,6 +1327,10 @@ impl ContextMenuPopup {
         let context = &history.context;
         let groups = history.groups.clone();
         let focus = history.focus.clone();
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let inline = history.inline.is_some();
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let inline = false;
         let root_scroll = history.root_scroll.clone();
         history.card_regions.borrow_mut().clear();
         let mut contents = div().flex().flex_col().min_h_0();
@@ -1416,24 +1463,20 @@ impl ContextMenuPopup {
         let mut root = div()
             .size_full()
             .relative()
-            .track_focus(&focus)
+            .when(!inline, |root| root.track_focus(&focus))
             .bg(gpui::transparent_black())
             .font_family(self.tokens.typography.font_family.clone())
             .text_size(px(12.0))
             .line_height(relative(1.45))
             .text_color(color(&theme.text))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+            .on_any_mouse_down(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                if inline {
+                    cx.stop_propagation();
+                }
+                if inline || matches!(event.button, MouseButton::Left | MouseButton::Right) {
                     this.select_history(render_lease, MenuSelection::Dismiss, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    this.select_history(render_lease, MenuSelection::Dismiss, cx);
-                }),
-            )
+                }
+            }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if this.lease != render_lease {
                     return;
@@ -1463,6 +1506,16 @@ impl ContextMenuPopup {
             root = root.child(self.render_history_submenu(key, &groups, window, cx));
         }
         let history = self.history.as_ref().unwrap();
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if history.inline.is_some() {
+            // The full owner absorbs outside clicks without exposing covered
+            // rows. Never apply a native menu hit mask to the parent window.
+            return root.occlude()
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .into_any_element();
+        }
         let (regions, previous) = (
             history.card_regions.clone(),
             history.previous_regions.clone(),

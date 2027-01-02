@@ -210,6 +210,9 @@ mod native {
 
     unsafe extern "C" {
         fn eaclip_context_capture(view: *mut c_void, anchor: *mut Anchor) -> *mut c_void;
+        fn eaclip_context_capture_button(view: *mut c_void, anchor: *mut Anchor, x: f32, y: f32) -> *mut c_void;
+        fn eaclip_context_inline(context: *mut c_void, rendering: bool) -> bool;
+        fn eaclip_inline_menu_key(context: *mut c_void, clear: bool) -> u8;
         fn eaclip_context_release(context: *mut c_void);
         fn eaclip_context_attach(
             context: *mut c_void,
@@ -248,6 +251,26 @@ mod native {
                 native: std::ptr::NonNull::new(raw)?,
                 position,
             })
+        }
+
+        pub(crate) fn button(owner: &Window, x: f32, y: f32) -> Option<Self> {
+            let mut position = Anchor::default();
+            let raw = with_view(owner, |view| unsafe {
+                eaclip_context_capture_button(view, &mut position, x, y)
+            })?;
+            Some(Self { native: std::ptr::NonNull::new(raw)?, position })
+        }
+
+        pub(crate) fn inline_current(&self, rendering: bool) -> bool {
+            unsafe { eaclip_context_inline(self.native.as_ptr(), rendering) }
+        }
+
+        pub(crate) fn inline_key(&self) -> Option<&'static str> {
+            key_name(unsafe { eaclip_inline_menu_key(self.native.as_ptr(), false) })
+        }
+
+        pub(crate) fn clear_inline_keys(&self) {
+            unsafe { eaclip_inline_menu_key(self.native.as_ptr(), true); }
         }
 
         pub(crate) fn anchor(&self) -> Anchor {
@@ -313,7 +336,7 @@ mod native {
         assert_eq!(std::env::var("EACLIP_MAC_WORKSPACE_VISUAL").as_deref(), Ok("1"));
         if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             let id =
-                fixture_panel_id(window).expect("isolated GPUI menu panel");
+                fixture_panel_id(window).expect("isolated GPUI menu surface");
             let root =
                 std::path::PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap());
             assert!(root.is_absolute() && id > 0);
@@ -379,7 +402,11 @@ mod native {
     /// Match the shared history menu's logical key names. The panel never
     /// takes keyboard focus from the list or its original paste receiver.
     pub(crate) fn take_key(window: &Window) -> Option<&'static str> {
-        match with_view(window, |v| unsafe { eaclip_popup_take_key(v) })? {
+        key_name(with_view(window, |v| unsafe { eaclip_popup_take_key(v) })?)
+    }
+
+    fn key_name(key: u8) -> Option<&'static str> {
+        match key {
             1 => Some("left"),
             2 => Some("right"),
             3 => Some("down"),

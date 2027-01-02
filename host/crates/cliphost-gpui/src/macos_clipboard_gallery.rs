@@ -358,6 +358,8 @@ pub(super) struct Panel {
     dimensions: HashMap<usize, (u32, u32)>,
     selection: Selection,
     menu: Option<menu::Menu>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    inline_menu: Option<crate::menu::MacMenu>,
     pick: Option<pick::Picker>,
     tools_open: bool,
     wanted: Vec<usize>,
@@ -434,6 +436,8 @@ impl Panel {
             dimensions: HashMap::new(),
             selection: Selection::default(),
             menu: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            inline_menu: None,
             pick: None,
             tools_open: false,
             wanted: Vec::new(),
@@ -519,8 +523,14 @@ impl Panel {
         }
     }
 
-    fn reset(&mut self, cx: &mut App) {
+    fn clear_menu(&mut self, cx: &mut App) {
         self.menu = None;
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        crate::menu::MacMenu::dismiss(&mut self.inline_menu, cx);
+    }
+
+    fn reset(&mut self, cx: &mut App) {
+        self.clear_menu(cx);
         self.pick = None;
         // The generation retires this panel's reads. The other window may
         // still be using the same native catalog and decoder queue.
@@ -641,7 +651,7 @@ impl Panel {
 
     fn filter(&mut self, keep: Option<&[String]>, cx: &mut Context<Self>) {
         self.cancel();
-        self.menu = None;
+        self.clear_menu(cx);
         self.pick = None;
         self.tools_open = false;
         if !self.entries.is_empty() {
@@ -1128,7 +1138,7 @@ impl ClipboardPreview {
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         if workspace.0.read(cx).menu.is_some() {
-            // The native menu handles Esc and navigation in its own tracking loop.
+            // The active menu owns Escape and navigation, including during dismissal.
             return true;
         }
         if !workspace.can_leave(cx) {

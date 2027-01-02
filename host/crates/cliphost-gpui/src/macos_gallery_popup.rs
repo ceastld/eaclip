@@ -86,14 +86,14 @@ impl ContextMenuPopup {
         host: &HostState,
         lease: u64,
         window_owner: Option<Weak<()>>,
-        anchor: popup::ContextAnchor,
+        anchor: InlineAnchor,
         cards: Vec<Option<MenuAction>>,
         count: usize,
         tokens: DesignTokens,
         dark: bool,
         reply: GalleryReply,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let snapshot = anchor.anchor();
         Self::present_mac_gallery(
             host,
@@ -114,14 +114,14 @@ impl ContextMenuPopup {
         host: &HostState,
         lease: u64,
         window_owner: Option<Weak<()>>,
-        anchor: Option<popup::ContextAnchor>,
+        anchor: Option<InlineAnchor>,
         snapshot: popup::Anchor,
         offer: GalleryOffer,
         tokens: DesignTokens,
         dark: bool,
         reply: GalleryReply,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let display = cx
             .displays()
             .into_iter()
@@ -198,7 +198,7 @@ impl ContextMenuPopup {
                 tx,
                 app,
             )
-            .unwrap();
+            .unwrap().fixture();
             let draw = |app: &mut App| {
                 gpui::AnyWindowHandle::from(handle)
                     .update(app, |_, window, cx| {

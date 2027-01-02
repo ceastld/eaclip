@@ -106,7 +106,7 @@ static __weak ECAttachedPopup *ecContextPopup;
 @property(nonatomic,weak) NSPanel *panel;
 @property(nonatomic) NSRect ownerFrame, anchor, work, frame;
 @property(nonatomic) BOOL invalid, presented;
-@property(nonatomic) BOOL context, bound;
+@property(nonatomic) BOOL context, bound, inlineMenu;
 // A folder picker is opened by a context command. It remains a no-activate
 // panel until the user explicitly clicks its GPUI search field.
 @property(nonatomic) BOOL folderPicker, searchRequested;
@@ -254,9 +254,15 @@ static __weak ECAttachedPopup *ecContextPopup;
                     [popup dismiss];
                     return event;
                 }
-                if (popup.presented && [popup valid]) [popup enqueue:key repeat:event.isARepeat];
+                if (popup.inlineMenu || (popup.presented && [popup valid])) [popup enqueue:key repeat:event.isARepeat];
                 else [popup dismiss];
                 return nil;
+            }
+            if (popup.inlineMenu) {
+                // The owner now draws the menu and consumes outside clicks.
+                if (event.window != owner) [popup dismiss];
+                else if (event.type != NSEventTypeScrollWheel) [popup.keys removeAllObjects];
+                return event;
             }
             NSPoint point = event.window ? [event.window convertPointToScreen:event.locationInWindow]
                                          : event.locationInWindow;
@@ -346,7 +352,7 @@ static ECAttachedPopup *ecPopupFor(void *raw) {
     return popup.view == view ? popup : nil;
 }
 
-static void *ecCaptureContext(void *raw, ECPopupAnchor *out, BOOL folderPicker) {
+static void *ecCaptureContextAt(void *raw, ECPopupAnchor *out, BOOL folderPicker, NSValue *button) {
     if (!NSThread.isMainThread || !raw || !out) return NULL;
     @autoreleasepool {
         ECAttachedPopup *popup = [ECAttachedPopup new];
@@ -355,10 +361,16 @@ static void *ecCaptureContext(void *raw, ECPopupAnchor *out, BOOL folderPicker) 
             if (![view isKindOfClass:NSView.class] || !ecPopupOwnerReady(view.window) ||
                 NSWorkspace.sharedWorkspace.isVoiceOverEnabled) return NULL;
             NSPoint point = NSEvent.mouseLocation;
+            if (button) {
+                NSPoint local = button.pointValue;
+                if (!view.isFlipped) local.y = NSHeight(view.bounds)-local.y;
+                if (!NSPointInRect(local,view.bounds)) return NULL;
+                point = [view.window convertPointToScreen:[view convertPoint:local toView:nil]];
+            }
             // A command can be chosen in the outgoing menu outside the list.
             // Require its original active owner on the same display. Normal
             // context clicks must always hit the owner's own view.
-            if (view.isHiddenOrHasHiddenAncestor || (!folderPicker && !ecPopupHit(view,point))) return NULL;
+            if (view.isHiddenOrHasHiddenAncestor || (!folderPicker && !button && !ecPopupHit(view,point))) return NULL;
             NSScreen *screen = nil;
             for (NSScreen *s in NSScreen.screens) {
                 if (NSPointInRect(point,s.frame)) { screen = s; break; }
@@ -384,6 +396,32 @@ static void *ecCaptureContext(void *raw, ECPopupAnchor *out, BOOL folderPicker) 
             return NULL;
         }
     }
+}
+
+static void *ecCaptureContext(void *raw, ECPopupAnchor *out, BOOL folderPicker) {
+    return ecCaptureContextAt(raw,out,folderPicker,nil);
+}
+
+void *eaclip_context_capture_button(void *raw, ECPopupAnchor *out, float x, float y) {
+    if (!isfinite(x) || !isfinite(y)) return NULL;
+    return ecCaptureContextAt(raw,out,NO,[NSValue valueWithPoint:NSMakePoint(x,y)]);
+}
+
+// Inline cards share the window's key/visibility guard, never its NSPanel
+// attachment. Releasing the Rust anchor removes the monitor on every exit.
+bool eaclip_context_inline(void *context, bool rendering) {
+    ECAttachedPopup *popup = (__bridge ECAttachedPopup *)context;
+    if (!NSThread.isMainThread || !popup || popup.folderPicker || popup.bound ||
+        ![popup contextCurrent] || ecPopupMarked(popup.owner.firstResponder)) return false;
+    // Keep consuming clicks over the old list until GPUI builds the overlay.
+    if (rendering) popup.inlineMenu = YES;
+    return true;
+}
+uint8_t eaclip_inline_menu_key(void *context, bool clear) {
+    ECAttachedPopup *popup = (__bridge ECAttachedPopup *)context;
+    if (!popup.inlineMenu || ![popup contextCurrent]) return 0;
+    if (clear) { [popup.keys removeAllObjects]; return 0; }
+    return [popup nextKey];
 }
 
 void *eaclip_context_capture(void *raw, ECPopupAnchor *out) {
@@ -422,8 +460,8 @@ void eaclip_popup_dismiss(void *raw) {
     [ecPopupFor(raw) dismiss];
 }
 
-// The isolated fixture creates a GPUI PopUp with no live list owner. Resolve
-// only its own view; never fall back to the key window or desktop.
+// Resolve the isolated GPUI fixture panel or the exact list view hosting
+// an inline menu. Never fall back to the key window or desktop.
 uint32_t eaclip_popup_fixture_panel_id(void *raw) {
     if (!NSThread.isMainThread || !raw) return 0;
     const char *flag = getenv("EACLIP_MAC_WORKSPACE_VISUAL");
@@ -431,9 +469,11 @@ uint32_t eaclip_popup_fixture_panel_id(void *raw) {
     NSView *view = (__bridge NSView *)raw;
     if (![view isKindOfClass:NSView.class]) return 0;
     NSWindow *panel = view.window;
-    if (![panel isKindOfClass:NSPanel.class] || !panel.visible || panel.miniaturized ||
-        !(panel.styleMask & NSWindowStyleMaskNonactivatingPanel) || view.isHiddenOrHasHiddenAncestor)
-        return 0;
+    if (!panel.visible || panel.miniaturized || view.isHiddenOrHasHiddenAncestor) return 0;
+    ECAttachedPopup *menu = ecContextPopup;
+    BOOL inlineOwner = menu.inlineMenu && menu.triggerView == view && [menu contextCurrent];
+    if (!inlineOwner && (![panel isKindOfClass:NSPanel.class] ||
+        !(panel.styleMask & NSWindowStyleMaskNonactivatingPanel))) return 0;
     NSInteger number = panel.windowNumber;
     return number > 0 && number <= UINT32_MAX ? (uint32_t)number : 0;
 }

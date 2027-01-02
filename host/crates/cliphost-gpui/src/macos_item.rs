@@ -406,7 +406,7 @@ impl ClipboardPreview {
         };
         self.cancel_native_hover();
         let scope = (self.native_session, self.generation);
-        let anchor = crate::platform::popup::ContextAnchor::capture(window);
+        let anchor = crate::menu::InlineAnchor::capture(window, cx);
         self.menu_lease = Some((lease, Vec::new()));
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -426,7 +426,7 @@ impl ClipboardPreview {
                     let handle = ContextMenuPopup::show_mac_history_commands(
                         &host, lease, anchor, view.tokens.clone(), view.dark, tx, cx,
                     )?;
-                    view.menu = Some(handle);
+                    view.inline_menu = Some(handle.clone());
                     cx.notify();
                     Some(handle)
                 }).ok().flatten();
@@ -449,7 +449,7 @@ impl ClipboardPreview {
             let valid = this.update(cx, |view, cx| {
                 let valid = current(view, cx);
                 if view.menu_lease.take_if(|(active, _)| *active == lease).is_some() {
-                    view.menu = None;
+                    crate::menu::MacMenu::dismiss(&mut view.inline_menu, cx);
                     cx.notify();
                 }
                 valid
@@ -1011,7 +1011,7 @@ impl ClipboardPreview {
         };
         // Capture in the original mouse event. A file or link check may finish
         // after the pointer has moved to a different row or display.
-        let anchor = crate::platform::popup::ContextAnchor::capture(window);
+        let anchor = crate::menu::InlineAnchor::capture(window, cx);
         self.cancel_native_hover();
         let check_link = item.ids.len() == 1
             && self.page.rows.iter().any(|r| {
@@ -1145,7 +1145,7 @@ impl ClipboardPreview {
             let target = target
                 .filter(|shown| crate::macos_return::destination(&host).as_ref() == Some(shown));
             add_return_actions(&mut actions, target.as_ref().and(item.return_mode));
-            // Only the attached, unmasked menu can show live pairing aliases.
+            // Only the inline, unmasked menu can show live pairing aliases.
             // Use the native detailed chooser when no safe snapshot is available.
             let recipients = (anchor.is_some() && !masked && actions.contains(&ItemAction::SendToDevice))
                 .then(|| host.macos_history_recipients(&request, lease, &item.ids))
@@ -1154,7 +1154,7 @@ impl ClipboardPreview {
             let summary = displayed_summary(item.summary, masked);
             let target_name = target.as_ref().map(|target| target.name.as_str());
             let site = link.as_ref().map(|url| url.site());
-            let attached = if let Some(anchor) = anchor {
+            let menu = if let Some(anchor) = anchor {
                 let peers = recipients.as_ref().into_iter().flat_map(|r| r.rows())
                     .enumerate()
                     .map(|(index, (name, online, icon))| crate::menu::HistoryMenuPeer {
@@ -1169,7 +1169,7 @@ impl ClipboardPreview {
                         &host, lease, anchor, &actions, &submenu, target_name, site, summary, peers,
                         this.tokens.clone(), this.dark, tx, cx,
                     )?;
-                    this.menu = Some(handle);
+                    this.inline_menu = Some(handle.clone());
                     this.menu_lease = Some((lease, item.ids.clone()));
                     cx.notify();
                     Some(handle)
@@ -1180,7 +1180,7 @@ impl ClipboardPreview {
                 }
                 shown
             } else {
-                // Non-pointer invocations have no attached screen position.
+                // Keep the native fallback when there is no usable in-window anchor.
                 macos_pin::history_item_menu(
                     &actions, &submenu, target_name, site, summary,
                     move |action| {
@@ -1189,7 +1189,8 @@ impl ClipboardPreview {
                 );
                 None
             };
-            let answer = if let Some(handle) = attached {
+            let inline = menu.is_some();
+            let answer = if let Some(handle) = menu {
                 crate::menu::ContextMenuPopup::wait_for_selection(handle, lease, rx, cx, |cx| {
                     host.native_context_menu_is_current(lease)
                         && host.is_native_clipboard_action_current(&request)
@@ -1203,12 +1204,12 @@ impl ClipboardPreview {
             };
             let (choice, clicked, recipient_index) =
                 answer.unwrap_or_else(|| (None, std::time::Instant::now(), None));
-            if attached.is_some() {
+            if inline {
                 // Prepared file, link and return offers revalidate the host lease below.
                 let current = this.update(cx, |this, cx| {
                     if this.menu_lease.as_ref().map(|(id, _)| *id) != Some(lease) { return false; }
                     this.menu_lease = None;
-                    this.menu = None;
+                    crate::menu::MacMenu::dismiss(&mut this.inline_menu, cx);
                     cx.notify();
                     this.macos_selection(cx).as_ref() == Some(&item)
                         && macos_menu_url::masked(cx) == masked
