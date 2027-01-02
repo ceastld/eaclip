@@ -147,6 +147,28 @@ impl HostState {
     }
 }
 
+#[cfg(all(windows, any(feature = "fusion", test)))]
+fn favorite_capture_session(dir: &std::path::Path, id: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetLongPathNameW};
+
+    // TEMP can contain an 8.3 username. Expand the existing directory before
+    // handing it to the worker so the PNG path matches the opened handle.
+    // Unlike canonicalize, this keeps links visible to the resource checks.
+    let wide: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut long = vec![0; 32768];
+    // SAFETY: wide is NUL-terminated and the output slice is writable.
+    let len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut long)) } as usize;
+    if len == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if len >= long.len() {
+        return Err("resource_path_too_long".into());
+    }
+    let base = std::path::PathBuf::from(std::ffi::OsString::from_wide(&long[..len]));
+    Ok(base.join(format!("capture-{id}")))
+}
+
 #[cfg(all(windows, feature = "fusion"))]
 impl HostState {
     /// Capture into a caller-owned PNG and save to the folder selected at launch.
@@ -163,7 +185,7 @@ impl HostState {
         let parent = self.resolve_optional_favor_parent(Some(parent))?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let dir = tempfile::Builder::new().prefix("eaclip-favorite-").tempdir().map_err(|e| e.to_string())?;
-        let session = dir.path().join(format!("capture-{id}"));
+        let session = favorite_capture_session(dir.path(), &id)?;
         fs::create_dir(&session).map_err(|e| e.to_string())?;
         // Dismiss only the favorite button owner before capture.
         let guard = self.prepare_capture_from(source)?;
@@ -259,6 +281,28 @@ mod tests {
             .write_to(&mut out, image::ImageFormat::Png)
             .unwrap();
         out.into_inner()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn favorite_capture_reads_png_with_short_temp_path() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetShortPathNameW};
+
+        let dir = tempfile::Builder::new().prefix("eaclip-favorite-").tempdir().unwrap();
+        let wide: Vec<_> = dir.path().as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut short = vec![0; 32768];
+        // SAFETY: wide is NUL-terminated and the output slice is writable.
+        let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut short)) } as usize;
+        assert!(len > 0 && len < short.len());
+        // Volumes with 8.3 names disabled return the original long path.
+        let alias = std::path::PathBuf::from(std::ffi::OsString::from_wide(&short[..len]));
+        let session = favorite_capture_session(&alias, REQUEST).unwrap();
+        fs::create_dir(&session).unwrap();
+        let bytes = png(8);
+        let output = session.join("image.png");
+        fs::write(&output, &bytes).unwrap();
+        assert_eq!(read_local_file_bounded(&output, MAX_FAVORITE_PNG as u64).unwrap(), bytes);
     }
 
     #[test]
