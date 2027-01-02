@@ -157,7 +157,10 @@ async fn expression_failures_stop_text_action_before_output() {
         }
         let outputs = Arc::new(AtomicUsize::new(0));
         let count = outputs.clone();
-        testing.set_input_runner(move |_| { count.fetch_add(1, Ordering::SeqCst); Ok(()) });
+        testing.set_input_runner(move |job| {
+            // Run the headless copy job so selection capture records its sequence.
+            if count.fetch_add(1, Ordering::SeqCst) == 1 { job() } else { Ok(()) }
+        });
         *peer.result.lock() = Ok(json!("\"valid output\""));
         assert_eq!(testing.execute_text_action(&json!({"actionId":"0"}), 0).unwrap()["closeMenu"], true);
         assert_eq!(outputs.load(Ordering::SeqCst), 3);

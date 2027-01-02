@@ -66,9 +66,16 @@ fn tabs_menu_for_target(host: &HostState, parent: &str, target: i64) -> (String,
     let session = created["sessionId"].as_str().unwrap().to_string();
     let adder = created["root"]["items"].as_array().unwrap().iter().find(|n| n["role"] == "favor-add").unwrap();
     assert_eq!(adder["payload"]["parentId"], parent);
-    let children = host.menu_nodes(&session, adder["id"].as_str().unwrap()).unwrap();
-    let node = children["items"].as_array().unwrap().iter().find(|n| n["role"] == "favor-add-open-tabs").unwrap();
-    (session, node["id"].as_str().unwrap().to_string())
+    // Capture and the folder chooser can push the tabs command past the first five items.
+    let adder_id = adder["id"].as_str().unwrap();
+    let mut children = host.menu_nodes(&session, adder_id).unwrap();
+    loop {
+        if let Some(node) = children["items"].as_array().unwrap().iter().find(|n| n["role"] == "favor-add-open-tabs") {
+            return (session, node["id"].as_str().unwrap().to_string());
+        }
+        let cursor = children["nextCursor"].as_str().expect("missing open tabs command");
+        children = host.menu_nodes_ex(&session, adder_id, "children", Some(cursor)).unwrap();
+    }
 }
 
 #[cfg(windows)]

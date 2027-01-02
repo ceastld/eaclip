@@ -25830,7 +25830,10 @@ mod tests {
         host.set_clipboard_ui_runner(move |_| { copied.fetch_add(1, Ordering::SeqCst); Ok(()) });
         let inputs = Arc::new(AtomicUsize::new(0));
         let sent = inputs.clone();
-        host.set_input_runner(move |_| { sent.fetch_add(1, Ordering::SeqCst); Ok(()) });
+        host.set_input_runner(move |job| {
+            // Run the headless copy job so selection capture records its sequence.
+            if sent.fetch_add(1, Ordering::SeqCst) == 1 { job() } else { Ok(()) }
+        });
         for simulate in [false, true] {
             inputs.store(0, Ordering::SeqCst);
             host.inner.lock().text_actions[0]["Simulate"] = json!(simulate);
