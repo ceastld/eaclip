@@ -364,6 +364,27 @@ struct Flash {
     note_until: Instant,
 }
 
+/// 与选区缩放共用原生鼠标捕获，但只改变主工具栏的屏幕坐标。
+#[derive(Clone, Copy)]
+struct ToolbarDrag {
+    id: u64,
+    start: (i32, i32),
+    origin: (i32, i32),
+    previous: Option<(i32, i32)>,
+}
+
+impl ToolbarDrag {
+    fn anchor(self, point: (i32, i32)) -> Option<(i32, i32)> {
+        if point == self.start {
+            return self.previous;
+        }
+        Some((
+            self.origin.0 + (point.0 - self.start.0),
+            self.origin.1 + (point.1 - self.start.1),
+        ))
+    }
+}
+
 pub struct RecordingView {
     region: ScreenRect,
     options: RecordingOptions,
@@ -424,6 +445,7 @@ pub struct RecordingView {
     flyout_above: bool,
     /// 用户拖动后的工具栏左上角（物理像素）；None 时贴靠选区。
     anchor: Option<(i32, i32)>,
+    toolbar_drag: Option<ToolbarDrag>,
     seeking: bool,
     closing: bool,
     hover: Option<Hover>,
@@ -570,6 +592,7 @@ impl RecordingView {
                     placement,
                     flyout_above,
                     anchor: None,
+                    toolbar_drag: None,
                     seeking: false,
                     closing: false,
                     hover: None,
@@ -667,6 +690,7 @@ impl RecordingView {
 
     fn tip_blocked(&self) -> bool {
         self.flyout.is_some()
+            || self.toolbar_drag.is_some()
             || self.region_drag.is_some()
             || self.size_label.is_some()
             || self.picking_save
@@ -2179,7 +2203,10 @@ impl RecordingView {
             output_busy: self.mix_job.is_some(),
             closing: self.closing,
             picking_save: self.picking_save,
-            gesture_busy: self.seeking || self.mix_drag.is_some() || self.region_drag.is_some(),
+            gesture_busy: self.seeking
+                || self.mix_drag.is_some()
+                || self.region_drag.is_some()
+                || self.toolbar_drag.is_some(),
         }
     }
 
@@ -2294,6 +2321,66 @@ impl RecordingView {
         }
     }
 
+    fn begin_toolbar_drag(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing
+            || self.picking_save
+            || self.region_drag.is_some()
+            || self.toolbar_drag.is_some()
+        {
+            return;
+        }
+        let panel = hwnd(window);
+        let Ok(rect) = crate::pin_native::rect(panel) else {
+            return;
+        };
+        let start = (
+            rect.x + (f32::from(e.position.x) * window.scale_factor()).round() as i32,
+            rect.y + (f32::from(e.position.y) * window.scale_factor()).round() as i32,
+        );
+        let Some(border) = self.border.as_mut() else {
+            return;
+        };
+        let Ok(id) = border.begin_move_capture(panel, start) else {
+            self.warn(tr!(
+                "无法拖动录屏工具栏，请重试",
+                "Cannot drag recording toolbar. Try again."
+            ));
+            return;
+        };
+        // 面板向上展开时窗口顶部不是主栏顶部。整个手势以按下时的主栏为准。
+        let bar_y = if self.flyout_above {
+            rect.y + rect.height as i32 - (self.bar_height() * self.scale).round() as i32
+        } else {
+            rect.y
+        };
+        self.toolbar_drag = Some(ToolbarDrag {
+            id,
+            start,
+            origin: (rect.x, bar_y),
+            previous: self.anchor,
+        });
+        self.schedule_toolbar_drag(window, cx);
+    }
+
+    // 平时沿用 50ms 轮询，拖动期间每个显示帧消费一次合并后的鼠标位置。
+    fn schedule_toolbar_drag(&self, window: &mut Window, cx: &Context<Self>) {
+        let Some(drag) = self.toolbar_drag else {
+            return;
+        };
+        cx.on_next_frame(window, move |v, w, cx| {
+            if v.toolbar_drag.is_some_and(|d| d.id == drag.id) {
+                v.process_region_input();
+                v.relayout(w, cx);
+                v.schedule_toolbar_drag(w, cx);
+            }
+        });
+    }
+
     fn process_region_input(&mut self) {
         let Some(border) = self.border.as_ref() else {
             return;
@@ -2301,8 +2388,14 @@ impl RecordingView {
         let events = border.drain_events();
         for event in events {
             match event {
+                RegionInputEvent::Down {
+                    handle: RegionHandle::Move,
+                    ..
+                } => {
+                    // 把手按下时已记录原点，录制中也允许移动工具栏。
+                }
                 RegionInputEvent::Down { id, handle, point } => {
-                    if self.stage != Stage::Idle || handle == RegionHandle::Move {
+                    if self.stage != Stage::Idle {
                         if let Some(border) = &self.border {
                             border.cancel_input();
                         }
@@ -2328,6 +2421,10 @@ impl RecordingView {
                     }
                 }
                 RegionInputEvent::Move { id, point } => {
+                    if let Some(drag) = self.toolbar_drag.filter(|drag| drag.id == id) {
+                        self.anchor = drag.anchor(point);
+                        continue;
+                    }
                     let Some((gesture, _)) =
                         self.region_drag.as_ref().filter(|(g, _)| g.id() == id)
                     else {
@@ -2342,6 +2439,10 @@ impl RecordingView {
                     }
                 }
                 RegionInputEvent::Up { id, point } => {
+                    if let Some(drag) = self.toolbar_drag.take_if(|drag| drag.id == id) {
+                        self.anchor = drag.anchor(point);
+                        continue;
+                    }
                     let Some((gesture, original)) = self.region_drag.take_if(|(g, _)| g.id() == id)
                     else {
                         continue;
@@ -2362,6 +2463,9 @@ impl RecordingView {
                     }
                 }
                 RegionInputEvent::Cancel { id } => {
+                    if let Some(drag) = self.toolbar_drag.take_if(|drag| drag.id == id) {
+                        self.anchor = drag.previous;
+                    }
                     if let Some((_, original)) = self.region_drag.take_if(|(g, _)| g.id() == id) {
                         self.release_size_label();
                         if let Some(border) = self.border.as_mut() {
@@ -2434,7 +2538,10 @@ impl RecordingView {
             self.extra_height(),
             self.scale,
         );
-        self.flyout_above = above;
+        if self.flyout_above != above {
+            self.flyout_above = above;
+            cx.notify();
+        }
         if placement != self.placement {
             self.placement = placement;
             self.placing_until = Some(Instant::now() + Duration::from_millis(400));
@@ -2442,9 +2549,9 @@ impl RecordingView {
         }
     }
 
-    /// 用户通过把手拖动整条工具栏后，记录新的工具栏锚点。
+    /// 仅跟踪外部窗口移动，不让尚未执行的异步定位覆盖拖动锚点。
     fn track_user_move(&mut self, window: &Window) {
-        if self.placing_until.is_some_and(|t| Instant::now() < t) {
+        if self.toolbar_drag.is_some() || self.placing_until.is_some_and(|t| Instant::now() < t) {
             return;
         }
         let Ok(rect) = crate::pin_native::rect(hwnd(window)) else {
@@ -3080,7 +3187,7 @@ impl RecordingView {
             .flex()
             .items_center()
             .gap(px(2.));
-        bar = bar.child(grip(p));
+        bar = bar.child(grip(p, cx));
         bar = bar.child(
             chip(
                 "rec-timer",
@@ -3723,7 +3830,7 @@ impl RecordingView {
             .flex()
             .items_center()
             .gap(px(2.));
-        bar = bar.child(grip(p));
+        bar = bar.child(grip(p, cx));
         row.add(14.);
         let dimensions = format!("{}×{}", size.0, size.1);
         row.add(8. + label_width(Some(window), &dimensions, 11.));
@@ -4583,8 +4690,8 @@ fn trim_rate(rate: f32) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn grip(p: Palette) -> gpui::Stateful<gpui::Div> {
-    div()
+fn grip(p: Palette, cx: &mut Context<RecordingView>) -> gpui::Stateful<gpui::Div> {
+    let element = div()
         .id("rec-grip")
         .group("rec-grip")
         .w(px(14.))
@@ -4601,11 +4708,20 @@ fn grip(p: Palette) -> gpui::Stateful<gpui::Div> {
                 .w(px(10.))
                 .h(px(20.))
                 .group_hover("rec-grip", move |s| s.text_color(rgb(p.foreground))),
-        )
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+        );
+    with_tip(
+        element,
+        "rec-grip",
+        tr!("拖动工具栏", "Drag toolbar").into(),
+        true,
+    )
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|v, e, window, cx| {
             cx.stop_propagation();
-            window.start_window_move();
-        })
+            v.begin_toolbar_drag(e, window, cx);
+        }),
+    )
 }
 
 fn separator(p: Palette) -> gpui::Div {
@@ -5160,6 +5276,10 @@ mod preview_retry_smoke;
 #[cfg(all(test, windows))]
 #[path = "recording_preview_lifecycle_smoke.rs"]
 mod preview_lifecycle_smoke;
+
+#[cfg(test)]
+#[path = "recording_toolbar_drag_tests.rs"]
+mod toolbar_drag_tests;
 
 #[cfg(test)]
 mod tests {

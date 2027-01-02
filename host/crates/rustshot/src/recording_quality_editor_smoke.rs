@@ -208,6 +208,7 @@ fn memory_view(window: &Window, cx: &mut Context<RecordingView>) -> RecordingVie
         },
         flyout_above: false,
         anchor: None,
+        toolbar_drag: None,
         seeking: false,
         closing: false,
         hover: None,
