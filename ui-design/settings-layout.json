@@ -9,7 +9,7 @@
       { "title": ["启动与权限", "Startup & permissions"], "keys": ["LaunchAtStartup", "RunAsAdministrator"] }
     ],
     "global": [
-      { "title": ["主题与语言", "Theme & language"], "keys": ["UiThemeMode", "UiLanguage"] },
+      { "title": ["主题与语言", "Theme & language"], "keys": ["UiThemeMode", "UiColorScheme", "UiLanguage"] },
       { "title": ["自定义颜色", "Custom colors"], "hint": ["背景色、前景色", "Background, foreground"], "keys": ["WindowBackgroundColor", "FontForegroundColor"] },
       { "title": ["窗口背景图", "Background image"], "hint": ["图片、混合比例、毛玻璃", "Image, blend, blur"], "keys": ["WindowBackgroundImagePath", "WindowBackgroundBlend", "WindowBackgroundFrostedGlass"] }
     ],
