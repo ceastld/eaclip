@@ -56,7 +56,7 @@
       { "title": ["单击操作", "Click actions"], "keys": ["FolderDefaultClickAction", "FileDefaultClickAction"] }
     ],
     "menu_global": [
-      { "title": ["常规", "General"], "anchor": "general", "keys": ["VisibleCategories", "CategoryBarMode", "ShowMenuLocation", "MenuFontSize", "MenuMaxWidth"] },
+      { "title": ["常规", "General"], "anchor": "general", "keys": ["VisibleCategories", "CategoryBarMode", "DefaultCategory", "ShowMenuLocation", "MenuFontSize", "MenuMaxWidth"] },
       { "title": ["贴顶唤起", "Top edge"], "hint": ["贴顶超级菜单、弹出延迟", "Top-edge menu, delay"], "keys": ["TopEdgeDock", "TopEdgeDockDelay"] },
       { "title": ["子菜单加载", "Submenu loading"], "hint": ["每次加载条数、一次加载全部", "Batch size, load all"], "keys": ["MaxSingleLoadCount", "QuickLoadSubmenu"] },
       { "title": ["收藏与书签", "Favorites & bookmarks"], "anchor": "items", "keys": ["ShowAdderMenuItem", "ShowBookMarksMenu", "ShowSettingItem"] },

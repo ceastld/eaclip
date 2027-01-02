@@ -8692,7 +8692,8 @@ mod tests {
         let section = |key| settings_layout::section("menu_global", key)
             .and_then(|group| group.anchor.as_deref()).unwrap_or("general");
         let sections: Vec<_> = fields.iter().map(|field| section(field["key"].as_str().unwrap())).collect();
-        assert_eq!(sections.iter().filter(|id| **id == "general").count(), 9);
+        assert_eq!(sections.iter().filter(|id| **id == "general").count(), 10);
+        assert_eq!(fields[2]["key"], "DefaultCategory");
         assert_eq!(kind(&fields[0]), Kind::MenuCategories);
         assert_eq!(fields[1]["key"], "CategoryBarMode");
         assert!(segmented_settings_choice("menu_global", "CategoryBarMode"));

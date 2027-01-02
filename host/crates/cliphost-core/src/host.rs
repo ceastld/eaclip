@@ -10719,10 +10719,14 @@ impl HostState {
         inner.super_menu.visible || inner.super_menu.loading
     }
 
-    /// Unqualified triggers return to the category the user last left.
+    /// Only unqualified triggers honor the pinned tab.
     fn super_menu_reopen_action(&self) -> &'static str {
         let inner = self.inner.lock();
-        let visible = crate::extra_settings::menu_categories(&inner.extras.menu_global.visible_categories);
+        let settings = &inner.extras.menu_global;
+        let visible = crate::extra_settings::menu_categories(&settings.visible_categories);
+        if let Some(id) = visible.iter().find(|&&id| settings.default_category.as_deref() == Some(id)) {
+            return id;
+        }
         inner.super_menu.last_category.filter(|id| visible.contains(id))
             .unwrap_or_else(|| if visible.contains(&"favor") { "super" } else { visible[0] })
     }

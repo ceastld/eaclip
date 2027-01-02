@@ -371,6 +371,9 @@ fn default_category_bar_mode() -> String {
 pub struct MenuGlobalSettings {
     #[serde(default = "default_menu_categories")]
     pub visible_categories: String,
+    /// None follows the last visible tab. Explicit menu commands bypass this choice.
+    #[serde(default)]
+    pub default_category: Option<String>,
     #[serde(default = "default_category_bar_mode")]
     pub category_bar_mode: String,
     pub menu_font_size: f64,
@@ -412,6 +415,7 @@ impl Default for MenuGlobalSettings {
     fn default() -> Self {
         Self {
             visible_categories: default_menu_categories(),
+            default_category: None,
             category_bar_mode: default_category_bar_mode(),
             menu_font_size: 12.0,
             menu_max_width: 300.0,
@@ -803,6 +807,13 @@ pub fn user_fields(cfg: &UserSettings) -> Vec<Value> {
 }
 
 pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
+    let visible = menu_categories(&cfg.visible_categories);
+    let mut opening = vec![("last", Text("记忆上次分类", "Last used"))];
+    opening.extend([
+        ("window", Text("窗口", "Windows")), ("file", Text("文件", "Files")),
+        ("favor", Text("收藏", "Favorites")), ("bookmarks", Text("书签", "Bookmarks")),
+        ("text", Text("文本", "Text")), ("clipboard", Text("剪贴板", "Clipboard")),
+    ].into_iter().filter(|(id, _)| visible.contains(id)));
     vec![
         {
             // Form values are scalars. Store stable action IDs independently of the UI language.
@@ -814,7 +825,7 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
                     tr("选择分类栏和贴顶菜单中的标签，至少保留一项。隐藏不影响单独打开窗口、文件、收藏、书签、文本或剪贴板。",
                         "Choose tabs for the bar and top-edge dock. Keep at least one. Hidden menus can still be opened directly.")
                 },
-                "", "text", 0, json!(menu_categories(&cfg.visible_categories).join(",")));
+                "", "text", 0, json!(visible.join(",")));
             categories["stretchControl"] = json!(true);
             categories
         },
@@ -824,6 +835,10 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
             "", 0, &cfg.category_bar_mode, &[
                 ("auto", Text("自动", "Auto")), ("labels", Text("图文", "Icons & text")), ("icons", Text("仅图标", "Icons")),
             ]),
+        enum_f("DefaultCategory", tr("默认打开分类", "Open on"),
+            tr("只影响通用快捷键和菜单入口。隐藏所选分类后恢复记忆上次分类。",
+                "Applies to the general menu shortcut and command. Hiding this tab resets the choice to Last used."),
+            "", 0, cfg.default_category.as_deref().filter(|id| visible.contains(id)).unwrap_or("last"), &opening),
         num_f("MenuFontSize", tr("字体大小", "Font size"), "", "", 1, json!(cfg.menu_font_size), 12.0, 30.0, 1.0),
         num_f("MenuMaxWidth", tr("菜单最大宽度", "Max width"), "", "", 2, json!(cfg.menu_max_width), 300.0, 500.0, 10.0),
         num_f(
@@ -1032,6 +1047,11 @@ pub fn apply_user(cfg: &mut UserSettings, values: &Value) {
 pub fn apply_menu_global(cfg: &mut MenuGlobalSettings, values: &Value) {
     if let Some(ids) = values["VisibleCategories"].as_str() {
         cfg.visible_categories = menu_categories(ids).join(",");
+    }
+    if values.get("VisibleCategories").is_some() || values.get("DefaultCategory").is_some() {
+        let visible = menu_categories(&cfg.visible_categories);
+        cfg.default_category = values["DefaultCategory"].as_str().or(cfg.default_category.as_deref())
+            .filter(|id| visible.contains(id)).map(str::to_owned);
     }
     if let Some(mode @ ("auto" | "labels" | "icons")) = values["CategoryBarMode"].as_str() {
         cfg.category_bar_mode = mode.into();

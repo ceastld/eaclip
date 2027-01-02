@@ -187,6 +187,28 @@ fn fusion_reopening_super_menu_skips_the_hidden_clipboard_category() {
 }
 
 #[test]
+fn super_menu_fixed_tab_only_affects_generic_opens_and_resets_when_hidden() {
+    let (dir, host) = super_menu_fixture();
+    let form = host.settings_form_update(&json!({"configId":"menu_global","values":{
+        "VisibleCategories":"file,window,text", "DefaultCategory":"window"
+    }})).unwrap();
+    let field = form["fields"].as_array().unwrap().iter().find(|f| f["key"] == "DefaultCategory").unwrap();
+    assert_eq!(field["value"], "window");
+    assert_eq!(field["selectionItems"].as_array().unwrap().iter().map(|v| v["key"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["last", "window", "file", "text"]);
+    assert_eq!(host.execute_verb("menu text").unwrap()["action"], "text");
+    assert_eq!(host.execute_verb("menu").unwrap()["action"], "window");
+    drop(host);
+    let host = HostState::open(AppPaths::from_data_root(dir.path().join("data")), 28965).unwrap();
+    assert_eq!(host.super_menu_reopen_action(), "window");
+    host.execute_verb("menu text").unwrap();
+    for ids in ["file,text", "window,file,text"] {
+        host.settings_form_update(&json!({"configId":"menu_global","values":{"VisibleCategories":ids}})).unwrap();
+        assert_eq!(host.super_menu_reopen_action(), "text");
+    }
+}
+
+#[test]
 fn super_menu_custom_tabs_survive_restart_and_skip_hidden_categories() {
     let (dir, host) = super_menu_fixture();
     host.execute_verb("menu favor").unwrap();
