@@ -40,30 +40,36 @@ mod update;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
-    #[default]
+    #[cfg_attr(not(feature = "embedded-host"), default)]
     General,
+    #[cfg_attr(feature = "embedded-host", default)]
     Capture,
     Pin,
+    Ocr,
     Translation,
     Hotkeys,
     Save,
     Toolbar,
 }
 impl SettingsTab {
-    const ALL: [Self; 7] = [
+    const ALL: &'static [Self] = &[
+        #[cfg(not(feature = "embedded-host"))]
         Self::General,
         Self::Capture,
         Self::Pin,
+        Self::Toolbar,
+        Self::Ocr,
         Self::Translation,
+        #[cfg(not(feature = "embedded-host"))]
         Self::Hotkeys,
         Self::Save,
-        Self::Toolbar,
     ];
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::General => "settings-tab-general",
             Self::Capture => "settings-tab-capture",
             Self::Pin => "settings-tab-pin",
+            Self::Ocr => "settings-tab-ocr",
             Self::Translation => "settings-tab-translation",
             Self::Hotkeys => "settings-tab-hotkeys",
             Self::Save => "settings-tab-save",
@@ -75,6 +81,7 @@ impl SettingsTab {
             Self::General => tr!("常规", "General"),
             Self::Capture => tr!("截图", "Capture"),
             Self::Pin => tr!("贴图", "Pin"),
+            Self::Ocr => tr!("文字识别", "OCR"),
             Self::Translation => tr!("翻译", "Translation"),
             Self::Hotkeys => tr!("快捷键", "Hotkeys"),
             Self::Save => tr!("保存", "Save"),
@@ -85,24 +92,25 @@ impl SettingsTab {
         match self {
             Self::General => tr!("本页设置更改后自动保存", "Changes are saved automatically"),
             Self::Capture => tr!(
-                "框选、控件吸附与截图内容",
-                "Selection, control snapping and capture content"
+                "完成动作、框选辅助与画面选项",
+                "On finish, selection aids and capture options"
             ),
             Self::Pin => tr!(
                 "自动识别文字、恢复、缩放与标题",
                 "Auto OCR, restore, zoom and titles"
             ),
+            Self::Ocr => tr!("识别结果、模型与预热", "Text results, model and preload"),
             Self::Translation => tr!(
-                "识别出的文字译成哪种语言",
-                "Which language recognized text is translated into"
+                "文字翻译、图片翻译与公式识别服务",
+                "Services for text and image translation and formula recognition"
             ),
             Self::Hotkeys => tr!(
                 "配置截图、贴图分组与应用操作的全局快捷键",
                 "Global shortcuts for captures, pin groups and app commands"
             ),
             Self::Save => tr!(
-                "默认目录、文件命名与图片格式",
-                "Default folder, file naming and image format"
+                "截图历史、默认目录、文件命名与图片格式",
+                "Capture history, default folder, file naming and image format"
             ),
             Self::Toolbar => tr!(
                 "截图与贴图共用的工具及排列顺序",
@@ -115,6 +123,7 @@ impl SettingsTab {
             Self::General => Icon::Settings,
             Self::Capture => Icon::RegionRect,
             Self::Pin => Icon::Pin,
+            Self::Ocr => Icon::Ocr,
             Self::Translation => Icon::Translate,
             Self::Hotkeys => Icon::Keyboard,
             Self::Save => Icon::Save,
@@ -125,7 +134,6 @@ impl SettingsTab {
         if id.starts_with("settings-theme-")
             || id.starts_with("settings-language-")
             || id.starts_with("settings-autostart")
-            || id == "settings-history"
             || id.starts_with("settings-update-")
         {
             Some(Self::General)
@@ -135,17 +143,18 @@ impl SettingsTab {
             Some(Self::Translation)
         } else if id.starts_with("hotkey") || id.starts_with("pin-hotkey-") {
             Some(Self::Hotkeys)
-        } else if id.starts_with("settings-save-") {
+        } else if id == "settings-history" || id.starts_with("settings-save-") {
             Some(Self::Save)
         } else if id.starts_with("toolbar-") {
             Some(Self::Toolbar)
-        } else if id.starts_with("settings-ocr-profile-")
+        } else if id.starts_with("settings-ocr-") || id == "settings-text-copy-only" {
+            Some(Self::Ocr)
+        } else if id.starts_with("settings-remote-display-")
             || matches!(
                 id,
                 "settings-magnifier"
                     | "settings-guides"
                     | "settings-auto-adsorb"
-                    | "settings-text-copy-only"
                     | "settings-cursor"
             )
         {
@@ -861,11 +870,11 @@ impl SettingsView {
             );
         }
         widgets::row(
-            tr!("模型", "Model"),
+            tr!("识别模型", "OCR model"),
             Some(
                 tr!(
-                    "Tiny 更轻量；识别不理想时可尝试 Small。",
-                    "Tiny is lighter; try Small if recognition is poor."
+                    "Tiny 更轻量。识别不理想时可尝试 Small。",
+                    "Tiny is lighter. Try Small if recognition is poor."
                 )
                 .into(),
             ),
@@ -911,15 +920,23 @@ impl SettingsView {
                 })),
             );
         }
-        widgets::row(
-            tr!("预热", "Preload"),
-            Some(
-                tr!(
-                    "选“截图时”会在截图界面就绪后加载模型。选“始终”会在截图待命和贴图时提前加载，占用更多内存。选“关闭”会在首次识别时加载，稍慢一些。",
-                    "Capture loads the model when the capture window is ready. Always preloads it in standby and for pins, using more memory. Off loads it on first use, which may take longer."
-                )
-                .into(),
+        let description = match self.preferences.ocr_warmup {
+            WarmupMode::Off => tr!(
+                "首次识别时再加载模型，等待时间稍长。",
+                "Load on first use. The first scan may take longer."
             ),
+            WarmupMode::Standby => tr!(
+                "截图界面就绪后加载模型。",
+                "Load when the capture window is ready."
+            ),
+            WarmupMode::Always => tr!(
+                "截图待命和贴图时提前加载模型，占用更多内存。",
+                "Preload in standby and for pins. Uses more memory."
+            ),
+        };
+        widgets::row(
+            tr!("模型预热", "Preload model"),
+            Some(description.into()),
             palette,
         )
         .child(choices)
@@ -1051,10 +1068,7 @@ impl SettingsView {
                 .text_color(rgb(palette.muted))
                 .child(MainPage::Settings.title()),
         );
-        for tab in SettingsTab::ALL {
-            if cfg!(feature = "embedded-host") && tab == SettingsTab::Hotkeys {
-                continue;
-            }
+        for &tab in SettingsTab::ALL {
             let selected = self.page == MainPage::Settings && self.tab == tab;
             tabs = tabs.child(
                 nav_item(
@@ -1151,7 +1165,8 @@ impl SettingsView {
                     "settings-auto-adsorb" => &mut view.preferences.auto_adsorb,
                     "settings-text-copy-only" => &mut view.preferences.text_capture_copy_only,
                     "settings-cursor" => &mut view.preferences.include_cursor,
-                    _ => &mut view.preferences.history,
+                    "settings-history" => &mut view.preferences.history,
+                    _ => unreachable!("unknown settings toggle: {id}"),
                 };
                 *field = !*field;
                 if !view.save() {
@@ -1196,31 +1211,18 @@ impl SettingsView {
         match self.tab {
             SettingsTab::General => {
                 let stacked = width < 640.;
-                let embedded = cfg!(feature = "embedded-host");
-                let history = self.toggle_row(
-                    "settings-history",
-                    tr!("保留截图历史", "Keep capture history"),
-                    tr!("仅保存在本机，最多 50 张，合计不超过 256 MiB，最长保留 30 天。", "Keep finished images on this PC for up to 30 days, limited to 50 images and 256 MiB in total."),
-                    self.preferences.history,
-                    cx,
-                );
+                let theme = self.theme_row(stacked, cx);
+                let language = self.language_row(stacked, cx);
                 column
-                    .when(!embedded, |column| {
-                        let theme = self.theme_row(stacked, cx);
-                        let language = self.language_row(stacked, cx);
-                        column.child(
-                            widgets::section(tr!("外观", "Appearance"), palette)
-                                .child(widgets::card(surface, [theme, language])),
-                        )
-                    })
-                    .child(if embedded {
-                        widgets::section(tr!("截图历史", "Capture history"), palette)
-                            .child(widgets::card(surface, [history]))
-                    } else {
-                        widgets::section(tr!("启动与历史", "Startup and history"), palette)
-                            .child(widgets::card(surface, [self.autostart_row(cx), history]))
-                    })
-                    .when(!embedded, |column| column.child(self.update_settings(cx)))
+                    .child(
+                        widgets::section(tr!("外观", "Appearance"), palette)
+                            .child(widgets::card(surface, [theme, language])),
+                    )
+                    .child(
+                        widgets::section(tr!("启动", "Startup"), palette)
+                            .child(widgets::card(surface, [self.autostart_row(cx)])),
+                    )
+                    .child(self.update_settings(cx))
             }
             SettingsTab::Capture => {
                 let preferences = &self.preferences;
@@ -1247,59 +1249,60 @@ impl SettingsView {
                 .map(|(id, title, description, value)| {
                     self.toggle_row(id, title, description, value, cx)
                 });
-                let content = [
-                    (
-                        "settings-cursor",
-                        tr!("包含鼠标指针", "Include mouse pointer"),
-                        tr!("截图保留开始截图时的鼠标指针。", "Captures keep the mouse pointer as it was when the capture started."),
-                        preferences.include_cursor,
+                let cursor = self.toggle_row(
+                    "settings-cursor",
+                    tr!("包含鼠标指针", "Include mouse pointer"),
+                    tr!(
+                        "截图保留开始截图时的鼠标指针。",
+                        "Captures keep the mouse pointer as it was when the capture started."
                     ),
-                    (
-                        "settings-text-copy-only",
-                        tr!("识别文字后直接复制", "Copy recognized text directly"),
-                        tr!("按 R 或 Shift+C 捕获文字后直接复制，不打开结果面板。", "Copies text captured with R or Shift+C without opening the result panel."),
-                        preferences.text_capture_copy_only,
-                    ),
-                ]
-                .map(|(id, title, description, value)| {
-                    self.toggle_row(id, title, description, value, cx)
-                });
-                // 最常改的“完成动作”放最前；低频的远程桌面兼容放最后。
+                    preferences.include_cursor,
+                    cx,
+                );
                 column
                     .child(self.quick_finish_settings(width, cx))
                     .child(
-                        widgets::section(tr!("框选", "Selection"), palette)
+                        widgets::section(tr!("框选辅助", "Selection aids"), palette)
                             .child(widgets::card(surface, selection)),
                     )
                     .child(
-                        widgets::section(tr!("截图内容", "Capture content"), palette)
-                            .child(widgets::card(surface, content)),
+                        widgets::section(tr!("画面选项", "Capture options"), palette).child(
+                            widgets::card(surface, [cursor, self.remote_display_settings(cx)]),
+                        ),
                     )
-                    .child(
-                        widgets::section(tr!("文字识别", "Text recognition"), palette)
-                            .child(widgets::card(
-                                surface,
-                                [self.ocr_profile_row(cx), self.ocr_warmup_row(cx)],
-                            ))
-                            .child(widgets::note(
-                                tr!(
-                                    "首次使用时下载所选模型及运行依赖；OCR 与二维码识别在本机完成。",
-                                    "The selected model and runtime download on first use. OCR and QR recognition run locally."
-                                ),
-                                palette,
-                            )),
-                    )
-                    .child(
-                        widgets::section(tr!("远程桌面", "Remote desktop"), palette)
-                            .child(widgets::card(surface, [self.remote_display_settings(cx)])),
-                    )
+            }
+            SettingsTab::Ocr => {
+                let copy = self.toggle_row(
+                    "settings-text-copy-only",
+                    tr!("识别文字后直接复制", "Copy recognized text directly"),
+                    tr!(
+                        "按 R 或 Shift+C 捕获文字后直接复制，不打开结果面板。",
+                        "Copies text captured with R or Shift+C without opening the result panel."
+                    ),
+                    self.preferences.text_capture_copy_only,
+                    cx,
+                );
+                column.child(
+                    widgets::section(tr!("本机文字识别", "On-device OCR"), palette)
+                        .child(widgets::card(
+                            surface,
+                            [copy, self.ocr_profile_row(cx), self.ocr_warmup_row(cx)],
+                        ))
+                        .child(widgets::note(
+                            tr!(
+                                "首次使用时下载所选模型及运行依赖。文字和二维码识别均在本机完成。",
+                                "The selected model and runtime download on first use. OCR and QR recognition run locally."
+                            ),
+                            palette,
+                        )),
+                )
             }
             SettingsTab::Pin => {
                 let auto_ocr = self.toggle_row(
                     "settings-pin-auto-ocr",
                     tr!("贴图时自动识别文字", "Auto OCR on new pins"),
                     tr!(
-                        "识别后可拖选文字。小贴图默认可拖动，按 E 开启选字。大图和长图可按 O 手动识别。",
+                        "识别后可拖选文字。小贴图按 E 开启选字。大图和长图可按 O 手动识别。",
                         "Drag to select text. Small pins move by default. Press E to select, or O to scan large or long images."
                     ),
                     self.preferences.pin_auto_ocr,
@@ -1316,20 +1319,12 @@ impl SettingsView {
                 let title = self.pin_title_settings(cx);
                 column
                     .child(
-                        widgets::section(tr!("文字识别", "OCR"), palette)
-                            .child(widgets::card(surface, [auto_ocr])),
+                        widgets::section(tr!("新建与关闭", "Opening and closing pins"), palette)
+                            .child(widgets::card(surface, [auto_ocr, restore])),
                     )
                     .child(
-                        widgets::section(tr!("关闭与恢复", "Close and restore"), palette)
-                            .child(widgets::card(surface, [restore])),
-                    )
-                    .child(
-                        widgets::section(tr!("滚轮缩放", "Wheel zoom"), palette)
-                            .child(widgets::card(surface, [anchor])),
-                    )
-                    .child(
-                        widgets::section(tr!("贴图标题", "Pin title"), palette)
-                            .child(widgets::card(surface, [title])),
+                        widgets::section(tr!("缩放与标题", "Zoom and title"), palette)
+                            .child(widgets::card(surface, [anchor, title])),
                     )
             }
             SettingsTab::Translation => column.child(self.translation_settings(cx)),
@@ -1345,6 +1340,13 @@ impl SettingsView {
             }
             SettingsTab::Hotkeys => column.child(self.hotkey_settings(cx)),
             SettingsTab::Save => {
+                let history = self.toggle_row(
+                    "settings-history",
+                    tr!("保留截图历史", "Keep capture history"),
+                    tr!("仅保存在本机，最多 50 张，合计不超过 256 MiB，最长保留 30 天。", "Keep finished images on this PC for up to 30 days, limited to 50 images and 256 MiB in total."),
+                    self.preferences.history,
+                    cx,
+                );
                 let hint = widgets::note(
                     tr!(
                         "截图、贴图和图片编辑共用保存位置。选择文件夹后立即生效，手动修改路径或文件名模板后请点「应用」。",
@@ -1362,6 +1364,7 @@ impl SettingsView {
                     });
                 column
                     .gap_6()
+                    .child(widgets::card(surface, [history]))
                     .child(intro)
                     .child(self.save_settings.clone())
             }

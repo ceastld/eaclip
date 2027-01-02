@@ -45,18 +45,18 @@ pub(super) const PAGES: &[Page] = &[
     page!("tools","shot-gallery","grid","图片工具","Image tools","图片 对照 比较 拼图 拼接 转 PDF 批量导出 分割 取色 测量 识别条码 生成二维码 转 GIF 打开图片 视频 compare stitch split export merge barcode QR code measure"),
     #[cfg(windows)]
     page!("quick-actions","trigger","play","动作流程","Action flows","快捷动作 动作快捷键 快捷动作快捷键 快捷动作热键 动作绑定 按键 录入 组合键 quick action shortcuts hotkeys bindings 自定义 编辑动作 采集方式 输出步骤 截图配方 识别并复制 快速保存 框选即保存 框选即复制并保存 框选即贴图 复制并贴图 识别表格并复制 图片翻译贴图 当前屏保存 复制并快速保存 截图后保存 截图后立即保存 保存快捷键 quick save select & save copy & save 运行 quick action workflow recipe editor"),
-    page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选 放大镜 辅助线 自动吸附 完成动作 双击 编辑 capture selection magnifier annotation finish"),
+    page!("capture","shot-capture","capture","截图与标注","Capture","截图与标注 框选辅助 框选放大镜 始终显示辅助线 自动吸附界面控件 完成动作 双击 编辑 画面选项 包含鼠标指针 远程桌面 远程画面兼容 capture selection magnifier annotation finish cursor remote display"),
     #[cfg(windows)]
-    page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 边框 阴影 贴图比例 缩放 启动恢复 pinning restore zoom border shadow"),
-    #[cfg(windows)]
-    page!("translation","shot-capture","ocr","翻译","Translate","翻译 OCR 识别 提供方 翻译引擎 图片翻译 译文 language translation text recognition provider"),
-    page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 快速保存位置 快速保存目录 截图保存路径 上次保存位置 文件名 目录 格式 导出 模板 quick save naming folder path export output"),
-    #[cfg(target_os = "macos")]
-    page!("record","shot-capture","record","录屏","Recording","录屏设置 录制 视频 帧率 分辨率 倒计时 延迟 鼠标指针 标注 GIF 色数 MP4 recording defaults frame rate fps resolution countdown cursor annotation palette"),
+    page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 贴图时自动识别文字 保留最近关闭的贴图 恢复 滚轮缩放中心 标题位置 pinning auto OCR restore zoom title"),
     #[cfg(windows)]
     page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
     #[cfg(windows)]
-    page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 capture preferences archive"),
+    page!("ocr","shot-capture","ocr","文字识别","OCR","本机文字识别 识别文字后直接复制 识别模型 模型预热 OCR 模型 Tiny Small text recognition copy recognized text directly OCR model preload model"),
+    #[cfg(windows)]
+    page!("translation","shot-capture","ocr","翻译","Translate","文字翻译 公式识别 提供方 服务配置 翻译引擎 图片翻译 译文 language translation formula recognition provider"),
+    page!("save","shot-capture","folder-open","保存与输出","Output","保存与输出 快速保存位置 快速保存目录 截图保存路径 上次保存位置 文件名 目录 格式 导出 模板 quick save naming folder path export output"),
+    #[cfg(target_os = "macos")]
+    page!("record","shot-capture","record","录屏","Recording","录屏设置 录制 视频 帧率 分辨率 倒计时 延迟 鼠标指针 标注 GIF 色数 MP4 recording defaults frame rate fps resolution countdown cursor annotation palette"),
     #[cfg(windows)]
     page!("hotkeys","trigger","keyboard","更多组合","Extra bindings","高级触发 截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts advanced triggers mouse wheel prefix"),
     #[cfg(windows)]
@@ -64,10 +64,11 @@ pub(super) const PAGES: &[Page] = &[
 ];
 
 pub(super) fn find(id: &str) -> Option<&'static Page> {
-    let id = if id == "shot-action-keys" {
-        "shot-quick-actions"
-    } else {
-        id
+    let id = match id {
+        "shot-action-keys" => "shot-quick-actions",
+        #[cfg(windows)]
+        "shot-general" => "shot-save",
+        _ => id,
     };
     PAGES.iter().find(|p| p.id == id)
 }
@@ -75,6 +76,10 @@ pub(super) fn find(id: &str) -> Option<&'static Page> {
 pub(super) fn schema(id: &str) -> Option<Value> {
     let page = find(id)?;
     let mut keys = page.keys.to_owned();
+    #[cfg(windows)]
+    if page.id == "shot-save" {
+        keys.push_str(" 保留截图历史 保存截图历史 本机历史 截图偏好 keep capture history archive");
+    }
     if page.id == "shot-quick-actions" {
         // 搜索同时接受「截图+保存」和「截图保存」。截图和 OCR 的默认入口在宿主动作列表。
         for preset in rustshot::quick_action::BUILTIN_PRESETS {
@@ -204,6 +209,7 @@ impl SettingsWindow {
             .overflow_hidden();
         let tab = |key: &'static str, label: &'static str| {
             widgets::tab(format!("section-{key}").into(), page.id == key, theme, palette)
+                .when(width < 500., |tab| tab.px(px(5.)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(key, window, cx)))
         };
@@ -214,7 +220,7 @@ impl SettingsWindow {
             .items_center()
             .flex_wrap()
             .gap(px(3.))
-            .px(px(16.))
+            .px(px(if width < 500. { 10. } else { 16. }))
             .py(px(9.))
             .border_b_1()
             .border_color(palette.row_border);
@@ -230,14 +236,13 @@ impl SettingsWindow {
                                     p.id,
                                     match p.id {
                                         "shot-capture" => tr("截图", "Capture"),
-                                        "shot-general" => tr("常规", "General"),
                                         _ => p.title(),
                                     },
                                 )
                             }),
                     )
                     .when(find("shot-help").is_some(), |bar| {
-                        bar.child(tab("shot-help", tr("帮助", "Help")))
+                        bar.child(tab("shot-help", tr("帮助", "Help")).ml_auto())
                     }),
             );
         } else if page.id == "shot-help" {
@@ -397,6 +402,11 @@ mod tests {
             settings_page_from_route("/settings/shot-action-keys").as_deref(),
             Some("shot-quick-actions")
         );
+        assert!(!PAGES.iter().any(|page| page.id == "shot-general"));
+        assert_eq!(
+            settings_page_from_route("/main/settings/shot-general").as_deref(),
+            Some("shot-save")
+        );
         for route in ["shot-quick-actions", "shot-action-keys"] {
             assert_eq!(settings_page_id(route), "trigger");
             assert_eq!(TriggerTab::flow_filter(route), Some(true));
@@ -410,6 +420,11 @@ mod tests {
             ("拼接", "shot-tools"),
             ("PDF", "shot-tools"),
             ("翻译引擎", "shot-translation"),
+            ("保留截图历史", "shot-save"),
+            ("识别文字后直接复制", "shot-ocr"),
+            ("模型预热", "shot-ocr"),
+            ("贴图时自动识别文字", "shot-pin"),
+            ("远程画面兼容", "shot-capture"),
             ("CapsLock", "shot-hotkeys"),
             ("快捷动作快捷键", "shot-quick-actions"),
             ("截图后保存", "shot-quick-actions"),

@@ -353,8 +353,8 @@ mod fixture {
         ("trigger", Some((951., 363.))), ("trigger#recent", Some((734., 455.))),
         ("trigger", Some((951., 363.))),
         ("shot-capture", Some((68., 279.))),
-        ("shot-pin", Some((247., 69.))), ("shot-translation", None),
-        ("shot-save", None), ("shot-toolbar", None), ("shot-general", None),
+        ("shot-pin", Some((247., 69.))), ("shot-toolbar", None),
+        ("shot-ocr", None), ("shot-translation", None), ("shot-save", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
         // Switch list filters without changing the retained trigger form.
         ("trigger", Some((235., 69.))), ("trigger", Some((311., 113.))),

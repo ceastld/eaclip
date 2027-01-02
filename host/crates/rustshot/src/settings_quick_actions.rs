@@ -880,14 +880,14 @@ impl SettingsView {
                 "copy-save",
                 tr!(
                     "松开鼠标，复制图片并快速保存，跳过标注工具栏。",
-                    "Release to copy and quick save without opening the toolbar."
+                    "Release to copy and quick save without editing."
                 ),
             ),
             (
                 "quick-save",
                 tr!(
                     "松开鼠标即保存图片，剪贴板内容不变。",
-                    "Release to save the image without changing the clipboard."
+                    "Release to save without changing the clipboard."
                 ),
             ),
         ] {

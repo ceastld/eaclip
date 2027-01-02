@@ -50,7 +50,7 @@ pub fn destination(action: &str) -> Option<&'static str> {
         "history" | "gallery" => Some("shot-gallery"),
         "pins" => Some("shot-pins"),
         "settings" => Some("shot-capture"),
-        "general" => Some("shot-general"),
+        "general" => Some("shot-save"),
         "help" => Some("shot-help"),
         "updates" => Some("about"),
         "tools" => Some("shot-tools"),
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(destination("history"), destination("gallery"));
         assert_eq!(destination("pins"), Some("shot-pins"));
         assert_eq!(destination("settings"), Some("shot-capture"));
-        assert_eq!(destination("general"), Some("shot-general"));
+        assert_eq!(destination("general"), Some("shot-save"));
         assert_eq!(destination("tools"), Some("shot-tools"));
         assert_eq!(destination("updates"), Some("about"));
         assert_eq!(destination("quick-actions"), Some("shot-quick-actions"));

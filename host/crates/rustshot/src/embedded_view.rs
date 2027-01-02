@@ -71,9 +71,11 @@ const ROUTES: &[Route] = &[
     Route::content("pins", MainPage::Pins),
     Route::content("tools", MainPage::History),
     Route::content("help", MainPage::Help),
-    Route::settings("general", SettingsTab::General),
+    // 旧入口只管理截图历史，随开关跳转到保存页。
+    Route::settings("general", SettingsTab::Save),
     Route::settings("capture", SettingsTab::Capture),
     Route::settings("pin", SettingsTab::Pin),
+    Route::settings("ocr", SettingsTab::Ocr),
     Route::settings("translation", SettingsTab::Translation),
     Route::settings("hotkeys", SettingsTab::Hotkeys),
     Route::settings("action-keys", SettingsTab::Hotkeys),
@@ -317,9 +319,9 @@ mod tests {
             assert_eq!(route.page == MainPage::Settings, route.tab.is_some());
         }
         for tab in [
-            SettingsTab::General,
             SettingsTab::Capture,
             SettingsTab::Pin,
+            SettingsTab::Ocr,
             SettingsTab::Translation,
             SettingsTab::Hotkeys,
             SettingsTab::Save,
@@ -331,5 +333,22 @@ mod tests {
             assert!(Workspace::accepts(route));
         }
         assert!(!Workspace::accepts("unknown"));
+    }
+
+    #[test]
+    fn capture_controls_resolve_to_their_embedded_tabs() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Capture);
+        for (route, control) in [
+            ("general", "settings-history"),
+            ("save", "settings-history"),
+            ("ocr", "settings-text-copy-only"),
+            ("ocr", "settings-ocr-profile-tiny"),
+            ("ocr", "settings-ocr-warmup-standby"),
+            ("pin", "settings-pin-auto-ocr"),
+            ("capture", "settings-remote-display-auto"),
+        ] {
+            let tab = ROUTES.iter().find(|r| r.key == route).unwrap().tab.unwrap();
+            assert_eq!(SettingsTab::for_control(control), Some(tab), "{control}");
+        }
     }
 }

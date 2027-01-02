@@ -770,9 +770,8 @@ pub fn settings_page_from_route(route: &str) -> Option<String> {
         .strip_prefix("/main/settings")
         .or_else(|| path.strip_prefix("/settings"))?;
     let page = rest.trim_start_matches('/');
-    #[cfg(all(windows, feature = "fusion"))]
-    if page == "shot-action-keys" { return Some("shot-quick-actions".to_owned()); }
-    if capture_page(page) { return Some(page.to_string()); }
+    #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
+    if let Some(capture) = fusion_pages::find(page) { return Some(capture.id.to_owned()); }
     if page.is_empty() {
         return Some("global".into());
     }
