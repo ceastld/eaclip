@@ -23,12 +23,20 @@ pub(crate) fn row_width(viewport: f32, tokens: &SettingsTokens) -> f32 {
 }
 
 /// A miniature of the same sidebar and content panes used by the host.
-pub(super) fn theme_thumbnail(variant: &str, theme: &ThemeTokens) -> Div {
+pub(super) fn scheme_thumbnail(variant: &str, theme: &ThemeTokens, scheme: &str) -> Div {
     use crate::preview::{DesignTokens, TOKENS_JSON};
     static DEFAULTS: std::sync::LazyLock<DesignTokens> =
         std::sync::LazyLock::new(|| DesignTokens::from_json(TOKENS_JSON).unwrap());
-    let light = DEFAULTS.theme(false);
-    let dark = DEFAULTS.theme(true);
+    let pair = crate::custom_theme::preset(scheme).unwrap_or(&DEFAULTS.themes);
+    theme_thumbnail(variant, theme, pair)
+}
+
+pub(super) fn theme_thumbnail(
+    variant: &str,
+    theme: &ThemeTokens,
+    pair: &crate::preview::ThemeVariants,
+) -> Div {
+    let (light, dark) = (&pair.light, &pair.dark);
     let (left, right) = match variant {
         "auto" => (light, dark),
         "dark" => (dark, dark),

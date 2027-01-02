@@ -430,7 +430,7 @@ fn fit_workspace(
 }
 
 fn full_width_settings_choice(config_id: &str, key: &str) -> bool {
-    config_id == "global" && key == "UiThemeMode"
+    config_id == "global" && matches!(key, "UiThemeMode" | "UiColorScheme")
 }
 
 fn ordinary_settings_choice(config_id: &str, key: &str) -> bool {
@@ -1133,13 +1133,13 @@ fn order_undo_values(
             *write
                 && matches!(
                     key.as_str(),
-                    "WindowBackgroundColor" | "FontForegroundColor"
+                    "WindowBackgroundColor" | "FontForegroundColor" | "UiColorScheme"
                 )
         })
     {
         return;
     }
-    // Core color writes force Custom. Restore the entered theme LAST, even
+    // Colors and presets can change the theme mode. Restore the entered theme LAST, even
     // when it was already equal before the color compensation was accepted.
     if let Some((_, _, write)) = changes.iter_mut().find(|(key, _, _)| key == "UiThemeMode") {
         *write = true;
@@ -4069,9 +4069,13 @@ impl SettingsForm {
             .child(if variant == "custom" {
                 let value = |key| self.field(key).and_then(|field| field["value"].as_str());
                 let custom = crate::custom_theme::custom_colors(value("WindowBackgroundColor"), value("FontForegroundColor"));
-                widgets::theme_thumbnail(variant, &custom)
+                widgets::theme_thumbnail(variant, &custom, &self.tokens.themes)
+            } else if matches!(variant, "auto" | "light" | "dark") {
+                let scheme = self.field("UiColorScheme")
+                    .and_then(|field| field["value"].as_str()).unwrap_or("neutral");
+                widgets::scheme_thumbnail(variant, t, scheme)
             } else {
-                widgets::theme_thumbnail(variant, t)
+                widgets::scheme_thumbnail("auto", t, variant)
             })
             .child(div().flex().items_center().justify_between().gap(px(3.))
                 .text_size(px(12.)).font_weight(FontWeight::MEDIUM)
@@ -4443,7 +4447,9 @@ impl SettingsForm {
                                 .children(items.iter().map(|item| {
                                     let value = item["key"].as_str().unwrap_or_default().to_string();
                                     let label = item["name"].as_str().unwrap_or(&value).to_string();
-                                    let active = value.eq_ignore_ascii_case(&current);
+                                    let custom = key == "UiColorScheme" && self.field("UiThemeMode")
+                                        .and_then(|f| f["value"].as_str()).is_some_and(crate::custom_theme::is_custom_mode);
+                                    let active = !custom && value.eq_ignore_ascii_case(&current);
                                     let key = key.clone();
                                     self.theme_card(
                                         SharedString::from(format!("choice-{key}-{value}")),
@@ -5015,7 +5021,7 @@ impl SettingsForm {
             match key {
                 "LaunchAtStartup" => Some("play"),
                 "RunAsAdministrator" => Some("desktop"),
-                "UiThemeMode" => Some("sliders"),
+                "UiThemeMode" | "UiColorScheme" => Some("sliders"),
                 "UiLanguage" => Some("text"),
                 "WindowBackgroundImagePath" => Some("image"),
                 "PanelStyle" => Some("open-panel"),
@@ -8984,6 +8990,7 @@ mod tests {
     #[test]
     fn compact_theme_choice_uses_full_width_without_changing_other_choice_rows() {
         assert!(full_width_settings_choice("global", "UiThemeMode"));
+        assert!(full_width_settings_choice("global", "UiColorScheme"));
         assert!(!full_width_settings_choice("global", "UiLanguage"));
         assert!(!full_width_settings_choice("trigger", "ShowWindowLocation"));
     }

@@ -326,9 +326,12 @@ pub(crate) fn open(host: Arc<HostState>, first_run: bool, cx: &mut App) -> Resul
             .map_err(|e| e.to_string())?;
     }
     let original = Choices::read(&host)?;
-    let tokens = DesignTokens::from_json(TOKENS_JSON)?;
+    let mut config = host.config_get();
+    let base = DesignTokens::from_json(TOKENS_JSON)?;
     let custom_theme = (original.theme == "custom")
-        .then(|| crate::custom_theme::resolved_tokens(&tokens, &host.config_get()).themes.light);
+        .then(|| crate::custom_theme::resolved_tokens(&base, &config).themes.light);
+    config["uiThemeMode"] = "auto".into();
+    let tokens = crate::custom_theme::resolved_tokens(&base, &config);
     let options = crate::platform::tool_popup_options(
         size(px(704.), px(524.)), size(px(520.), px(360.)), false, cx,
     );

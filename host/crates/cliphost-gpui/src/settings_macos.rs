@@ -159,7 +159,7 @@ pub(super) fn project_fields(id: &str, fields: &mut Vec<Value>) {
             ),
             "global" => matches!(
                 key,
-                "UiThemeMode" | "UiLanguage" | "WindowBackgroundColor" | "FontForegroundColor"
+                "UiThemeMode" | "UiColorScheme" | "UiLanguage" | "WindowBackgroundColor" | "FontForegroundColor"
                     | "WindowBackgroundImagePath" | "WindowBackgroundBlend"
                     | "WindowBackgroundFrostedGlass"
             ),

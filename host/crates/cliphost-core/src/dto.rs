@@ -172,6 +172,7 @@ pub struct ClipConfigDto {
     pub allow_duplicate_copy: bool,
     pub show_copy_message: bool,
     pub ui_theme_mode: String,
+    pub ui_color_scheme: String,
     /// Interface language preference: system, zh-CN or en.
     #[serde(alias = "UiLanguage")]
     pub ui_language: String,
@@ -341,6 +342,7 @@ impl Default for ClipConfigDto {
             allow_duplicate_copy: false,
             show_copy_message: false,
             ui_theme_mode: "auto".into(),
+            ui_color_scheme: "neutral".into(),
             ui_language: "system".into(),
             clip_list_execute_mode: 1,
             clip_list_separate_pinned_ui: false,

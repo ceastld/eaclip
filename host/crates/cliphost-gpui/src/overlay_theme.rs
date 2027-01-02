@@ -12,6 +12,7 @@ const READ_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RawTheme {
     mode: String,
+    scheme: Option<String>,
     background: String,
     foreground: String,
 }
@@ -28,6 +29,7 @@ impl RawTheme {
         };
         Some(Self {
             mode: value("UiThemeMode")?,
+            scheme: value("UiColorScheme"),
             background: value("WindowBackgroundColor")?,
             foreground: value("FontForegroundColor")?,
         })
@@ -38,6 +40,7 @@ impl RawTheme {
         // them into CSS colors; never parse incoming resolved token colors.
         json!({
             "uiThemeMode": self.mode,
+            "uiColorScheme": self.scheme,
             "windowBackground": self.background,
             "fontForeground": self.foreground,
         })
@@ -137,6 +140,20 @@ mod tests {
             {"key":"FontForegroundColor","value":foreground},
             {"key":"Unrelated","value":"ignored"},
         ]})
+    }
+
+    #[test]
+    fn overlay_tracks_preset_changes_without_a_brightness_change() {
+        let mut overlay = OverlayTheme::new(&original());
+        let mut settings = form("dark", "#FFFFFFFF", "#FF000000");
+        for name in ["jade", "violet"] {
+            settings["fields"][3] = json!({"key":"UiColorScheme", "value":name});
+            let (tokens, dark) = overlay.read_with(Instant::now(), false, true, || {
+                Ok(settings.clone())
+            }).unwrap();
+            assert!(dark);
+            assert_eq!(tokens.themes.dark, crate::custom_theme::preset(name).unwrap().dark);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Adapter for the existing GlobalConfig Custom palette. The base derivation
 //! follows `frontend/src/core/clipThemePalette.ts`; interactive colors follow
 //! the current non-background-image rules in `app.css`. No new configuration
-//! or theme source is introduced. Persisted inputs use WPF `#AARRGGBB`, while
+//! is needed for Custom. Persisted inputs use WPF `#AARRGGBB`, while
 //! runtime token strings use CSS `#RRGGBBAA`, also understood by HTML/SVG.
 
 use crate::preview::{DesignTokens, ThemeTokens};
@@ -356,12 +356,22 @@ pub(crate) fn custom_colors(background: Option<&str>, foreground: Option<&str>) 
     theme_tokens(derive_palette(background, foreground))
 }
 
-/// Resolve from an immutable base on every authoritative config change.
-/// Both existing branches receive Custom colors; the window's light/dark
-/// decision remains separate. Non-Custom restores the original base exactly.
+pub(crate) fn preset(name: &str) -> Option<&'static crate::preview::ThemeVariants> {
+    use std::{collections::HashMap, sync::LazyLock};
+    static SCHEMES: LazyLock<HashMap<String, crate::preview::ThemeVariants>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../ui-design/color-schemes.json"))
+            .expect("valid light and dark color schemes")
+    });
+    SCHEMES.get(name)
+}
+
+/// Resolve both brightness variants from the immutable base. Custom takes precedence.
 pub fn resolved_tokens(base: &DesignTokens, config: &Value) -> DesignTokens {
     let mut resolved = base.clone();
     if !is_custom_mode(config["uiThemeMode"].as_str().unwrap_or_default()) {
+        if let Some(pair) = config["uiColorScheme"].as_str().and_then(preset) {
+            resolved.themes = pair.clone();
+        }
         return resolved;
     }
     let theme = custom_colors(config["windowBackground"].as_str(), config["fontForeground"].as_str());
@@ -370,16 +380,15 @@ pub fn resolved_tokens(base: &DesignTokens, config: &Value) -> DesignTokens {
     resolved
 }
 
-/// The immutable base only depends on these three persisted palette inputs.
 /// Compare borrowed strings while idle; clone/derive tokens only after a change.
 #[derive(Default)]
 pub(crate) struct ResolvedThemeCache {
-    inputs: Option<[Option<String>; 3]>,
+    inputs: Option<[Option<String>; 4]>,
 }
 
 impl ResolvedThemeCache {
     pub(crate) fn resolve(&mut self, base: &DesignTokens, config: &Value) -> Option<DesignTokens> {
-        let inputs = ["uiThemeMode", "windowBackground", "fontForeground"]
+        let inputs = ["uiThemeMode", "uiColorScheme", "windowBackground", "fontForeground"]
             .map(|key| config[key].as_str());
         if self.inputs.as_ref().is_some_and(|previous| {
             previous.iter().zip(inputs).all(|(old, new)| old.as_deref() == new)
@@ -395,6 +404,28 @@ impl ResolvedThemeCache {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn changing_scheme_refreshes_both_variants_and_preserves_custom_colors() {
+        let base = DesignTokens::from_json(crate::preview::TOKENS_JSON).unwrap();
+        let mut cache = ResolvedThemeCache::default();
+        let mut config = json!({"uiThemeMode":"auto"});
+        for name in ["slate", "jade", "violet", "neutral", "unknown"] {
+            config["uiColorScheme"] = json!(name);
+            let tokens = cache.resolve(&base, &config).unwrap();
+            let expected = match name {
+                "neutral" | "unknown" => &base.themes,
+                _ => preset(name).expect("each color card must have a light and dark pair"),
+            };
+            assert_eq!(tokens.themes.light, expected.light);
+            assert_eq!(tokens.themes.dark, expected.dark);
+            assert_ne!(expected.light.background, expected.dark.background);
+        }
+        config["uiThemeMode"] = json!("custom");
+        config["uiColorScheme"] = json!("jade");
+        let custom = cache.resolve(&base, &config).unwrap();
+        assert_eq!(custom.themes.light, custom.themes.dark);
+    }
 
     #[test]
     fn cached_palette_rebuilds_only_for_palette_inputs_and_restores_builtin() {

@@ -192,7 +192,7 @@ impl Setup {
                         .flex_col()
                         .gap(px(if compact { 4. } else { 9. }))
                         .p(px(if compact { 6. } else { 10. }))
-                        .child(widgets::theme_thumbnail(mode, preview).h(px(if compact { 44. } else { 60. })))
+                        .child(widgets::theme_thumbnail(mode, preview, &self.tokens.themes).h(px(if compact { 44. } else { 60. })))
                         .child(
                             div()
                                 .flex()

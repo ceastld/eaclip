@@ -18,11 +18,12 @@ const WHITELIST: [&str; 4] = [
 ];
 // These DTO members are projected from live/global state, not C# ClipConfig
 // preferences. Importing them must not enable elevation or global side effects.
-const PROJECTED_FIELDS: [&str; 16] = [
+const PROJECTED_FIELDS: [&str; 17] = [
     "clipMonitorOn",
     "nonPinnedItemCount",
     "pinnedItemCount",
     "uiThemeMode",
+    "uiColorScheme",
     "runAsAdministrator",
     "runAsAdministratorEffective",
     "processElevated",

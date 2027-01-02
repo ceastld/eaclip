@@ -10,6 +10,8 @@ use crate::i18n::{tr, LanguageMode, Text};
 #[serde(rename_all = "PascalCase")]
 pub struct GlobalAppConfig {
     pub ui_theme_mode: String,
+    #[serde(default = "default_color_scheme")]
+    pub ui_color_scheme: String,
     #[serde(default = "default_ui_language", alias = "uiLanguage")]
     pub ui_language: String,
     #[serde(alias = "WindowBackground")]
@@ -28,6 +30,7 @@ impl Default for GlobalAppConfig {
     fn default() -> Self {
         Self {
             ui_theme_mode: "Auto".into(),
+            ui_color_scheme: default_color_scheme(),
             ui_language: default_ui_language(),
             window_background_color: "#FFFFFFFF".into(),
             font_foreground_color: "#FF000000".into(),
@@ -40,6 +43,7 @@ impl Default for GlobalAppConfig {
     }
 }
 
+fn default_color_scheme() -> String { "neutral".into() }
 fn default_ui_language() -> String { "system".into() }
 
 fn hex_white() -> String {
@@ -480,6 +484,7 @@ pub struct ExtraSettings {
 
 pub fn sync_clip_from_global(clip: &mut ClipConfigDto, global: &GlobalAppConfig) {
     clip.ui_theme_mode = global.ui_theme_mode.to_ascii_lowercase();
+    clip.ui_color_scheme = global.ui_color_scheme.clone();
     clip.ui_language = LanguageMode::from_wire(&global.ui_language).wire_name().into();
     clip.window_background = Some(global.window_background_color.clone());
     clip.font_foreground = Some(global.font_foreground_color.clone());
@@ -561,7 +566,7 @@ pub fn global_appearance_fields(cfg: &GlobalAppConfig) -> Vec<Value> {
                 tr("界面主题", "Theme"),
                 tr("应用与宿主界面使用的主题；修改背景色或前景色后会自动切换为「自定义」。", "Theme for the app and host interface. Changing background or foreground colors switches to Custom."),
                 tr("外观", "Style"),
-                1,
+                0,
                 &cfg.ui_theme_mode,
                 &[("auto", Text("跟随系统", "System")), ("light", Text("浅色", "Light")), ("dark", Text("深色", "Dark")), ("custom", Text("自定义", "Custom"))],
             );
@@ -581,6 +586,16 @@ pub fn global_appearance_fields(cfg: &GlobalAppConfig) -> Vec<Value> {
             ]);
             field
         },
+        enum_f(
+            "UiColorScheme",
+            tr("主题配色", "Color scheme"),
+            tr("每种配色均支持浅色和深色。从自定义切换时会跟随系统。", "Each scheme supports light and dark. Choosing one from Custom follows the system."),
+            tr("外观", "Style"),
+            1,
+            &cfg.ui_color_scheme,
+            &[("neutral", Text("黑白灰", "Neutral")), ("slate", Text("蓝灰", "Slate")),
+              ("jade", Text("青绿", "Jade")), ("violet", Text("紫灰", "Violet"))],
+        ),
         {
             let mut field = f(
                 "WindowBackgroundColor",
@@ -918,6 +933,14 @@ pub fn apply_global(cfg: &mut GlobalAppConfig, values: &Value) {
     let prev_bg = cfg.window_background_color.clone();
     let prev_fg = cfg.font_foreground_color.clone();
     take_str(values, "UiThemeMode").inspect(|v| cfg.ui_theme_mode = v.clone());
+    if let Some(scheme) = take_str(values, "UiColorScheme") {
+        if matches!(scheme.as_str(), "neutral" | "slate" | "jade" | "violet") {
+            cfg.ui_color_scheme = scheme;
+            if cfg.ui_theme_mode.eq_ignore_ascii_case("custom") && values.get("UiThemeMode").is_none() {
+                cfg.ui_theme_mode = "Auto".into();
+            }
+        }
+    }
     if let Some(value) = take_str(values, "UiLanguage").or_else(|| take_str(values, "uiLanguage")) {
         cfg.ui_language = LanguageMode::from_wire(&value).wire_name().into();
     }
@@ -1295,6 +1318,26 @@ mod tests {
     }
 
     #[test]
+    fn preset_keeps_brightness_and_saved_custom_colors() {
+        let mut cfg = GlobalAppConfig::default();
+        let mut clip = ClipConfigDto::default();
+        for mode in ["Dark", "Light", "Auto"] {
+            apply_global(&mut cfg, &json!({"UiThemeMode": mode}));
+            apply_global(&mut cfg, &json!({"UiColorScheme": "jade"}));
+            sync_clip_from_global(&mut clip, &cfg);
+            assert_eq!(clip.ui_theme_mode, mode.to_ascii_lowercase());
+            assert_eq!(clip.ui_color_scheme, "jade");
+        }
+        apply_global(&mut cfg, &json!({"WindowBackgroundColor": "#FF102030"}));
+        assert_eq!(cfg.ui_theme_mode, "Custom");
+        apply_global(&mut cfg, &json!({"UiColorScheme": "jade"}));
+        assert_eq!(cfg.ui_theme_mode, "Auto");
+        assert_eq!(cfg.window_background_color, "#FF102030");
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(serde_json::from_value::<GlobalAppConfig>(saved).unwrap().ui_color_scheme, "jade");
+    }
+
+    #[test]
     fn global_appearance_form_keys_match_csharp_property_names() {
         let fields = global_appearance_fields(&GlobalAppConfig::default());
         let keys: Vec<_> = fields
@@ -1305,6 +1348,7 @@ mod tests {
             keys,
             [
                 "UiThemeMode",
+                "UiColorScheme",
                 "WindowBackgroundColor",
                 "FontForegroundColor",
                 "WindowBackgroundImagePath",
@@ -1313,11 +1357,12 @@ mod tests {
                 "UiLanguage",
             ]
         );
-        assert_eq!(fields[1]["formEditor"], "color");
-        assert_eq!(fields[3]["formEditor"], "imagefile");
-        assert_eq!(fields[3]["stretchControl"], true);
-        assert_eq!(fields[4]["formEditor"], "slider");
+        assert_eq!(fields[1]["value"], "neutral");
+        assert_eq!(fields[2]["formEditor"], "color");
+        assert_eq!(fields[4]["formEditor"], "imagefile");
         assert_eq!(fields[4]["stretchControl"], true);
+        assert_eq!(fields[5]["formEditor"], "slider");
+        assert_eq!(fields[5]["stretchControl"], true);
         assert_eq!(fields[0]["value"], "auto");
         assert_eq!(fields[0]["selectionItems"][3]["des"], "使用「背景色」「前景色」推导 Web 与宿主界面主题。");
     }
