@@ -465,6 +465,8 @@ pub struct ClipboardPreview {
     window_background_task: Option<Task<()>>,
     quick_paste: Option<gpui::WindowHandle<QuickPasteOverlay>>,
     menu: Option<gpui::WindowHandle<ContextMenuPopup>>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(crate) inline_menu: Option<crate::menu::MacMenu>,
     favorite_popup: Option<gpui::WindowHandle<crate::favorite_save::FavoriteSavePopup>>,
     favorite_lease: Option<u64>,
     favorite_trigger_id: Option<String>,
@@ -846,6 +848,8 @@ impl ClipboardPreview {
             window_background_task: None,
             quick_paste: None,
             menu: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            inline_menu: None,
             favorite_popup: None,
             favorite_lease: None,
             favorite_trigger_id: None,
@@ -2588,10 +2592,18 @@ impl ClipboardPreview {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Search observes outside presses in capture, before the menu can
+        // consume a click on a command or its dismissal backdrop.
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some()
+            || self.favorites.as_ref().is_some_and(|view| view.read(cx).sidebar_inline_menu().is_some())
+        {
+            return;
+        }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.gallery_active() {
             if let Some(w) = &self.gallery.workspace {
-                if w.search_focused(window, cx) && w.can_leave(cx) && self.filter_panel.is_none() {
+                if w.search_focused(window, cx) && !w.is_overlay_open(cx) && self.filter_panel.is_none() {
                     w.focus_gallery(window, cx);
                 }
             }
@@ -4287,6 +4299,8 @@ impl ClipboardPreview {
                 host.release_native_context_menu(lease);
             }
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        crate::menu::MacMenu::dismiss(&mut self.inline_menu, cx);
         ContextMenuPopup::dismiss(&mut self.menu, cx);
         cx.notify();
     }
@@ -4303,6 +4317,8 @@ impl ClipboardPreview {
         if let Some(native) = self.interactions.borrow().as_ref() {
             let _ = native.set_menu_open(false);
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        crate::menu::MacMenu::dismiss(&mut self.inline_menu, cx);
         ContextMenuPopup::dismiss(&mut self.menu, cx);
         // A choice only counts while the core still holds this lease.
         if host.release_native_context_menu(lease) {
@@ -8822,8 +8838,17 @@ impl Render for ClipboardPreview {
             .children(history_dialog)
             .children(process_editor)
             .children(phrase_editor)
-            .children(sidebar_dialog)
-            .into_any_element();
+            .children(sidebar_dialog);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let element = element
+            .children(self.inline_menu.as_ref().and_then(|menu| menu.layer(window, cx)))
+            .children(
+                self.favorites
+                    .as_ref()
+                    .and_then(|view| view.read(cx).sidebar_inline_menu())
+                    .and_then(|menu| menu.layer(window, cx)),
+            );
+        let element = element.into_any_element();
         #[cfg(debug_assertions)]
         let element =
             qa_content_harness::wrap_content_qa(element, self.content_qa_paint_observer());

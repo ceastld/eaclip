@@ -18,7 +18,7 @@ impl ContextMenuPopup {
     pub(crate) fn show_mac_panel(
         host: &HostState,
         lease: u64,
-        anchor: Option<popup::ContextAnchor>,
+        anchor: Option<InlineAnchor>,
         snapshot: popup::Anchor,
         entries: Vec<MenuEntry>,
         count: usize,
@@ -26,7 +26,7 @@ impl ContextMenuPopup {
         dark: bool,
         on_select: SelectHandler,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let display = cx
             .displays()
             .into_iter()
@@ -96,7 +96,7 @@ impl ContextMenuPopup {
             let handle = Self::show_mac_panel(
                 host, lease, None, snapshot, item_entries(3, has_folder), 3,
                 tokens.clone(), false, select, app,
-            ).unwrap();
+            ).unwrap().fixture();
             gpui::AnyWindowHandle::from(handle).update(app, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear();
@@ -170,7 +170,7 @@ impl ContextMenuPopup {
                 let handle = Self::show_mac_panel(
                     host, lease, None, snapshot, entries, usize::from(finder),
                     tokens.clone(), false, select, app,
-                ).unwrap();
+                ).unwrap().fixture();
                 gpui::AnyWindowHandle::from(handle).update(app, |_, window, cx| {
                     window.refresh();
                     window.draw(cx).clear();

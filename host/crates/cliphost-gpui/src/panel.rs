@@ -754,6 +754,8 @@ pub struct PanelWindow {
     icon_generation: u64,
     icon_foreground: String,
     menu: Option<WindowHandle<ContextMenuPopup>>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    inline_menu: Option<crate::menu::MacMenu>,
     menu_lease: Option<(u64, Vec<String>)>,
     menu_request_generation: u64,
     dialog: Option<Dialog>,
@@ -1589,6 +1591,8 @@ impl PanelWindow {
             icon_generation: 0,
             icon_foreground: String::new(),
             menu: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            inline_menu: None,
             menu_lease: None,
             menu_request_generation: 0,
             dialog: None,
@@ -2720,6 +2724,11 @@ impl PanelWindow {
             self.host.release_native_context_menu(lease);
         }
         ContextMenuPopup::dismiss(&mut self.menu, cx);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some() {
+            crate::menu::MacMenu::dismiss(&mut self.inline_menu, cx);
+            cx.notify();
+        }
     }
 
     #[cfg(not(all(target_os = "macos", feature = "fusion")))]
@@ -2914,6 +2923,11 @@ impl PanelWindow {
             let _ = native.set_menu_open(false);
         }
         ContextMenuPopup::dismiss(&mut self.menu, cx);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some() {
+            crate::menu::MacMenu::dismiss(&mut self.inline_menu, cx);
+            cx.notify();
+        }
         (self.host.release_native_context_menu(lease) && self.current()).then_some(ids)
     }
 
@@ -3573,6 +3587,11 @@ impl PanelWindow {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape" && crate::favorite_drag::cancel_active(window, cx) {
             self.finish_drag(cx);
             cx.stop_propagation();
@@ -4650,6 +4669,13 @@ impl Render for PanelWindow {
                         .size(px(l.search_icon_size)).flex_none().text_color(color(&t.text_muted)))
                     .child(self.search.clone()),
             );
+        let add = self.chrome_button("panel-add", "plus", false, tr("添加", "Add"), window, cx);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let add = crate::favorites::macos_favorites::inline_add_button(
+            add, cx.listener(|this, bounds, window, cx| this.add_menu(*bounds, window, cx)),
+        );
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let add = add.on_click(cx.listener(|this, _, window, cx| this.shell_menu(window, cx)));
         let footer = rsx! {
             <div h={px(l.footer_height)} flex_none flex items_center
                 gap={px(l.chrome_button_gap)} px={px(l.content_padding_x)} border_t_1
@@ -4674,8 +4700,7 @@ impl Render for PanelWindow {
                 self.chrome_button("panel-drag-undo", "refresh", false, tr("撤销上次整理", "Undo reorder"), window, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.undo_drag(cx))),
             ))
-            .child(self.chrome_button("panel-add", "plus", false, tr("添加", "Add"), window, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.shell_menu(window, cx))))
+            .child(add)
             .child(self.chrome_button("panel-refresh", "refresh", false, tr("刷新", "Refresh"), window, cx)
                 .on_click(cx.listener(|this, _, _, cx| this.reload(cx))));
         let view = cx.weak_entity();
@@ -4917,6 +4942,8 @@ impl Render for PanelWindow {
         if let Some(dialog) = self.dialog_view(cx) {
             root = root.child(dialog);
         }
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let root = root.children(self.inline_menu.as_ref().and_then(|menu| menu.layer(window, cx)));
         root
     }
 }

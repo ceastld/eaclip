@@ -835,7 +835,7 @@ impl Panel {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = div()
             .size_full()
             .min_h_0()
@@ -983,6 +983,9 @@ impl Render for Panel {
         if let Some(strip) = self.tool_strip(t, &choices, cx) {
             body = body.child(strip);
         }
-        body.child(self.footer(tokens, t, &choices, cx))
+        let body = body.child(self.footer(tokens, t, &choices, cx));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let body = body.children(self.inline_menu.as_ref().and_then(|menu| menu.layer(_window, cx)));
+        body
     }
 }

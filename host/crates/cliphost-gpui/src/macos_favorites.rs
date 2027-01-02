@@ -5,7 +5,7 @@ use super::{tr, Context, FavoriteBatch, FavoritesEvent, NativeFavoritesView};
 use crate::macos_file_preview::{Candidate, Offer};
 use crate::macos_menu_url;
 use crate::macos_text_tools::{Outcome, Owner};
-use crate::menu::ContextMenuPopup;
+use crate::menu::{ContextMenuPopup, InlineAnchor, MacMenu};
 use crate::native_dialog::PathPicker;
 use crate::panel::macos_paths::picked_paths;
 use crate::view::macos_return_ui::{FavoriteStamp, HoverOffer, HoverRow, Mode, Selection};
@@ -37,6 +37,40 @@ pub(crate) fn interactive() -> bool {
         && !cliphost_core::NATIVE_ACCEPTANCE_BUILD
         && !cliphost_core::is_headless()
         && std::env::var("CLIPHOST_GPUI_ISOLATED").as_deref() != Ok("1")
+}
+
+fn add_button_bounds(
+    event: &gpui::ClickEvent,
+    measured: Option<gpui::Bounds<gpui::Pixels>>,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    let bounds = measured?;
+    match event {
+        gpui::ClickEvent::Keyboard(key) if key.bounds == bounds => Some(bounds),
+        gpui::ClickEvent::Mouse(click) if click.down.button == gpui::MouseButton::Left
+            && click.up.button == gpui::MouseButton::Left
+            && !click.down.modifiers.control && !click.up.modifiers.control
+            && bounds.contains(&click.down.position) && bounds.contains(&click.up.position) => Some(bounds),
+        _ => None,
+    }
+}
+
+// The two Add buttons open above or below the actual control. A keyboard
+// activation must not accidentally use a pointer parked in another row.
+pub(crate) fn inline_add_button(
+    button: gpui::Stateful<gpui::Div>,
+    activate: impl Fn(&gpui::Bounds<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let measured = std::rc::Rc::new(std::cell::Cell::new(None));
+    let paint = measured.clone();
+    button.relative()
+        .child(gpui::canvas(move |bounds, _, _| paint.set(Some(bounds)), |_, _, _, _| {})
+            .absolute().inset_0().size_full())
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(move |event, window, cx| {
+            if let Some(bounds) = add_button_bounds(event, measured.get()) {
+                activate(&bounds, window, cx);
+            }
+        })
 }
 
 /// Show a single level of dynamic labels. Empty strings are separators and
@@ -953,6 +987,7 @@ impl NativeFavoritesView {
         id: String,
         sidebar: Option<SidebarImage>,
         batch: Option<FavoriteBatch>,
+        trigger: Option<gpui::Bounds<gpui::Pixels>>,
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
@@ -1017,8 +1052,11 @@ impl NativeFavoritesView {
         self.menu_lease = Some((lease, id.clone()));
         self.cancel_native_hover();
         cx.notify();
-        // Capture the original owner and pointer before link validation can yield.
-        let anchor = crate::platform::popup::ContextAnchor::capture(window);
+        // Link checks can yield, so retain the original local position.
+        let anchor = match trigger {
+            Some(bounds) => InlineAnchor::button(window, cx, bounds),
+            None => InlineAnchor::capture(window, cx),
+        };
         let target = batch.is_none().then(|| crate::macos_return::destination(&host)).flatten();
         let selection = target
             .as_ref()
@@ -1084,7 +1122,7 @@ impl NativeFavoritesView {
                             &host, lease, anchor, &items, &labels, clipboard,
                             batch.as_ref().map_or(1, |b| b.paths.len()), view.tokens.clone(), view.dark, tx, cx,
                         )?;
-                        view.menu = Some(handle);
+                        view.inline_menu = Some(handle.clone());
                         cx.notify();
                         Some(handle)
                     }).ok().flatten();
@@ -1098,7 +1136,7 @@ impl NativeFavoritesView {
                         }).await.flatten();
                         let _ = this.update(cx, |view, cx| {
                             if view.menu_lease.as_ref().is_some_and(|(active, _)| *active == lease) {
-                                view.menu = None;
+                                MacMenu::dismiss(&mut view.inline_menu, cx);
                                 cx.notify();
                             }
                         });
@@ -1419,6 +1457,28 @@ impl NativeFavoritesView {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn macos_favorites_menu_add_button_uses_live_bounds_for_both_footers() {
+        use gpui::{point, px, size, Bounds, ClickEvent, MouseButton, MouseClickEvent};
+        let bounds = Bounds::new(point(px(305.5), px(461.)), size(px(24.), px(24.)));
+        let mut click = MouseClickEvent::default();
+        click.down.button = MouseButton::Left;
+        click.up.button = MouseButton::Left;
+        click.down.position = bounds.center();
+        click.up.position = point(px(329.), px(484.));
+        let anchor = |event| add_button_bounds(&event, Some(bounds));
+        assert_eq!(anchor(ClickEvent::Mouse(click.clone())), Some(bounds));
+        click.down.modifiers.control = true;
+        assert_eq!(anchor(ClickEvent::Mouse(click.clone())), None);
+        click.down.modifiers.control = false;
+        click.down.position.x = px(290.);
+        assert_eq!(anchor(ClickEvent::Mouse(click)), None);
+        let key = ClickEvent::Keyboard(gpui::KeyboardClickEvent { bounds, ..Default::default() });
+        assert_eq!(anchor(key.clone()), Some(bounds));
+        assert_eq!(add_button_bounds(&key, None), None);
+        assert_eq!(anchor(ClickEvent::default()), None);
+    }
 
     fn keys(row: Option<(&str, bool)>, full_page: bool) -> Vec<&'static str> {
         choices(row, full_page, false, None)

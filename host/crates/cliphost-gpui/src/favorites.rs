@@ -971,6 +971,8 @@ pub struct NativeFavoritesView {
     pending: Option<Task<()>>,
     more: Option<Task<()>>,
     menu: Option<WindowHandle<ContextMenuPopup>>,
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    inline_menu: Option<crate::menu::MacMenu>,
     menu_lease: Option<(u64, String)>,
     raishot_available: bool,
     raishot_probe: Option<Task<()>>,
@@ -1462,6 +1464,8 @@ impl NativeFavoritesView {
             pending: None,
             more: None,
             menu: None,
+            #[cfg(all(target_os = "macos", feature = "fusion"))]
+            inline_menu: None,
             menu_lease: None,
             raishot_available: false,
             raishot_probe: None,
@@ -2212,6 +2216,10 @@ impl NativeFavoritesView {
     }
 
     fn blur_search_from_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.macos_hover.over_preview(window) {
             return;
@@ -2792,7 +2800,7 @@ impl NativeFavoritesView {
         if self.sidebar.is_some() && self.presented_item(&id).is_some() && !self.busy {
             #[cfg(all(target_os = "macos", feature = "fusion"))]
             if !self.active {
-                self.open_macos_favorites_menu(id, image, None, window, cx);
+                self.open_macos_favorites_menu(id, image, None, None, window, cx);
             }
             #[cfg(not(all(target_os = "macos", feature = "fusion")))]
             self.row_menu(id, window, cx);
@@ -2805,6 +2813,15 @@ impl NativeFavoritesView {
 
     pub(crate) fn sidebar_menu_open(&self) -> bool {
         self.sidebar.is_some() && self.menu_lease.is_some()
+    }
+
+    #[cfg(all(target_os = "macos", feature = "fusion"))]
+    pub(crate) fn sidebar_inline_menu(&self) -> Option<crate::menu::MacMenu> {
+        if !self.active && self.sidebar_menu_open() {
+            self.inline_menu.clone()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn sidebar_key(
@@ -3343,6 +3360,11 @@ impl NativeFavoritesView {
             self.host.release_native_context_menu(lease);
         }
         ContextMenuPopup::dismiss(&mut self.menu, cx);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some() {
+            crate::menu::MacMenu::dismiss(&mut self.inline_menu, cx);
+            cx.notify();
+        }
     }
 
     fn open_menu(&mut self, id: String, entries: Vec<MenuEntry>, batch: Option<FavoriteBatch>, cx: &mut Context<Self>) {
@@ -3427,7 +3449,7 @@ impl NativeFavoritesView {
             return;
         };
         #[cfg(all(target_os = "macos", feature = "fusion"))]
-        self.open_macos_favorites_menu(id, None, Some(batch), window, cx);
+        self.open_macos_favorites_menu(id, None, Some(batch), None, window, cx);
         #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         {
             let entries: Vec<_> = batch.choices(false, self.has_drag_undo()).into_iter()
@@ -3452,7 +3474,7 @@ impl NativeFavoritesView {
         }
         #[cfg(all(target_os = "macos", feature = "fusion"))]
         if self.actions_presented() {
-            self.open_macos_favorites_menu(id, None, None, _window, cx);
+            self.open_macos_favorites_menu(id, None, None, None, _window, cx);
             return;
         }
         let mut entries = Vec::new();
@@ -3500,12 +3522,8 @@ impl NativeFavoritesView {
         cx.notify();
     }
 
+    #[cfg(not(all(target_os = "macos", feature = "fusion")))]
     fn add_menu(&mut self, _window: &Window, cx: &mut Context<Self>) {
-        #[cfg(all(target_os = "macos", feature = "fusion"))]
-        if self.active {
-            self.open_macos_favorites_menu(String::new(), None, None, _window, cx);
-            return;
-        }
         let mut entries =
             // Grouped by how often each is used; 添加动作 is rare and goes last.
             vec![
@@ -3772,6 +3790,11 @@ impl NativeFavoritesView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        if self.inline_menu.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         #[cfg(target_os = "macos")]
         if !self.host.native_clipboard_list_presented() {
             cx.stop_propagation();
@@ -4810,6 +4833,15 @@ impl NativeFavoritesView {
                 )
                 .tooltip(favorite_tooltip(tip.into(), tokens.clone(), self.dark))
         };
+        let add = button("favorite-add", "plus", false, tr("添加", "Add"));
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let add = macos_favorites::inline_add_button(add, cx.listener(|this, bounds, window, cx| {
+            if this.active {
+                this.open_macos_favorites_menu(String::new(), None, None, Some(*bounds), window, cx);
+            }
+        }));
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let add = add.on_click(cx.listener(|this, _, window, cx| this.add_menu(window, cx)));
         let panel = button("favorite-open-panel", "open-panel", false, tr("打开面板", "Open panel"));
         #[cfg(target_os = "macos")]
         let panel = panel
@@ -4890,10 +4922,7 @@ impl NativeFavoritesView {
                         e.child(tr(" · 回车复制，⌘V 粘贴", " · Return to copy, ⌘V to paste"))
                     }),
             )
-            .child(
-                button("favorite-add", "plus", false, tr("添加", "Add"))
-                    .on_click(cx.listener(|this, _, window, cx| this.add_menu(window, cx))),
-            )
+            .child(add)
             .when(cfg!(all(any(windows, target_os = "macos"), feature = "fusion")) && self.host.capture_enabled(), |footer| {
                 #[cfg(all(windows, feature = "fusion"))]
                 let footer = footer.child(
@@ -5641,6 +5670,10 @@ impl Render for NativeFavoritesView {
                     .into_any_element()
             });
         let dialog = self.render_dialog(cx);
+        #[cfg(all(target_os = "macos", feature = "fusion"))]
+        let inline = self.inline_menu.as_ref().and_then(|menu| menu.layer(window, cx));
+        #[cfg(not(all(target_os = "macos", feature = "fusion")))]
+        let inline = None::<AnyElement>;
         rsx! {
             <div w_full h_full min_h_0 flex flex_col relative />
         }
@@ -5753,6 +5786,7 @@ impl Render for NativeFavoritesView {
             .children(dialog)
             .child(favorite_drag::surface_events())
             .child(self.content_pointer_events(cx))
+            .children(inline)
     }
 }
 

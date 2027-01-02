@@ -755,6 +755,7 @@ jobs:
           grep -F 'Shared GPUI history menu drew both cards, routed an image command and rejected a retired lease on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history commands rendered and ignored a retired command on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI menus retired a stale popup, preserved its replacement and rejected a late selection on Metal.' "$RUNNER_TEMP/list-search.txt"
+          grep -F 'GPUI clipboard menus stayed in one window at button and pointer positions on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'GPUI gallery picking added images in order, rejected extra comparison targets and restored selection on Escape.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI gallery menu routed an ordered tool, preserved its independent settings scope and rejected stale clicks on Metal.' "$RUNNER_TEMP/list-search.txt"
           grep -F 'Shared GPUI history devices chose an offline receiver on Metal without sending.' "$RUNNER_TEMP/list-search.txt"
@@ -1300,7 +1301,7 @@ jobs:
         if: ${{ !cancelled() && steps.link.outcome == 'success' }}
         run: |
           cargo test --locked -p cliphost-gpui --lib --config 'profile.dev.package.gpui.opt-level=0' \
-            -- image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
+            -- macos_inline_menu_ macos_favorites_menu_add_button_ image_menu_icons_are_embedded macos_history_popup_ macos_history_device_menu_ macos_gallery_popup_ macos_history_commands_ macos_favorite_destination_ macos_favorite_popup_ macos_sidebar_image_ hover_image_ hover_warm_switch_ macos_tool_area_ macos_tool_popup_ macos_source_icon_ macos_empty_history_ macos_history_image_ macos_embedded_gallery_ macos_favorite_capture_ gallery_dates::tests:: gallery_has_its_own_route_ toolbar_toggle_ macos_fold_ macos_background_ macos_placement_ macos_panel_ macos_favorites_panel_ macos_row_selection_ panel_style_reads_ macos_history_text_ macos_list_search_ macos_url_ macos_capture_feature_ \
             macos_input_ macos_history_editor_ macos_favorite_link_ macos_history_pin_ macos_super_menu_ macos_history_filter_ macos_text_action_pattern_whitespace_ macos_workspace_ macos_text_action_rtl_ macos_text_action_explicit_capture_ macos_inline_open_ text_pin::tests:: macos_flow_ macos_drag_out_ macos_instance_ macos_item::tests:: history_keyboard::tests:: macos_history_subset_copy_ favorites_selection_never_ favorites_batch_ macos_favorites_batch_ macos_favorites::tests:: macos_favorites_menu_ macos_finder_favorites_menu_ macos_favorites_image_ \
             history_multi_select:: macos_multi_select_ process::model::tests:: favorite_transfer_ macos_transfer_ macos_selection_export_ macos_history_transfer_ \
             layout_covers_live_schemas_once_and_keeps_future_fields_reachable clipboard_has_five_continuous_sections_and_a_separate_image_menu clipboard_tabs_retain_their_own_selection_and_exclude_child_pages \
@@ -1431,6 +1432,9 @@ jobs:
           grep -F 'macos_sidebar_image_commands_share_full_page_and_respect_capture_policy ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_quick_rows_limit_work_to_visible_unmasked_managed_images ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_favorites_menu_preserves_authorized_actions_and_original_indices ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_favorites_menu_add_button_uses_live_bounds_for_both_footers ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_inline_menu_buttons_open_at_their_edges_and_limit_scrolling ... ok' "$RUNNER_TEMP/mac-actions.txt"
+          grep -F 'macos_inline_menu_right_clicks_and_submenus_use_owner_points ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'favorites_selection_never_acts_on_a_deselected_focus ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_subset_copy_menu_requires_a_complete_unmasked_page ... ok' "$RUNNER_TEMP/mac-actions.txt"
           grep -F 'macos_history_subset_copy_toolbar_counts_text_without_authorizing_a_return ... ok' "$RUNNER_TEMP/mac-actions.txt"

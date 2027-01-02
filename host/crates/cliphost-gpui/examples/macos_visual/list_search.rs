@@ -126,6 +126,12 @@ pub(super) fn exercise(
                 frame.ready(cx).await;
                 return;
             }
+            if snapshot.is_none() {
+                cliphost_gpui::menu::ContextMenuPopup::exercise_mac_inline_menu(
+                    handle, &host, &editor_tokens, cx,
+                ).await;
+                assert_eq!(report(cx)["focus"]["historyList"], true);
+            }
             // Use committed Unicode text, including a joined emoji. No physical
             // keystroke is sent to the machine's active keyboard layout.
             send(cx, "x", Some("快速复制"));

@@ -231,7 +231,7 @@ impl Panel {
             return;
         }
         if next != self.selection {
-            self.menu = None;
+            self.clear_menu(cx);
             self.cancel();
             self.selection = next;
             self.view_generation = self.view_generation.wrapping_add(1);

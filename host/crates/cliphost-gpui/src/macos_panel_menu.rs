@@ -4,7 +4,7 @@ use super::*;
 use crate::favorites::macos_favorites::{
     clipboard_choices, clipboard_slots, interactive, popup_with_version, FinderChoices,
 };
-use crate::platform::popup::ContextAnchor;
+use crate::menu::InlineAnchor;
 
 #[path = "macos_panel_clipboard.rs"]
 mod clipboard;
@@ -173,6 +173,15 @@ impl PanelWindow {
         self.open_menu(Vec::new(), shell_entries(self.drag_undo.is_some()), window, cx);
     }
 
+    pub(super) fn add_menu(
+        &mut self,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu_from(Vec::new(), shell_entries(self.drag_undo.is_some()), Some(bounds), window, cx);
+    }
+
     pub(super) fn item_menu(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
         if !self.menu_available(window, cx) {
             return;
@@ -190,7 +199,18 @@ impl PanelWindow {
     pub(super) fn open_menu(
         &mut self,
         ids: Vec<String>,
+        entries: Vec<MenuEntry>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu_from(ids, entries, None, window, cx);
+    }
+
+    fn open_menu_from(
+        &mut self,
+        ids: Vec<String>,
         mut entries: Vec<MenuEntry>,
+        trigger: Option<gpui::Bounds<gpui::Pixels>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -254,9 +274,13 @@ impl PanelWindow {
                 });
             });
         };
-        // A fallback must sample the pointer during this gesture. An attached
-        // popup that later loses its owner is a cancellation, not a retry.
-        let Some(anchor) = ContextAnchor::capture(window) else {
+        // Context clicks follow the pointer. Only Add follows the footer
+        // button, even when the same entries are opened on empty space.
+        let anchor = match trigger {
+            Some(bounds) => InlineAnchor::button(window, cx, bounds),
+            None => InlineAnchor::capture(window, cx),
+        };
+        let Some(anchor) = anchor else {
             let (keys, labels): (Vec<_>, Vec<_>) = entries
                 .into_iter()
                 .map(|entry| match entry {
@@ -282,13 +306,14 @@ impl PanelWindow {
                     return;
                 }
                 let snapshot = anchor.anchor();
-                panel.menu = ContextMenuPopup::show_mac_panel(
+                panel.inline_menu = ContextMenuPopup::show_mac_panel(
                     &panel.host, lease, Some(anchor), snapshot, entries, count,
                     panel.tokens.clone(), panel.dark, select, cx,
                 );
-                if panel.menu.is_none() {
+                if panel.inline_menu.is_none() {
                     panel.close_menu(cx);
                 }
+                cx.notify();
             });
         });
     }

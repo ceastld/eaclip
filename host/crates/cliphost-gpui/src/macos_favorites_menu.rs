@@ -95,7 +95,7 @@ impl ContextMenuPopup {
     pub(crate) fn show_mac_favorites(
         host: &HostState,
         lease: u64,
-        anchor: popup::ContextAnchor,
+        anchor: InlineAnchor,
         items: &[Choice],
         labels: &[String],
         clipboard: [i32; 2],
@@ -104,7 +104,7 @@ impl ContextMenuPopup {
         dark: bool,
         reply: FavoriteReply,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let snapshot = anchor.anchor();
         let display = cx
             .displays()
@@ -132,7 +132,7 @@ impl ContextMenuPopup {
         host: &HostState,
         lease: u64,
         display: DisplayId,
-        anchor: Option<popup::ContextAnchor>,
+        anchor: Option<InlineAnchor>,
         snapshot: popup::Anchor,
         offer: FavoriteOffer,
         clipboard: [i32; 2],
@@ -141,7 +141,7 @@ impl ContextMenuPopup {
         dark: bool,
         reply: FavoriteReply,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let FavoriteOffer { groups, indices } = offer;
         let tx = RefCell::new(Some(reply));
         let selected: HistorySelectHandler = Rc::new(move |active, selection, _| {
@@ -216,7 +216,7 @@ impl ContextMenuPopup {
                     tx,
                     app,
                 )
-                .unwrap();
+                .unwrap().fixture();
                 let draw = |app: &mut App| {
                     gpui::AnyWindowHandle::from(handle)
                         .update(app, |_, window, cx| {

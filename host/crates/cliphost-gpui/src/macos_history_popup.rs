@@ -5,6 +5,9 @@ use crate::platform::popup;
 use gpui::DisplayId;
 use rustshot::macos_pin::{menu_site, HistoryMenuSummary, ItemAction};
 use tokio::sync::oneshot;
+#[path = "macos_inline_menu.rs"]
+mod inline;
+pub(crate) use inline::{InlineAnchor, MacMenu};
 
 #[path = "macos_favorites_menu.rs"]
 mod favorites;
@@ -327,7 +330,7 @@ impl ContextMenuPopup {
     /// reply wins the race with invalidation. The caller retains its host
     /// lease for follow-up dialogs and validation of the chosen command.
     pub(crate) async fn wait_for_selection<T>(
-        handle: WindowHandle<Self>,
+        handle: MacMenu,
         lease: u64,
         mut reply: oneshot::Receiver<T>,
         cx: &mut gpui::AsyncApp,
@@ -343,19 +346,19 @@ impl ContextMenuPopup {
         };
         // A destroyed owner cannot clean up its children. Use the captured
         // handle, never the owner's potentially newer menu field.
-        let closed = cx.update(|app| Self::hide_matching(handle, Some(lease), app)).unwrap_or(false);
+        let closed = cx.update(|app| handle.hide_matching(Some(lease), app)).unwrap_or(false);
         if closed { answer } else { None }
     }
 
     pub(crate) fn show_mac_history_commands(
         host: &HostState,
         lease: u64,
-        anchor: popup::ContextAnchor,
+        anchor: InlineAnchor,
         tokens: DesignTokens,
         dark: bool,
         reply: oneshot::Sender<Option<&'static str>>,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let snapshot = anchor.anchor();
         Self::present_mac_commands(host, lease, Some(anchor), snapshot, tokens, dark, reply, cx)
     }
@@ -364,13 +367,13 @@ impl ContextMenuPopup {
     fn present_mac_commands(
         host: &HostState,
         lease: u64,
-        anchor: Option<popup::ContextAnchor>,
+        anchor: Option<InlineAnchor>,
         snapshot: popup::Anchor,
         tokens: DesignTokens,
         dark: bool,
         reply: oneshot::Sender<Option<&'static str>>,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let display = cx.displays().into_iter()
             .find(|d| u32::from(d.id()) == snapshot.display)?.id();
         let tx = RefCell::new(Some(reply));
@@ -397,7 +400,7 @@ impl ContextMenuPopup {
     pub(crate) fn show_mac_history(
         host: &HostState,
         lease: u64,
-        anchor: popup::ContextAnchor,
+        anchor: InlineAnchor,
         actions: &[ItemAction],
         submenu: &[ItemAction],
         target: Option<&str>,
@@ -408,7 +411,7 @@ impl ContextMenuPopup {
         dark: bool,
         reply: Reply,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let snapshot = anchor.anchor();
         let display = cx
             .displays()
@@ -435,14 +438,14 @@ impl ContextMenuPopup {
         host: &HostState,
         lease: u64,
         display: DisplayId,
-        anchor: Option<popup::ContextAnchor>,
+        anchor: Option<InlineAnchor>,
         snapshot: popup::Anchor,
         offer: Offer,
         tokens: DesignTokens,
         dark: bool,
         reply: Reply,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let Offer {
             entries,
             choices,
@@ -472,7 +475,7 @@ impl ContextMenuPopup {
         lease: u64,
         window_owner: Option<std::sync::Weak<()>>,
         display: DisplayId,
-        anchor: Option<popup::ContextAnchor>,
+        anchor: Option<InlineAnchor>,
         snapshot: popup::Anchor,
         groups: Groups,
         context: HistoryMenuContext,
@@ -481,41 +484,57 @@ impl ContextMenuPopup {
         dark: bool,
         selected: HistorySelectHandler,
         cx: &mut App,
-    ) -> Option<WindowHandle<Self>> {
+    ) -> Option<MacMenu> {
         let scope = MenuScope { window: window_owner.map(|owner| (lease, owner)) };
         if !scope.current(host, lease) {
             return None;
         }
-        let layout = Layout::place(
-            (snapshot.trigger.0, snapshot.trigger.1),
-            snapshot.work.tuple(),
-            1.,
-            groups.height(model::ROOT_WIDTH, context.count > 1),
-            groups.max_child_height(peers.len()),
-        );
-        let mut handle = None;
-        if Self::show_history_layout(
-            &mut handle,
-            host,
-            HistoryOwner::Attached(display, anchor, scope),
-            lease,
-            groups,
-            context,
-            peers,
-            layout,
-            tokens,
-            dark,
-            selected,
-            cx,
-        )
-        .is_err()
-        {
-            if let Some(handle) = handle {
-                Self::hide(handle, cx);
-            }
-            return None;
+        if let Some(anchor) = anchor {
+            return MacMenu::show(
+                host, lease, scope, anchor, groups, context, peers, tokens, dark, selected, cx,
+            );
         }
-        handle
+        // Detached surfaces are used only for isolated, ownerless Metal
+        // snapshots. An invalid live request must not create another window.
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = (display, snapshot);
+            None
+        }
+        #[cfg(debug_assertions)]
+        {
+            if !cliphost_core::is_headless() { return None; }
+            let layout = Layout::place(
+                (snapshot.trigger.0, snapshot.trigger.1),
+                snapshot.work.tuple(),
+                1.,
+                groups.height(model::ROOT_WIDTH, context.count > 1),
+                groups.max_child_height(peers.len()),
+            );
+            let mut handle = None;
+            if Self::show_history_layout(
+                &mut handle,
+                host,
+                HistoryOwner::Attached(display, None, scope),
+                lease,
+                groups,
+                context,
+                peers,
+                layout,
+                tokens,
+                dark,
+                selected,
+                cx,
+            )
+            .is_err()
+            {
+                if let Some(handle) = handle {
+                    Self::hide(handle, cx);
+                }
+                return None;
+            }
+            handle.map(MacMenu::Fixture)
+        }
     }
 }
 
@@ -606,7 +625,7 @@ impl ContextMenuPopup {
                 tx,
                 app,
             )
-            .unwrap();
+            .unwrap().fixture();
             (handle, lease, rx)
         };
         let (handle, lease, rx) = cx.update(|app| create(app, 0)).unwrap();
@@ -721,7 +740,7 @@ impl ContextMenuPopup {
         current: impl Fn(&mut gpui::AsyncApp) -> bool,
     ) -> Option<T> {
         tokio::select! {
-            answer = Self::wait_for_selection(handle, lease, rx, cx, current) => answer,
+            answer = Self::wait_for_selection(MacMenu::Fixture(handle), lease, rx, cx, current) => answer,
             _ = Timer::after(Duration::from_secs(3)) => panic!("menu failed to finish"),
         }
     }
@@ -744,7 +763,7 @@ impl ContextMenuPopup {
             };
             let handle = Self::present_mac_commands(
                 host, lease, None, snapshot, tokens.clone(), false, tx, app,
-            ).unwrap();
+            ).unwrap().fixture();
             gpui::AnyWindowHandle::from(handle).update(app, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear();
