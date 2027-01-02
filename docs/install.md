@@ -28,6 +28,8 @@
 
 ## 便携包
 
+**便携版没有固定的安装目录。** 解压到哪里，程序就从哪里运行。请把程序和[剪贴板数据](#数据位置)放在不同的文件夹中。例如，可以把程序解压到 `D:\Apps\EaClip`，把数据保留在默认位置。EaClip 不允许将程序目录或其子目录选作数据文件夹。
+
 如果只想解压运行，下载[最新正式版](https://github.com/ceastld/eaclip/releases/latest)里的 **便携版**。也可以在 [CNB 国内镜像](https://cnb.cool/alinko-downloads/eaclip/-/releases) 中选择同一版本的 ZIP。
 
 1. 找到 `eaclip-<版本>-windows-x64.zip`。需要校验时，下载对应的 `.SHA256SUMS.txt` 核对 SHA-256。
