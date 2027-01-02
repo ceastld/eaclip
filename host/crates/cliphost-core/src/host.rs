@@ -1101,6 +1101,9 @@ fn release_native_context_menu_locked(inner: &mut HostInner, id: u64) -> bool {
 
 struct SuperMenuRuntime {
     native_keyboard: NativeSuperMenuKeyboard,
+    // Keep the raw keyboard foreground separate from the launcher's command
+    // target across asynchronous loading and category switches.
+    opening_foreground: Option<(isize, u64)>,
     #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
     macos_owner: Option<macos_super_menu::ListOwner>,
     #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
@@ -1797,6 +1800,7 @@ impl HostState {
                 },
                 super_menu: SuperMenuRuntime {
                     native_keyboard: NativeSuperMenuKeyboard::default(),
+                    opening_foreground: None,
                     #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
                     macos_owner: None,
                     #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
@@ -10747,12 +10751,14 @@ impl HostState {
         docked: bool,
         load_context: impl FnOnce(&Self, &str) -> crate::menu_api::MenuBuildContext + Send + 'static,
     ) -> Result<thread::JoinHandle<Value>, String> {
+        let opening_foreground = self.super_menu_opening_foreground();
         let foreground = foreground.filter(|&hwnd| self.is_external_menu_target(hwnd));
         let (generation, target) = {
             let mut inner = self.inner.lock();
             #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
             self.retire_macos_list_menu(&mut inner);
             inner.super_menu.native_keyboard.retire_presentation();
+            inner.super_menu.opening_foreground = opening_foreground;
             inner.super_menu.generation = inner.super_menu.generation.wrapping_add(1);
             inner.super_menu.loading = true;
             inner.super_menu.docked = docked;
@@ -10784,11 +10790,13 @@ impl HostState {
         load_context: impl FnOnce(&Self, &str) -> crate::menu_api::MenuBuildContext,
     ) -> Value {
         let action = normalize_menu_action(action);
+        let opening_foreground = self.super_menu_opening_foreground();
         let generation = {
             let mut inner = self.inner.lock();
             #[cfg(any(all(target_os = "macos", feature = "fusion"), test))]
             self.retire_macos_list_menu(&mut inner);
             inner.super_menu.native_keyboard.retire_presentation();
+            inner.super_menu.opening_foreground = opening_foreground;
             inner.super_menu.generation = inner.super_menu.generation.wrapping_add(1);
             inner.super_menu.loading = false;
             inner.super_menu.docked = false;
@@ -16591,6 +16599,7 @@ fn super_menu_clear_session(inner: &mut HostInner) {
     inner.super_menu.visible = false;
     inner.super_menu.loading = false;
     inner.super_menu.session_id = None;
+    inner.super_menu.opening_foreground = None;
     inner.super_menu.snapshot = None;
     inner.super_menu.last_action = Some("close".into());
     inner.super_menu.captured_anchor = None;

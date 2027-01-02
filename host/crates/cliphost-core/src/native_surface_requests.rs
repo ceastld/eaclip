@@ -404,6 +404,13 @@ impl HostState {
         }
     }
 
+    pub(super) fn super_menu_opening_foreground(&self) -> Option<(isize, u64)> {
+        let epoch = crate::active_window::raw_foreground_epoch();
+        let hwnd = self.native_super_menu_foreground();
+        (hwnd != 0 && epoch == crate::active_window::raw_foreground_epoch())
+            .then_some((hwnd, epoch))
+    }
+
     /// Explicit GPUI opt-in. set_super_menu_hwnd alone never takes over the
     /// Tauri WebView route. Call on the owning UI thread, outside the hook.
     pub fn bind_native_super_menu_keyboard(
@@ -583,17 +590,22 @@ impl HostState {
         foreground: isize,
     ) -> Result<(), String> {
         self.verify_super_menu_lifecycle(request)?;
-        // No receiver is required for Escape/copy/opacity. When there is a
-        // registry target, do not take keys from an unrelated application.
+        let mut inner = self.inner.lock();
+        Self::verify_super_menu_presentation(&inner, request, request.registry_target as i64)?;
+        // Window commands act on the listed row. A launcher or Explorer's
+        // taskbar fallback can name a different target than the window that
+        // still receives keys. Never adopt a new foreground during loading.
+        let raw_foreground_epoch = crate::active_window::raw_foreground_epoch();
+        let opening_window_menu = inner.super_menu.opening_foreground == Some((foreground, raw_foreground_epoch))
+            && inner.super_menu.snapshot.as_ref().is_some_and(|menu| menu["action"] == "window");
         if foreground == 0
             || (request.registry_target != 0
                 && foreground != request.registry_target
-                && foreground != request.source_hwnd)
+                && foreground != request.source_hwnd
+                && !opening_window_menu)
         {
             return Err(SUPER_MENU_INPUT_RETIRED.into());
         }
-        let mut inner = self.inner.lock();
-        Self::verify_super_menu_presentation(&inner, request, request.registry_target as i64)?;
         if inner.ole_drag_active
             || inner.native_incoming_drag.is_some()
             || inner.native_context_menu.is_some()
@@ -629,7 +641,7 @@ impl HostState {
             request: request.clone(),
             scope,
             foreground,
-            raw_foreground_epoch: crate::active_window::raw_foreground_epoch(),
+            raw_foreground_epoch,
         });
         Ok(())
     }
@@ -3241,6 +3253,81 @@ mod tests {
             assert!(dispatch(menu_key(9, false)));
             assert!(!f.host.take_native_super_menu_key().unwrap().down());
         }
+    }
+
+    #[test]
+    fn window_switch_keys_follow_opening_foreground_without_retargeting_commands() {
+        // A launcher can supply a different command target, as can Explorer's
+        // taskbar fallback. The passive menu leaves keyboard focus on 43.
+        for hotkey in [false, true] {
+            let f = fixture();
+            f.host.inner.lock().last_fg = 43;
+            let created = if hotkey {
+                f.host.request_super_menu_loading_action("window", Some(42), false, |_, _| Default::default())
+                    .unwrap().join().unwrap()
+            } else {
+                f.host.menu_create_session_ex("window", "", 0, 42)
+            };
+            let session = created["sessionId"].as_str().unwrap();
+            let generation = f.host.inner.lock().super_menu.generation;
+            let request = f.host.capture_native_super_menu_action(session, generation, 200).unwrap();
+            assert!(f.host.bind_native_super_menu_keyboard_for_foreground(
+                &request, NativeSuperMenuKeyScope::RecordWindowKey("edge".into()), 44,
+            ).is_err(), "a different foreground during loading must not acquire keys");
+            let bind = |scope| f.host.bind_native_super_menu_keyboard(&request, scope);
+            let press = |vk, expected: &str| {
+                for down in [true, false] {
+                    assert!(f.host.dispatch_low_level_key_for_foreground(menu_key(vk, down), 43));
+                    let event = f.host.take_native_super_menu_key().unwrap();
+                    assert_eq!(event.key(), expected);
+                    assert_eq!(event.down(), down);
+                    assert_eq!(event.request().registry_target, 42);
+                }
+            };
+            bind(NativeSuperMenuKeyScope::RecordWindowKey("edge".into())).unwrap();
+            press(0x53, "S");
+            press(0x66, "6");
+            let switch = NativeSuperMenuKeyScope::Categories(Box::new(
+                NativeSuperMenuKeyScope::WindowSwitch { keys: "S6".into(), actions: None },
+            ));
+            bind(switch.clone()).unwrap();
+            press(0x53, "S");
+            press(0x36, "6");
+            press(9, "Tab");
+            press(0x1B, "Escape");
+            assert!(!f.host.dispatch_low_level_key_for_foreground(menu_key(0x41, true), 43));
+            assert!(!f.host.dispatch_low_level_key_for_foreground(menu_key(0x53, true), 44));
+            assert!(bind(switch).is_err(), "returning must not revive a retired binding");
+            assert_eq!(f.host.menu_session_target_handle(session), 42);
+            assert_eq!(f.inputs.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_switch_keys_do_not_extend_clipboard_input_or_survive_foreground_round_trip() {
+        let f = fixture();
+        f.host.inner.lock().last_fg = 43;
+        let open = |action| {
+            let created = f.host.menu_create_session_ex(action, "", 0, 42);
+            let generation = f.host.inner.lock().super_menu.generation;
+            f.host.capture_native_super_menu_action(
+                created["sessionId"].as_str().unwrap(), generation, 200,
+            ).unwrap()
+        };
+        let clipboard = open("clipboard");
+        assert!(f.host.bind_native_super_menu_keyboard(
+            &clipboard, NativeSuperMenuKeyScope::ClipboardHub,
+        ).is_err());
+        let request = open("window");
+        crate::hooks::with_win_event_test_host(&f.host, || {
+            use crate::active_window::{deliver_test_win_event, EVENT_SYSTEM_FOREGROUND};
+            deliver_test_win_event(EVENT_SYSTEM_FOREGROUND, 44);
+            deliver_test_win_event(EVENT_SYSTEM_FOREGROUND, 43);
+            assert!(f.host.bind_native_super_menu_keyboard(
+                &request, NativeSuperMenuKeyScope::RecordWindowKey("edge".into()),
+            ).is_err());
+        });
     }
 
     #[test]
