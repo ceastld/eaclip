@@ -73,6 +73,61 @@ fn pixel(image: &Image, x: u32, y: u32) -> &[u8] {
 }
 
 #[test]
+fn compact_text_pin_exports_the_same_glyphs_at_native_and_double_size() {
+    use crate::pin_text_source::{fill, placeholder, prepare};
+
+    for text in ["yac", "字", "短\r\nRust 中文 🧑‍💻 e\u{301}"] {
+        let pin = prepare(text.into()).unwrap();
+        let (width, height) = pin.size;
+        let render = |width, annotation: &Annotation, zoom| {
+            let canvas = Rect::full(width, height);
+            let pixels = SourcePixels {
+                fill: Some(fill(true)),
+                canvas,
+                planes: vec![],
+                overlay: None,
+            };
+            let scene = Scene::prepare(std::slice::from_ref(annotation), &pixels);
+            assert!(scene.errors.is_empty());
+            UserExportSnapshot {
+                projection: OutputProjection::new(canvas, zoom).unwrap(),
+                opacity: 255,
+                source: crate::pin_view::preview(placeholder()).unwrap(),
+                fill: pixels.fill,
+                canvas,
+                scene: Arc::new(scene),
+                mask: None,
+                presentation: None,
+                capture_pixels: None,
+                cursor: None,
+            }
+            .render()
+            .unwrap()
+        };
+        let mut original = pin.annotation.clone();
+        original.points[1].x = 680.;
+        for zoom in [1., 2.] {
+            let compact = render(width, &pin.annotation, zoom);
+            let wide = render(700, &original, zoom);
+            assert_eq!(
+                (compact.width, compact.height),
+                crate::pin_model::size(pin.size, zoom)
+            );
+            assert!(compact.bgra.chunks_exact(4).any(|p| p != fill(true)));
+            // 对照原 700px 画布，收窄只能去掉背景，不能改变字形、换行或截掉像素。
+            for (row, old) in compact
+                .bgra
+                .chunks_exact(compact.width as usize * 4)
+                .zip(wide.bgra.chunks_exact(wide.width as usize * 4))
+            {
+                assert!(row == &old[..row.len()], "{text} at {zoom}x");
+                assert!(old[row.len()..].chunks_exact(4).all(|p| p == fill(true)));
+            }
+        }
+    }
+}
+
+#[test]
 fn styled_user_snapshot_preserves_raw_and_applies_whole_output_opacity_once() {
     let raw = image(43, 31, [23, 71, 119, 128]);
     let raw_pixels = raw.bgra.clone();

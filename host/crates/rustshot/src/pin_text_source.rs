@@ -69,6 +69,12 @@ pub(crate) fn validate_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 pub(crate) fn prepare(text: String) -> Result<TextSource> {
+    const INSET: u32 = 18;
+    const RIGHT_INSET: u32 = 20;
+    const MIN_SIDE: u32 = 72;
+    const MAX_WIDTH: u32 = 700;
+    const MAX_HEIGHT: u32 = 16000;
+
     if text.trim().is_empty() || text.len() > 32768 {
         return Err(tr!(
             "文本贴图支持非空、最多 32 KiB 文本，请分段贴图",
@@ -78,28 +84,46 @@ pub(crate) fn prepare(text: String) -> Result<TextSource> {
     }
     let mut annotation = Annotation::new(
         Tool::Text,
-        Point { x: 18., y: 18. },
+        Point {
+            x: INSET as f32,
+            y: INSET as f32,
+        },
         Style {
             color: LIGHT_FOREGROUND,
             font_size: 22.,
             ..Default::default()
         },
     );
-    annotation.update(Point { x: 680., y: 16300. });
+    annotation.update(Point {
+        x: (MAX_WIDTH - RIGHT_INSET) as f32,
+        y: (MAX_HEIGHT - INSET) as f32,
+    });
     annotation.text = text;
-    let height = (TextLayout::new(&annotation)?.height.ceil() as u32 + 36).max(72);
-    if height > 16000 {
+    let layout = TextLayout::new(&annotation)?;
+    let height = (layout.height.ceil() as u32 + 2 * INSET).max(MIN_SIDE);
+    if height > MAX_HEIGHT {
         return Err(tr!(
             "文本贴图过长，请分段贴图",
             "Text is too long for one pin; split it up"
         )
         .into());
     }
-    // 收紧对象高度，避免在编辑时出现远在文字下面的控制点。
-    annotation.points[1].y = height.saturating_sub(18) as f32;
-    validate_size(700, height)?;
+    // 已自动折行时保留原宽度，避免按折行后的行宽收窄导致再次换行。
+    let width = if layout.rows.len() > annotation.text.split('\n').count() {
+        MAX_WIDTH
+    } else {
+        let widest = layout.rows.iter().map(|row| row.width).fold(0., f32::max);
+        let content = widest + 2. * annotation.style.text.padding();
+        (content.ceil() as u32 + INSET + RIGHT_INSET).clamp(MIN_SIDE, MAX_WIDTH)
+    };
+    // 文字对象和画布一起收紧，编辑控制点留在画布内。
+    annotation.update(Point {
+        x: (width - RIGHT_INSET) as f32,
+        y: (height - INSET) as f32,
+    });
+    validate_size(width, height)?;
     Ok(TextSource {
-        size: (700, height),
+        size: (width, height),
         annotation,
     })
 }
@@ -250,7 +274,7 @@ mod tests {
         assert_eq!(source.annotation.text, text);
         assert_eq!(source.annotation.tool, Tool::Text);
         assert_eq!(source.annotation.style.color, colors(true).1);
-        assert_eq!(source.size.0, 700);
+        assert!(source.size.0 < 700);
         assert!(source.size.1 >= 72);
         let layout = TextLayout::new(&source.annotation).unwrap();
         assert!(layout.height + 36. <= source.size.1 as f32);
@@ -258,6 +282,63 @@ mod tests {
             source.annotation.points[1].y,
             source.size.1.saturating_sub(18) as f32
         );
+    }
+
+    #[test]
+    fn text_pin_fits_the_widest_visual_line_without_rewrapping() {
+        for text in [
+            "yac",
+            "字",
+            "iiiiiiiiii",
+            "WWWWWWWWWW",
+            "短\r\nRust 中文 🧑‍💻 e\u{301}\n末",
+        ] {
+            let source = prepare(text.into()).unwrap();
+            let layout = TextLayout::new(&source.annotation).unwrap();
+            let widest = layout.rows.iter().map(|row| row.width).fold(0., f32::max);
+            assert_eq!(layout.rows.len(), text.lines().count(), "{text}");
+            assert_eq!(source.size.0, (widest.ceil() as u32 + 38).max(72), "{text}");
+            assert_eq!(source.annotation.points[1].x, (source.size.0 - 20) as f32);
+            assert!(layout.height + 36. <= source.size.1 as f32);
+        }
+    }
+
+    #[test]
+    fn text_pin_wraps_long_paragraphs_at_the_original_limit() {
+        for text in ["W".repeat(300), "测试中文和 emoji 🙂 ".repeat(30)] {
+            let source = prepare(text.clone()).unwrap();
+            let layout = TextLayout::new(&source.annotation).unwrap();
+            assert_eq!(source.size.0, 700);
+            assert!(layout.rows.len() > 1);
+            assert_eq!(layout.rows.last().unwrap().range.end, text.len());
+            assert!(layout.rows.iter().all(|row| row.x + row.width <= 662.));
+            assert!(layout.height + 36. <= source.size.1 as f32);
+        }
+    }
+
+    #[test]
+    fn text_pin_restore_keeps_compact_legacy_and_resized_bounds() {
+        use crate::{editor::Editor, geometry::Rect, pin_text_document::WireTextDocument};
+
+        let pin = prepare("yac".into()).unwrap();
+        for (width, right) in [
+            (pin.size.0, pin.annotation.points[1].x),
+            (700, 680.),
+            (350, 165.),
+        ] {
+            let full = Rect::full(width, pin.size.1);
+            let mut editor = Editor::new(full, Some(full));
+            let mut annotation = pin.annotation.clone();
+            annotation.points[1].x = right;
+            editor.document.insert(annotation.clone());
+            let wire =
+                WireTextDocument::try_from_vector_text_editor(&editor, (width, pin.size.1), true)
+                    .unwrap();
+            let mut restored = Editor::new(full, Some(full));
+            wire.restore_into(&mut restored, true).unwrap();
+            assert_eq!(restored.document.items()[0].annotation, annotation);
+            assert!(restored.document.can_undo());
+        }
     }
 
     #[test]
