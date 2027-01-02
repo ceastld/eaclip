@@ -119,6 +119,8 @@ static BOOL ecDemoSizePanel(RSECanvas *view, int index) {
     RSEStrip *popup = view.captureBar.flyout;
     if (window.visible || window.attachedSheet || popup.propertyKind != RSEPopupSize ||
         ![view currentPropertyPopup:popup]) return NO;
+    if (!view.overlay && (NSIntersectsRect(popup.frame,view.captureBar.frame) ||
+        NSIntersectsRect(popup.frame,view.captureBar.properties.frame))) return NO;
     RSESizeFields *form = (RSESizeFields *)popup.subviews.firstObject;
     if (![form isKindOfClass:RSESizeFields.class] || form.window != window ||
         !NSEqualRects(form.validatedCrop,crop)) return NO;

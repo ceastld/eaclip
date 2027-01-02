@@ -152,7 +152,9 @@ class MacReleaseTests(unittest.TestCase):
         self.assertTrue(binary.is_relative_to(self.root / "模拟安装 Applications"))
         self.assertTrue(sandbox.is_relative_to(self.root))
         info = plistlib.loads((binary.parents[1] / "Info.plist").read_bytes())
-        self.assertEqual(info["CFBundleIdentifier"], "cc.alinko.eaclip.release-check")
+        self.assertEqual(info["CFBundleIdentifier"], "cc.alinko.eaclip.preview" if self.preview else
+                         "cc.alinko.eaclip.release-check")
+        self.assertEqual(info["CFBundleDisplayName"], "EaClip" if self.preview else "EaClip Release Check")
         if "--inspect" in args:
             return json.dumps({"mode": "fixture", "productionHostStarted": False,
                                "captureLanguage": "zh-CN", "editMenu": "编辑",
@@ -183,16 +185,31 @@ class MacReleaseTests(unittest.TestCase):
                         historyReturnTop={"activeId": probe.HISTORY_ID if count else ""})
         path.write_text(json.dumps(view), encoding="utf-8")
 
-    def run_probe(self, start=None, tool=None):
+    def run_probe(self, start=None, tool=None, *, preview=None):
+        self.preview = preview
         target = self.root / "build"
         binary = target / release.TARGET / "release" / release.EXE
         binary.parent.mkdir(parents=True)
         binary.write_bytes(executable())
         self.versions = []
         with patch.object(probe, "check_volume") as check, redirect_stdout(StringIO()):
-            result = probe.verify(self.root, target, tool or self.disposable_tool, start or self.disposable_start)
+            result = probe.verify(self.root, target, tool or self.disposable_tool, start or self.disposable_start,
+                                  preview=preview)
             check.assert_called_once()
             return result
+
+    def test_preview_is_explicit_encrypted_and_rehearses_the_requested_build(self):
+        env = {"EACLIP_TEST_RECIPIENT": "age1" + "q" * 58, "GITHUB_EVENT_NAME": "workflow_dispatch",
+               "GITHUB_REF": "refs/heads/codex/macos-probe", "EACLIP_PREVIEW_BUILD": "7"}
+        self.assertIsNone(probe.preview_build({}))
+        for change in [{"GITHUB_REF": "refs/heads/main"}, {"GITHUB_EVENT_NAME": "push"},
+                       {"EACLIP_TEST_RECIPIENT": ""}, {"EACLIP_PREVIEW_BUILD": "0"},
+                       {"EACLIP_PREVIEW_BUILD": "10000"}, {"EACLIP_PREVIEW_BUILD": "7-beta"}]:
+            with self.assertRaises(ValueError):
+                probe.preview_build(env | change)
+        self.assertEqual(self.run_probe(preview=probe.preview_build(env)), 9)
+        self.assertEqual(self.versions, ["7", "7", "8", "7"])
+        self.assertFalse(any("notarytool" in c or "stapler" in c for c in self.commands))
 
     def test_disposable_release_copies_offline_and_reopens_history_on_replacement_and_rollback(self):
         self.assertEqual(self.run_probe(), 9)

@@ -491,6 +491,12 @@ python -B -m unittest discover -s scripts -p 'test_macos*py'
 
 验证结束后清理临时目录。不会写入系统应用目录或真实剪贴板，不使用开发者凭据。跨版本迁移、Developer ID 签名、公证和从浏览器下载后首次打开的 Gatekeeper 行为仍需单独验收。
 
+### 构建未公证的实验包
+
+需要核对面向用户的应用名称和版本时，在手动打包任务中同时提供 `test_recipient` 公钥和 `preview_build` 构建号（1 到 9999，每次递增）。仅在 `codex/macos-probe` 上启用。包内为 `EaClip.app`，标识为 `cc.alinko.eaclip.preview`，使用完整的 Release 功能及现有 EaClip 数据目录。临时签名不包含开发者身份，未通过 Apple 公证。默认验证任务仍使用独立的 Release Check 标识。
+
+该任务只保留加密的 DMG 一天，不创建标签、不通知更新。交付前核对运行日志中的预览标识、版本、构建号及解密后的 SHA-256。签名和公证流程见下方。
+
 ### 在自己的 Mac 试用验证包
 
 默认不保留安装包。需要在自己的设备上验收时，在本机用 `age-keygen -o mac-test.key` 生成一次性密钥。手动运行打包验证工作流，选择 `codex/macos-probe`，在 `test_recipient` 中只填以 `age1` 开头的公钥。私钥留在本机，切勿放进仓库或 Actions 输入。
