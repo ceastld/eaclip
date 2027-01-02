@@ -157,7 +157,7 @@ impl PinView {
             cx.notify();
         });
         self.set_canvas_active(false, w, cx)?;
-        self.refresh_native_text_selection(cx)?;
+        self.init_native_text_selection(cx)?;
         // 短文字贴图高度可能只有 72px，常驻提示会盖住最后一行。
         self.status.clear();
         cx.notify();
@@ -182,7 +182,7 @@ impl PinView {
             Ok(())
         })?;
         self.set_canvas_active(false, w, cx)?;
-        self.refresh_native_text_selection(cx)?;
+        self.init_native_text_selection(cx)?;
         self.status.clear();
         cx.notify();
         Ok(())

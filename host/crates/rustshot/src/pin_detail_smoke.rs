@@ -303,12 +303,54 @@ async fn auto_ocr_click_regression(
     if text_mode(cx)? {
         return Err("拖选后 Esc 未退出选字".into());
     }
-    input.key(0x45); // E
+    // 跨过字符的中点，但没有达到拖动阈值。
+    let (x, y) = point(200.);
+    input.drag((x - 1, y), (x + 1, y));
+    pause(cx).await;
+    if text_mode(cx)? {
+        return Err("单击自动识别的文字误入选字模式".into());
+    }
+    for locked in [true, false] {
+        action(pin, PinAction::Lock, cx)?;
+        input.drag(point(105.), point(295.));
+        pause(cx).await;
+        if !pin
+            .update(cx, |v, _, _| {
+                v.state.locked == locked && v.has_selected_text()
+            })
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("未能再次拖选文字，锁定={locked}").into());
+        }
+        input.drag(point(400.), point(400.));
+        pause(cx).await;
+        if text_mode(cx)? {
+            return Err(format!("直接拖选后点击空白仍占用贴图交互，锁定={locked}").into());
+        }
+    }
+    // 自动识别成功时已可选字，第一次 E 必须真正交还鼠标给窗口。
+    let handle = HWND(input.handle as *mut _);
+    let before = native::rect(handle)?;
+    input.key(0x45);
+    pause(cx).await;
+    input.drag(point(110.), point(150.));
+    pause(cx).await;
+    if text_mode(cx)? || native::rect(handle)?.x != before.x + 40 {
+        return Err("关闭自动选字后仍不能拖动文字区域".into());
+    }
+    input.key(0x45);
     pause(cx).await;
     if !text_mode(cx)? {
         return Err("E 未能主动进入选字模式".into());
     }
     input.drag(point(105.), point(295.));
+    pause(cx).await;
+    if !pin
+        .update(cx, |v, _, _| v.has_selected_text())
+        .map_err(|e| e.to_string())?
+    {
+        return Err("再次开启选字未恢复缓存字框".into());
+    }
     input.drag(point(400.), point(400.));
     pause(cx).await;
     if !text_mode(cx)? {
@@ -350,32 +392,9 @@ async fn auto_ocr_click_regression(
         return Err("取消打码后选字状态或图片内容改变".into());
     }
     println!("{{\"test\":\"native_pin_redaction_only_from_menu\",\"ok\":true}}");
-    input.key(0x1b);
-    pause(cx).await;
     input.drag(point(210.), point(210.));
     pause(cx).await;
-    if text_mode(cx)? {
-        return Err("单击自动识别的文字误入选字模式".into());
-    }
-    for locked in [true, false] {
-        action(pin, PinAction::Lock, cx)?;
-        input.drag(point(105.), point(295.));
-        pause(cx).await;
-        if !pin
-            .update(cx, |v, _, _| {
-                v.state.locked == locked && v.has_selected_text()
-            })
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!("未能再次拖选文字，锁定={locked}").into());
-        }
-        input.drag(point(400.), point(400.));
-        pause(cx).await;
-        if text_mode(cx)? {
-            return Err(format!("直接拖选后点击空白仍占用贴图交互，锁定={locked}").into());
-        }
-    }
-    // 交给下方已有的单次 Esc 关闭和 HWND 回收检查。
+    // 主动选字但只有插入点，交给下方单次 Esc 关闭和 HWND 回收检查。
     Ok(())
 }
 
@@ -433,35 +452,93 @@ async fn auto_ocr_multi_click_regression(cx: &mut AsyncApp) -> Result<()> {
         }
         if count == 2 {
             action(pin, PinAction::ClearTextSelection, cx)?;
+            pause(cx).await;
+            if pin
+                .update(cx, |v, _, _| v.text_mode())
+                .map_err(|e| e.to_string())?
+            {
+                return Err("清空选区仍占用贴图交互".into());
+            }
+            click(400.);
+            click(400.);
         } else {
-            click(265.);
-        }
-        pause(cx).await;
-        if pin
-            .update(cx, |v, _, _| v.text_mode())
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!("连击 {count} 次后清空选区仍占用贴图交互").into());
-        }
-        if count == 3 {
+            // 保留整行选区，右上角仍应悬浮并可直接关闭。
             input.hover((
                 (close.0 * input.scale).round() as u32,
                 (close.1 * input.scale).round() as u32,
             ))?;
             pause(cx).await;
             input.click(close);
-        } else {
-            click(400.);
-            click(400.);
         }
         pause(cx).await;
         if pin.update(cx, |_, _, _| ()).is_ok()
             || unsafe { IsWindow(Some(HWND(input.handle as *mut _))).as_bool() }
         {
-            return Err(format!("连击 {count} 次后清除选区，未能关闭贴图").into());
+            return Err(format!("连击 {count} 次后未能关闭贴图").into());
         }
     }
     println!("{{\"test\":\"native_pin_text_multi_click_and_close_after_deselect\",\"ok\":true}}");
+    Ok(())
+}
+
+async fn compact_ocr_regression(cx: &mut AsyncApp) -> Result<()> {
+    use crate::recognition::{RecognizedLine, RecognizedText};
+    let (pin, input) = fresh_with_fixture(cx, true).await?;
+    input.key(0x20);
+    pause(cx).await;
+    action(pin, PinAction::Zoom(0.2), cx)?;
+    pause(cx).await;
+    let body = "abcdefgh";
+    let close = pin
+        .update(cx, |v, w, cx| {
+            v.install_auto_ocr_for_smoke(
+                RecognizedText {
+                    text: body.into(),
+                    regions: vec![],
+                    words: vec![],
+                    lines: vec![RecognizedLine {
+                        text: body.into(),
+                        rect: Some(crate::geometry::Rect::full(600, 360)),
+                        horizontal_direction: Default::default(),
+                        geometry: None,
+                        graphemes: None,
+                    }],
+                },
+                cx,
+            );
+            cx.notify();
+            (f32::from(w.viewport_size().width) - 15., 15.)
+        })
+        .map_err(|e| e.to_string())?;
+    pause(cx).await;
+    let handle = HWND(input.handle as *mut _);
+    let before = native::rect(handle)?;
+    input.drag((30, 36), (60, 36));
+    pause(cx).await;
+    if native::rect(handle)?.x != before.x + 30 {
+        return Err("文字覆盖全部小贴图时无法拖动".into());
+    }
+    input.key(0x45);
+    pause(cx).await;
+    input.drag((20, 36), (80, 36));
+    pause(cx).await;
+    if !pin
+        .update(cx, |v, _, _| v.has_selected_text())
+        .map_err(|e| e.to_string())?
+    {
+        return Err("小贴图按 E 后不能拖选文字".into());
+    }
+    input.hover((
+        (close.0 * input.scale).round() as u32,
+        (close.1 * input.scale).round() as u32,
+    ))?;
+    pause(cx).await;
+    input.click(close);
+    pause(cx).await;
+    if pin.update(cx, |_, _, _| ()).is_ok() || unsafe { IsWindow(Some(handle)).as_bool() } {
+        return Err("小贴图有选区时无法用悬浮按钮关闭".into());
+    }
+    println!("{{\"test\":\"native_compact_pin_move_select_close\",\"ok\":true}}");
     Ok(())
 }
 #[test]
@@ -533,7 +610,8 @@ async fn escape_regression(cx: &mut AsyncApp) -> Result<()> {
         }
         println!("{{\"test\":\"native_pin_single_escape_closes_{label}\",\"ok\":true}}");
     }
-    auto_ocr_multi_click_regression(cx).await
+    auto_ocr_multi_click_regression(cx).await?;
+    compact_ocr_regression(cx).await
 }
 fn held_mouse(input: Input, p: (u32, u32), down: bool) -> Result<()> {
     unsafe {

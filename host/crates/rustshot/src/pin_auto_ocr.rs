@@ -79,6 +79,21 @@ fn selectable_text(text: RecognizedText) -> Option<(Arc<RecognizedText>, Selecti
 }
 
 impl PinView {
+    pub(crate) fn compact_pin(&self) -> bool {
+        let (width, height) = self.physical_geometry.size;
+        crate::pin_model::compact_pin((
+            width as f32 / self.last_scale_factor,
+            height as f32 / self.last_scale_factor,
+        ))
+    }
+
+    /// E 和右键菜单切换实际的选字能力，包括尚未返回的自动识别。
+    /// 选区和键盘焦点仍由 text_mode 管理，后台识别不占用快捷键。
+    pub(crate) fn text_selection_enabled(&self) -> bool {
+        self.explicit_text_mode
+            || (!self.chrome && !self.compact_pin() && !matches!(self.auto_ocr, State::Off))
+    }
+
     pub(crate) fn start_auto_ocr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Pending(profile) = self.auto_ocr else {
             return;
@@ -160,15 +175,15 @@ impl PinView {
         .detach();
     }
 
-    pub(super) fn auto_text_hit(
+    pub(super) fn text_hit(
         &self,
         pos: Point<Pixels>,
         modifiers: Modifiers,
         w: &Window,
         cx: &App,
     ) -> bool {
-        self.auto_ocr.ready()
-            && !self.chrome
+        self.text_selection_enabled()
+            && (self.explicit_text_mode || self.auto_ocr.ready())
             && !self.color_pick
             && !self.processing
             && !self.saving
@@ -176,7 +191,7 @@ impl PinView {
             && !modifiers.control
             && self.gesture.is_none()
             && self.drag_request.is_none()
-            && self.corner(pos, w).is_none()
+            && (self.state.locked || !self.window_drag_edge(pos, w))
             && self.text_mark_canvas_idle(cx)
             && self.text_selection_stamp == Some(self.text_selection_source(cx))
             && self

@@ -1319,8 +1319,8 @@ impl SettingsView {
                     "settings-pin-auto-ocr",
                     tr!("贴图时自动识别文字", "Auto OCR on new pins"),
                     tr!(
-                        "识别后可直接拖选文字。大图和长图会自动跳过，仍可按 O 手动识别。",
-                        "Drag to select recognized text. Large or long images are skipped. Press O to run OCR manually."
+                        "识别后可拖选文字。小贴图默认可拖动，按 E 开启选字。大图和长图可按 O 手动识别。",
+                        "Drag to select text. Small pins move by default. Press E to select, or O to scan large or long images."
                     ),
                     self.preferences.pin_auto_ocr,
                     cx,

@@ -56,6 +56,11 @@ impl PhysicalWindowGeometry {
         (!explicit_user_zoom && self.image == image && self.zoom == zoom).then_some(self.size)
     }
 }
+/// 按窗口逻辑尺寸判断，与缩放和屏幕 DPI 无关。小贴图优先给移动留出空间。
+pub(crate) fn compact_pin((width, height): (f32, f32)) -> bool {
+    width < 180. || height < 96.
+}
+
 /// 角落辅助 UI 只在自己的区域悬浮出现，不能因鼠标进入整张图就遮挡内容。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CornerOverlayVisibility {
@@ -71,18 +76,22 @@ impl CornerOverlayVisibility {
     ) -> Self {
         let (x, y) = pointer;
         let (width, height) = viewport;
-        // 小贴图没有足够的内容避让空间，沿右键菜单和快捷键操作。
         if !hovered
             || interacting
             || ![x, y, width, height].into_iter().all(f32::is_finite)
-            || width < 180.
-            || height < 96.
             || x < 0.
             || y < 0.
             || x >= width
             || y >= height
         {
             return Self::default();
+        }
+        if compact_pin(viewport) {
+            // 只显示关闭按钮，至少给左侧留下同样宽的拖动区域。
+            return Self {
+                actions: width >= 60. && height >= 30. && x >= width - 30. && y < 30.,
+                info: false,
+            };
         }
         Self {
             actions: x >= width - 158. && y < 38.,
@@ -113,6 +122,18 @@ mod corner_overlay_tests {
         assert!(Visibility::at((645., 30.), host, true, false).actions);
         assert!(!Visibility::at((640., 30.), host, true, false).actions);
         assert!(!Visibility::at((790., 40.), host, true, false).actions);
+    }
+
+    #[test]
+    fn compact_actions_leave_the_center_for_dragging() {
+        for host in [(60., 30.), (179., 600.), (800., 95.)] {
+            assert!(Visibility::at((host.0 - 15., 15.), host, true, false).actions);
+            assert!(!Visibility::at((host.0 / 2. - 1., 15.), host, true, false).actions);
+            assert!(!Visibility::at((host.0 - 15., 15.), host, true, true).actions);
+        }
+        for host in [(59., 48.), (100., 29.)] {
+            assert!(!Visibility::at((host.0 - 15., 15.), host, true, false).actions);
+        }
     }
 
     #[test]

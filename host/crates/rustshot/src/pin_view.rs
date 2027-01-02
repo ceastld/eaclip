@@ -346,7 +346,7 @@ pub struct PinView {
     text_show_selection: bool,
     text_tools_ready: bool,
     text_anchor: Option<crate::pin_text_selection::SelectionAnchor>,
-    text_capture: Option<windows::Win32::Foundation::HWND>,
+    text_capture: Option<(windows::Win32::Foundation::HWND, gpui::Point<gpui::Pixels>)>,
     pub(crate) color_pick: bool,
     color_pick_alt: crate::capture_view::GuideToggleGesture,
     color_display: crate::pin_color_display::ColorDisplay,
@@ -2586,7 +2586,7 @@ impl PinView {
                                     region,
                                 )
                             });
-                        v.explicit_text_mode = !qr;
+                        v.explicit_text_mode = !qr && !text.text.is_empty();
                         v.status = if text.text.is_empty() {
                             tr!("未识别到文字", "No text recognized").into()
                         } else if qr {
@@ -3159,6 +3159,10 @@ impl PinView {
             self.invalidate_text_overlay();
         }
     }
+    pub(crate) fn init_native_text_selection(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.explicit_text_mode = self.refresh_native_text_selection(cx)? && !self.compact_pin();
+        Ok(())
+    }
     pub(crate) fn refresh_native_text_selection(&mut self, cx: &mut Context<Self>) -> Result<bool> {
         self.validate_text_overlay(cx);
         if !self.annotation_preview.visible() || self.vector_text.is_none() {
@@ -3201,7 +3205,6 @@ impl PinView {
         self.text_selection = Some(selection);
         self.text_selection_stamp = Some(self.text_selection_source(cx));
         self.text_source = ocr_clipboard::TextSource::Native;
-        self.explicit_text_mode = true;
         Ok(true)
     }
     pub(crate) fn perform(&mut self, action: PinAction, w: &mut Window, cx: &mut Context<Self>) {
@@ -3532,22 +3535,34 @@ impl PinView {
                 PinAction::Text => {
                     self.set_canvas_active(false, w, cx)?;
                     self.end_color_pick(cx);
-                    let was_text_mode = self.text_mode();
-                    if !was_text_mode
-                        && self.text_selection.is_some()
-                        && self.text_selection_stamp == Some(self.text_selection_source(cx))
+                    if self.text_selection_enabled() || self.text_selection_active() {
+                        // 撤销后台命中和迟到回执，保留已经识别的文字供复制与再次开启。
+                        self.auto_ocr = auto_ocr::State::Off;
+                        if self.explicit_text_mode && self.ocr_task.is_active() {
+                            self.cancel_ocr_task();
+                        }
+                        self.exit_text_mode();
+                        self.status.clear();
+                        self.flash_operation_hint(
+                            tr!("选字已关闭", "Text selection off").into(),
+                            cx,
+                        );
+                    } else if self
+                        .text_selection
+                        .as_ref()
+                        .is_some_and(|s| !s.text.is_empty())
+                        || self.refresh_native_text_selection(cx)?
                     {
                         self.explicit_text_mode = true;
                         self.clear_text_selection();
                         self.status.clear();
-                    } else if !was_text_mode && self.refresh_native_text_selection(cx)? {
-                        self.status.clear();
-                    } else if self.text.is_none() && self.text_selection.is_none() {
-                        self.recognize(false, false, w, cx);
+                        self.flash_operation_hint(
+                            tr!("选字已开启", "Text selection on").into(),
+                            cx,
+                        );
                     } else {
-                        self.explicit_text_mode = !was_text_mode;
-                        self.clear_text_selection();
-                        self.status.clear();
+                        self.recognize(false, false, w, cx);
+                        self.explicit_text_mode = self.ocr_task.is_active();
                     }
                 }
                 PinAction::Color => {
@@ -3974,6 +3989,21 @@ impl PinView {
                 y: f32::from(p.y) * w.scale_factor(),
             })
     }
+    // 字符边界两侧的轻微抖动不算拖选。Move 与只有 Up 的手势使用相同阈值。
+    fn text_drag_point(
+        &self,
+        p: gpui::Point<gpui::Pixels>,
+        w: &Window,
+    ) -> crate::annotation::Point {
+        let p = self.text_capture.map_or(p, |(_, start)| {
+            if (p.x - start.x).abs().max((p.y - start.y).abs()) < px(3.) {
+                start
+            } else {
+                p
+            }
+        });
+        self.text_point(p, w)
+    }
     fn text_drag_move(
         &mut self,
         e: &gpui::MouseMoveEvent,
@@ -3986,8 +4016,8 @@ impl PinView {
         }
         let captured = self
             .text_capture
-            .is_some_and(|handle| unsafe { GetCapture() == handle });
-        let point = self.text_point(e.position, w);
+            .is_some_and(|(handle, _)| unsafe { GetCapture() == handle });
+        let point = self.text_drag_point(e.position, w);
         if let Some(text) = &self.text_selection {
             // 仅接受本轮合法 Move；捕获丢失保留最后有效选区及其方向。
             if e.pressed_button == Some(MouseButton::Left) && captured {
@@ -4022,7 +4052,7 @@ impl PinView {
     }
     fn finish_text_selection_drag(&mut self) {
         self.text_anchor = None;
-        if let Some(handle) = self.text_capture.take() {
+        if let Some((handle, _)) = self.text_capture.take() {
             // 单击文字也可以取消上一次直接选字。手动模式仍保留插入点供键盘继续选字。
             if !self.explicit_text_mode && self.selected.as_ref().is_some_and(|r| r.is_empty()) {
                 self.selected = None;
@@ -4046,8 +4076,8 @@ impl PinView {
         let owner = unsafe { GetCapture() };
         let accepted_release = self
             .text_capture
-            .is_some_and(|handle| handle == hwnd(w) && (owner.0.is_null() || owner == handle));
-        let point = self.text_point(e.position, w);
+            .is_some_and(|(handle, _)| handle == hwnd(w) && (owner.0.is_null() || owner == handle));
+        let point = self.text_drag_point(e.position, w);
         if let Some(text) = &self.text_selection {
             if accepted_release {
                 self.text_keyboard_selection = self
@@ -4273,10 +4303,18 @@ impl PinView {
         if key == "space" && e.is_held {
             return;
         }
-        if key == "escape" && (self.color_pick || self.text_selection_active()) {
+        // 只有正在拖选或可见的非空选区才需要先取消。待选、插入点和已标记
+        // 后隐藏的范围都不应多吃一次 Esc。
+        if key == "escape"
+            && (self.color_pick
+                || self.text_anchor.is_some()
+                || (self.text_show_selection
+                    && self.selected.as_ref().is_some_and(|r| !r.is_empty())))
+        {
             self.end_color_pick(cx);
             self.exit_text_mode();
             self.status.clear();
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -4908,7 +4946,8 @@ impl PinView {
         cx: &App,
     ) -> CornerOverlayVisibility {
         let interacting = self.chrome
-            || self.text_selection_active()
+            || self.text_anchor.is_some()
+            || self.pin_sensitive_preview_open()
             || self.color_pick
             || self.saving
             || self.gesture.is_some()
@@ -5138,38 +5177,21 @@ impl Render for PinView {
                 eprintln!("贴图阴影更新失败：{error}");
             }
         }
-        let auto_text_hovered =
-            !self.text_mode() && self.auto_text_hit(w.mouse_position(), w.modifiers(), w, cx);
+        let text_hovered = self.text_hit(w.mouse_position(), w.modifiers(), w, cx);
         let mut root = div()
             .id("pin-image-root")
             .size_full()
             .relative()
             .overflow_hidden()
             .track_focus(&self.focus)
-            .cursor(if self.text_selection_active() {
-                let cursor = crate::pin_interaction::ocr_cursor(
+            .cursor(if self.text_anchor.is_some() || text_hovered {
+                crate::pin_interaction::ocr_cursor(
                     self.gesture.as_ref(),
                     w.modifiers(),
                     !self.saving && !self.processing && !self.state.locked && !self.color_pick,
-                );
-                if cursor == gpui::CursorStyle::IBeam
-                    && self.text_anchor.is_none()
-                    && !self.text_selection.as_ref().is_some_and(|text| {
-                        text.has_text_at(self.text_point(w.mouse_position(), w))
-                    })
-                {
-                    if self.state.locked {
-                        gpui::CursorStyle::Arrow
-                    } else {
-                        gpui::CursorStyle::OpenHand
-                    }
-                } else {
-                    cursor
-                }
+                )
             } else if self.color_pick && self.gesture.is_none() {
                 gpui::CursorStyle::Crosshair
-            } else if auto_text_hovered {
-                gpui::CursorStyle::IBeam
             } else if self.state.locked {
                 gpui::CursorStyle::Arrow
             } else if self.gesture.is_some() {
@@ -5418,7 +5440,8 @@ impl Render for PinView {
                         cx.notify();
                         return;
                     }
-                    if v.text_mode() || v.auto_text_hit(e.position, e.modifiers, w, cx) {
+                    let hit = v.text_hit(e.position, e.modifiers, w, cx);
+                    if v.text_mode() || hit {
                         v.clear_find_preview();
                         v.finish_text_selection_drag();
                         v.text_tools_ready = false;
@@ -5432,9 +5455,10 @@ impl Render for PinView {
                             }
                             return;
                         }
-                        let selection = v.text_selection.as_ref().and_then(|text| {
-                            text.begin(v.text_point(e.position, w), e.click_count)
-                        });
+                        let selection =
+                            v.text_selection.as_ref().filter(|_| hit).and_then(|text| {
+                                text.begin(v.text_point(e.position, w), e.click_count)
+                            });
                         if let Some((anchor, range)) = selection {
                             unsafe {
                                 let _ = SetCapture(hwnd(w));
@@ -5445,13 +5469,16 @@ impl Render for PinView {
                                         text.keyboard_selection_from_range(range.clone())
                                     });
                                 v.selected = Some(range);
-                                v.text_capture = Some(hwnd(w));
+                                v.text_capture = Some((hwnd(w), e.position));
                                 v.text_anchor = Some(anchor);
                             }
                         } else {
                             // 即使贴图锁定、不允许移动，点空白仍应取消选区。
                             v.clear_text_selection();
-                            v.begin_drag(e, w, crate::pin_interaction::Kind::Move);
+                            let kind = v
+                                .corner(e.position, w)
+                                .unwrap_or(crate::pin_interaction::Kind::Move);
+                            v.begin_drag(e, w, kind);
                         }
                         cx.notify();
                         return;
@@ -5477,9 +5504,7 @@ impl Render for PinView {
                     return;
                 }
                 // 自动识别待选时只在文字命中变化时刷新光标，避免随鼠标移动反复重绘。
-                if v.text_mode()
-                    || auto_text_hovered != v.auto_text_hit(e.position, e.modifiers, w, cx)
-                {
+                if text_hovered != v.text_hit(e.position, e.modifiers, w, cx) {
                     cx.notify();
                 }
                 if v.color_pick {
@@ -5651,16 +5676,19 @@ impl Render for PinView {
                 .size_full(),
             );
         }
-        if corner_overlays.actions {
+        let corner_bar = corner_overlays.actions.then(|| {
             use crate::toolbar_icons::{self, Icon};
+            let viewport = w.viewport_size();
+            let compact = pin_model::compact_pin((viewport.width.into(), viewport.height.into()));
+            let inset = px(if compact { 2. } else { 4. });
             let mut bar = div()
                 .absolute()
-                .top(px(4.))
-                .right(px(4.))
+                .top(inset)
+                .right(inset)
                 .flex()
                 .items_center()
-                .gap_1()
-                .p_1()
+                .gap(px(4.))
+                .p(inset)
                 .rounded_md()
                 .bg(rgba((palette.background << 8) | 0xed))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -5671,10 +5699,13 @@ impl Render for PinView {
                 ("pin-save", Icon::Save, PinAction::Save),
                 ("pin-close", Icon::Close, PinAction::Close),
             ] {
+                if compact && !matches!(action, PinAction::Close) {
+                    continue;
+                }
                 bar = bar.child(
                     div()
                         .id(id)
-                        .size(px(26.))
+                        .size(px(if compact { 22. } else { 26. }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -5685,7 +5716,10 @@ impl Render for PinView {
                         .on_click(cx.listener(move |v, _, w, cx| v.perform(action, w, cx))),
                 );
             }
-            bar = bar.child(
+            if compact {
+                return bar;
+            }
+            bar.child(
                 div()
                     .id("pin-more")
                     .size(px(26.))
@@ -5700,9 +5734,8 @@ impl Render for PinView {
                             cx.notify();
                         }
                     })),
-            );
-            root = root.child(bar);
-        }
+            )
+        });
         if corner_overlays.info {
             root = root.child(
                 div()
@@ -5783,6 +5816,10 @@ impl Render for PinView {
         }
         if let Some(tools) = self.render_text_tools(w, cx) {
             root = root.child(tools);
+        }
+        // 右上角操作优先于提示和浮动选字条，拖选中则不创建按钮。
+        if let Some(bar) = corner_bar {
+            root = root.child(bar);
         }
         if let Some(find) = self.render_ocr_find(w, cx) {
             root = root.child(find);

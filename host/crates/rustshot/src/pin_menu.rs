@@ -46,6 +46,7 @@ enum MenuEntry {
 }
 #[derive(Clone, Copy, Default)]
 struct Availability {
+    text_enabled: bool,
     mark: bool,
     selection: bool,
     paragraph: bool,
@@ -750,10 +751,10 @@ impl PinMenu {
             _ => {
                 let mut items = vec![
                     (
-                        tr!("开启 / 关闭文字选择", "Toggle text selection"),
+                        tr!("文字选择", "Text selection"),
                         "E",
                         Text,
-                        false,
+                        self.availability.text_enabled,
                     ),
                     (
                         tr!("重新识别文字（本机）", "Recognize text again"),
@@ -1279,6 +1280,7 @@ impl PinMenu {
             .owner
             .read(cx)
             .map(|owner| Availability {
+                text_enabled: owner.text_selection_enabled(),
                 mark: owner.can_mark_selected_text(cx),
                 selection: owner.has_selected_text(),
                 paragraph: owner.can_copy_paragraph_text(cx),

@@ -217,7 +217,7 @@ pub(crate) fn help_sections(capture: &str, pin: &str) -> Vec<HelpSection> {
                         "Drawing bar closed or pin locked"
                     )),
                     vec![
-                        row(&["E"], tr!("选择文字", "Select text")),
+                        row(&["E"], tr!("选择文字开关", "Toggle text selection")),
                         row(&["H"], tr!("显示／隐藏标注", "Show/hide annotations")),
                         row(&["O"], tr!("重新识别", "Recognize again")),
                         row(&["F2"], tr!("设置标题", "Set a title")),
@@ -366,8 +366,8 @@ pub(crate) fn help_text(version: &str, capture: &str, pin: &str) -> String {
 /// E 在绘制栏展开时会改选工具，故完成提示不把 E 作为退出入口。
 pub(crate) fn pin_ocr_selection_hint() -> &'static str {
     tr!(
-        "拖选文字，Ctrl+C 复制；Esc 退出选字（菜单、输入优先）",
-        "Drag to select, Ctrl+C copies; Esc exits selection (menus/input first)"
+        "拖选文字，Ctrl+C 复制。Esc 取消选择，无选区时关闭贴图（菜单、输入优先）",
+        "Drag to select, Ctrl+C to copy. Esc clears a selection or closes the pin (menus/input first)"
     )
 }
 

@@ -469,6 +469,14 @@ impl PinView {
         }
         true
     }
+    // 即使字框铺满图片也能从边缘拖走窗口，四角仍交给缩放。
+    pub(crate) fn window_drag_edge(&self, p: gpui::Point<gpui::Pixels>, w: &Window) -> bool {
+        let size = w.viewport_size();
+        let edge = gpui::px(6.).min(size.width.min(size.height) / 4.);
+        p.x.min(size.width - p.x) < edge
+            || p.y.min(size.height - p.y) < edge
+            || self.corner(p, w).is_some()
+    }
     pub(crate) fn corner(&self, p: gpui::Point<gpui::Pixels>, w: &Window) -> Option<Kind> {
         if self.chrome {
             return None;
@@ -476,7 +484,8 @@ impl PinView {
         let size = w.viewport_size();
         let (x, y) = (f32::from(p.x), f32::from(p.y));
         let (right, bottom) = (f32::from(size.width) - x, f32::from(size.height) - y);
-        ((x < 9. || right < 9.) && (y < 9. || bottom < 9.)).then_some(Kind::Resize {
+        let grip = 9_f32.min(f32::from(size.width.min(size.height)) / 4.);
+        ((x < grip || right < grip) && (y < grip || bottom < grip)).then_some(Kind::Resize {
             left: x < right,
             top: y < bottom,
         })
