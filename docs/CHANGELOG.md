@@ -10,10 +10,12 @@
 
 0.34.16 在书签回归测试中未通过，未公开发布，相关改动由 0.34.17 承接。
 
-## [EaClip 0.34.20](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.20)
+0.34.20 未通过发布前回归测试，未公开发布，相关改动由 0.34.21 承接。
+
+## [EaClip 0.34.21](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.21)
 
 - 工作台、首次使用引导和截图工具统一了浅色与深色主题。剪贴板设置集中到一个侧栏入口，便捷粘贴支持自定义操作键。
-- 在剪贴板顶部打开图库，可按日期和时间查找截图、贴图和录屏。也可以直接截图到当前收藏夹。详见[完整更新说明](../release-notes/rust-v0.34.20.md)。
+- 在剪贴板顶部打开图库，可按日期和时间查找截图、贴图和录屏。也可以直接截图到当前收藏夹。详见[完整更新说明](../release-notes/rust-v0.34.21.md)。
 
 ## [EaClip 0.34.19](https://github.com/ceastld/eaclip/releases/tag/rust-v0.34.19)
 
