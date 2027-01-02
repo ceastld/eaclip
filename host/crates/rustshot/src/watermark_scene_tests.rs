@@ -125,7 +125,7 @@ fn watermark_scene_identity_and_enlarged_crop_keep_negative_rotated_source_phase
     a.style.text.outline = true;
     a.style.text.outline_width = 4.75;
     for rotation in [0., 13., -17.] {
-        a.rotation = rotation;
+        a.style.watermark_tilt = rotation;
         let scene = Scene::prepare(std::slice::from_ref(&a), &source);
         assert!(matches!(scene.layers[0], Layer::Watermark { .. }));
         for zoom in [1., 1.5] {
@@ -200,6 +200,38 @@ fn watermark_scene_downstream_mosaic_samples_real_watermark_and_reuses_only_vali
         panic!("Mosaic 消失");
     };
     assert!(!Arc::ptr_eq(reused, invalidated));
+}
+
+#[test]
+fn recognition_excludes_watermark_even_in_downstream_pixels_and_preserves_redaction() {
+    let canvas = Rect::full(500, 300);
+    let mut image = base(canvas);
+    for (i, p) in image.bgra.chunks_exact_mut(4).enumerate() {
+        p[0] = (i % 251) as u8;
+    }
+    let source = source(&image);
+    let mut mark = watermark(canvas);
+    mark.style.watermark_tilt = 45.;
+    let mut mosaic = Annotation::new(Tool::Mosaic, Point { x: 20., y: 10. }, Style::default());
+    mosaic.points.push(Point { x: 350., y: 290. });
+    let mut box_mark =
+        Annotation::new(Tool::Rectangle, Point { x: 360., y: 30. }, Style::default());
+    box_mark.points.push(Point { x: 450., y: 110. });
+    box_mark.style.filled = true;
+    let scene = Arc::new(Scene::prepare(
+        &[mark, mosaic.clone(), box_mark.clone()],
+        &source,
+    ));
+    let reference = Arc::new(Scene::prepare(&[mosaic, box_mark], &source));
+    assert!(Arc::ptr_eq(&reference, &reference.for_recognition(&source)));
+    let before = projected(&scene, &source, canvas, 1.);
+    let input = scene.for_recognition(&source);
+    let expected = projected(&reference, &source, canvas, 1.);
+    let actual = projected(&input, &source, canvas, 1.);
+    assert!(actual.bgra == expected.bgra);
+    assert!(actual.bgra != image.bgra);
+    assert!(actual.bgra != before.bgra);
+    assert!(projected(&scene, &source, canvas, 1.).bgra == before.bgra);
 }
 
 #[test]

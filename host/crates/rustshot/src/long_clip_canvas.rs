@@ -17,7 +17,8 @@ impl CaptureView {
         &mut self,
         selected: Rect,
     ) -> Result<crate::capture::Image> {
-        let image = self.content_image_in(selected)?;
+        let scene = self.recognition_scene();
+        let image = self.render_content_in(selected, &scene)?;
         match self.editor.long_clip() {
             Some(clip) => recognition_image(image, selected, clip),
             None => Ok(image),

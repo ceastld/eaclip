@@ -248,6 +248,23 @@ impl Scene {
     pub fn prepare(annotations: &[Annotation], source: &SourcePixels<'_>) -> Self {
         Self::default().updated(annotations, source)
     }
+    /// 识别只排除水印。保留层下标，让无关矢量复用缓存，打码、填充等重新采样无水印的下层。
+    pub(crate) fn for_recognition(self: &Arc<Self>, source: &SourcePixels<'_>) -> Arc<Self> {
+        if !self
+            .annotations
+            .iter()
+            .any(|a| a.tool == Tool::Watermark && !a.text.is_empty())
+        {
+            return self.clone();
+        }
+        let mut annotations = self.annotations.clone();
+        for a in &mut annotations {
+            if a.tool == Tool::Watermark {
+                a.text.clear();
+            }
+        }
+        Arc::new(self.updated(&annotations, source))
+    }
     pub fn updated(&self, annotations: &[Annotation], source: &SourcePixels<'_>) -> Self {
         self.updated_with_draft(annotations, source, None)
     }

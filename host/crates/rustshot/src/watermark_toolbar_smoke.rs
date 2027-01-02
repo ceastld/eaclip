@@ -841,6 +841,7 @@ async fn parameters(
     for (menu, panel, preset, value) in [
         ("font-menu", ToolbarPanel::Font, "font40", 40.),
         ("opacity-menu", ToolbarPanel::Opacity, "alpha65", 0.65),
+        ("angle-menu", ToolbarPanel::Angle, "tilt-0", 0.),
     ] {
         let open = button(host, host.properties(false, cx)?, menu, guard, stats, cx).await?;
         ensure(
@@ -859,6 +860,9 @@ async fn parameters(
             let a = c.editor.document.get(target.0).expect("水印目标存在");
             if panel == ToolbarPanel::Font {
                 a.style.font_size
+            } else if panel == ToolbarPanel::Angle {
+                assert_eq!(a.rotation, 0.);
+                a.style.watermark_tilt
             } else {
                 a.style.opacity
             }
@@ -1032,6 +1036,11 @@ async fn host_case(
         let _ = SetForegroundWindow(HWND(main.handle as *mut _));
     }
     settle(cx).await;
+    // 冷启动时 GPUI 首帧和前台激活可能跨多个消息循环，仍只向已确认的自有窗口发送输入。
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while unsafe { GetForegroundWindow().0 as usize } != main.handle && Instant::now() < deadline {
+        tick(cx).await;
+    }
     ensure(
         unsafe { GetForegroundWindow().0 as usize } == main.handle,
         "Windows 未把前台焦点交给本次原自有宿主；不能冒称原生输入通过",
@@ -1052,16 +1061,28 @@ async fn host_case(
     ensure(
         host.update(cx, |c, _, _| {
             let a = c.editor.document.get(target.0).expect("原水印对象");
-            a.points.len() == 2
-                && a.points[0] == crate::annotation::Point { x: 0., y: 0. }
-                && a.points[1]
-                    == crate::annotation::Point {
-                        x: WIDTH as f32,
-                        y: HEIGHT as f32,
-                    }
+            a.points.len() == 1
+                && a.rotation == 0.
+                && a.handles().is_empty()
+                && a.style.watermark_tilt == -30.
         })?,
-        "新托管水印没有覆盖完整原画布",
+        "新水印必须只保留平铺基准点与文字倾角",
     )?;
+    let clean = host.update(cx, |c, _, _| -> Result<bool> {
+        let rect = c.output_rect()?;
+        Ok(c.recognition_content_image(rect)?.bgra == fixture().bgra
+            && c.selected_content_image()?.bgra != fixture().bgra)
+    })??;
+    ensure(clean, "识别应排除水印，图片导出应包含水印")?;
+    if let Host::Pin(pin) = host {
+        let snapshot = pin.update(cx, |pin, _, cx| {
+            pin.ocr_snapshot(crate::geometry::Rect::full(WIDTH, HEIGHT), cx)
+        })??;
+        ensure(
+            snapshot.render()?.bgra == fixture().bgra,
+            "自动 OCR 快照混入水印",
+        )?;
+    }
     let cache = life.observe(host, cx)?;
     ensure(
         cache["watermark_metadata_layers"] == 1
@@ -1129,6 +1150,20 @@ async fn close_owned(
                     LPARAM(0),
                 )?;
             }
+        }
+    }
+    // 独立图片编辑器有未保存的测试修改时，首次关闭只会提示。仅确认本次合成图的同一状态。
+    settle(cx).await;
+    for &host in hosts {
+        if let Host::Image(image) = host {
+            let _ = image.update(cx, |view, window, _| {
+                let current = (view.editor.document.revision(), view.editor.crop);
+                if view.image_discard_armed == Some(current) {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd(window)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
         }
     }
     let started = Instant::now();

@@ -402,11 +402,24 @@ impl PinView {
         origin: (i32, i32),
         cx: &mut App,
     ) -> Result<WindowHandle<Self>> {
+        Self::open_with_history_document(image, origin, None, cx)
+    }
+    pub(crate) fn open_with_history_document(
+        image: Image,
+        origin: (i32, i32),
+        document: Option<crate::pin_raster_document::WireRasterDocument>,
+        cx: &mut App,
+    ) -> Result<WindowHandle<Self>> {
         let state = PinState {
             zoom: pin_model::fit((image.width, image.height), native::work_area(origin)),
             ..Default::default()
         };
-        let window = Self::open_state(image, origin, state, cx)?;
+        let window = match document {
+            Some(document) => {
+                Self::open_raster_document(image, origin, state, None, document, None, cx)?
+            }
+            None => Self::open_state(image, origin, state, cx)?,
+        };
         Self::record_history(window, cx)?;
         Ok(window)
     }
@@ -505,7 +518,8 @@ impl PinView {
     }
     fn record_history(window: WindowHandle<Self>, cx: &mut App) -> Result<()> {
         if crate::preferences::Preferences::load().history {
-            let content = if window.read(cx)?.capture_source.is_some() {
+            let view = window.read(cx)?;
+            let content = if view.capture_source.is_some() || view.canvas.is_some() {
                 Some(window.update(cx, |view, _, cx| -> Result<_> {
                     view.user_export_snapshot(cx)?.content_only()
                 })??)
@@ -2448,8 +2462,16 @@ impl PinView {
             cx.notify();
             return;
         }
-        let image = match self.output(cx) {
-            Ok(i) => i,
+        let selected = self.canvas.as_ref().map_or_else(
+            || Ok(self.content_rect()),
+            |canvas| canvas.read(cx).output_rect(),
+        );
+        let input = selected.and_then(|rect| {
+            let snapshot = self.ocr_snapshot(rect, cx)?;
+            Ok((rect, snapshot.render()?))
+        });
+        let (progress_roi, image) = match input {
+            Ok(input) => input,
             Err(e) => {
                 self.status = e.to_string();
                 cx.notify();
@@ -2457,22 +2479,6 @@ impl PinView {
             }
         };
         let stamp = self.text_selection_source(cx);
-        let progress_roi = if let Some(canvas) = &self.canvas {
-            match canvas.read(cx).output_rect() {
-                Ok(rect) => crate::geometry::Rect {
-                    width: image.width,
-                    height: image.height,
-                    ..rect
-                },
-                Err(error) => {
-                    self.status = error.to_string();
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            crate::geometry::Rect::full(image.width, image.height)
-        };
         // 输出准备失败不取消旧请求；来源失效和真正替换才撤销旧回执资格。
         let profile = if qr {
             crate::ppocr::OcrProfile::Tiny

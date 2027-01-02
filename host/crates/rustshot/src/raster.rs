@@ -541,6 +541,9 @@ fn rotated_text_projection(rect: Rect) -> crate::output_projection::OutputProjec
 }
 
 pub fn text(a: &Annotation, canvas: Rect) -> Result<Option<(Rect, Image)>> {
+    if a.tool == Tool::Watermark {
+        return Err("水印应按输出投影分块绘制".into());
+    }
     if a.rotation != 0. {
         let Some(plan) = rotated_text_plan(a, canvas)? else {
             return Ok(None);
@@ -615,24 +618,10 @@ pub fn text(a: &Annotation, canvas: Rect) -> Result<Option<(Rect, Image)>> {
     let Some(rect) = region(a, canvas) else {
         return Ok(None);
     };
-    let surface = TextSurface::new(
-        rect.width,
-        rect.height,
-        a.style,
-        if a.tool == Tool::Watermark { 300 } else { 0 },
-    )?;
+    let surface = TextSurface::new(rect.width, rect.height, a.style, 0)?;
     let mut utf: Vec<u16> = a.text.encode_utf16().collect();
     unsafe {
-        if a.tool == Tool::Watermark {
-            let step_x =
-                (a.style.font_size * (a.text.chars().count() as f32 + 4.)).max(160.) as i32;
-            let step_y = (a.style.font_size * 5.).max(120.) as i32;
-            for y in (step_y / 2..rect.height as i32 + step_y).step_by(step_y as usize) {
-                for x in (0..rect.width as i32).step_by(step_x as usize) {
-                    let _ = TextOutW(surface.dc, x, y, &utf);
-                }
-            }
-        } else if a.tool == Tool::Serial {
+        if a.tool == Tool::Serial {
             let b = a.bounds();
             let mut r = RECT {
                 left: (b.x - rect.x as f32) as i32,

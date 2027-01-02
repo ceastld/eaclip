@@ -348,6 +348,8 @@ struct PresetFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     effect_radius: Option<f32>,
     font_size: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_tilt: Option<f32>,
     bold: bool,
     font_family: String,
     italic: bool,
@@ -400,6 +402,7 @@ impl PresetFields {
             rectangle_radii: s.rectangle_radii.filter(|_| tool == Tool::Rectangle),
             effect_radius: matches!(tool, Tool::Mosaic | Tool::Blur).then_some(s.effect_radius),
             font_size: s.font_size,
+            watermark_tilt: (tool == Tool::Watermark).then_some(s.watermark_tilt),
             bold: s.bold,
             font_family: s.text.font.name().into(),
             italic: s.text.italic,
@@ -469,6 +472,9 @@ fn style_from(tool: Tool, map: Map<String, Value>) -> Style {
     }
     set!(s.effect_radius, f.effect_radius);
     s.font_size = f.font_size;
+    if tool == Tool::Watermark {
+        set!(s.watermark_tilt, f.watermark_tilt);
+    }
     s.bold = f.bold;
     let font = f.font_family.as_str();
     if !font.is_empty() && font.len() <= 256 && !font.chars().any(char::is_control) {
@@ -663,6 +669,7 @@ fn validated(tool: Tool, mut style: Style, before: Style) -> Style {
         style.effect_radius = before.effect_radius;
     }
     valid!(style.font_size, before.font_size, 1., 1024.);
+    valid!(style.watermark_tilt, before.watermark_tilt, -90., 90.);
     valid!(
         style.text.outline_width,
         before.text.outline_width,
@@ -986,6 +993,16 @@ mod tests {
         assert_eq!(loaded.style(Tool::Rectangle), rect);
         assert_eq!(loaded.style(Tool::Pen).width, 7.);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn watermark_tilt_preset_is_independent_of_text() {
+        let mut presets = ToolPresets::default();
+        let mut style = default_style(Tool::Watermark);
+        style.watermark_tilt = 45.;
+        assert!(presets.update(Tool::Watermark, style));
+        let restored = ToolPresets::from_file(presets.file());
+        assert_eq!(restored.style(Tool::Watermark), style);
+        assert_eq!(restored.style(Tool::Text), default_style(Tool::Text));
     }
     #[test]
     fn tool_presets_round_trip_independent_styles_and_explicit_fields() {

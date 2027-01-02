@@ -27,10 +27,7 @@ fn editor_watermark_global_layer_keeps_crop_phase_and_one_managed_id() {
     text(&mut e, "内部资料", 0);
     let id = e.watermark.target().unwrap();
     let points = e.document.get(id).unwrap().points.clone();
-    assert_eq!(
-        points,
-        vec![Point { x: 0., y: 0. }, Point { x: 960., y: 32000. }]
-    );
+    assert_eq!(points, vec![Point { x: 120., y: 650. }]);
     e.pointer_down((100, 200), 4.);
     e.pointer_move((300, 400));
     e.pointer_up((300, 400));
@@ -48,6 +45,34 @@ fn editor_watermark_global_layer_keeps_crop_phase_and_one_managed_id() {
     assert_eq!(e.document.get(id).unwrap().points, points);
     assert_eq!(e.document.items().len(), 1);
 }
+#[test]
+fn watermark_tilt_is_a_style_not_a_selection_transform() {
+    let mut e = Editor::new(Rect::full(640, 420), Some(Rect::full(640, 420)));
+    e.select_tool(Tool::Watermark);
+    assert_eq!(e.style.watermark_tilt, -30.);
+    e.set_watermark_tilt(0.);
+    assert!(e.document.items().is_empty());
+    text(&mut e, "内部", 0);
+    let id = e.watermark.target().unwrap();
+    let initial = e.document.get(id).unwrap().clone();
+    assert_eq!(initial.style.watermark_tilt, 0.);
+    assert!(initial.handles().is_empty());
+    e.set_watermark_tilt(45.);
+    e.rotate_selection(15.);
+    e.reset_rotation();
+    let a = e.document.get(id).unwrap();
+    assert_eq!(a.rotation, 0.);
+    assert_eq!(a.style.watermark_tilt, 45.);
+    assert_eq!(a.points, initial.points);
+    e.undo();
+    assert_eq!(e.document.get(id), Some(&initial));
+    e.redo();
+    e.select_all_objects();
+    assert!(e.selected_ids().is_empty());
+    assert!(e.rotation_handle(5.).is_none());
+    assert!(e.screenshot_empty_crop_center_ready((120, 120), 4.));
+}
+
 #[test]
 fn editor_watermark_style_text_clear_undo_redo_preserve_insert_boundary() {
     let mut e = Editor::new(Rect::full(640, 420), Some(Rect::full(640, 420)));

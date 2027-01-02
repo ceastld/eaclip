@@ -65,6 +65,52 @@ fn long_clip_output_renders_scene_and_lasso_before_composing_both_axes() {
 }
 
 #[test]
+fn clipped_pin_keeps_watermark_out_of_the_rearranged_base_image() {
+    let (source, previews) = CanvasSource::editor_image(Image {
+        width: 400,
+        height: 600,
+        bgra: vec![255; 400 * 600 * 4],
+        readback_ms: 0.,
+    })
+    .unwrap();
+    let pixels = SourcePixels {
+        canvas: source.full(),
+        fill: None,
+        overlay: None,
+        planes: vec![PixelPlane {
+            rect: source.original_rect(0),
+            bgra: source.original(&previews[0]).as_bytes(0).unwrap(),
+        }],
+    };
+    let mut mark = Annotation::new(
+        Tool::Watermark,
+        Point { x: 200., y: 300. },
+        Style::default(),
+    );
+    mark.text = "QA".into();
+    mark.style.watermark_tilt = 15.;
+    let scene = std::sync::Arc::new(Scene::prepare(&[mark], &pixels));
+    let mut clip = LongClip::new(400, 600, ScrollAxis::Vertical).unwrap();
+    clip.delete(200..400).unwrap();
+    let base =
+        clipped_content_image(&source, &scene.for_recognition(&pixels), &clip, None).unwrap();
+    assert!(base.bgra.iter().all(|&b| b == 255));
+    let doc = clipped_watermarks(&scene, clip.output_size())
+        .unwrap()
+        .unwrap();
+    let bounds = Rect::full(400, 400);
+    let mut editor = crate::editor::Editor::new(bounds, Some(bounds));
+    doc.restore_into(&mut editor).unwrap();
+    editor.select_tool(Tool::Watermark);
+    assert_eq!(editor.watermark.committed_text(), "QA");
+    assert_eq!(editor.style.watermark_tilt, 15.);
+    assert_eq!(
+        editor.document.items()[0].annotation.points,
+        [Point { x: 200., y: 200. }]
+    );
+}
+
+#[test]
 fn long_clip_output_rejects_mismatched_document_source() {
     let (source, _) = CanvasSource::editor_image(Image {
         width: 3,

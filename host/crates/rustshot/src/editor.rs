@@ -950,10 +950,6 @@ impl Editor {
         if !self.finish_gesture() {
             return;
         }
-        if self.tool == Tool::Watermark {
-            self.rotate_watermark(Some(degrees));
-            return;
-        }
         self.finish_text();
         let mut objects = self.selected_objects();
         if objects.is_empty() || degrees.abs() < 0.0001 {
@@ -967,10 +963,6 @@ impl Editor {
     }
     pub fn reset_rotation(&mut self) {
         if !self.finish_gesture() {
-            return;
-        }
-        if self.tool == Tool::Watermark {
-            self.rotate_watermark(None);
             return;
         }
         let mut objects = self.selected_objects();
@@ -997,7 +989,7 @@ impl Editor {
             return Some(&draft.annotation);
         }
         let id = self.selected?;
-        if !self.object_in_group_scope(id) {
+        if !self.object_in_group_scope(id) || !self.document.get(id)?.tool.selectable() {
             return None;
         }
         if let Some(Gesture::Object {
@@ -1221,7 +1213,11 @@ impl Editor {
         tolerance: f32,
     ) -> Option<u8> {
         if self.tool != Tool::Edit
-            || !self.document.items().is_empty()
+            || self
+                .document
+                .items()
+                .iter()
+                .any(|o| o.annotation.tool.selectable())
             || self.gesture.is_some()
             || self.text_draft.is_some()
             || self.lasso_draft.is_some()
@@ -1254,7 +1250,11 @@ impl Editor {
     /// 普通截图 Edit 空文档的中央移动资格；宿主与按键门由输入适配层共用。
     pub(crate) fn screenshot_empty_crop_center_ready(&self, p: (i32, i32), tolerance: f32) -> bool {
         if self.tool != Tool::Edit
-            || !self.document.items().is_empty()
+            || self
+                .document
+                .items()
+                .iter()
+                .any(|o| o.annotation.tool.selectable())
             || self.gesture.is_some()
             || self.text_draft.is_some()
             || self.lasso_draft.is_some()
@@ -1893,7 +1893,9 @@ impl Editor {
                 return Hover::Move;
             }
         }
-        if self.tool.text() {
+        if self.tool == Tool::Watermark {
+            Hover::Arrow
+        } else if self.tool.text() {
             Hover::Text
         } else if self.tool == Tool::Edit {
             Hover::Arrow
@@ -2335,9 +2337,7 @@ impl Editor {
                     .items()
                     .iter()
                     .filter(|o| {
-                        if matches!(o.annotation.tool, Tool::LocalFill | Tool::Watermark)
-                            || !o.in_group_scope(&scope)
-                        {
+                        if !o.annotation.tool.selectable() || !o.in_group_scope(&scope) {
                             return false;
                         }
                         let r = o.annotation.bounds();
@@ -3109,6 +3109,11 @@ impl Editor {
         }
         self.finish_text();
         let existing = id.and_then(|id| self.document.get(id)).cloned();
+        if existing.as_ref().map_or(self.tool, |a| a.tool) == Tool::Watermark {
+            self.select_tool(Tool::Watermark);
+            self.activate_watermark(id);
+            return;
+        }
         let new_text = existing.is_none() && self.tool == Tool::Text;
         let mut a = existing.unwrap_or_else(|| Annotation::new(self.tool, point, self.style));
         if new_text {
@@ -3193,7 +3198,7 @@ impl Editor {
                 }
             } else if draft.annotation.tool == Tool::Text && draft.annotation.text.trim().is_empty()
             {
-                // 普通文字结束空白编辑等同删除；水印保留旧语义，待独立副栏 VM 迁移。
+                // 普通文字结束空白编辑等同删除。
                 if let Some(id) = draft.id {
                     self.document.remove(id);
                 }
@@ -3286,7 +3291,7 @@ impl Editor {
             self.document
                 .get(*id)
                 .is_some_and(|a| a.tool == Tool::Watermark)
-                && self.selected_ids().len() == 1
+                && self.selection.len() <= 1
         });
         if (self.tool == Tool::Watermark || selected_watermark.is_some())
             && self.text_draft.is_none()
@@ -3417,10 +3422,7 @@ impl Editor {
             .document
             .items()
             .iter()
-            .filter(|o| {
-                !matches!(o.annotation.tool, Tool::LocalFill | Tool::Watermark)
-                    && o.in_group_scope(&scope)
-            })
+            .filter(|o| o.annotation.tool.selectable() && o.in_group_scope(&scope))
             .map(|o| o.id)
             .collect();
         self.selected = self.selection.last().copied();

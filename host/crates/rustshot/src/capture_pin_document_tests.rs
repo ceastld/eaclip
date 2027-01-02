@@ -91,6 +91,48 @@ fn actual_capture_payload_keeps_source_objects_nested_groups_both_stacks_and_eff
     }
 }
 #[test]
+fn capture_to_pin_watermark_is_editable_and_absent_only_from_recognition() {
+    let mut case = Case::new();
+    let expected = case.output(&case.editor);
+    case.editor.select_tool(Tool::Watermark);
+    case.editor.set_watermark_tilt(30.);
+    let binding = case.editor.watermark.binding();
+    assert!(case.editor.set_watermark_text(binding, "QA"));
+    let scene = case.scene(&case.editor);
+    let payload = CaptureDocumentPayload::prepare(
+        &case.source,
+        &case.previews,
+        &case.editor,
+        &scene,
+        case.selected,
+        Some(&case.cursor),
+        case.style,
+    )
+    .unwrap();
+    let (raw, _, pixels, document) = payload.into_parts();
+    assert_eq!(raw.bgra, case.raw().bgra);
+    let mut installed = case.editor_from(&document);
+    installed.select_tool(Tool::Watermark);
+    assert_eq!(installed.style.watermark_tilt, 30.);
+    assert_eq!(installed.watermark.committed_text(), "QA");
+    let display = case.output(&installed);
+    assert!(display.bgra != expected.bgra);
+    let mut source = pixels.source_pixels();
+    source.overlay = Some(case.cursor.plane());
+    let input = Arc::new(case.scene(&installed)).for_recognition(&source);
+    let ocr = crate::capture_pin_output::content_image(
+        &case.source,
+        &input,
+        case.selected,
+        Some(&case.cursor),
+        installed.document.crop_mask.as_ref(),
+    )
+    .unwrap();
+    assert!(ocr.bgra == expected.bgra);
+    assert!(case.output(&installed).bgra == display.bgra);
+}
+
+#[test]
 fn duplicate_installs_independent_document_and_shared_immutable_sampling_context() {
     let case = Case::new();
     let document = case.document();

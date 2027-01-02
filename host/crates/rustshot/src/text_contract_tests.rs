@@ -272,8 +272,9 @@ fn text_contract_watermark_blank_finish_preserves_existing_object_history_and_re
 
         assert!(editor.text_draft.is_none());
         assert_eq!(editor.document.get(id), Some(&original));
-        assert_eq!(editor.selected, Some(id));
-        assert_eq!(editor.selected_ids(), vec![id]);
+        assert_eq!(editor.selected, None);
+        assert!(editor.selected_ids().is_empty());
+        assert_eq!(editor.watermark.target(), Some(id));
         assert_eq!(editor.document.revision(), revision);
         assert_eq!(editor.document.edit_revision(), edit_revision);
         assert!(editor.document.can_redo());

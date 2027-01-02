@@ -100,6 +100,8 @@ struct WireObject {
     style: WireStyle,
     text: String,
     rotation: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watermark_tilt: Option<f32>,
     fill_regions: Option<Vec<[f32; 4]>>,
     effect_regions: Option<Vec<[f32; 4]>>,
     effect_managed: bool,
@@ -248,6 +250,7 @@ impl WireStyle {
             effect_radius: self.effect_radius,
             rectangle_radii: self.rectangle_radii,
             font_size: self.font_size,
+            watermark_tilt: Style::default().watermark_tilt,
             bold: self.bold,
             text: TextStyle {
                 font,
@@ -365,6 +368,7 @@ impl WireObject {
             style: a.style.into(),
             text: a.text.clone(),
             rotation: a.rotation,
+            watermark_tilt: (a.tool == Tool::Watermark).then_some(a.style.watermark_tilt),
             fill_regions: match &a.fill_geometry {
                 LocalFillGeometry::Stroke => None,
                 LocalFillGeometry::Regions(r) => Some(r.iter().copied().map(bounds_wire).collect()),
@@ -430,7 +434,7 @@ impl WireObject {
         rich_font: &mut dyn FnMut(&str) -> FontFamily,
     ) -> Result<Annotation> {
         self.validate()?;
-        let a = Annotation {
+        let mut a = Annotation {
             tool: tool_model(&self.tool)?,
             points: self
                 .points
@@ -467,7 +471,20 @@ impl WireObject {
                 .map(|r| r.model(&self.text, rich_font).map(std::sync::Arc::new))
                 .transpose()?,
         };
-        if !a.valid() {
+        if a.tool == Tool::Watermark {
+            // 旧版在 -30° 字体上叠加对象旋转。恢复为单独的倾角与平铺中心。
+            let tilt = self.watermark_tilt.unwrap_or_else(|| {
+                (a.rotation + a.style.watermark_tilt + 180.).rem_euclid(360.) - 180.
+            });
+            if !(-180. ..=180.).contains(&tilt) {
+                return Err("水印倾角无效".into());
+            }
+            a.style.watermark_tilt = tilt;
+            a.rotation = 0.;
+            a.points = vec![crate::transform::center(a.local_bounds())];
+        }
+        // 清空副栏仍保留可撤销的空水印，不能阻塞贴图和两栈恢复。
+        if a.tool != Tool::Watermark && !a.valid() {
             return Err("截图贴图标注不能恢复为有效对象".into());
         }
         Ok(a)
@@ -701,6 +718,30 @@ mod undo_restore_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watermark_legacy_rotation_and_empty_layer_round_trip() {
+        let mut a = Annotation::new(Tool::Watermark, Point { x: 0., y: 0. }, Style::default());
+        a.points.push(Point { x: 640., y: 400. });
+        a.text = "legacy".into();
+        let mut old = WireObject::from_annotation(&a, None, &[]);
+        old.watermark_tilt = None;
+        old.rotation = 45.;
+        let restored = old.model().unwrap();
+        assert_eq!(restored.style.watermark_tilt, 15.);
+        assert_eq!(restored.rotation, 0.);
+        assert_eq!(restored.points, [Point { x: 320., y: 200. }]);
+        let canvas = Rect::full(640, 400);
+        let mut e = Editor::new(canvas, Some(canvas));
+        e.select_tool(Tool::Watermark);
+        assert!(e.set_watermark_text(e.watermark.binding(), "QA"));
+        assert!(e.set_watermark_text(e.watermark.binding(), ""));
+        let doc = WireRasterDocument::from_editor(&e, (640, 400)).unwrap();
+        let mut next = Editor::new(canvas, Some(canvas));
+        doc.restore_into(&mut next).unwrap();
+        next.undo();
+        assert_eq!(next.watermark.committed_text(), "QA");
+    }
 
     fn effect_radius_history_source(rounded: bool) -> Editor {
         let mut editor = Editor::new(Rect::full(80, 60), Some(Rect::full(80, 60)));

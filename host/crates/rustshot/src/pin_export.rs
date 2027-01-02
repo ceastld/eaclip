@@ -197,12 +197,12 @@ impl PinView {
         let (projection, presentation) = self.export_projection(rect)?;
         Ok(self.snapshot_from_scene(scene, projection, presentation, self.state.opacity, cx))
     }
-    /// 自动识别只读已稳定的内容，不提交编辑、不释放鼠标，也不按窗口缩放分配像素。
-    pub(crate) fn auto_ocr_snapshot(&self, rect: Rect, cx: &mut App) -> Result<UserExportSnapshot> {
+    /// 自动和手动识别共用无水印的原尺寸内容。调用方先确保编辑完成。
+    pub(crate) fn ocr_snapshot(&self, rect: Rect, cx: &mut App) -> Result<UserExportSnapshot> {
         self.require_processing_image_available()?;
         let projection = OutputProjection::new(rect, 1.)?;
         let scene = match &self.canvas {
-            Some(canvas) => canvas.update(cx, |view, _| view.prepared_scene()),
+            Some(canvas) => canvas.update(cx, |view, _| view.recognition_scene()),
             None if self.capture_source.is_none() => Arc::new(Scene::default()),
             None => return Err("截图贴图文档尚未安装".into()),
         };

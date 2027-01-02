@@ -64,7 +64,14 @@ impl CaptureView {
             }
             ToolbarPanel::Angle => {
                 let (width, height) = crate::toolbar_popup::ANGLE_SIZE;
-                (width, if self.editor.tool == Tool::Watermark { 136. } else { height })
+                (
+                    width,
+                    if self.editor.tool == Tool::Watermark {
+                        130.
+                    } else {
+                        height
+                    },
+                )
             }
             ToolbarPanel::Arrange => (240., arrange_height(self.editor.group_scope_depth())),
             ToolbarPanel::TextOutlineStyle => (252., 24. + 32. + 10. + 28. + 38.),
@@ -316,33 +323,68 @@ impl CaptureView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = Palette::new(self.light_theme);
-        // 水印工具下角度作用于文档里唯一的水印，否则作用于选中对象。
-        let watermark = self.editor.tool == Tool::Watermark;
-        let angle = if watermark {
-            self.editor.watermark_rotation()
-        } else {
-            (!self.editor.selected_ids().is_empty())
-                .then(|| self.editor.selected_annotation().map_or(0., |a| a.rotation))
-        };
-        let enabled = angle.is_some();
-        let current = angle.unwrap_or(0.);
-        let presets: [(&'static str, f32); 5] = if watermark {
-            [
-                ("angle-preset-0", -45.),
-                ("angle-preset-1", -30.),
-                ("reset-rotation", 0.),
-                ("angle-preset-3", 30.),
-                ("angle-preset-4", 45.),
-            ]
-        } else {
-            [
-                ("angle-preset-0", -90.),
-                ("angle-preset-1", -45.),
-                ("reset-rotation", 0.),
-                ("angle-preset-3", 45.),
-                ("angle-preset-4", 90.),
-            ]
-        };
+        if self.editor.tool == Tool::Watermark {
+            let current = self.editor.style.watermark_tilt;
+            let mut body = div().flex().flex_col().gap(px(10.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .min_h(px(26.))
+                    .child(w::popup_title(tr!("水印倾斜角", "Watermark tilt"), p))
+                    .child(format!("{current:.0}°")),
+            );
+            for values in [
+                &[
+                    ("tilt-negative-45", -45.),
+                    ("tilt-negative-30", -30.),
+                    ("tilt-0", 0.),
+                    ("tilt-30", 30.),
+                    ("tilt-45", 45.),
+                ][..],
+                &[
+                    ("tilt-negative-90", -90.),
+                    ("tilt-negative-15", -15.),
+                    ("tilt-15", 15.),
+                    ("tilt-90", 90.),
+                ][..],
+            ] {
+                let mut row = div().flex().gap(px(4.));
+                for &(id, value) in values {
+                    row = row.child(
+                        preset_button(id, (current - value).abs() < 0.5, true, p)
+                            .child(format!("{value:.0}°"))
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.editor.set_watermark_tilt(value);
+                                v.toolbar_panel = ToolbarPanel::None;
+                                if !v.pin_mode {
+                                    if let Some(field) = &v.watermark_field {
+                                        window.focus(&field.read(cx).focus_handle);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(self.probe(id)),
+                    );
+                }
+                body = body.child(row);
+            }
+            return self
+                .popup_panel(ToolbarPanel::Angle, layout, anchor)
+                .p(px(12.))
+                .child(body)
+                .child(self.probe("toolbar-popup"))
+                .into_any_element();
+        }
+        let enabled = !self.editor.selected_ids().is_empty();
+        let current = self.editor.selected_annotation().map_or(0., |a| a.rotation);
+        let presets = [
+            ("angle-preset-0", -90.),
+            ("angle-preset-1", -45.),
+            ("reset-rotation", 0.),
+            ("angle-preset-3", 45.),
+            ("angle-preset-4", 90.),
+        ];
         let mut absolute = div().flex().gap(px(4.));
         for (id, value) in presets {
             let on = enabled && (current - value).abs() < 0.5;
@@ -393,29 +435,20 @@ impl CaptureView {
                     .items_center()
                     .justify_between()
                     .min_h(px(26.))
-                    .child(w::popup_title(
-                        if watermark {
-                            tr!("水印角度", "Watermark angle")
-                        } else {
-                            tr!("角度", "Angle")
-                        },
-                        p,
-                    ))
+                    .child(w::popup_title(tr!("角度", "Angle"), p))
                     .child(format!("{current:.0}°")),
             )
             .child(absolute)
             .child(relative)
-            .when(!watermark, |body| {
-                body.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(p.muted))
-                        .child(tr!(
-                            "画布上拖旋转柄更快，按住 Shift 吸附 15°。",
-                            "Drag the rotate handle on canvas; hold Shift to snap 15°."
-                        )),
-                )
-            });
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(p.muted))
+                    .child(tr!(
+                        "画布上拖旋转柄更快，按住 Shift 吸附 15°。",
+                        "Drag the rotate handle on canvas; hold Shift to snap 15°."
+                    )),
+            );
         self.popup_panel(ToolbarPanel::Angle, layout, anchor)
             .p(px(12.))
             .child(body)

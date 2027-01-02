@@ -2795,6 +2795,15 @@ impl CaptureView {
     }
     /// 输出装饰不进入识别坐标；标注和套索依然使用全屏坐标合成。
     pub(crate) fn selected_content_image(&mut self) -> Result<Image> {
+        self.ensure_output_ready()?;
+        if self.editor.document.long_clip().is_some() {
+            let scene = self.prepared_scene();
+            return self.clipped_image(&scene);
+        }
+        let selected = self.output_rect()?;
+        self.content_image_in(selected)
+    }
+    pub(crate) fn ensure_output_ready(&mut self) -> Result<()> {
         if self
             .long_clip_ui
             .as_ref()
@@ -2808,27 +2817,31 @@ impl CaptureView {
         }
         self.try_finish_local_fill()?;
         self.flush_tool_presets();
-        if self.editor.document.long_clip().is_some() {
-            let scene = self.prepared_scene();
-            return crate::capture_pin_output::clipped_content_image(
-                &self.source,
-                &scene,
-                self.editor.document.long_clip().expect("剪辑文档"),
-                self.editor
-                    .lasso_draft
-                    .as_ref()
-                    .or(self.editor.document.crop_mask.as_ref()),
-            );
-        }
-        let selected = self.output_rect()?;
-        self.content_image_in(selected)
+        Ok(())
+    }
+    pub(crate) fn clipped_image(&self, scene: &Scene) -> Result<Image> {
+        crate::capture_pin_output::clipped_content_image(
+            &self.source,
+            scene,
+            self.editor.document.long_clip().ok_or("缺少剪辑文档")?,
+            self.editor
+                .lasso_draft
+                .as_ref()
+                .or(self.editor.document.crop_mask.as_ref()),
+        )
     }
     /// 显式输出范围只裁剪现有全屏场景；不提交草稿或修改 crop、选择和历史。
     pub(crate) fn content_image_in(&mut self, selected: Rect) -> Result<Image> {
         let scene = self.prepared_scene();
+        self.render_content_in(selected, &scene)
+    }
+    pub(crate) fn recognition_scene(&mut self) -> Arc<Scene> {
+        self.prepared_scene().for_recognition(&self.source_pixels())
+    }
+    pub(crate) fn render_content_in(&self, selected: Rect, scene: &Scene) -> Result<Image> {
         crate::capture_pin_output::content_image(
             &self.source,
-            &scene,
+            scene,
             selected,
             self.cursor.as_ref().filter(|_| self.include_cursor),
             self.editor

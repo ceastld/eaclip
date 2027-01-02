@@ -133,7 +133,7 @@ impl PinView {
                 {
                     return None;
                 }
-                v.auto_ocr_snapshot(rect, cx).ok()
+                v.ocr_snapshot(rect, cx).ok()
             }) else {
                 return;
             };

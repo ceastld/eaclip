@@ -30,33 +30,22 @@ impl Editor {
         self.watermark_document_revision = self.document.revision();
     }
 
-    /// 水印角度入口的当前值；还没有水印对象时为 None。
-    pub(crate) fn watermark_rotation(&self) -> Option<f32> {
-        self.watermark
-            .target()
-            .and_then(|id| self.document.get(id))
-            .map(|a| a.rotation)
-    }
-
-    /// 水印不进入选择框：角度直接改文档里绑定的水印，绕画布中心转整张平铺，一次一步撤销。
-    /// `None` 表示归零。
-    pub(crate) fn rotate_watermark(&mut self, degrees: Option<f32>) {
-        self.finish_watermark_input();
-        let Some(id) = self.watermark.target() else {
-            return;
-        };
-        let Some(mut a) = self.document.get(id).cloned() else {
-            return;
-        };
-        let delta = degrees.unwrap_or(-a.rotation);
-        if delta.abs() < 0.0001 {
+    /// 可以在输入前设置倾角。已有水印时每次调整单独撤销，不合并到打字历史。
+    pub(crate) fn set_watermark_tilt(&mut self, degrees: f32) {
+        if self.tool != Tool::Watermark || !degrees.is_finite() {
             return;
         }
-        let center = crate::transform::center(a.local_bounds());
-        a.rotate_about(center, delta);
-        self.document.replace_many(&[(id, a)]);
-        self.activate_watermark(Some(id));
-        self.preview_revision += 1;
+        self.sync_watermark_from_document();
+        let tilt = degrees.clamp(-90., 90.);
+        if self.style.watermark_tilt == tilt {
+            return;
+        }
+        self.watermark.break_history();
+        self.set_watermark_style(Style {
+            watermark_tilt: tilt,
+            ..self.style
+        });
+        self.watermark.break_history();
     }
 
     pub(crate) fn sync_watermark_from_document(&mut self) {
@@ -180,18 +169,16 @@ impl Editor {
         if let Some(a) = self.watermark.target().and_then(|id| self.document.get(id)) {
             return a.clone();
         }
+        // 只记平铺基准点，不存覆盖矩形。之后移动选区、分块重绘都沿用同一网格。
+        let r = self.crop.unwrap_or(self.canvas);
         let mut a = Annotation::new(
             Tool::Watermark,
             Point {
-                x: self.canvas.x as f32,
-                y: self.canvas.y as f32,
+                x: r.x as f32 + r.width as f32 / 2.,
+                y: r.y as f32 + r.height as f32 / 2.,
             },
             self.style,
         );
-        a.points.push(Point {
-            x: (self.canvas.x + self.canvas.width) as f32,
-            y: (self.canvas.y + self.canvas.height) as f32,
-        });
         a.text = self.watermark.committed_text().to_owned();
         a
     }

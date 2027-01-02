@@ -55,6 +55,8 @@ pub struct Style {
     /// 普通矩形效果的显式圆角；旧 radius 对效果没有语义，不能继承其合法旧值。
     pub effect_radius: f32,
     pub font_size: f32,
+    /// 单个平铺文字的顺时针倾角，独立于对象的几何旋转。
+    pub watermark_tilt: f32,
     pub bold: bool,
     pub text: crate::text_format::TextStyle,
     pub arrow_head: crate::arrow_geometry::ArrowHead,
@@ -78,6 +80,7 @@ impl Default for Style {
             rectangle_radii: None,
             effect_radius: 0.,
             font_size: 28.,
+            watermark_tilt: -30.,
             bold: false,
             text: Default::default(),
             arrow_head: Default::default(),
@@ -540,7 +543,7 @@ impl Annotation {
         }
     }
     pub fn rotate_about(&mut self, pivot: Point, degrees: f32) {
-        if !degrees.is_finite() || degrees.abs() < 0.0001 {
+        if !self.tool.selectable() || !degrees.is_finite() || degrees.abs() < 0.0001 {
             return;
         }
         if self.effect_regions.is_some() && (!pivot.x.is_finite() || !pivot.y.is_finite()) {
@@ -749,6 +752,9 @@ impl Annotation {
         result
     }
     pub fn handles(&self) -> Vec<Point> {
+        if !self.tool.selectable() {
+            return Vec::new();
+        }
         let local = if self.tool == Tool::Arrow {
             self.points.get(1).map_or_else(Vec::new, |b| {
                 vec![self.points[0], *b, self.arrow_midpoint()]
@@ -779,7 +785,7 @@ impl Annotation {
         }
         // 参考填充提交后不可选中，保持连续绘制；批量ROI同样只随文档撤销。
         // 水印铺满整块画布，点哪都会命中；只经水印工具编辑，不进入选择框和旋转柄。
-        if matches!(self.tool, Tool::LocalFill | Tool::Watermark) {
+        if !self.tool.selectable() {
             return false;
         }
         if matches!(self.tool, Tool::Mosaic | Tool::Blur) {

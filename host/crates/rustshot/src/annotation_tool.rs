@@ -87,6 +87,10 @@ impl Tool {
             Self::Crop | Self::Edit | Self::Eraser | Self::Lasso | Self::SmartMosaic
         )
     }
+    /// 水印和局部填充参与合成、撤销，但不作为可变换的画布对象。
+    pub fn selectable(self) -> bool {
+        self.draws() && !matches!(self, Self::Watermark | Self::LocalFill)
+    }
     pub fn freehand(self) -> bool {
         matches!(
             self,

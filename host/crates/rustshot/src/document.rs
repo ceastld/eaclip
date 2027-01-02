@@ -860,13 +860,14 @@ impl Document {
         let units: std::collections::BTreeSet<_> = self
             .items
             .iter()
-            .filter(|object| ids.contains(&object.id))
+            .filter(|object| object.annotation.tool.selectable() && ids.contains(&object.id))
             .filter_map(|object| object_groups::unit(object, scope))
             .collect();
         self.items
             .iter()
             .filter(|object| {
-                object_groups::unit(object, scope).is_some_and(|unit| units.contains(&unit))
+                object.annotation.tool.selectable()
+                    && object_groups::unit(object, scope).is_some_and(|unit| units.contains(&unit))
             })
             .map(|object| object.id)
             .collect()

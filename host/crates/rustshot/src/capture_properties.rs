@@ -67,7 +67,8 @@ pub(crate) fn item_label(item: Item) -> &'static str {
         Item::TextOutline => tr!("描边", "Outline"),
         Item::TextBackground => tr!("底色", "Fill"),
         Item::SerialBold => tr!("粗体", "Bold"),
-        Item::WatermarkAngle | Item::Angle => tr!("角度", "Angle"),
+        Item::WatermarkAngle => tr!("倾斜角", "Tilt"),
+        Item::Angle => tr!("角度", "Angle"),
         Item::Effect | Item::SmartEffect => tr!("效果", "Effect"),
         Item::Region => tr!("区域", "Area"),
         Item::Smart => tr!("智能", "Smart"),
@@ -458,24 +459,12 @@ impl CaptureView {
         ]
         .into_iter()
         .map(|(id, icon, title, is_brush, next)| {
-            let why = if is_brush == brush {
-                None
-            } else if tool == Tool::LocalFill {
-                Some(tr!("填充只能涂抹", "Fill is brush-only"))
-            } else if ctx.count > 0 {
-                Some(tr!(
-                    "已画的对象不能切换区域",
-                    "Drawn objects keep their area"
-                ))
-            } else {
-                None
-            };
             (
                 id,
                 icon,
                 title,
                 is_brush == brush,
-                why,
+                None,
                 Box::new(
                     move |v: &mut CaptureView,
                           w: &mut gpui::Window,
@@ -864,18 +853,22 @@ impl CaptureView {
             }
             Item::Angle | Item::WatermarkAngle => {
                 let angle = if item == Item::WatermarkAngle {
-                    self.editor.watermark_rotation().unwrap_or(0.)
+                    self.editor.style.watermark_tilt
                 } else {
                     self.editor.selected_annotation().map_or(0., |a| a.rotation)
                 };
                 self.value_item(
                     "angle-menu",
-                    Lead::Icon(Icon::RotateRight),
+                    Lead::Icon(if item == Item::WatermarkAngle {
+                        Icon::Watermark
+                    } else {
+                        Icon::RotateRight
+                    }),
                     format!("{angle:.0}°"),
                     item.value_text_width(),
                     ToolbarPanel::Angle,
                     if item == Item::WatermarkAngle {
-                        tr!("水印角度", "Watermark angle")
+                        tr!("水印倾斜角", "Watermark tilt")
                     } else {
                         tr!("角度", "Angle")
                     },

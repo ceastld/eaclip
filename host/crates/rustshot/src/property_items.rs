@@ -391,7 +391,10 @@ fn tool_controls(ctx: &PropertyContext) -> Vec<ToolControl> {
         Tool::Watermark => out.push((&[WatermarkAngle], &[WatermarkAngle], false)),
         Tool::Mosaic | Tool::Blur | Tool::MosaicBrush | Tool::BlurBrush | Tool::LocalFill => {
             out.push((&[Effect], &[Effect], false));
-            out.push((&[Region], &[Region], false));
+            // 局部填充只能涂抹，已画好的区域也不能在框选和涂抹间切换。
+            if ctx.tool != Tool::LocalFill && ctx.count == 0 {
+                out.push((&[Region], &[Region], false));
+            }
             if ctx.radius && matches!(ctx.tool, Tool::Mosaic | Tool::Blur) {
                 out.push(radius);
             }
@@ -735,6 +738,25 @@ mod tests {
         assert!(smart.contains(&Item::StyleMenu));
         let eraser = kinds(&PropertyContext::estimate(Tool::PixelEraser, 0), 3);
         assert!(!eraser.contains(&Item::StyleMenu));
+    }
+
+    #[test]
+    fn region_switch_only_appears_when_it_can_change_the_drawing_mode() {
+        for tool in [
+            Tool::Mosaic,
+            Tool::Blur,
+            Tool::MosaicBrush,
+            Tool::BlurBrush,
+            Tool::LocalFill,
+        ] {
+            for count in [0, 1] {
+                let ctx = PropertyContext::estimate(tool, count);
+                let switch = count == 0 && tool != Tool::LocalFill;
+                assert_eq!(kinds(&ctx, 0).contains(&Item::Region), switch);
+                assert_eq!(style_rows(&ctx).contains(&Item::Region), switch);
+                assert_eq!(kinds(&ctx, 0).contains(&Item::BrushSize), tool.freehand());
+            }
+        }
     }
 
     #[test]

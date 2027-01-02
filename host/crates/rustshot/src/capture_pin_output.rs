@@ -114,6 +114,28 @@ pub(crate) fn clipped_content_image(
     crate::long_clip_export::compose(&image, clip)
 }
 
+fn clipped_watermarks(
+    scene: &Scene,
+    size: (u32, u32),
+) -> Result<Option<crate::pin_raster_document::WireRasterDocument>> {
+    let canvas = Rect::full(size.0, size.1);
+    let mut editor = crate::editor::Editor::new(canvas, Some(canvas));
+    for layer in &scene.layers {
+        if let crate::scene::Layer::Watermark { annotation } = layer {
+            let mut mark = annotation.as_ref().clone();
+            mark.points = vec![crate::annotation::Point {
+                x: size.0 as f32 / 2.,
+                y: size.1 as f32 / 2.,
+            }];
+            editor.document.insert(mark);
+        }
+    }
+    if editor.document.items().is_empty() {
+        return Ok(None);
+    }
+    crate::pin_raster_document::WireRasterDocument::from_editor(&editor, size).map(Some)
+}
+
 pub(crate) fn finished_origin(
     bounds: ScreenRect,
     content: Rect,
@@ -215,6 +237,23 @@ impl CaptureView {
         self.pin_range_started(rect, started, window, cx);
         cx.notify();
     }
+    /// 长图剪辑会生成新底图。单独交接水印，避免识别时无法从像素中分离。
+    fn pin_clipped_image(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::WindowHandle<crate::pin_view::PinView>> {
+        self.ensure_output_ready()?;
+        let scene = self.prepared_scene();
+        let clean = scene.for_recognition(&self.source_pixels());
+        let image = self
+            .effective_finish_style()
+            .compose(self.clipped_image(&clean)?)?;
+        let size = (image.width, image.height);
+        let origin = crate::long_output::pin_origin(size, self.long_clip_placement);
+        let document = clipped_watermarks(&scene, size)?;
+        crate::pin_view::PinView::open_with_history_document(image, origin, document, cx)
+    }
+
     pub(crate) fn pin_range_started(
         &mut self,
         rect: Rect,
@@ -231,12 +270,7 @@ impl CaptureView {
             return;
         }
         if self.editor.document.long_clip().is_some() {
-            // 剪辑后的成品已有新的片段排列；用统一输出像素建立贴图，
-            // 不向尚未支持剪辑历史的贴图文档格式传递原图坐标。
-            match self.selected_image().and_then(|image| {
-                let origin = crate::long_output::pin_origin((image.width, image.height), self.long_clip_placement);
-                crate::pin_view::PinView::open_with_history_window(image, origin, cx)
-            }) {
+            match self.pin_clipped_image(cx) {
                 Ok(pin) => {
                     self.pin_handoff_pending = true;
                     let capture = window.window_handle().downcast::<Self>().expect("剪辑编辑器");

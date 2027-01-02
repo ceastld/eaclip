@@ -627,7 +627,7 @@ async fn watermark_save(
             && saved.bgra == expected.bgra,
         "实际QuickSave水印PNG与后台目标输出不一致",
     )?;
-    logs.push(serde_json::json!({"group":"native-edge-fractional-watermark-quick-save","ok":true,"png":png,"target_dimensions":[1050,600],"rotations":[13.,-23.],"source_origins":[[2.25,3.75],[-2.25,-3.75]],"target_marked_pixels":marked,"png_pixels_exact":true,"nonzero_crop_phase_exact":true}));
+    logs.push(serde_json::json!({"group":"native-edge-fractional-watermark-quick-save","ok":true,"png":png,"target_dimensions":[1050,600],"tilts":[13.,-23.],"source_origins":[[2.25,3.75],[-2.25,-3.75]],"target_marked_pixels":marked,"png_pixels_exact":true,"nonzero_crop_phase_exact":true}));
     pin.update(cx, |v, w, cx| {
         v.hovered = false;
         v.set_canvas_active(false, w, cx).expect("水印夹具收栏成功");
@@ -713,7 +713,7 @@ pub(crate) fn schedule(cx: &mut App, errors: Rc<RefCell<Option<String>>>) {
                         x: x + 620.,
                         y: y + 360.,
                     });
-                    a.rotation = rotation;
+                    a.style.watermark_tilt = rotation;
                     a.text = text.into();
                     a.style.text.outline = outline;
                     a.style.text.outline_width = 6.75;

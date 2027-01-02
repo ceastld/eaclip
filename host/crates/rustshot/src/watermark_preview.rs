@@ -47,7 +47,12 @@ impl CaptureView {
             // 原生几何读取失败仍由像素总预算限制回退范围。
             Some(crate::pin_annotation::shared_preview_region(self, window))
         } else {
-            self.canvas_visible_source_region(window)?
+            let visible = self.canvas_visible_source_region(window)?;
+            if self.image_canvas.is_none() {
+                visible.and_then(|r| r.intersection(self.editor.crop.unwrap_or(self.source.full())))
+            } else {
+                visible
+            }
         };
         let mut next = Vec::new();
         if let Some(rect) = region {
