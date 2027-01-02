@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  <strong>Windows 上的剪贴板、截图与录屏工具</strong>
+  <strong>剪贴板、截图与录屏工具</strong>
 </p>
 
 <p align="center">
@@ -15,7 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ceastld/eaclip/releases/latest"><strong>立即下载</strong></a> ·
+  <a href="https://github.com/ceastld/eaclip/releases/latest"><strong>Windows 正式版</strong></a> ·
+  <a href="https://github.com/ceastld/eaclip/releases/tag/mac-v0.34.19-beta.1"><strong>Mac 测试版（未公证）</strong></a> ·
   <a href="docs/quick-start.md">快速入门</a> ·
   <a href="docs/README.md">文档</a> ·
   <a href="https://github.com/ceastld/eaclip/issues">反馈</a> ·
@@ -33,6 +34,8 @@
 - **[录屏与 GIF](docs/recording.md)**　录下操作和讲解，保存为 MP4，或截取片段导出动图。
 
 ## 快速开始
+
+Apple Silicon 用户可在 macOS 15 或更高版本上试用剪贴板和 RustShot 截图。[Mac 安装与使用说明](docs/macos.md)包含首次打开和权限设置。
 
 从 [GitHub 最新正式版](https://github.com/ceastld/eaclip/releases/latest) 下载 Windows x64 版本。剪贴板、收藏和截图无需登录。
 

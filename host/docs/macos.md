@@ -1,6 +1,6 @@
 # EaClip 与 RustShot 的 macOS 适配
 
-目标是从同一套 Rust 工作区发布包含 RustShot 的 EaClip。首个构建目标为 Apple Silicon，部署目标暂定 macOS 15.0。Mac 版仍在开发中，尚未发布。Windows 的默认构建、版本标签和更新源保持独立。
+EaClip 和 RustShot 从同一套 Rust 工作区构建。已发布 [Apple Silicon 实验版 0.34.19 Beta 1](https://github.com/ceastld/eaclip/releases/tag/mac-v0.34.19-beta.1)，最低要求 macOS 15。该版本使用临时签名，未获 Apple 公证，安装限制见 [Mac 试用说明](../../docs/macos.md)。正式分发仍需验证 Developer ID 签名、公证和首次安装。Windows 的默认构建、版本标签和更新源保持独立。
 
 ## 如何判断进度
 

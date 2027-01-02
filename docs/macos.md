@@ -1,6 +1,12 @@
 # 在 Mac 上试用 EaClip
 
-本页适用于 Apple Silicon 和 macOS 15 及以上的开发版。正式安装包尚未发布。已有开发包时，先把它放到固定位置再开始测试。需要从源码构建时，参见[开发包和桌面验收步骤](../host/docs/macos.md)。
+[下载 EaClip 0.34.19 Beta 1](https://github.com/ceastld/eaclip/releases/tag/mac-v0.34.19-beta.1)，适用于 Apple Silicon（M 系列）和 macOS 15 或以上版本。测试版包含剪贴板和 RustShot 截图工具。
+
+1. 下载 `.dmg`，打开后将 EaClip 拖到“应用程序”。若已试用过旧版，先退出旧版并备份数据，默认目录为 `~/Library/Application Support/EaClip`。
+2. **此版本使用临时签名，未经 Developer ID 签名和 Apple 公证。** 首次启动可能被系统拦截。请核对发布页上的 SHA-256，确认信任来源后参考 [Apple 的打开说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。如果系统报告恶意软件或文件损坏，请停止安装。
+3. 从菜单栏打开 EaClip，按需开启剪贴板记录。在工作台点“区域截图”，按系统提示授予[录屏权限](https://support.apple.com/zh-cn/guide/mac-help/mchld6aa7d23/mac)。
+
+从源码构建请参见[开发包和桌面验收步骤](../host/docs/macos.md)。
 
 已在后台运行时，从 Finder 再次打开 EaClip 就能找回窗口。从终端再次运行同一套程序并使用同一数据目录，也会请求已有进程显示窗口。加上 `--background` 时保留后台状态。
 
