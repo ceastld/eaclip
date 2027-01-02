@@ -353,8 +353,10 @@ mod fixture {
         ("trigger", Some((951., 363.))), ("trigger#recent", Some((734., 455.))),
         ("trigger", Some((951., 363.))),
         ("shot-capture", Some((68., 279.))),
-        ("shot-pin", Some((247., 69.))), ("shot-toolbar", None),
-        ("shot-ocr", None), ("shot-translation", None), ("shot-save", None),
+        ("shot-pin#tab", None), ("shot-ocr#right", None),
+        ("shot-translation#tab", None), ("shot-save#wheel", None),
+        ("shot-capture#tab", None), ("shot-capture#entry", None),
+        ("shot-toolbar#customize", None), ("shot-capture", Some((235., 69.))), ("shot-save", None),
         ("shot-help", None), ("shot-capture", Some((235., 69.))), ("shot-hotkeys", None),
         // Switch list filters without changing the retained trigger form.
         ("trigger", Some((235., 69.))), ("trigger", Some((311., 113.))),
@@ -1470,8 +1472,26 @@ mod fixture {
                             let mode = expected.split_once('#').map(|(_, mode)| mode);
                             let expected = expected.split('#').next().unwrap();
                             let mut step = || -> Result<()> {
-                                ensure!(value["settings"]["activeCategory"] == expected,
-                                    "expected {expected}, got {}", value["settings"]["activeCategory"]);
+                                let anchors = &value["settings"]["captureSections"];
+                                if matches!(expected, "shot-capture" | "shot-pin" | "shot-ocr" | "shot-translation" | "shot-save") {
+                                    let sections = anchors["sections"].as_array().context("Missing capture sections")?;
+                                    ensure!(sections.iter().map(|s| s["id"].as_str()).eq(
+                                        ["shot-capture", "shot-pin", "shot-ocr", "shot-translation", "shot-save"].map(Some)
+                                    ) && sections.iter().all(|s| s["bounds"].is_object() && s["navBounds"].is_object()), "Missing continuous content: {anchors}");
+                                    ensure!(anchors["activeSection"] == expected && anchors["pendingSection"].is_null(),
+                                        "expected {expected}, got {anchors}");
+                                    let viewport = finite_bounds(&anchors["scrollBounds"])?;
+                                    let section = sections.iter().find(|s| s["id"] == expected).context("Missing capture heading")?;
+                                    let top = measured_bounds(&section["bounds"])?.1 - viewport.1;
+                                    let inset = anchors["anchorInset"].as_f64().unwrap() as f32;
+                                    let end = anchors["maximumScrollTop"].as_f64().unwrap() - anchors["scrollTop"].as_f64().unwrap();
+                                    ensure!(mode == Some("entry") || (top - inset).abs() < 2.
+                                        || (expected == "shot-save" && end.abs() < 2.),
+                                        "capture anchor did not settle: {anchors}");
+                                } else {
+                                    ensure!(value["settings"]["activeCategory"] == expected,
+                                        "expected {expected}, got {}", value["settings"]["activeCategory"]);
+                                }
                                 if matches!(mode, Some("off" | "on")) {
                                     let pages = value["settings"]["sidebarPages"].as_array().context("Missing sidebar")?;
                                     for page in ["shot-gallery", "shot-pins", "shot-capture"] {
@@ -1500,8 +1520,28 @@ mod fixture {
                                     ensure!(moved, "Ctrl+F must focus search even before clicking a field");
                                 }
                                 if let Some(&(page, click)) = FUSION_STEPS.get(fusion_step+1) {
-                                    if let Some(at) = click {
-                                        let modifier = page.split_once('#').map(|(_, mode)| mode);
+                                    let modifier = page.split_once('#').map(|(_, mode)| mode);
+                                    if modifier == Some("tab") {
+                                        ensure!(dispatch_tab(handle, anchors, page.split('#').next().unwrap(), cx)?);
+                                    } else if modifier == Some("right") {
+                                        AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                                            window.dispatch_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                                                keystroke: gpui::Keystroke::parse("right").unwrap(), is_held: false,
+                                            }), cx);
+                                        })?;
+                                    } else if matches!(modifier, Some("entry" | "customize")) {
+                                        // Toolbar customization is the last row above the pin section.
+                                        let (x, y, w, h) = finite_bounds(&anchors["scrollBounds"])?;
+                                        let pin_y = measured_bounds(&anchors["sections"][1]["bounds"])?.1;
+                                        if modifier == Some("entry") {
+                                            dispatch_wheel(handle, (x + w / 2., y + h / 2.), (0., y + h / 2. - pin_y), cx)?;
+                                        } else {
+                                            dispatch_click(handle, (x + w - 80., pin_y - 56.), cx)?;
+                                        }
+                                    } else if modifier == Some("wheel") {
+                                        let (x, y, w, h) = finite_bounds(&anchors["scrollBounds"])?;
+                                        dispatch_wheel(handle, (x + w / 2., y + h / 2.), (0., -20_000.), cx)?;
+                                    } else if let Some(at) = click {
                                         let button = if modifier == Some("context") { MouseButton::Right } else { MouseButton::Left };
                                         dispatch_pointer(handle, at, button, modifier == Some("extend"), cx)?;
                                     } else {

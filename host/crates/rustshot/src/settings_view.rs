@@ -109,8 +109,8 @@ impl SettingsTab {
                 "Global shortcuts for captures, pin groups and app commands"
             ),
             Self::Save => tr!(
-                "截图历史、默认目录、文件命名与图片格式",
-                "Capture history, default folder, file naming and image format"
+                "默认目录、文件命名与图片格式",
+                "Default folder, file naming and image format"
             ),
             Self::Toolbar => tr!(
                 "截图与贴图共用的工具及排列顺序",
@@ -143,7 +143,7 @@ impl SettingsTab {
             Some(Self::Translation)
         } else if id.starts_with("hotkey") || id.starts_with("pin-hotkey-") {
             Some(Self::Hotkeys)
-        } else if id == "settings-history" || id.starts_with("settings-save-") {
+        } else if id.starts_with("settings-save-") {
             Some(Self::Save)
         } else if id.starts_with("toolbar-") {
             Some(Self::Toolbar)
@@ -152,7 +152,8 @@ impl SettingsTab {
         } else if id.starts_with("settings-remote-display-")
             || matches!(
                 id,
-                "settings-magnifier"
+                "settings-history"
+                    | "settings-magnifier"
                     | "settings-guides"
                     | "settings-auto-adsorb"
                     | "settings-cursor"
@@ -167,6 +168,8 @@ impl SettingsTab {
 pub struct SettingsView {
     #[cfg(feature = "embedded-host")]
     pub(crate) embedded: Option<crate::embedded_view::Panel>,
+    #[cfg(feature = "embedded-host")]
+    pub(crate) settings_flow: Option<crate::embedded_view::SettingsFlow>,
     pub(crate) quick_actions: crate::settings_quick_actions::QuickActionSettings,
     pub(crate) tab: SettingsTab,
     pub(crate) preferences: Preferences,
@@ -301,6 +304,11 @@ impl SettingsView {
     }
 
     #[cfg(feature = "embedded-host")]
+    pub(crate) fn settings_composing(&self, cx: &App) -> bool {
+        self.save_settings.read(cx).is_composing(cx) || self.translation_fields.is_composing(cx)
+    }
+
+    #[cfg(feature = "embedded-host")]
     pub(crate) fn panel_editing(&self, cx: &App) -> bool {
         let save = self.save_settings.read(cx);
         self.recording_hotkey
@@ -311,7 +319,7 @@ impl SettingsView {
             || self.history.is_composing(cx)
             || self.translation_has_changes(cx)
             || save.has_changes()
-            || save.is_composing(cx)
+            || self.settings_composing(cx)
     }
 
     #[cfg(feature = "embedded-host")]
@@ -489,6 +497,8 @@ impl SettingsView {
         Self {
             #[cfg(feature = "embedded-host")]
             embedded: None,
+            #[cfg(feature = "embedded-host")]
+            settings_flow: None,
             quick_actions: crate::settings_quick_actions::QuickActionSettings::new(window, cx),
             tab: SettingsTab::default(),
             preferences,
@@ -1199,7 +1209,20 @@ impl SettingsView {
     }
 }
 impl SettingsView {
-    fn tab_content(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    #[cfg(feature = "embedded-host")]
+    fn active_settings_flow(&self) -> Option<&crate::embedded_view::SettingsFlow> {
+        self.settings_flow
+            .as_ref()
+            .filter(|_| self.page == MainPage::Settings && self.panel_route("capture"))
+    }
+
+    fn tab_content(
+        &self,
+        tab: SettingsTab,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let palette = widgets::palette(cx);
         let surface = widgets::surface(cx);
         let column = div()
@@ -1208,7 +1231,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(20.));
-        match self.tab {
+        match tab {
             SettingsTab::General => {
                 let stacked = width < 640.;
                 let theme = self.theme_row(stacked, cx);
@@ -1319,7 +1342,7 @@ impl SettingsView {
                 let title = self.pin_title_settings(cx);
                 column
                     .child(
-                        widgets::section(tr!("新建与关闭", "Opening and closing pins"), palette)
+                        widgets::section(tr!("贴图与恢复", "Pinning and recovery"), palette)
                             .child(widgets::card(surface, [auto_ocr, restore])),
                     )
                     .child(
@@ -1340,16 +1363,9 @@ impl SettingsView {
             }
             SettingsTab::Hotkeys => column.child(self.hotkey_settings(cx)),
             SettingsTab::Save => {
-                let history = self.toggle_row(
-                    "settings-history",
-                    tr!("保留截图历史", "Keep capture history"),
-                    tr!("仅保存在本机，最多 50 张，合计不超过 256 MiB，最长保留 30 天。", "Keep finished images on this PC for up to 30 days, limited to 50 images and 256 MiB in total."),
-                    self.preferences.history,
-                    cx,
-                );
                 let hint = widgets::note(
                     tr!(
-                        "截图、贴图和图片编辑共用保存位置。选择文件夹后立即生效，手动修改路径或文件名模板后请点「应用」。",
+                        "截图、贴图和编辑后的图片共用保存位置。选文件夹立即生效，手动修改后点「应用」。",
                         "Captures, pins and edited images share this folder. Choosing a folder takes effect immediately. Click Apply after editing the path or file name template."
                     ),
                     palette,
@@ -1364,8 +1380,11 @@ impl SettingsView {
                     });
                 column
                     .gap_6()
-                    .child(widgets::card(surface, [history]))
-                    .child(intro)
+                    .child(if self.is_panel() {
+                        widgets::section(tr!("保存与输出", "Save and output"), palette).child(intro)
+                    } else {
+                        intro
+                    })
                     .child(self.save_settings.clone())
             }
             SettingsTab::Toolbar => column.child(self.toolbar_settings(width, window, cx)),
@@ -1493,11 +1512,6 @@ impl Render for SettingsView {
             page_inset(self.page, available)
         };
         let width = available - 2. * inset;
-        let body_content = match self.page {
-            MainPage::Settings => self.tab_content(width, window, cx),
-            MainPage::Help => self.help_content(width, cx),
-            MainPage::Pins | MainPage::History => div(),
-        };
         let scroll_key = match self.page {
             MainPage::Settings if self.panel_route("quick-actions") => {
                 if self.quick_actions.editing() {
@@ -1509,13 +1523,31 @@ impl Render for SettingsView {
             MainPage::Settings => self.tab as usize,
             page => 100 + page.wire(),
         };
-        // 贴图页与历史页自带布局和滚动区，不套设置页的整页滚动。
-        let content = if self.page == MainPage::History {
-            self.history_body(window, cx)
-        } else if self.page == MainPage::Pins {
-            self.pins_body(window, cx)
-        } else {
-            div()
+        // Continuous settings, pins and history each own their viewport.
+        #[cfg(feature = "embedded-host")]
+        let continuous = self.active_settings_flow().map(|flow| {
+            let sections = flow
+                .tabs
+                .iter()
+                .map(|&(id, tab)| {
+                    let content = self.tab_content(tab, width, window, cx).w(px(width));
+                    (id, content.into_any_element())
+                })
+                .collect();
+            let body = crate::embedded_view::SettingsContent {
+                sections,
+                width,
+                inset,
+                toolbar_grouped: self.toolbar_config.grouped,
+            };
+            (flow.render)(body, cx)
+        });
+        #[cfg(not(feature = "embedded-host"))]
+        let continuous: Option<AnyElement> = None;
+        let content = continuous.unwrap_or_else(|| match self.page {
+            MainPage::History => self.history_body(window, cx),
+            MainPage::Pins => self.pins_body(window, cx),
+            _ => div()
                 .id(("settings-scroll", scroll_key))
                 .size_full()
                 .overflow_y_scroll()
@@ -1547,9 +1579,12 @@ impl Render for SettingsView {
                 .flex()
                 .flex_col()
                 .min_w(px(0.))
-                .child(body_content)
-                .into_any_element()
-        };
+                .child(match self.page {
+                    MainPage::Help => self.help_content(width, cx),
+                    _ => self.tab_content(self.tab, width, window, cx),
+                })
+                .into_any_element(),
+        });
         let toast = self.status_toast(cx);
         let apply_bar = self.save_apply_bar(cx);
         let band = titlebar::resize_band(window);

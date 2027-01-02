@@ -1,4 +1,4 @@
-//! Continuous settings pages for Clipboard and Super menu. Its tabs move the shared viewport; each
+//! Continuous settings pages for Clipboard, Super menu and Capture. The tabs move the shared viewport; each
 //! underlying SettingsForm retains its original configuration and draft.
 
 use super::*;
@@ -146,6 +146,14 @@ impl SettingsSections {
     pub(super) fn clipboard() -> Self {
         Self {
             ids: &ClipboardPage::SECTION_IDS,
+            state: Default::default(),
+        }
+    }
+
+    #[cfg(all(windows, feature = "fusion"))]
+    pub(super) fn capture() -> Self {
+        Self {
+            ids: &fusion_pages::CAPTURE_SECTIONS,
             state: Default::default(),
         }
     }
@@ -376,7 +384,7 @@ impl SettingsWindow {
         self.request_section(&self.super_menu_sections, id, cx)
     }
 
-    fn request_section(
+    pub(super) fn request_section(
         &self,
         sections: &SettingsSections,
         id: &str,
@@ -392,6 +400,15 @@ impl SettingsWindow {
         {
             return false;
         }
+        #[cfg(all(windows, feature = "fusion"))]
+        if Rc::ptr_eq(&sections.state, &self.capture_sections.state)
+            && self
+                .shot
+                .as_ref()
+                .is_some_and(|shot| shot.settings_composing(cx))
+        {
+            return false;
+        }
         if sections.request(id) {
             cx.notify();
             true
@@ -404,6 +421,10 @@ impl SettingsWindow {
         self.pending_maintenance_anchor = false;
         let jumping = self.super_menu_sections.pending().is_some()
             || self.clipboard_sections.pending().is_some();
+        #[cfg(all(windows, feature = "fusion"))]
+        let jumping = jumping || self.capture_sections.pending().is_some();
+        #[cfg(all(windows, feature = "fusion"))]
+        self.capture_sections.cancel_jump();
         self.super_menu_sections.cancel_jump();
         self.clipboard_sections.cancel_jump();
         if jumping {
@@ -420,7 +441,11 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let clipboard = self.active == "clip";
-        let compact = clipboard
+        #[cfg(all(windows, feature = "fusion"))]
+        let capture = Rc::ptr_eq(&shared.state, &self.capture_sections.state);
+        #[cfg(not(all(windows, feature = "fusion")))]
+        let capture = false;
+        let compact = (clipboard || capture)
             && width
                 < if cliphost_core::i18n::is_english() {
                     670.
@@ -429,13 +454,15 @@ impl SettingsWindow {
                 };
         let prefix = if clipboard {
             "settings-clipboard"
+        } else if capture {
+            "settings-capture"
         } else {
             "settings-super-menu"
         };
         let (scroll, focus) = {
             let mut state = shared.state.borrow_mut();
             if state.focus.is_empty() {
-                state.focus = (0..5).map(|_| cx.focus_handle()).collect();
+                state.focus = (0..shared.ids.len()).map(|_| cx.focus_handle()).collect();
             }
             (state.nav_scroll.clone(), state.focus.clone())
         };
@@ -459,6 +486,13 @@ impl SettingsWindow {
             let label = if clipboard {
                 ClipboardPage::from_anchor(Some(id)).tab_label(compact)
             } else {
+                #[cfg(all(windows, feature = "fusion"))]
+                if capture {
+                    fusion_pages::find(id).unwrap().tab_label()
+                } else {
+                    super_menu_section_label(id)
+                }
+                #[cfg(not(all(windows, feature = "fusion")))]
                 super_menu_section_label(id)
             };
             let geometry = shared.clone();
@@ -483,7 +517,7 @@ impl SettingsWindow {
                         )
                     })
                     .child(label)
-                    .when(compact, |tab| {
+                    .when(compact && clipboard, |tab| {
                         tab.tooltip(settings_help(
                             ClipboardPage::from_anchor(Some(id)).label().into(),
                             theme.clone(),
@@ -520,6 +554,17 @@ impl SettingsWindow {
                             cx.stop_propagation();
                         }
                     })),
+            );
+        }
+        #[cfg(all(windows, feature = "fusion"))]
+        if capture {
+            tabs = tabs.child(div().flex_1().min_w_0()).child(
+                widgets::tab("settings-capture-help".into(), false, theme, palette)
+                    .px(px(TAB_PADDING))
+                    .child(tr("帮助", "Help"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.navigate("shot-help", window, cx)),
+                    ),
             );
         }
         tabs.into_any_element()
@@ -631,6 +676,34 @@ mod tests {
         assert_eq!(state.pending(), Some("items"));
         state.cancel_jump();
         assert_eq!(state.pending(), None);
+    }
+
+    #[cfg(all(windows, feature = "fusion"))]
+    #[test]
+    fn capture_keeps_customization_and_help_outside_the_scrollable_sections() {
+        let capture = SettingsSections::capture();
+        assert_eq!(capture.active(), "shot-capture");
+        for id in ["shot-help", "shot-general", "shot-toolbar"] {
+            assert!(!capture.request(id));
+        }
+        for &id in capture.ids {
+            let page = fusion_pages::find(id).unwrap();
+            assert_eq!(page.parent, "shot-capture");
+            assert_eq!(page.id, id);
+        }
+        assert!(capture.request("shot-save"));
+        capture.record_viewport(
+            Bounds::new(point(px(0.), px(80.)), size(px(400.), px(500.))),
+            0.,
+            1000.,
+            20.,
+        );
+        capture.record_section(
+            "shot-save",
+            Bounds::new(point(px(20.), px(1250.)), size(px(300.), px(0.))),
+        );
+        assert_eq!(capture.synchronize(), (false, Some(1000.)));
+        assert_eq!(capture.pending(), Some("shot-save"));
     }
 
     #[test]

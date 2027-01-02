@@ -31,6 +31,10 @@ impl SettingsView {
     }
 
     fn on_save_tab(&self) -> bool {
+        #[cfg(feature = "embedded-host")]
+        if self.active_settings_flow().is_some() {
+            return true;
+        }
         self.page == super::MainPage::Settings && self.tab == super::SettingsTab::Save
     }
 

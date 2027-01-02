@@ -20,6 +20,10 @@ impl Page {
     pub fn title(&self) -> &'static str {
         tr(self.title[0], self.title[1])
     }
+    pub(super) fn tab_label(&self) -> &'static str {
+        if self.id == "shot-capture" { tr("截图", "Capture") } else { self.title() }
+    }
+
     pub fn route(&self) -> &'static str {
         self.id.strip_prefix("shot-").expect("capture route")
     }
@@ -49,7 +53,7 @@ pub(super) const PAGES: &[Page] = &[
     #[cfg(windows)]
     page!("pin","shot-capture","pin","贴图","Pinning","贴图设置 贴图时自动识别文字 保留最近关闭的贴图 恢复 滚轮缩放中心 标题位置 pinning auto OCR restore zoom title"),
     #[cfg(windows)]
-    page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
+    page!("toolbar","shot-capture","sliders","标注工具栏","Annotation toolbar","自定义工具栏 工具栏顺序 按钮 分组 同类合并 折叠 逐个显示 toolbar customization buttons layout grouped"),
     #[cfg(windows)]
     page!("ocr","shot-capture","ocr","文字识别","OCR","本机文字识别 识别文字后直接复制 识别模型 模型预热 OCR 模型 Tiny Small text recognition copy recognized text directly OCR model preload model"),
     #[cfg(windows)]
@@ -63,11 +67,16 @@ pub(super) const PAGES: &[Page] = &[
     page!("help","help","file","截图帮助","Capture help","截图操作 帮助与快捷键 录制标注 贴图操作 按键提示 操作说明 help keyboard guide"),
 ];
 
+#[cfg(windows)]
+pub(super) const CAPTURE_SECTIONS: [&str; 5] = [
+    "shot-capture", "shot-pin", "shot-ocr", "shot-translation", "shot-save",
+];
+
 pub(super) fn find(id: &str) -> Option<&'static Page> {
     let id = match id {
         "shot-action-keys" => "shot-quick-actions",
         #[cfg(windows)]
-        "shot-general" => "shot-save",
+        "shot-general" => "shot-capture",
         _ => id,
     };
     PAGES.iter().find(|p| p.id == id)
@@ -77,7 +86,7 @@ pub(super) fn schema(id: &str) -> Option<Value> {
     let page = find(id)?;
     let mut keys = page.keys.to_owned();
     #[cfg(windows)]
-    if page.id == "shot-save" {
+    if page.id == "shot-capture" {
         keys.push_str(" 保留截图历史 保存截图历史 本机历史 截图偏好 keep capture history archive");
     }
     if page.id == "shot-quick-actions" {
@@ -134,10 +143,57 @@ impl SettingsWindow {
             let host = self.host.clone();
             let mut workspace = Workspace::new(window, cx);
             workspace.on_navigate(move |page| host.open_capture_page(page));
+            let owner = cx.weak_entity();
+            workspace.set_settings_flow(
+                CAPTURE_SECTIONS.map(|id| (id, find(id).unwrap().route())),
+                move |body, cx| {
+                    owner.update(cx, |this, cx| {
+                        let anchors = this.capture_sections.clone();
+                        // Measure the whole column at its final width, as in Clipboard.
+                        let flow = div().w(px(body.width)).flex_none().flex().flex_col().gap(px(26.))
+                            .children(body.sections.into_iter().map(|(id, content)| {
+                                div().relative().w(px(body.width)).flex_none().flex().flex_col()
+                                    .child(anchors.section_marker(id))
+                                    .child(content)
+                                    .when(id == "shot-capture", |section| {
+                                        section.gap(px(20.)).child(this.toolbar_entry(body.toolbar_grouped, cx))
+                                    })
+                            }));
+                        div().size_full().flex().flex_col()
+                            .child(this.settings_viewport(flow, Some(anchors), body.inset, cx))
+                            .into_any_element()
+                    }).unwrap_or_else(|_| div().into_any_element())
+                },
+                cx,
+            );
             self.shot = Some(workspace);
         }
         #[cfg(target_os = "macos")]
         { self.shot = Some(Workspace::new(window, cx)); }
+    }
+
+    #[cfg(windows)]
+    fn toolbar_entry(&self, grouped: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.tokens.theme(self.dark);
+        let palette = self.palette(theme);
+        let tokens = &self.tokens.settings;
+        let label = find("shot-toolbar").unwrap().title();
+        let description = if grouped {
+            tr("同类工具合并显示，悬停展开。", "Related tools expand on hover.")
+        } else {
+            tr("每个工具单独显示。", "Each tool has its own button.")
+        };
+        let row = widgets::row(false, false, tokens)
+            .id("settings-customize-toolbar")
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.control_hover))
+            .child(widgets::label_column(false)
+                .child(widgets::label(false, theme).child(label))
+                .child(widgets::description(palette).child(description)))
+            .child(div().flex_none().text_size(px(13.)).text_color(color(&theme.accent))
+                .child(tr("自定义…", "Customize…")))
+            .on_click(cx.listener(|this, _, window, cx| this.navigate("shot-toolbar", window, cx)));
+        widgets::card([row.into_any_element()], tokens, palette).into_any_element()
     }
 
     pub(super) fn check_workspace_leave(
@@ -207,6 +263,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .overflow_hidden();
+        #[cfg(target_os = "macos")]
         let tab = |key: &'static str, label: &'static str| {
             widgets::tab(format!("section-{key}").into(), page.id == key, theme, palette)
                 .when(width < 500., |tab| tab.px(px(5.)))
@@ -224,28 +281,16 @@ impl SettingsWindow {
             .py(px(9.))
             .border_b_1()
             .border_color(palette.row_border);
-        if page.parent == "shot-capture" {
-            column = column.child(
-                strip
-                    .children(
-                        PAGES
-                            .iter()
-                            .filter(|p| p.parent == "shot-capture")
-                            .map(|p| {
-                                tab(
-                                    p.id,
-                                    match p.id {
-                                        "shot-capture" => tr("截图", "Capture"),
-                                        _ => p.title(),
-                                    },
-                                )
-                            }),
-                    )
-                    .when(find("shot-help").is_some(), |bar| {
-                        bar.child(tab("shot-help", tr("帮助", "Help")).ml_auto())
-                    }),
-            );
-        } else if page.id == "shot-help" {
+        if page.parent == "shot-capture" && page.id != "shot-toolbar" {
+            #[cfg(windows)]
+            {
+                column = column.child(self.render_section_tabs(&self.capture_sections, width, window, cx));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                column = column.child(strip.children(PAGES.iter().filter(|p| p.parent == "shot-capture").map(|p| tab(p.id, p.tab_label()))));
+            }
+        } else if matches!(page.id, "shot-help" | "shot-toolbar") {
             let (target, name) = ("shot-capture", tr("截图与标注", "Capture"));
             column = column.child(
                 strip.child(
@@ -296,7 +341,7 @@ impl SettingsWindow {
             let workspace = self.shot.as_ref().expect("initialized capture workspace");
             workspace.set_theme(theme, cx);
             workspace.panel(
-                page.route(),
+                if CAPTURE_SECTIONS.contains(&page.id) { "capture" } else { page.route() },
                 self.dark,
                 cliphost_core::i18n::is_english(),
                 width,
@@ -405,7 +450,7 @@ mod tests {
         assert!(!PAGES.iter().any(|page| page.id == "shot-general"));
         assert_eq!(
             settings_page_from_route("/main/settings/shot-general").as_deref(),
-            Some("shot-save")
+            Some("shot-capture")
         );
         for route in ["shot-quick-actions", "shot-action-keys"] {
             assert_eq!(settings_page_id(route), "trigger");
@@ -420,9 +465,10 @@ mod tests {
             ("拼接", "shot-tools"),
             ("PDF", "shot-tools"),
             ("翻译引擎", "shot-translation"),
-            ("保留截图历史", "shot-save"),
+            ("保留截图历史", "shot-capture"),
             ("识别文字后直接复制", "shot-ocr"),
             ("模型预热", "shot-ocr"),
+            ("自定义工具栏", "shot-toolbar"),
             ("贴图时自动识别文字", "shot-pin"),
             ("远程画面兼容", "shot-capture"),
             ("CapsLock", "shot-hotkeys"),

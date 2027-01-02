@@ -5419,6 +5419,8 @@ pub struct SettingsWindow {
     pending_maintenance_anchor: bool,
     super_menu_sections: SettingsSections,
     clipboard_sections: SettingsSections,
+    #[cfg(all(windows, feature = "fusion"))]
+    capture_sections: SettingsSections,
     super_menu_actions_expanded: bool,
     text_actions_manager: bool,
     closed: bool,
@@ -5460,6 +5462,10 @@ impl SettingsWindow {
     /// Read-only metadata for the existing explicit --report QA mode; form
     /// field values and editable drafts are never serialized here.
     pub fn diagnostics(&self, cx: &App) -> Value {
+        #[cfg(all(windows, feature = "fusion"))]
+        let capture_sections = self.capture_sections.diagnostics();
+        #[cfg(not(all(windows, feature = "fusion")))]
+        let capture_sections = Value::Null;
         let matches: Vec<_> = self
             .search_results
             .iter()
@@ -5476,6 +5482,7 @@ impl SettingsWindow {
                 if page == ClipboardPage::IMAGE_MENU { page.id } else { self.clipboard_sections.active() }
             }),
             "clipboardSections":self.clipboard_sections.diagnostics(),
+            "captureSections":capture_sections,
             "scrollOffsetY":f32::from(self.scroll.offset().y),
             "visibleClipKeys":self.forms.get("clip").map(|form| {
                 let form = form.read(cx);
@@ -5630,6 +5637,10 @@ impl SettingsWindow {
             handles.extend(self.clipboard_sections.focus_handles());
         }
         #[cfg(all(windows, feature = "fusion"))]
+        if !self.search_query.is_active() && fusion_pages::CAPTURE_SECTIONS.contains(&self.active.as_str()) {
+            handles.extend(self.capture_sections.focus_handles());
+        }
+        #[cfg(all(windows, feature = "fusion"))]
         if !self.search_query.is_active() && settings_navigation_id(&self.active) == "trigger" {
             handles.push(self.trigger_strip_focus.clone());
         }
@@ -5714,13 +5725,15 @@ impl SettingsWindow {
                 cx.stop_propagation();
             }
             #[cfg(all(windows, feature = "fusion"))]
-            if settings_navigation_id(&self.active) == "trigger"
+            if (settings_navigation_id(&self.active) == "trigger" || fusion_pages::CAPTURE_SECTIONS.contains(&self.active.as_str()))
                 && !self.shot.as_ref().is_some_and(|s| s.is_editing_input(cx) || s.is_overlay_open(cx))
             {
                 if let Some(reverse) = settings_tab_direction(event) {
                     window.prevent_default();
                     cx.stop_propagation();
                     self.move_tab_focus(reverse, window, cx);
+                } else if fusion_pages::CAPTURE_SECTIONS.contains(&self.active.as_str()) {
+                    self.page_settings_content(event, window, cx);
                 }
             }
             return;
@@ -5739,6 +5752,10 @@ impl SettingsWindow {
             self.move_tab_focus(reverse, window, cx);
             return;
         }
+        self.page_settings_content(event, window, cx);
+    }
+
+    fn page_settings_content(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Browser-style paging of the content (user 2026-10-15). Sliders and
         // the hotkey recorder consume their own keys; text areas stop them.
         if let Some(down) = settings_page_direction(event) {
@@ -6378,6 +6395,8 @@ impl SettingsWindow {
             pending_maintenance_anchor: false,
             super_menu_sections: SettingsSections::super_menu(),
             clipboard_sections: SettingsSections::clipboard(),
+            #[cfg(all(windows, feature = "fusion"))]
+            capture_sections: SettingsSections::capture(),
             super_menu_actions_expanded: false,
             text_actions_manager: requested_super_section == Some("text-actions"),
             closed: false,
@@ -6388,6 +6407,8 @@ impl SettingsWindow {
         this.retain_form(form_id, form, window, cx);
         let active = this.active.clone();
         this.ensure_native_page(&active, window, cx);
+        #[cfg(all(windows, feature = "fusion"))]
+        this.capture_sections.request(&active);
         this.ensure_global_system_form(window, cx);
         this.ensure_super_menu_forms(window, cx);
         if let Some(section) = requested_super_section {
@@ -6722,6 +6743,10 @@ impl SettingsWindow {
     fn reset_search_scroll(&mut self, cx: &mut Context<Self>) {
         self.cancel_section_jump(cx);
         self.scroll.set_offset(point(px(0.), px(0.)));
+        #[cfg(all(windows, feature = "fusion"))]
+        if !self.search_query.is_active() && fusion_pages::CAPTURE_SECTIONS.contains(&self.active.as_str()) {
+            self.capture_sections.request(self.capture_sections.active());
+        }
         if self.clipboard_tabs_visible(cx) {
             self.clipboard_sections.request(self.clipboard_sections.active());
         }
@@ -7152,6 +7177,18 @@ impl SettingsWindow {
             self.retire_system_request();
         }
         self.pending_system_anchor = system_requested;
+        // A capture link within the same document is an anchor, not a request
+        // to leave the editor. Keep drafts, the viewport and its focus guards.
+        #[cfg(all(windows, feature = "fusion"))]
+        if !self.search_query.is_active() && self.leave.is_none()
+            && fusion_pages::CAPTURE_SECTIONS.contains(&self.active.as_str())
+            && fusion_pages::CAPTURE_SECTIONS.contains(&page)
+        {
+            if self.request_section(&self.capture_sections, page, cx) {
+                self.active = page.to_owned();
+            }
+            return;
+        }
         if self.active == page && self.leave.is_none() && !self.search_query.is_active() {
             if let Some(SettingsSection::SuperMenu(section)) = section {
                 if !self.request_super_menu_section(section, cx) {
@@ -7443,6 +7480,8 @@ impl SettingsWindow {
                 self.refresh_projection(window, cx);
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
                 self.cancel_section_jump(cx);
+                #[cfg(all(windows, feature = "fusion"))]
+                self.capture_sections.request(&page);
                 match section {
                     Some(SettingsSection::Clipboard(destination)) => {
                         self.form.update(cx, |form, cx| form.select_clipboard_page(destination, cx));
@@ -7534,6 +7573,51 @@ impl SettingsWindow {
     }
 }
 
+impl SettingsWindow {
+    fn settings_viewport(
+        &self,
+        flow: impl IntoElement,
+        sections: Option<SettingsSections>,
+        padding: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = &self.tokens;
+        let t = tokens.theme(self.dark);
+        // Overlay bar shared with the history list (DESIGN 2026-10-14 tokens
+        // `scrollbar`): the WebView settings page shows a scrollbar too.
+        let scrollbar_owner = cx.weak_entity();
+        let content_scrollbar = self.scrollbar.render(
+            "settings-content-scrollbar",
+            ScrollbarTarget::Scroll(self.scroll.clone()),
+            0,
+            ScrollbarStyle {
+                ink: color(&t.text),
+                metrics: tokens.scrollbar,
+                always_visible: false,
+            },
+            std::rc::Rc::new(move |_, cx| {
+                let _ = scrollbar_owner.update(cx, |this, cx| this.cancel_section_jump(cx));
+            }),
+        );
+        div().relative().flex_1().min_w_0().min_h_0().flex().flex_col()
+            .child(
+                div().id("settings-content").flex_1().min_w_0().min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .smooth_wheel("settings-content", &self.scroll, cx)
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| this.cancel_section_jump(cx)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancel_section_jump(cx)))
+                    .px(px(padding))
+                    .pt(px(20.))
+                    .pb(px(tokens.settings.content_padding_y))
+                    .children(sections.map(|tabs| self.section_scroll_probe(tabs, cx)))
+                    .child(flow),
+            )
+            .child(content_scrollbar)
+            .into_any_element()
+    }
+}
+
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Navigation blurs the previous editor. Keep window shortcuts available
@@ -7576,6 +7660,10 @@ impl Render for SettingsWindow {
             // The manager occupies the body. The parent scroll view cannot complete a jump
             // until its breadcrumb brings it back and requests the text-actions heading.
             self.super_menu_sections.cancel_jump();
+        }
+        #[cfg(all(windows, feature = "fusion"))]
+        if searching || !fusion_pages::CAPTURE_SECTIONS.contains(&self.active.as_str()) {
+            self.capture_sections.clear_layout();
         }
         let sections = if super_menu_visible {
             Some(self.super_menu_sections.clone())
@@ -8412,22 +8500,6 @@ impl Render for SettingsWindow {
                 } else {
                     tr("每个字段独立保存。输入框失去焦点时保存；切换分类、关闭或退出时等待所有已打开设置保存完成。", "Each field saves separately. Text saves when it loses focus. Switching categories, closing or exiting waits for all opened settings to save.")
                 }.into(), t.clone()))));
-        // Overlay bar shared with the history list (DESIGN 2026-10-14 tokens
-        // `scrollbar`): the WebView settings page shows a scrollbar too.
-        let scrollbar_owner = cx.weak_entity();
-        let content_scrollbar = self.scrollbar.render(
-            "settings-content-scrollbar",
-            ScrollbarTarget::Scroll(self.scroll.clone()),
-            0,
-            ScrollbarStyle {
-                ink: color(&t.text),
-                metrics: tokens.scrollbar,
-                always_visible: false,
-            },
-            std::rc::Rc::new(move |_, cx| {
-                let _ = scrollbar_owner.update(cx, |this, cx| this.cancel_section_jump(cx));
-            }),
-        );
         let full_bleed_body = full_bleed.then(|| if self.text_actions_manager {
             self.text_actions_manager_body(cx)
         } else if self.active == "user" {
@@ -8466,27 +8538,7 @@ impl Render for SettingsWindow {
         }
             .children(trigger_strip)
             .children(sections.as_ref().map(|tabs| self.render_section_tabs(tabs, viewport - sidebar_width, window, cx)))
-            .child(
-                rsx! {
-                    <div relative flex_1 min_w_0 min_h_0 flex flex_col />
-                }
-                    .child(
-                        rsx! {
-                            <div id={"settings-content"} flex_1 min_w_0 min_h_0 />
-                        }
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .smooth_wheel("settings-content", &self.scroll, cx)
-                            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.cancel_section_jump(cx)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancel_section_jump(cx)))
-                            .px(px(padding))
-                            .pt(px(20.0))
-                            .pb(px(s.content_padding_y))
-                            .children(sections.map(|tabs| self.section_scroll_probe(tabs, cx)))
-                            .child(flow),
-                    )
-                    .child(content_scrollbar),
-            )
+            .child(self.settings_viewport(flow, sections, padding, cx))
             .when(searching || (!matches!(self.active.as_str(), HOME_PAGE | DEVICES_PAGE | "user")
                 && (self.active != UPDATE_PAGE || status_error.is_some() || self.pending_writes(cx) || self.leave.is_some())),
                 |content| content.child(footer)) };

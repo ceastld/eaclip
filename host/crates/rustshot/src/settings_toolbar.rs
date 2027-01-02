@@ -148,7 +148,7 @@ impl SettingsView {
             .items_center()
             .justify_between()
             .gap_3()
-            .child(widgets::section(tr!("预览", "Preview"), palette))
+            .child(widgets::section(tr!("标注工具栏", "Annotation toolbar"), palette))
             .when(self.is_panel(), |row| {
                 row.child(self.toolbar_reset_button(Self::toolbar_reset_width(window), cx))
             });
@@ -175,7 +175,7 @@ impl SettingsView {
                 .child(shown_card)
                 .child(widgets::note(
                     tr!(
-                        "按住左侧把手拖动调整顺序。数字键 1–9 依次切换这些按钮，0 回到鼠标。选区与对象编辑固定在最前；窗口太窄时，放不下的按钮收进“更多工具”。",
+                        "拖动左侧把手调整顺序，数字键 1–9 跟随顺序变化。选区和对象编辑固定在最前，按 0 回到对象编辑。",
                         "Drag the handle on the left to reorder. Keys 1–9 pick these buttons in order; 0 returns to the pointer. Selection and object editing always come first; buttons that don't fit move into \"More tools\"."
                     ),
                     palette,
@@ -269,8 +269,8 @@ impl SettingsView {
                     return;
                 }
                 v.status = tr!(
-                    "工具栏已恢复默认：按类别合并，矩形、箭头、画笔、文字、椭圆、马赛克、局部橡皮擦。",
-                    "Toolbar restored to defaults: grouped, with rectangle, arrow, pen, text, ellipse, mosaic and pixel eraser."
+                    "已恢复默认工具栏，同类工具已合并。",
+                    "Default toolbar restored with grouped tools."
                 )
                 .into();
                 cx.notify();
@@ -341,8 +341,8 @@ impl SettingsView {
         let surface = widgets::surface(cx);
         let description = if grouped {
             tr!(
-                "形状、线条、标记、文字、打码、橡皮擦各占一个按钮，悬停展开；再按同一数字键在组内轮换。",
-                "Shapes, lines, markup, text, redaction and erasers each take one button that opens on hover; press its number again to cycle."
+                "同类工具折叠到一个按钮，悬停展开。重复按同一数字键可在组内切换。",
+                "Hover to expand a group. Press its number repeatedly to cycle through tools."
             )
         } else {
             tr!(

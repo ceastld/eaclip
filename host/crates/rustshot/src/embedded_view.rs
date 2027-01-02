@@ -33,6 +33,19 @@ pub(crate) struct ActionListHost {
     pub render: Box<dyn Fn(ActionList, &mut Window, &mut App) -> AnyElement>,
 }
 
+/// All editors share the inner width and scroll viewport supplied by the host.
+pub struct SettingsContent {
+    pub sections: Vec<(&'static str, AnyElement)>,
+    pub width: f32,
+    pub inset: f32,
+    pub toolbar_grouped: bool,
+}
+
+pub(crate) struct SettingsFlow {
+    pub tabs: Vec<(&'static str, SettingsTab)>,
+    pub render: Box<dyn Fn(SettingsContent, &mut App) -> AnyElement>,
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     pub(crate) route: &'static str,
@@ -71,8 +84,8 @@ const ROUTES: &[Route] = &[
     Route::content("pins", MainPage::Pins),
     Route::content("tools", MainPage::History),
     Route::content("help", MainPage::Help),
-    // 旧入口只管理截图历史，随开关跳转到保存页。
-    Route::settings("general", SettingsTab::Save),
+    // 旧入口只管理截图历史，随开关定位到截图开头。
+    Route::settings("general", SettingsTab::Capture),
     Route::settings("capture", SettingsTab::Capture),
     Route::settings("pin", SettingsTab::Pin),
     Route::settings("ocr", SettingsTab::Ocr),
@@ -151,6 +164,37 @@ impl Workspace {
     /// 同一工作区内的跳转同步到宿主的导航。回调应通过事件派发，避免重借当前实体。
     pub fn on_navigate(&mut self, handler: impl Fn(&'static str) + 'static) {
         self.navigate = Some(Rc::new(handler));
+    }
+
+    /// Install once when attaching to the host. Each section keeps the same
+    /// SettingsView, so scrolling never transfers or discards an editor draft.
+    pub fn set_settings_flow(
+        &self,
+        sections: impl IntoIterator<Item = (&'static str, &'static str)>,
+        render: impl Fn(SettingsContent, &mut App) -> AnyElement + 'static,
+        cx: &mut App,
+    ) {
+        let tabs = sections
+            .into_iter()
+            .map(|(id, key)| {
+                let tab = ROUTES
+                    .iter()
+                    .find(|route| route.key == key)
+                    .and_then(|route| route.tab)
+                    .expect("capture settings section");
+                (id, tab)
+            })
+            .collect();
+        self.view.update(cx, |view, _| {
+            view.settings_flow = Some(SettingsFlow {
+                tabs,
+                render: Box::new(render),
+            });
+        });
+    }
+
+    pub fn settings_composing(&self, cx: &App) -> bool {
+        self.view.read(cx).settings_composing(cx)
     }
 
     /// 兼容只在流程列表上方提供一块独立视图的宿主。
@@ -340,7 +384,8 @@ mod tests {
         assert_eq!(SettingsTab::default(), SettingsTab::Capture);
         for (route, control) in [
             ("general", "settings-history"),
-            ("save", "settings-history"),
+            ("capture", "settings-history"),
+            ("save", "settings-save-directory"),
             ("ocr", "settings-text-copy-only"),
             ("ocr", "settings-ocr-profile-tiny"),
             ("ocr", "settings-ocr-warmup-standby"),

@@ -1086,7 +1086,7 @@ impl SettingsView {
             .flex_shrink_0()
             .gap_2()
             .child(section_header(
-                tr!("各功能使用", "Features"),
+                tr!("翻译与公式识别", "Translation and formulas"),
                 restore,
                 palette,
             ))

@@ -850,7 +850,14 @@ impl SettingsView {
                 })),
             );
         }
-        let mut rows = vec![widgets::row(
+        let history = self.toggle_row(
+            "settings-history",
+            tr!("保留截图历史", "Keep capture history"),
+            tr!("仅保存在本机，最多 50 张，合计不超过 256 MiB，最长保留 30 天。", "Keep finished images on this PC for up to 30 days, limited to 50 images and 256 MiB in total."),
+            self.preferences.history,
+            cx,
+        );
+        let finish = widgets::row(
             tr!("Enter／双击／✓", "Enter / double-click / ✓"),
             Some(
                 tr!(
@@ -863,7 +870,8 @@ impl SettingsView {
         )
         .when(width < 740., |row| row.flex_col().items_start().gap_2())
         .child(choices)
-        .into_any_element()];
+        .into_any_element();
+        let mut rows = vec![history, finish];
         rows.push(
             div()
                 .px_4()

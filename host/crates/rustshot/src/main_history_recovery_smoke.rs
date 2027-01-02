@@ -300,6 +300,8 @@ fn memory_settings(window: &mut Window, cx: &mut Context<SettingsView>) -> Setti
     SettingsView {
         #[cfg(feature = "embedded-host")]
         embedded: None,
+        #[cfg(feature = "embedded-host")]
+        settings_flow: None,
         quick_actions: crate::settings_quick_actions::QuickActionSettings::new_in_memory(
             window, cx,
         ),
