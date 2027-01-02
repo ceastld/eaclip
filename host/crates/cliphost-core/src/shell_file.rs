@@ -51,7 +51,18 @@ pub fn move_into_dir(source: &str, dir: &str) -> Result<(), String> {
     if crate::clipboard::is_headless() {
         return Ok(());
     }
+    #[cfg(windows)]
+    return move_without_replace(Path::new(&src), &dest);
+    #[cfg(not(windows))]
     std::fs::rename(&src, &dest).map_err(|e| format!("移动失败：{e}"))
+}
+
+#[cfg(windows)]
+fn move_without_replace(src: &Path, dest: &Path) -> Result<(), String> {
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS}};
+    // Refuse collisions in the move itself, including files created after the menu opened.
+    unsafe { MoveFileExW(&HSTRING::from(src), &HSTRING::from(dest), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| format!("无法移动「{}」：{e}", src.display()))
 }
 
 pub fn json_quoted_path(path: &str) -> String {
@@ -127,6 +138,24 @@ fn recycle_windows(_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn file_menu_move_never_overwrites_an_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("目标");
+        std::fs::create_dir(&dir).unwrap();
+        let src = root.path().join("文件.txt");
+        let dest = dir.join("文件.txt");
+        std::fs::write(&src, b"original").unwrap();
+        std::fs::write(&dest, b"keep").unwrap();
+        assert!(move_without_replace(&src, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        let other = dir.join("another.txt");
+        move_without_replace(&src, &other).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(other).unwrap(), b"original");
+    }
 
     #[cfg(windows)]
     #[test]

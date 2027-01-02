@@ -2339,12 +2339,14 @@ fn file_context_with_types(
     if is_dir {
         items.insert(0, command_icon("在浏览栏打开", "file-browser", json!({ "path": path }), "fa:Light_FolderOpen"));
         // C# `FileMenuItemWrapper` directory context: MoveSelectedFileToDir.
-        items.push(command_icon(
-            "移动选中文件到此目录",
+        let mut move_selected = command_icon(
+            "将原窗口所选文件移到这里",
             "file-move-selected",
             json!({ "path": path }),
             "fa:Light_ArrowAltToLeft",
-        ));
+        );
+        move_selected.description = "先在资源管理器中选中文件，再打开文件菜单，右键目标文件夹。".into();
+        items.push(move_selected);
     }
     items.push(command_icon("复制完整路径", "file-copy-path", json!({ "path": path }), "fa:Light_Copy"));
     let copy_more_children = vec![
@@ -2437,7 +2439,8 @@ fn file_context_with_types(
             "fa:Light_FolderOpen",
         ));
     }
-    items.push(command_icon("移动到", "file-move-to", json!({ "path": path }), "fa:Light_ArrowsAlt"));
+    let move_title = if is_dir { "将此文件夹移到…" } else { "将此文件移到…" };
+    items.push(command_icon(move_title, "file-move-to", json!({ "path": path }), "fa:Light_ArrowsAlt"));
     let mut recycle = command_icon(
         "删除文件",
         "file-recycle",

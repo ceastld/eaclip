@@ -1816,17 +1816,21 @@ impl HostState {
                 Ok(invoke_ok(true, "None", Value::Null))
             }
             Some("file-move-selected") => {
+                if request.target.is_none() {
+                    return Err(Self::MOVE_SELECTION_HINT.into());
+                }
                 let target = scoped.activate_native_menu_target(request)?;
                 let selected =
                     scoped.capture_native_menu_selection(target, request, peek_snapshot)?;
                 scoped.verify_super_menu_lifecycle(request)?;
-                if let Some(selected) = selected {
+                if let Some(selected) = selected.filter(|s| !s.value.files.is_empty()) {
                     for file in selected.value.files {
                         scoped.verify_super_menu_lifecycle(request)?;
+                        target.verify()?;
                         crate::shell_file::move_into_dir(&file, path)?;
                     }
                 } else {
-                    scoped.popup_error("获取选中文件失败");
+                    scoped.popup_error(Self::MOVE_SELECTION_HINT);
                 }
                 Ok(invoke_ok(true, "None", Value::Null))
             }

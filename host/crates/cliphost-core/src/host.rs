@@ -7114,9 +7114,12 @@ impl HostState {
         Ok(self.capture_selection_snapshot(target)?.map(|snapshot| snapshot.files))
     }
 
+    const MOVE_SELECTION_HINT: &'static str =
+        "未获取到选中的文件。请先在资源管理器中选中文件，再打开文件菜单，右键目标文件夹。";
+
     fn file_menu_move_selected_into(&self, dir: &str, source_handle: i64) -> Result<(), String> {
         self.require_external_effects("move external files")?;
-        match self.capture_selected_files(source_handle)? {
+        match self.capture_selected_files(source_handle)?.filter(|files| !files.is_empty()) {
             Some(files) => {
                 for file in files {
                     crate::shell_file::move_into_dir(&file, dir)?;
@@ -7124,8 +7127,7 @@ impl HostState {
                 Ok(())
             }
             None => {
-                // C# `AppHelper.ShowError("获取选中文件失败")`.
-                self.popup_error("获取选中文件失败");
+                self.popup_error(Self::MOVE_SELECTION_HINT);
                 Ok(())
             }
         }
@@ -23209,10 +23211,18 @@ mod tests {
             .to_string();
         host.menu_invoke(session, &move_id, &json!({})).unwrap();
         let fail = host.take_toast_push().expect("selected files error");
-        assert_eq!(fail["message"], "获取选中文件失败");
+        assert_eq!(fail["message"], HostState::MOVE_SELECTION_HINT);
         assert_eq!(fail["kind"], "error");
         assert_eq!(fail["title"], "错误");
         assert_eq!(fail["durationMs"], 5200);
+        {
+            let _text = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
+                text: Some("文字选区".into()),
+                ..ClipboardSnapshot::default()
+            });
+            host.menu_invoke(session, &move_id, &json!({})).unwrap();
+            assert_eq!(host.take_toast_push().unwrap()["message"], HostState::MOVE_SELECTION_HINT);
+        }
         let src = folder.join("n00.txt");
         let _guard = crate::clipboard::install_test_snapshot(ClipboardSnapshot {
             files: vec![src.to_string_lossy().into_owned()],
