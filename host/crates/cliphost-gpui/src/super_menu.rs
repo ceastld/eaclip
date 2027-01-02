@@ -1107,11 +1107,11 @@ fn window_action_digit(node: &Value) -> Option<u8> {
     }
     Some(match node["role"].as_str()? {
         "window-topmost" => 1,
-        "window-penetrate" => 2,
-        "window-min" => 3,
-        "window-max" => 4,
-        "window-center" => 5,
-        "window-close" => 6,
+        "window-close" => 2,
+        "window-penetrate" => 3,
+        "window-min" => 4,
+        "window-max" => 5,
+        "window-center" => 6,
         "window-kill" => 7,
         _ => return None,
     })
@@ -7619,12 +7619,12 @@ mod tests {
             {"kind":"Command","role":"window-kill-all"}
         ]}));
         let digits = |col: &Column| col.items.iter().filter_map(window_action_digit).collect::<Vec<_>>();
-        assert_eq!(digits(&actions), [1, 6, 2, 3, 4, 5, 7]);
+        assert_eq!(digits(&actions), [1, 2, 3, 4, 5, 6, 7]);
         actions.items[5]["isEnabled"] = json!(false);
         actions.items.remove(2);
-        assert_eq!(digits(&actions), [1, 6, 3, 5, 7]);
+        assert_eq!(digits(&actions), [1, 2, 4, 6, 7]);
         assert_eq!(window_action_digits(&actions), Some((
-            actions.entry, (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
+            actions.entry, (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7),
         )));
     }
 
