@@ -219,7 +219,9 @@ impl Surface {
         if self.link_probe != value || self.link_probe_truncated != truncated {
             self.link_probe.clear();
             self.link_probe.extend_from_slice(value);
-            self.link_probe_result = super::text_links::has_links(value, truncated)
+            // Use cached DirectWrite layout for long plain text too. GDI word
+            // breaking can clip a single long token instead of adding scrollable lines.
+            self.link_probe_result = value.len() >= 256 || super::text_links::has_links(value, truncated)
                 || super::text_links::has_color_glyphs(value);
             self.link_probe_truncated = truncated;
         }

@@ -282,6 +282,19 @@ pub(crate) struct HoverEvent {
 }
 impl HoverEvent {
     #[cfg(windows)]
+    #[cfg(feature = "fusion")]
+    pub(crate) fn is_local_image(&self) -> bool {
+        matches!(self.selected.as_ref().map(|s| &s.content),
+            Some(Content::Image { source: crate::hover::ImageSource::Local(_), .. }))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_item_text(&self) -> bool {
+        matches!(self.selected.as_ref().map(|s| &s.content),
+            Some(Content::HistoryText(_) | Content::FavoriteText(_)))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn is_item_image(&self) -> bool {
         use crate::hover::ImageSource::{Favorite, History};
         matches!(self.selected.as_ref().map(|s| &s.content),
@@ -667,6 +680,25 @@ mod tests {
         assert_eq!(chip.preview_bounds(binding.0.borrow().row_bounds), bounds(0., 100.));
         assert!(matches!(chip.content, Content::Files(card) if card.focus == Some(1)));
     }
+    #[test]
+    #[cfg(windows)]
+    fn gallery_and_text_actions_are_bound_to_the_painted_target() {
+        let mut plan = plan();
+        plan.row = Content::FavoriteText("favorite".into());
+        let binding = HoverBinding::new(plan);
+        let epoch = painted(&binding);
+        let at = |x| Some(gpui::point(gpui::px(x), gpui::px(10.)));
+        assert!(binding.change(epoch, at(5.)).unwrap().is_item_text());
+        let image = binding.change(epoch, at(25.)).unwrap();
+        assert!(!image.is_item_text());
+        #[cfg(feature = "fusion")]
+        assert!(image.is_local_image());
+        let leave = binding.change(epoch, None).unwrap();
+        assert!(!leave.is_item_text());
+        #[cfg(feature = "fusion")]
+        assert!(!leave.is_local_image());
+    }
+
     #[test]
     #[cfg(windows)]
     fn only_item_images_enable_preview_commands() {

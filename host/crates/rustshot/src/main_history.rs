@@ -559,7 +559,15 @@ impl SettingsView {
         let Some(item) = self.history_selected().cloned() else {
             return;
         };
-        let owner = crate::gpui_capture::hwnd(window);
+        self.history_copy_item(item, crate::gpui_capture::hwnd(window), cx);
+    }
+
+    fn history_copy_item(
+        &mut self,
+        item: Item,
+        owner: windows::Win32::Foundation::HWND,
+        cx: &mut Context<Self>,
+    ) {
         match item.source {
             Source::Shot(entry) => {
                 let owner = owner.0 as isize;
@@ -594,10 +602,11 @@ impl SettingsView {
                     };
                 cx.notify();
             }
-            Source::File(entry) => {
+            Source::File(_) | Source::Pin { text: false, .. } => {
+                let Some(path) = tools::image_location(&item) else { return };
                 let owner = owner.0 as isize;
                 let task = cx.background_executor().spawn(async move {
-                    crate::image_decode::decode_path(&entry.path)
+                    crate::image_decode::decode_path(&path)
                         .map(|decoded| decoded.image)
                         .map_err(|e| e.to_string())
                 });

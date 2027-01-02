@@ -56,6 +56,15 @@ impl PreviewActions {
 
     /// The native popup lives on its own thread. Keep the original row's
     /// callback on GPUI and drop it when the preview is replaced or dismissed.
+    pub(crate) fn text(
+        cx: &mut gpui::App,
+        handler: impl FnOnce(&'static str, [i32; 4], &mut gpui::App) + 'static,
+    ) -> Self {
+        Self::new(true, false, cx, move |key, bounds, cx| {
+            handler(if key == "raishot-pin" { "text-pin" } else { key }, bounds, cx)
+        })
+    }
+
     pub(crate) fn new(
         pin: bool,
         edit: bool,

@@ -105,6 +105,76 @@ impl Gallery {
 }
 
 impl ClipboardPreview {
+    #[cfg(all(windows, feature = "fusion"))]
+    fn gallery_hover_ready(&self, session: u64, cx: &gpui::App) -> bool {
+        self.gallery_active() && !self.gallery.suspended && session == self.native_session
+            && !self.gallery_overlay(cx) && !self.list_hover_blocked(cx)
+            && self.model.host().is_some_and(|host|
+                self.native_stamp == Some(host.native_clipboard_presentation_stamp()))
+    }
+
+    #[cfg(all(windows, feature = "fusion"))]
+    fn gallery_hover(&self, cx: &Context<Self>) -> rustshot::embedded_view::GalleryHover {
+        use super::{hover_binding, NativeInteractions};
+        use crate::hover::{Content, ImageSource, PreviewActions, RowHoverContent};
+        use std::{rc::Rc, sync::Arc};
+
+        let view = cx.weak_entity();
+        let tickets = self.native_hover_tickets.clone();
+        let session = self.native_session;
+        let enabled = self.configuration["clipListImageHoverPreviewEnabled"].as_bool() != Some(false);
+        Rc::new(move |card, key, index, preview| {
+            use rustshot::embedded_view::GalleryPreview;
+            let media = match &preview {
+                GalleryPreview::Text(text) => Content::Text(text.clone()),
+                _ if !enabled => return card,
+                GalleryPreview::Video(path) => Content::Video { path: path.to_string_lossy().into_owned() },
+                GalleryPreview::Image { path, .. } => Content::Image {
+                    source: ImageSource::Local(path.to_string_lossy().into_owned()),
+                    meta_line: String::new(),
+                },
+            };
+            let binding = tickets.row(key, index, 0, session, RowHoverContent {
+                row: media,
+                row_media: None,
+                thumbnails: Vec::new(),
+                im_rich_segments: Vec::new(),
+            }, true);
+            let view = view.clone();
+            hover_binding::wrap_hover_row(card, Some(binding), Rc::new(move |event, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if !this.gallery_hover_ready(session, cx) {
+                        event.suppress();
+                        return;
+                    }
+                    let owner = this.interactions.borrow().as_ref().and_then(NativeInteractions::hover_owner);
+                    let Some(owner) = owner else { event.suppress(); return };
+                    let actions = if let (true, GalleryPreview::Image { invoke, can_pin, .. }) =
+                        (event.is_local_image(), &preview)
+                    {
+                        let invoke = invoke.clone();
+                        let view = cx.weak_entity();
+                        let owner = Arc::downgrade(&owner);
+                        Some(PreviewActions::new(
+                            *can_pin && this.model.host().is_some_and(|host| host.image_pin_enabled()),
+                            true, cx, move |key, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    if this.gallery_hover_ready(session, cx)
+                                        && owner.upgrade().is_some_and(|o| o.is_current()) {
+                                        invoke(key, cx);
+                                    }
+                                });
+                            },
+                        ))
+                    } else { None };
+                    if let Err(error) = event.apply_list(owner, window.scale_factor().into(), this.dark, None, actions) {
+                        tracing::debug!(%error, "Gallery hover preview unavailable");
+                    }
+                });
+            }))
+        })
+    }
+
     pub(super) fn history_active(&self) -> bool {
         self.primary_tab == ClipboardTab::History
     }
@@ -190,6 +260,8 @@ impl ClipboardPreview {
         let panel = workspace.panel(self.clipboard_tokens(), self.dark, width, window, cx);
         #[cfg(windows)]
         workspace.set_theme(self.tokens.theme(self.dark), cx);
+        #[cfg(windows)]
+        workspace.set_gallery_hover(self.gallery_hover(cx), cx);
         #[cfg(windows)]
         let panel = workspace.panel(
             "gallery",

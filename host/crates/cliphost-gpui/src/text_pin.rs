@@ -87,6 +87,10 @@ impl TextPin {
         pin_body(&host.detail(&json!({ "id": id }))?)
     }
 
+    pub(crate) fn load_favorite(host: &HostState, id: &str) -> Result<String, String> {
+        pin_body(&host.favor_get(&json!({ "id": id }))?)
+    }
+
     fn windows(cx: &App) -> impl Iterator<Item = WindowHandle<Self>> {
         cx.windows()
             .into_iter()

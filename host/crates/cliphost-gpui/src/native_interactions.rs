@@ -262,6 +262,16 @@ impl NativeInteractions {
         accepting: bool,
         destination: DropDestination,
     ) -> Result<(), String> {
+        self.sync_inputs(session, accepting, accepting, destination)
+    }
+
+    pub fn sync_inputs(
+        &mut self,
+        session: u64,
+        accepting: bool,
+        hover_enabled: bool,
+        destination: DropDestination,
+    ) -> Result<(), String> {
         let rebound = self.session != session || *self.destination.borrow() != destination;
         if rebound || !accepting {
             crate::favorite_drag::clear_target_hwnd(self.hwnd);
@@ -279,7 +289,7 @@ impl NativeInteractions {
         self.incoming.sync_session(session, accepting);
         if !preserve_content_source {self.outgoing.sync_session(session, accepting);}
         *self.destination.borrow_mut() = destination;
-        if !accepting {
+        if !hover_enabled {
             if let Some(owner) = &self.hover {
                 owner.retire();
             }

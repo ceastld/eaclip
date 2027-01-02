@@ -41,6 +41,8 @@ pub(super) fn visible_items(
 #[derive(Default)]
 pub(super) struct ClipboardGallery {
     range: CreatedRange,
+    #[cfg(feature = "embedded-host")]
+    hover: Option<crate::embedded_view::GalleryHover>,
     list: bool,
     pub(super) scroll: UniformListScrollHandle,
     first_visible: usize,
@@ -181,6 +183,95 @@ impl SettingsView {
         modes
     }
 
+    #[cfg(feature = "embedded-host")]
+    pub(crate) fn set_gallery_hover(&mut self, hover: crate::embedded_view::GalleryHover) {
+        if let Some(gallery) = &mut self.history.clipboard {
+            gallery.hover = Some(hover);
+        }
+    }
+
+    #[cfg(feature = "embedded-host")]
+    fn gallery_hover_card(
+        &self,
+        card: AnyElement,
+        index: usize,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use crate::tool_registry::ToolId;
+        use std::rc::Rc;
+        let Some(wrap) = self
+            .history
+            .clipboard
+            .as_ref()
+            .and_then(|g| g.hover.as_ref())
+        else {
+            return card;
+        };
+        if self.history.tools.menu.is_some() || self.history.tools.pick.is_some() {
+            return card;
+        }
+        let item = &self.history.items[index];
+        use crate::embedded_view::GalleryPreview;
+        if let Some(text) = library::pin_preview_text(&item.source) {
+            return wrap(card, &item.key, index, GalleryPreview::Text(text));
+        }
+        if let Source::Recording(entry) = &item.source {
+            return wrap(
+                card,
+                &item.key,
+                index,
+                GalleryPreview::Video(entry.path.clone()),
+            );
+        }
+        let Some(path) = tools::image_location(item) else {
+            return card;
+        };
+        let view = cx.weak_entity();
+        let key = item.key.clone();
+        let original = path.clone();
+        let owner = crate::gpui_capture::hwnd(window).0 as isize;
+        let invoke = Rc::new(move |action: &str, cx: &mut gpui::App| {
+            let _ = view.update(cx, |view, cx| {
+                if view.history.tools.menu.is_some() || view.history.tools.pick.is_some() {
+                    return;
+                }
+                let Some(item) = view
+                    .history
+                    .items
+                    .get(index)
+                    .filter(|item| {
+                        item.key == key && tools::image_location(item).as_ref() == Some(&original)
+                    })
+                    .cloned()
+                else {
+                    return;
+                };
+                match action {
+                    "copy-only" => view.history_copy_item(
+                        item,
+                        windows::Win32::Foundation::HWND(owner as *mut _),
+                        cx,
+                    ),
+                    "raishot-pin" => view.history_run_items(ToolId::Pin, vec![item], cx),
+                    "raishot-edit" => view.history_run_items(ToolId::Edit, vec![item], cx),
+                    _ => return,
+                }
+                cx.notify();
+            });
+        });
+        wrap(
+            card,
+            &item.key,
+            index,
+            GalleryPreview::Image {
+                path,
+                invoke,
+                can_pin: item.pin_state() != Some(crate::library::PinState::Live),
+            },
+        )
+    }
+
     pub(super) fn clipboard_gallery_rows(
         &mut self,
         visible: Vec<usize>,
@@ -225,6 +316,8 @@ impl SettingsView {
                     let mut line = div().h(px(row_height)).flex().gap(px(GAP));
                     for &index in &visible[start..end] {
                         let card = view.history_card(index, card_width, card_height, cx);
+                        #[cfg(feature = "embedded-host")]
+                        let card = view.gallery_hover_card(card, index, window, cx);
                         if list {
                             line = line.child(card);
                         } else {
@@ -431,6 +524,21 @@ mod tests {
             bytes: None,
             source,
         }
+    }
+
+    #[test]
+    fn clipboard_gallery_hover_resolves_image_locations_without_opening_files() {
+        let shot = item(88, UNIX_EPOCH, false);
+        assert_eq!(tools::image_location(&shot).as_deref(), shot.path());
+        let mut pin = item(89, UNIX_EPOCH, true);
+        if let Source::Pin { preview_text, .. } = &mut pin.source {
+            *preview_text = Some("note".into());
+        }
+        assert!(tools::image_location(&pin).is_none());
+        assert_eq!(
+            library::pin_preview_text(&pin.source).as_deref(),
+            Some("note")
+        );
     }
 
     #[test]

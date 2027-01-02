@@ -443,7 +443,7 @@ pub struct ClipboardPreview {
     #[cfg(windows)]
     native_stamp: Option<(isize, u64, u64, bool)>,
     #[cfg(windows)]
-    native_hover_tickets: hover_binding::HoverBindings,
+    native_hover_tickets: std::rc::Rc<hover_binding::HoverBindings>,
     #[cfg(target_os = "macos")]
     macos_hover: macos_hover::Controller,
     #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -824,7 +824,7 @@ impl ClipboardPreview {
             #[cfg(windows)]
             native_stamp: None,
             #[cfg(windows)]
-            native_hover_tickets: hover_binding::HoverBindings::default(),
+            native_hover_tickets: Default::default(),
             #[cfg(target_os = "macos")]
             macos_hover: macos_hover::Controller::default(),
             #[cfg(all(target_os = "macos", feature = "fusion"))]
@@ -1109,7 +1109,7 @@ impl ClipboardPreview {
                 }
             }
             let enabled = !self.exit_pending
-                && !self.gallery_active()
+                && !self.gallery_overlay(cx)
                 && self.list_settings.is_none()
                 && self.filter_panel.is_none()
                 && self.tag_editor.is_none()
@@ -1144,9 +1144,12 @@ impl ClipboardPreview {
             if !accepting {
                 self.cancel_column_scrollbars();
             }
+            let gallery = self.gallery_active();
             if let Some(native) = self.interactions.borrow_mut().as_mut() {
-                if let Err(error) = native.sync_session(
+                // The embedded gallery owns its drops, but uses the same hover owner.
+                if let Err(error) = native.sync_inputs(
                     self.native_session,
+                    accepting && !gallery,
                     accepting,
                     DropDestination {
                         label: "clipboard",
@@ -1412,42 +1415,49 @@ impl ClipboardPreview {
             return;
         };
         let right = target.column.preferred_preview_right(self.phrase_enabled());
-        let actions = event.is_item_image().then(|| {
+        let pin_text = event.is_item_text() && match target.column {
+            ClipboardColumn::History => history_context_menu::can_pin_text(&self.page.rows[target.index].item),
+            ClipboardColumn::Phrases => self.favorites.as_ref().is_some_and(|view| view.read(cx).can_pin_text(id)),
+        };
+        let actions = (event.is_item_image() || pin_text).then(|| {
             let view = cx.weak_entity();
             let owner = Arc::downgrade(&owner);
             let id = id.to_owned();
-            crate::hover::PreviewActions::new(
-                self.preview_action_enabled(target.column, "raishot-pin", cx),
-                self.preview_action_enabled(target.column, "raishot-edit", cx),
-                cx,
-                move |key, bounds, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        // A click belongs to the displayed record, even if the
-                        // keyboard selection moved while the pointer crossed over.
-                        if !owner.upgrade().is_some_and(|owner| owner.is_current())
-                            || !this.list_hover_current(target, &id)
-                            || this.list_hover_blocked(cx)
-                            || !this.model.host().is_some_and(|host|
-                                this.native_stamp == Some(host.native_clipboard_presentation_stamp()))
-                            || !this.preview_action_enabled(target.column, key, cx)
-                        {
-                            return;
-                        }
-                        match target.column {
-                            ClipboardColumn::History => {
-                                if this.page.rows[target.index].item.kind == "ImageClipItem" {
-                                    this.run_menu_action_at(key, vec![id], Some(bounds), cx);
-                                }
-                            }
-                            ClipboardColumn::Phrases => {
-                                if let Some(view) = &this.favorites {
-                                    view.update(cx, |view, cx| view.run_image_preview_action(id, key, bounds, cx));
-                                }
+            let run = move |key: &'static str, bounds, cx: &mut gpui::App| {
+                let _ = view.update(cx, |this, cx| {
+                    // A click belongs to the displayed record, even if the
+                    // keyboard selection moved while the pointer crossed over.
+                    if !owner.upgrade().is_some_and(|owner| owner.is_current())
+                        || !this.list_hover_current(target, &id)
+                        || this.list_hover_blocked(cx)
+                        || !this.model.host().is_some_and(|host|
+                            this.native_stamp == Some(host.native_clipboard_presentation_stamp()))
+                        || (!pin_text && !this.preview_action_enabled(target.column, key, cx))
+                    {
+                        return;
+                    }
+                    match target.column {
+                        ClipboardColumn::History => {
+                            if pin_text || this.page.rows[target.index].item.kind == "ImageClipItem" {
+                                this.run_menu_action_at(key, vec![id], Some(bounds), cx);
                             }
                         }
-                    });
-                },
-            )
+                        ClipboardColumn::Phrases => {
+                            if let Some(view) = &this.favorites {
+                                view.update(cx, |view, cx| view.run_preview_action(id, key, bounds, cx));
+                            }
+                        }
+                    }
+                });
+            };
+            if pin_text {
+                crate::hover::PreviewActions::text(cx, run)
+            } else {
+                crate::hover::PreviewActions::new(
+                    self.preview_action_enabled(target.column, "raishot-pin", cx),
+                    self.preview_action_enabled(target.column, "raishot-edit", cx), cx, run,
+                )
+            }
         });
         if let Err(error) = event.apply_list(owner, f64::from(window.scale_factor()), self.dark, right, actions) {
             tracing::debug!(%error, "Hover preview request unavailable");

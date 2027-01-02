@@ -358,15 +358,18 @@ mod win {
         }
     }
 
+    // Keep native layout bounded even when the clipboard holds a large document.
+    // Pinning resolves the complete record independently of this preview.
+    const PREVIEW_CHARS: usize = 65_536;
     fn text(value: &str) -> Vec<u16> {
         value
             .chars()
-            .take(8192)
+            .take(PREVIEW_CHARS)
             .collect::<String>()
             .encode_utf16()
             .collect()
     }
-    fn text_truncated(value: &str) -> bool { value.chars().nth(8192).is_some() }
+    fn text_truncated(value: &str) -> bool { value.chars().nth(PREVIEW_CHARS).is_some() }
     fn link_opener(host: cliphost_core::HostState) -> LinkOpener {
         Arc::new(move |uri| host.shell_open_uri(&serde_json::json!({ "uri": uri })).map(|_| ()))
     }
@@ -994,7 +997,7 @@ mod win {
                     anchor,
                     beside,
                     item,
-                    actions: None,
+                    actions,
                     scale,
                     generation,
                     glide: request.keep, side_lock: request.side_lock,
@@ -1473,7 +1476,7 @@ mod win {
                     info.rcWork
                 };
                 let shadow = super::style::shadow_padding(show.scale);
-                let content_pad = (if show.actions.is_some() { 3.0 }
+                let content_pad = (if show.actions.is_some() && show.content.image.is_some() { 3.0 }
                     else if show.content.media_dimensions().is_some() { 12.0 } else { 10.0 }
                     * show.scale).round() as i32;
                 let pad = content_pad + shadow;
@@ -1590,9 +1593,16 @@ mod win {
                                 px,
                                 &mut ui.surface.lock().unwrap(),
                             );
-                        let width = body_width + 2 * pad;
-                        let height = (measured + 2 * pad).min(max_h).max(2 * pad + px);
-                        (width, height, (0, 0), 0, (measured - height + 2 * pad).max(0))
+                        if cursor.is_some() {
+                            strip = show.actions.as_ref().and_then(|actions| ActionStrip::new(
+                                actions, show.scale, (max_width - 2 * pad, max_h - 2 * pad - px),
+                            ));
+                        }
+                        let strip_h = strip.as_ref().map_or(0, |s| s.height);
+                        let body_width = body_width.max(strip.as_ref().map_or(0, |s| s.width));
+                        let viewport = measured.min((max_h - 2 * pad - strip_h).max(px));
+                        (body_width + 2 * pad, viewport + 2 * pad + strip_h, (0, 0),
+                            body_width, (measured - viewport).max(0))
                     };
                 // Tests pause after real layout and before native publication.
                 #[cfg(test)]
@@ -1966,7 +1976,14 @@ mod win {
             let body = render.strip.as_ref().map_or(RECT {
                 left: pad, top: pad, right: bounds.right - pad, bottom: bounds.bottom - pad,
             }, |strip| strip.image);
-            let image_frame = render.strip.as_ref().map(|_| [body.left, body.top, body.right, body.bottom]);
+            let image_frame = render.strip.as_ref().map(|_| {
+                // The floating frame already includes 3 DIP. Keep the rest of
+                // the usual text inset for the glyphs and scrollbar.
+                let extra = if show.content.image.is_none() {
+                    pad - super::style::shadow_padding(show.scale) - (3.0 * show.scale).round() as i32
+                } else { 0 };
+                [body.left - extra, body.top - extra, body.right + extra, body.bottom + extra]
+            });
             let Ok(buffer) = surface.prepare_frame(bounds.right, bounds.bottom, px,
                 show.scale, show.content.dark, image_frame) else {
                 // Never leave new hit targets over the previously published bitmap.
@@ -2040,7 +2057,7 @@ mod win {
 
                 body.top + render.image_size.1 + pad - super::style::shadow_padding(show.scale)
             } else {
-                pad - render.offset
+                body.top - render.offset
             };
             let mut rect = RECT {
                 left: body.left,
@@ -2067,30 +2084,28 @@ mod win {
                 surface.draw_actions(strip, show.content.dark);
             }
             if show.content.image.is_none() && render.max_offset > 0 {
-                if let Some(scrolled) = render.scrolled {
-                    let (shown, _) = super::style::scrollbar_visibility(
-                        scrolled.elapsed().as_secs_f64() * 1000.0,
+                // Leave a subtle thumb visible before the first wheel event.
+                let shown = render.scrolled.map_or(0.0, |at| super::style::scrollbar_visibility(
+                    at.elapsed().as_secs_f64() * 1000.0,
+                ).0).max(0.45);
+                let scale = show.scale;
+                let inset = super::style::SCROLLBAR_INSET_DIP * scale;
+                let width = super::style::SCROLLBAR_THUMB_DIP * scale;
+                let right = bounds.right as f64 - super::style::shadow_padding(scale) as f64 - inset;
+                if let Some((top, height)) = super::style::scroll_thumb(
+                    body.top as f64,
+                    body.bottom as f64,
+                    (body.bottom - body.top) as f64,
+                    render.max_offset as f64,
+                    render.offset as f64,
+                    super::style::SCROLLBAR_MIN_THUMB_DIP * scale,
+                ) {
+                    let ink = if show.content.dark { [240, 240, 240] } else { [28, 28, 28] };
+                    surface.blend_capsule(
+                        (right - width, top, right, top + height),
+                        ink,
+                        super::style::SCROLLBAR_ALPHA * shown,
                     );
-                    let scale = show.scale;
-                    let shadow = super::style::shadow_padding(scale) as f64;
-                    let inset = super::style::SCROLLBAR_INSET_DIP * scale;
-                    let width = super::style::SCROLLBAR_THUMB_DIP * scale;
-                    let right = bounds.right as f64 - shadow - inset;
-                    if let Some((top, height)) = super::style::scroll_thumb(
-                        shadow + inset,
-                        bounds.bottom as f64 - shadow - inset,
-                        (bounds.bottom - 2 * pad) as f64,
-                        render.max_offset as f64,
-                        render.offset as f64,
-                        super::style::SCROLLBAR_MIN_THUMB_DIP * scale,
-                    ) {
-                        let ink = if show.content.dark { [240, 240, 240] } else { [28, 28, 28] };
-                        surface.blend_capsule(
-                            (right - width, top, right, top + height),
-                            ink,
-                            super::style::SCROLLBAR_ALPHA * shown,
-                        );
-                    }
                 }
             }
             if dc.is_invalid() {
@@ -3235,6 +3250,53 @@ mod win {
                     assert!(popup.bottom <= work.3);
                     assert!(ui.render.lock().unwrap().max_offset > 0);
                 }
+            }
+        }
+
+        #[test]
+        fn native_long_text_scrolls_after_leave_and_keeps_pin_button_fixed() {
+            let fixture = LeaveFixture::new();
+            let (hwnd, ui) = (fixture.popup.0, &fixture.ui);
+            let owner = fixture.first.0.0 as isize;
+            let r = rect(fixture.first.0);
+            let (reply, mut commands) = tokio::sync::mpsc::channel(1);
+            let options = ScreenOptions {
+                item: Some(ItemPlacement { preferred_right: Some(true), ..Default::default() }),
+                actions: Some(super::super::ImageActions {
+                    pin: true, edit: false, reply, icon: |_, size| Some(vec![255; (size * size) as usize]),
+                }),
+                beside: None,
+            };
+            let body = "abcdef0123456789".repeat(700);
+            test_runtime::block_on(fixture.svc.request_with_options(
+                owner, 1.0, request("text", 2, &body), fixture.host.clone(),
+                Some([r.left, r.top, r.right, r.bottom]), options,
+            )).unwrap();
+            unsafe {
+                let _dispatcher = fixture.dispatcher();
+                let work = (r.left - 500, r.top - 80, r.right + 540, r.bottom + 200);
+                apply_with_cursor(hwnd, ui, |_| Some(CursorAnchor::new((r.left, r.top), work, 1.0)));
+                fixture.leave(owner, 3, false);
+                apply(hwnd, ui);
+                let popup = rect(hwnd);
+                let height = popup.bottom - popup.top;
+                let pin = {
+                    let render = ui.render.lock().unwrap();
+                    assert_eq!(render.shown.as_ref().unwrap().content.text.len(), body.len());
+                    assert!(render.max_offset > 60);
+                    let strip = render.strip.as_ref().unwrap();
+                    let x = render.pad + 14;
+                    let y = if strip.image.top == render.pad { height - x } else { x };
+                    let pin = POINT { x, y };
+                    assert_eq!(strip.hit(pin), Some("raishot-pin"));
+                    pin
+                };
+                SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(((-120i16 as u16) as usize) << 16), LPARAM(0));
+                assert_eq!(ui.render.lock().unwrap().offset, 60);
+                let point = LPARAM(((pin.y << 16) | pin.x) as isize);
+                SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), point);
+                SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), point);
+                assert_eq!(commands.try_recv().unwrap().key, "raishot-pin");
             }
         }
 

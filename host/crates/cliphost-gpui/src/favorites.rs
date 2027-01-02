@@ -978,7 +978,12 @@ pub struct NativeFavoritesView {
 
 // The favorites list uses the short object kind, unlike history and favorite details.
 fn raishot_image(item: &FavorItemDto) -> bool {
-    !item.is_folder && !item.id.is_empty() && item.kind == "Image"
+    !item.is_folder && !item.id.is_empty() && matches!(item.kind.as_str(), "Image" | "ImageClipItem")
+}
+
+fn pinnable_text(item: &FavorItemDto) -> bool {
+    !item.is_folder && !item.id.is_empty() && matches!(item.kind.as_str(),
+        "Text" | "Html" | "QQRichText" | "TextClipItem" | "HtmlClipItem" | "QQRichTextItem")
 }
 
 impl EventEmitter<FavoritesEvent> for NativeFavoritesView {}
@@ -1201,15 +1206,17 @@ impl NativeFavoritesView {
     ) {
         #[cfg(windows)]
         {
-            if !self.active
-                || !self.native_owner_enabled
-                || self.busy
-                || self.dialog.is_some()
-                || self.menu_lease.is_some()
-                || self.loading
-                || self.generation != generation
+            // A transient overlay or load must not permanently retire the
+            // controller retained by a still-visible row.
+            if !self.active || !self.native_owner_enabled || self.busy || self.loading
+                || self.dialog.is_some() || self.menu_lease.is_some() || self.native_dragging
+                || self.scrollbar_drag_active() || cx.has_active_drag()
+            {
+                event.suppress();
+                return;
+            }
+            if self.generation != generation
                 || self.native_session != session
-                || self.native_dragging
                 || !self
                     .visible
                     .get(index)
@@ -1225,29 +1232,34 @@ impl NativeFavoritesView {
                     .and_then(NativeInteractions::hover_owner)
             });
             let Some(owner) = owner else {
-                event.reject();
+                event.suppress();
                 return;
             };
-            let actions = (event.is_item_image() && raishot_image(&self.visible[index])).then(|| {
+            let pin_text = event.is_item_text() && pinnable_text(&self.visible[index]);
+            let actions = (pin_text || event.is_item_image() && raishot_image(&self.visible[index])).then(|| {
                 let view = cx.weak_entity();
                 let owner = Arc::downgrade(&owner);
                 let id = id.to_owned();
-                crate::hover::PreviewActions::new(
-                    self.raishot_available && self.host.image_pin_enabled(), self.raishot_available, cx,
-                    move |key, bounds, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            if !owner.upgrade().is_some_and(|owner| owner.is_current())
-                                || !this.active || !this.native_owner_enabled || this.loading
-                                || this.generation != generation || this.native_session != session
-                                || this.native_stamp != Some(this.host.native_clipboard_presentation_stamp())
-                                || !this.visible.get(index).is_some_and(|item| item.id == id)
-                            {
-                                return;
-                            }
-                            this.run_image_preview_action(id, key, bounds, cx);
-                        });
-                    },
-                )
+                let run = move |key: &'static str, bounds, cx: &mut gpui::App| {
+                    let _ = view.update(cx, |this, cx| {
+                        if !owner.upgrade().is_some_and(|owner| owner.is_current())
+                            || !this.active || !this.native_owner_enabled || this.loading
+                            || this.generation != generation || this.native_session != session
+                            || this.native_stamp != Some(this.host.native_clipboard_presentation_stamp())
+                            || !this.visible.get(index).is_some_and(|item| item.id == id)
+                        {
+                            return;
+                        }
+                        this.run_preview_action(id, key, bounds, cx);
+                    });
+                };
+                if pin_text {
+                    crate::hover::PreviewActions::text(cx, run)
+                } else {
+                    crate::hover::PreviewActions::new(
+                        self.raishot_available && self.host.image_pin_enabled(), self.raishot_available, cx, run,
+                    )
+                }
             });
             if let Err(error) = event.apply_list(owner, f64::from(window.scale_factor()), self.dark, None, actions) {
                 tracing::debug!(%error, "Hover preview request unavailable");
@@ -2655,14 +2667,21 @@ impl NativeFavoritesView {
     }
 
     #[cfg(windows)]
-    pub(crate) fn run_image_preview_action(&mut self, id: String, key: &'static str,
+    pub(crate) fn can_pin_text(&self, id: &str) -> bool {
+        self.presented_item(id).is_some_and(pinnable_text)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn run_preview_action(&mut self, id: String, key: &'static str,
                                           bounds: [i32; 4], cx: &mut Context<Self>) {
-        if !self.accepts_image_draft(&id, cx) || self.native_dragging
-            || self.scrollbar_drag_active() || cx.has_active_drag()
-        {
+        if self.native_dragging || self.scrollbar_drag_active() || cx.has_active_drag() {
             return;
         }
-        if matches!(key, "copy-only" | "raishot-pin" | "raishot-edit") {
+        if self.can_pin_text(&id) && self.actions_presented() && !self.busy
+            && self.dialog.is_none() && self.menu_lease.is_none() && matches!(key, "text-pin" | "copy-only")
+        {
+            self.run_menu_action(id, key, cx);
+        } else if self.accepts_image_draft(&id, cx) && matches!(key, "copy-only" | "raishot-pin" | "raishot-edit") {
             self.run_menu_action_at(id, key, Some(bounds), cx);
         }
     }
@@ -3426,6 +3445,7 @@ impl NativeFavoritesView {
         let is_folder = item.is_folder;
         let has_files = !item.file_paths.is_empty();
         let is_image = raishot_image(item);
+        let pin_text = pinnable_text(item);
         if self.active {
             if self.selected_path.last() != Some(&id) { self.selected_path = self.canonical_path(&id); }
             self.selected = id.clone();
@@ -3446,6 +3466,9 @@ impl NativeFavoritesView {
         ]);
         entries.push(MenuAction::row("rename", tr("重命名", "Rename")));
         entries.push(MenuAction::row("move", tr("移动到…", "Move to…")));
+        if pin_text {
+            entries.push(MenuAction::row("text-pin", tr("贴为文本悬浮窗", "Pin editable text")));
+        }
         if is_image {
             // Keep the open menu immutable; the next menu will use the new snapshot.
             self.refresh_raishot(cx);
@@ -3593,6 +3616,23 @@ impl NativeFavoritesView {
                 self.execute_item(id, None, cx);
             }
             "copy-only" => self.copy_item(id, None, cx),
+            "text-pin" if self.presented_item(&id).is_some_and(pinnable_text) => {
+                use crate::editor::TextPin;
+                let source = self.host.clone();
+                cx.spawn(async move |this, cx| {
+                    let body = cx.background_executor().spawn(async move {
+                        TextPin::load_favorite(&source, &id)
+                    }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Err(error) = body.and_then(|text| {
+                            TextPin::open(this.host.clone(), this.tokens.clone(), this.dark, text, cx)
+                        }) {
+                            this.error = Some(error);
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
             "edit" => cx.emit(FavoritesEvent::Edit(id)),
             "open-panel" => cx.emit(FavoritesEvent::OpenPanel(id)),
             #[cfg(windows)]
@@ -5847,6 +5887,27 @@ mod tests {
         first.action_icon = None;
         assert!(favorite_resource_projection(&first).is_none());
         assert!(load_favorite_action_icon(&host, &first, "#29313d").icons.is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn favorite_hover_uses_original_image_and_only_pins_text_records() {
+        let mut row = item("favorite-42", "", false);
+        for kind in ["Image", "ImageClipItem"] {
+            row.kind = kind.into();
+            let plan = favorite_hover_plan(&row);
+            assert!(matches!(plan.row_media, Some(crate::hover::Content::Image {
+                source: crate::hover::ImageSource::Favorite(ref id), ..
+            }) if id == &row.id));
+            assert!(!pinnable_text(&row));
+        }
+        for kind in ["Text", "Html", "QQRichText"] {
+            row.kind = kind.into();
+            assert!(pinnable_text(&row));
+            assert_eq!(favorite_hover_plan(&row).row, crate::hover::Content::FavoriteText(row.id.clone()));
+        }
+        row.is_folder = true;
+        assert!(!pinnable_text(&row));
     }
 
     #[test]

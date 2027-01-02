@@ -63,6 +63,12 @@ fn text_pin_windows_smoke() -> anyhow::Result<()> {
         .context("missing original ID")?
         .to_owned();
     let body = TextPin::load(&host, &id).map_err(anyhow::Error::msg)?;
+    let long_note = format!("{}末尾", "收藏正文".repeat(17_000));
+    let favorite = host.favor_add_text_items(&json!({ "text": long_note }))
+        .map_err(anyhow::Error::msg)?;
+    let favorite_id = favorite["createdIds"][0].as_str().context("missing favorite ID")?;
+    ensure!(TextPin::load_favorite(&host, favorite_id).map_err(anyhow::Error::msg)? == long_note,
+        "pinning a favorite must keep text beyond the hover preview limit");
     let tokens =
         DesignTokens::from_json(crate::preview::TOKENS_JSON).map_err(anyhow::Error::msg)?;
     let result = Arc::new(Mutex::new(None));

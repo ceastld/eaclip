@@ -80,6 +80,12 @@ pub(super) fn is_recording(item: &Item) -> bool {
 }
 
 fn image_path(item: &Item) -> Option<PathBuf> {
+    let path = image_location(item)?;
+    (!matches!(item.source, Source::Pin { .. }) || path.is_file()).then_some(path)
+}
+
+// Resolving a visible card must not stat or decode the file on the UI thread.
+pub(super) fn image_location(item: &Item) -> Option<PathBuf> {
     match &item.source {
         Source::Shot(entry) => Some(entry.path.clone()),
         Source::File(entry) => Some(entry.path.clone()),
@@ -88,8 +94,7 @@ fn image_path(item: &Item) -> Option<PathBuf> {
             text: false,
             ..
         } => crate::pin_workspace::asset_path(name)
-            .ok()
-            .filter(|path| path.is_file()),
+            .ok(),
         _ => None,
     }
 }
@@ -637,6 +642,10 @@ impl SettingsView {
 
     fn history_run_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         let items: Vec<Item> = self.history_chosen().into_iter().cloned().collect();
+        self.history_run_items(tool, items, cx);
+    }
+
+    pub(super) fn history_run_items(&mut self, tool: ToolId, items: Vec<Item>, cx: &mut Context<Self>) {
         let result: Result<String, String> = match tool {
             ToolId::View | ToolId::Gif => match items.first() {
                 Some(item) if is_recording(item) => {

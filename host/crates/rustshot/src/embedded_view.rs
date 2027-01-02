@@ -82,6 +82,19 @@ const ROUTES: &[Route] = &[
     Route::settings("toolbar", SettingsTab::Toolbar),
 ];
 
+/// The host decorates the painted card. Commands still belong to the gallery.
+pub type GalleryHover = Rc<dyn Fn(AnyElement, &str, usize, GalleryPreview) -> AnyElement>;
+
+pub enum GalleryPreview {
+    Text(String),
+    Video(std::path::PathBuf),
+    Image {
+        path: std::path::PathBuf,
+        can_pin: bool,
+        invoke: Rc<dyn Fn(&str, &mut App)>,
+    },
+}
+
 pub struct Workspace {
     view: Entity<SettingsView>,
     navigate: Option<Navigate>,
@@ -108,6 +121,10 @@ impl Workspace {
     ) {
         self.view
             .update(cx, |view, cx| view.configure_clipboard_gallery(range, cx));
+    }
+
+    pub fn set_gallery_hover(&self, hover: GalleryHover, cx: &mut App) {
+        self.view.update(cx, |view, _| view.set_gallery_hover(hover));
     }
 
     pub fn gallery_search(&self, cx: &mut App) -> AnyElement {
