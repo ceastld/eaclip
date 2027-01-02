@@ -6,6 +6,9 @@ use super::*;
 use cliphost_core::alinko::{Account, AccountState, Error as AccountError};
 use gpui::{Div, EventEmitter};
 
+#[path = "settings_cloud_profile.rs"]
+mod cloud_profile;
+
 #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
 #[path = "fusion_home.rs"]
 mod fusion_home;
@@ -47,6 +50,7 @@ pub(super) struct HomeSettingsPage {
     cloud_confirming: bool,
     cloud_saving: bool,
     cloud_error: Option<String>,
+    profile: cloud_profile::State,
     _account_watch: Option<Task<()>>,
     _watch: Task<()>,
 }
@@ -107,6 +111,7 @@ impl HomeSettingsPage {
                         this.cloud_confirming = false;
                         this.cloud_error = None;
                         this.cloud_status = Value::Null;
+                        this.profile = cloud_profile::State::default();
                         this.account_state = state;
                         if this.active {
                             this.refresh_cloud_status(cx);
@@ -124,6 +129,7 @@ impl HomeSettingsPage {
             cloud_confirming: false,
             cloud_saving: false,
             cloud_error: None,
+            profile: cloud_profile::State::default(),
             _account_watch: account_watch,
             status: host.main_host_state_dto(),
             host,
@@ -173,6 +179,7 @@ impl HomeSettingsPage {
         }
         self.active = active;
         self.cloud_confirming = false;
+        self.profile.review = None;
         if active {
             self.refresh_cloud_status(cx);
             cx.notify();
@@ -181,6 +188,7 @@ impl HomeSettingsPage {
 
     fn refresh_cloud_status(&mut self, cx: &mut Context<Self>) {
         if matches!(self.account_state, AccountState::SignedIn(_)) {
+            self.refresh_profile(cx);
             let status = self.host.account_favorites_status();
             if self.cloud_status != status {
                 self.cloud_status = status;
@@ -420,8 +428,8 @@ impl HomeSettingsPage {
                 actions = actions.child(button("alinko-login", tr("登录", "Sign in"), Account::sign_in)
                     .bg(accent).border_color(accent).text_color(color(&t.surface))
                     .tooltip(settings_help(tr(
-                        "可在浏览器中登录或用邮箱注册。登录后自动查找同账号设备，云端收藏和剪贴板同步可分别开启。",
-                        "Sign in or register by email in your browser to discover your devices. Favorites and clipboard sync are optional and independent."
+                        "可在浏览器中登录或用邮箱注册。登录后自动查找同账号设备，设置、收藏和剪贴板同步可分别开启。",
+                        "Sign in or register by email in your browser to discover your devices. You can enable settings, favorites and clipboard sync independently."
                     ).into(), t.clone())));
             }
             AccountState::WaitingForBrowser => {
@@ -733,6 +741,7 @@ impl Render for HomeSettingsPage {
         let top = top.child(self.workspace(geometry.content_width, &t, palette, cx));
         #[cfg(not(all(target_os = "macos", feature = "fusion")))]
         let top = top.child(self.cloud_card(&t, palette, cx));
+        let top = top.child(self.profile_card(&t, palette, cx));
         let page = rsx! { <div w_full min_w_0 flex_none flex flex_col gap={px(20.0)} text_color={color(&t.text)} /> }
             .child(top);
         #[cfg(not(all(any(windows, target_os = "macos"), feature = "fusion")))]

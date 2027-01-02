@@ -288,6 +288,8 @@ mod device_sync_tests;
 mod favorites_drag;
 #[path = "account_favorites.rs"]
 mod account_favorites;
+#[path = "account_settings.rs"]
+mod account_settings;
 #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
 #[path = "webdav_sync_host.rs"]
 mod webdav_sync_host;
@@ -340,6 +342,7 @@ pub struct HostState {
     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
     capture_settings: Arc<capture_settings::CaptureSettings>,
     account_favorites: Arc<account_favorites::Runtime>,
+    account_settings: Arc<account_settings::Runtime>,
     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
     webdav_operation: Arc<Mutex<()>>,
     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -1656,6 +1659,7 @@ impl HostState {
             #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
             capture_settings: Arc::new(capture_settings::CaptureSettings::load(&paths.configs)),
             account_favorites: Arc::default(),
+            account_settings: Arc::new(account_settings::Runtime::load(&paths.data_root)),
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
             webdav_operation: Arc::new(Mutex::new(())),
             #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2399,6 +2403,7 @@ impl HostState {
         #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
         let capture_settings = self.capture_settings.clone();
         let account_favorites = self.account_favorites.clone();
+        let account_settings = self.account_settings.clone();
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
         let webdav_operation = self.webdav_operation.clone();
         #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -2454,6 +2459,7 @@ impl HostState {
                     #[cfg(all(any(windows, target_os = "macos"), feature = "fusion"))]
                     capture_settings: capture_settings.clone(),
                     account_favorites: account_favorites.clone(),
+                    account_settings: account_settings.clone(),
                     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
                     webdav_operation: webdav_operation.clone(),
                     #[cfg(all(feature = "webdav-sync-dev", debug_assertions))]
@@ -4169,6 +4175,7 @@ impl HostState {
         }
         // Preloaded WebViews must observe persisted settings without a reload.
         self.push_event("clipConfigChanged", serde_json::to_value(&cfg).map_err(|e| e.to_string())?);
+        self.account_settings.changed.notify_one();
         Ok(())
     }
 
@@ -5604,6 +5611,7 @@ impl HostState {
                     event
                 };
                 self.push_event("clipConfigChanged", config_event);
+                self.account_settings.changed.notify_one();
                 // Saving unrelated settings in the temporary profile must not change Windows sign-in.
                 if (!paths.is_data_fallback() || launch_changed)
                     && self.require_external_effects("update sign-in registration").is_ok() {

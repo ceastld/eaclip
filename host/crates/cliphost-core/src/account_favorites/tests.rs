@@ -80,7 +80,7 @@ fn editor_opens_the_public_favorites_page_without_a_desktop_session() {
     );
 }
 
-struct Server(Child);
+pub(in crate::host) struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
         drop(self.0.stdin.take());
@@ -104,7 +104,7 @@ fn node() -> Command {
     cmd
 }
 
-fn service_fixture() -> (Server, u16, reqwest::header::HeaderValue) {
+pub(in crate::host) fn service_fixture() -> (Server, u16, reqwest::header::HeaderValue) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut server = Server(
         node()

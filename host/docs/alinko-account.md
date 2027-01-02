@@ -57,6 +57,24 @@ Alinko 主站向 EaClip 返回授权码时，在原有的「登录设备」列�
 rustup run 1.91.0 cargo test --locked -p cliphost-core --lib -- account_favorites webdav_favorites:: --include-ignored --test-threads=1
 ```
 
+## 桌面设置同步
+
+[设置任务](../crates/cliphost-core/src/account_settings.rs)由原生服务启动，独立于收藏、设备发现和剪贴板同步。只有用户在工作台确认启用后，才向账号域名的 `/betterclip/v1/favorites/grant` 申请 `settings:sync`。与收藏复用 HTTPS 入口，授权不可互换。主站服务为设置单独维护一份按账号加密的快照和单调版本号。网页编辑器不参与。
+
+### 存储和选项边界
+
+- 工作副本仍是 `GlobalConfig.json` 和 `ClipConfig.json`。沿用现有字段兼容和未知字段保留逻辑。全局外观以 GlobalConfig 为准，列表的显示模式由预设和自定义布局推导，迁移标记只写在本机。无需迁移旧目录。
+- [Profile](../crates/cliphost-core/src/account_settings/profile.rs)是固定的第 1 版协议，逐项提取并校验 26 项偏好。颜色规范化成 `#AARRGGBB`，悬停动作限内置编号。新配置字段默认不上传。可同步项见[设置说明](../../docs/settings.md#设置同步)。扩展前同步更新主站 `services/favorites/settings.mjs` 和回环测试，保留旧协议，禁止旧客户端覆盖新字段。
+- 数据根的 `account-settings.v1.json` 保存账号摘要、授权开关、上一次确认的快照和最近一次接收前的本机副本。没有访问令牌。不要把这份设备状态复制给新电脑。状态损坏时停止同步，保留原文件供检查。
+
+### 同步和恢复
+
+启用、登录和手动操作会唤醒任务。设置写入后等待 800 毫秒合并连续编辑，空闲时每 90 秒检查。每轮先读 `settings-read`。无共同基线时，版本 0 才创建云端快照，否则采用云端设置。有基线时逐字段比较，只有本机改过的字段才覆盖未变化的云端字段。相同字段发生冲突时保留已提交的云端值。完全相同则跳过写入。
+
+`settings-commit` 带上读取的版本。遇到 409 重新读取合并，单轮最多尝试三次。云端版本倒退、同版本内容不符、字段不兼容时拒绝覆盖。网络请求不占用设置锁。落盘前核对账号、授权代次和基线，保留请求期间新增的本机修改，下轮再发送。应用时与普通设置写入共用锁，配置和基线一起暂存，替换失败时按逆序回滚。保存后才更新内存并通知界面。暂停后可在工作台恢复上一次本机副本。
+
+从 `host/` 运行 `rustup run 1.91.0 cargo test --locked -p cliphost-core --lib -- account_settings --test-threads=1`。参照上方网页编辑测试配置 `ALINKO_FAVORITES_DIR` 并追加 `--include-ignored`，验证两台隔离宿主的首次同步、重启和跨端合并。
+
 ## 接入新的同步功能
 
 1. 原生业务模块从 `HostState::alinko()` 获取账号。未启用时返回 `None`。用 `Account::subscribe()` 获取当前状态并监听变化，只有 `AccountState::SignedIn` 可启动新任务。是否传输哪类数据还需用户独立开启。

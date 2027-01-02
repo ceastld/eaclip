@@ -480,6 +480,7 @@ impl NativeHost {
                 tasks.push(task);
                 if let Some(account) = host.alinko() {
                     tasks.push(runtime.spawn(host.as_ref().clone().run_account_favorites(account.clone())));
+                    tasks.push(runtime.spawn(host.as_ref().clone().run_account_settings(account.clone())));
                     tasks.push(runtime.spawn(host.as_ref().clone().run_account_devices(account)));
                 }
             }

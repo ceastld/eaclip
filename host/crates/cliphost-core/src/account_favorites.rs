@@ -21,7 +21,7 @@ mod events;
 mod merge;
 #[cfg(test)]
 #[path = "account_favorites/tests.rs"]
-mod tests;
+pub(super) mod tests;
 use client::{Client, Published};
 
 const PREFERENCE: &str = "account-favorites:binding:v1";
