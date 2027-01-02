@@ -1920,6 +1920,7 @@ pub struct SuperMenuWindow {
     active_value: Option<String>,
     keyboard_request: Option<NativeSuperMenuPasteRequest>,
     window_keys_bound: bool,
+    window_key_hover: window_keys::ButtonHover,
     window_key_editor: Option<window_keys::Editor>,
     native_key_request: Option<NativeSuperMenuPasteRequest>,
     value_commit_requests: HashMap<String, NativeSuperMenuPasteRequest>,
@@ -2056,6 +2057,7 @@ impl SuperMenuWindow {
             active_value: None,
             keyboard_request: None,
             window_keys_bound: false,
+            window_key_hover: Default::default(),
             window_key_editor: None,
             native_key_request: None,
             value_commit_requests: HashMap::new(),
@@ -2474,6 +2476,7 @@ impl SuperMenuWindow {
         self.prepared_category = None;
         self.text_focus_task = None;
         self.window_thumbs.clear();
+        self.window_key_hover = Default::default();
         self.window_key_editor = None;
         self.kill_confirm = None;
         self.settings_open = false;
@@ -4218,6 +4221,9 @@ impl SuperMenuWindow {
         let row_presentation = self.value_presentation;
         let row_entry = self.columns[index].entry;
         let hint_row = hint::Row { index, row, entry: row_entry };
+        let key_owner = (index == 0 && self.category == Category::Window)
+            .then(|| window_keys::process(node)).flatten();
+        let can_set_key = key_owner.is_some();
         let row_id = Rc::new(node["id"].clone());
         let event_key = row_key.clone();
         let event_node = move |menu: &Self| {
@@ -4317,6 +4323,9 @@ impl SuperMenuWindow {
                 }
                 if let Some(width) = &hover_width {
                     menu.hints.hover(hint::Target::Label(hint_row, width.get()), *hovered, window, cx);
+                }
+                if can_set_key && menu.window_key_hover.update(hint_row, *hovered) {
+                    cx.notify();
                 }
                 if !*hovered {
                     menu.cascade.leave(row_entry, row);
@@ -4543,15 +4552,15 @@ impl SuperMenuWindow {
             };
             item = item.child(boxed);
         }
-        if index == 0 && self.category == Category::Window {
-            if let Some(process) = window_keys::process(node) {
+        if let Some(process) = key_owner {
+            // Omit the button entirely so the title also gets its flex gap back.
+            if let Some(label) = self.window_key_hover.label(hint_row, self.window_key_label(process)) {
                 let checked_node = event_node.clone();
-                let label = self.window_key_label(process).unwrap_or("+").to_owned();
                 item = item.child(rsx! {
                     <div id={("window-key", row)} flex flex_none items_center justify_center
                         w={px(24.0)} h={px(20.0)} rounded={px(4.0)} border_1 border_color={color(&t.border)}
                         text_size={px(12.0)} text_color={color(&t.text_secondary)} cursor_pointer>
-                        {label}
+                        {label.to_owned()}
                     </div>
                 }.hover(move |style| style.bg(hover))
                     .on_hover(self.hint_button(Some(hint_row), tr("设置应用切换键", "Set app switch key"), cx))
@@ -4749,9 +4758,9 @@ impl SuperMenuWindow {
             let window_hint = if self.category != Category::Window || col.items.is_empty() {
                 None
             } else if index == 0 && self.state["style"]["windowActionsOnClick"] == true {
-                Some(tr("点 + 设切换键 · 右键操作和信息", "Set key with + · Right-click for actions and info"))
+                Some(tr("悬停后点 + 设切换键 · 右键操作和信息", "Hover for + to set a key · Right-click for actions and info"))
             } else if index == 0 {
-                Some(tr("点 + 设切换键 · 悬停操作 · 右键信息", "Set key with + · Hover for actions · Right-click for info"))
+                Some(tr("悬停看操作 · 点 + 设切换键 · 右键信息", "Hover for actions · Set key with + · Right-click for info"))
             } else if info_parent.is_some() && window_digits {
                 Some(tr("按数字键执行 · 点击信息复制", "Press a number · Click details to copy"))
             } else if window_digits {

@@ -409,7 +409,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 menu.state["anchorScreenY"] = json!(126.);
                 let anchor_y = menu.menu_anchor(viewport).1;
                 menu.columns = vec![Column::from_page("".into(), "children", anchor_y, &root)];
-                menu.state["style"]["windowSwitchKeys"] = json!({"S":"msedge", "6":"WeChat"});
+                menu.state["style"]["windowSwitchKeys"] = json!({"S":"msedge", "2":"WeChat"});
                 if scenario != "window-root" {
                     let (collection, page) = if scenario == "window-info" {
                         ("context-menu", info)
@@ -421,9 +421,13 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     // Simulate the binding for this isolated view without a system hook.
                     menu.window_keys_bound = menu.active_window_actions().is_some();
                     if scenario == "window-management" {
+                        // The first row opened this column. Keep the pointer off the real desktop.
+                        menu.window_key_hover.update(super::hint::Row {
+                            index: 0, row: 0, entry: menu.columns[0].entry,
+                        }, true);
                         ensure!(menu.category_tabs_enabled() == (menu.visible_categories.len() > 1
                             && menu.visible_categories.contains(&Category::Window)), "Category tab scope mismatch");
-                        ensure!(menu.handle_key("6", true, false, cx) && !menu.busy,
+                        ensure!(menu.handle_key("2", true, false, cx) && !menu.busy,
                             "Absent app must not fall through to Close");
                         ensure!(menu.handle_key("s", true, true, cx) && !menu.busy,
                             "Repeating a switch key must not dispatch");

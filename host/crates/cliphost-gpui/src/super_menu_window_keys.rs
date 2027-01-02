@@ -5,6 +5,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_hovered_unbound_row_needs_a_plus_button() {
+        let first = hint::Row { index: 0, row: 0, entry: 1 };
+        let second = hint::Row { row: 1, ..first };
+        let mut hover = ButtonHover::default();
+        assert_eq!(hover.label(first, None), None);
+        assert_eq!(hover.label(first, Some("C")), Some("C"));
+        assert!(hover.update(first, true));
+        assert_eq!(hover.label(first, None), Some("+"));
+        assert_eq!(hover.label(first, Some("C")), Some("C"));
+        assert!(hover.update(second, true));
+        assert!(!hover.update(first, false)); // A late leave must not hide the new button.
+        assert_eq!(hover.label(first, None), None);
+        assert_eq!(hover.label(second, None), Some("+"));
+        assert_eq!(hover.label(hint::Row { entry: 2, ..second }, None), None);
+        assert!(hover.update(second, false));
+        assert_eq!(hover.label(second, None), None);
+    }
+
+    #[test]
     fn window_switch_uses_only_live_list_rows_by_process() {
         let row = |process: &str, hwnd: i64| {
             json!({
@@ -25,6 +44,26 @@ mod tests {
         reopened["role"] = json!("window-group");
         rows.push(reopened);
         assert_eq!(target(&rows), Some(99));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ButtonHover(Option<hint::Row>);
+
+impl ButtonHover {
+    pub(super) fn update(&mut self, row: hint::Row, hovered: bool) -> bool {
+        if hovered {
+            self.0.replace(row) != Some(row)
+        } else if self.0 == Some(row) {
+            self.0 = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn label<'a>(&self, row: hint::Row, binding: Option<&'a str>) -> Option<&'a str> {
+        binding.or_else(|| (self.0 == Some(row)).then_some("+"))
     }
 }
 
