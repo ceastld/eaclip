@@ -149,23 +149,8 @@ impl HostState {
 
 #[cfg(all(windows, any(feature = "fusion", test)))]
 fn favorite_capture_session(dir: &std::path::Path, id: &str) -> Result<std::path::PathBuf, String> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetLongPathNameW};
-
-    // TEMP can contain an 8.3 username. Expand the existing directory before
-    // handing it to the worker so the PNG path matches the opened handle.
-    // Unlike canonicalize, this keeps links visible to the resource checks.
-    let wide: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut long = vec![0; 32768];
-    // SAFETY: wide is NUL-terminated and the output slice is writable.
-    let len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut long)) } as usize;
-    if len == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    if len >= long.len() {
-        return Err("resource_path_too_long".into());
-    }
-    let base = std::path::PathBuf::from(std::ffi::OsString::from_wide(&long[..len]));
+    // TEMP may use an 8.3 username. Pass the same expanded path to both processes.
+    let base = crate::windows_path::long_path(dir)?;
     Ok(base.join(format!("capture-{id}")))
 }
 
@@ -286,17 +271,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn favorite_capture_reads_png_with_short_temp_path() {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetShortPathNameW};
-
         let dir = tempfile::Builder::new().prefix("eaclip-favorite-").tempdir().unwrap();
-        let wide: Vec<_> = dir.path().as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut short = vec![0; 32768];
-        // SAFETY: wide is NUL-terminated and the output slice is writable.
-        let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut short)) } as usize;
-        assert!(len > 0 && len < short.len());
-        // Volumes with 8.3 names disabled return the original long path.
-        let alias = std::path::PathBuf::from(std::ffi::OsString::from_wide(&short[..len]));
+        let alias = crate::windows_path::short_path(dir.path()).unwrap();
         let session = favorite_capture_session(&alias, REQUEST).unwrap();
         fs::create_dir(&session).unwrap();
         let bytes = png(8);

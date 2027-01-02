@@ -4,6 +4,9 @@ mod favorite_image;
 mod favorite_text;
 #[path = "../../../shared/invocation.rs"]
 mod invocation;
+#[cfg(windows)]
+#[path = "../../../shared/windows_path.rs"]
+mod windows_path;
 mod options;
 #[cfg(windows)]
 mod windows;

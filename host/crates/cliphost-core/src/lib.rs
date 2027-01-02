@@ -127,6 +127,9 @@ pub mod text_actions;
 pub mod text_actions_ui;
 #[path = "../../../shared/invocation.rs"]
 pub mod invocation;
+#[cfg(windows)]
+#[path = "../../../shared/windows_path.rs"]
+mod windows_path;
 pub mod verb;
 pub mod vv_tab;
 pub mod win_v;

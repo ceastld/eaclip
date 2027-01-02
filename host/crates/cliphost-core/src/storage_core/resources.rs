@@ -49,6 +49,7 @@ impl LocatorBase {
 #[derive(Debug, Clone)]
 pub struct ResourceResolver {
     active_root: PathBuf,
+    root_spellings: Vec<PathBuf>,
     historical_roots: Vec<PathBuf>,
 }
 
@@ -84,6 +85,20 @@ impl ResourceResolver {
         if !metadata.is_dir() {
             return Err("resource_root_not_directory".into());
         }
+        #[cfg(not(windows))]
+        let root_spellings = vec![active_root.clone()];
+        #[cfg(windows)]
+        let root_spellings = {
+            let mut names = vec![active_root.clone()];
+            let long = absolute_lexical(&crate::windows_path::long_path(&active_root)?)?;
+            reject_cloud_components(&long)?;
+            if long != active_root { names.push(long); }
+            if let Ok(short) = crate::windows_path::short_path(&active_root) {
+                let short = absolute_lexical(&short)?;
+                if !names.contains(&short) { names.push(short); }
+            }
+            names
+        };
         let mut aliases: Vec<PathBuf> = Vec::new();
         for root in historical_roots {
             let spelling = root.to_string_lossy();
@@ -94,18 +109,19 @@ impl ResourceResolver {
             if root.parent().is_none() || root.file_name().is_none() {
                 return Err("resource_alias_volume_root_refused".into());
             }
-            if relative_beneath(&root, &active_root).is_some()
-                || relative_beneath(&active_root, &root).is_some()
-                || aliases.iter().any(|other| {
-                    relative_beneath(&root, other).is_some()
-                        || relative_beneath(other, &root).is_some()
-                })
-            {
+            if root_spellings.iter().chain(&aliases).any(|other| {
+                relative_beneath(&root, other).is_some()
+                    || relative_beneath(other, &root).is_some()
+            }) {
                 return Err("resource_alias_overlap".into());
             }
             aliases.push(root);
         }
-        Ok(Self { active_root, historical_roots: aliases })
+        Ok(Self {
+            active_root,
+            root_spellings,
+            historical_roots: aliases,
+        })
     }
 
     pub fn active_root(&self) -> &Path { &self.active_root }
@@ -124,9 +140,7 @@ impl ResourceResolver {
         let path = Path::new(value);
         let target = if path.is_absolute() {
             let absolute = absolute_lexical(path)?;
-            if let Some(relative) = relative_beneath(&absolute, &self.active_root) {
-                self.active_root.join(relative)
-            } else if let Some(relative) = self.historical_roots.iter()
+            if let Some(relative) = self.root_spellings.iter().chain(&self.historical_roots)
                 .find_map(|root| relative_beneath(&absolute, root))
             {
                 self.active_root.join(relative)
@@ -439,7 +453,7 @@ fn publish_with_collision(
     let io_directory = fs::canonicalize(&directory).map_err(io_error)?;
     if policy == PublicationPolicy::IsolatedLocal {
         let actual = absolute_lexical(&io_directory)?;
-        if relative_beneath(&actual, &directory).is_none_or(|remaining| !remaining.as_os_str().is_empty()) {
+        if !matches_existing_path(&actual, &directory)? {
             return Err("resource_destination_directory_changed".into());
         }
     }
@@ -667,6 +681,16 @@ fn checked_open(path: &Path, selected_root: Option<&Path>) -> Result<File, Strin
     Ok(file)
 }
 
+fn matches_existing_path(actual: &Path, expected: &Path) -> Result<bool, String> {
+    reject_cloud_components(actual)?;
+    let matches = |name: &Path| relative_beneath(actual, name)
+        .is_some_and(|remaining| remaining.as_os_str().is_empty());
+    #[cfg(windows)]
+    return Ok(crate::windows_path::matches_existing(expected, matches));
+    #[cfg(not(windows))]
+    Ok(matches(expected))
+}
+
 fn validate_opened_path(file: &File, expected: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -683,7 +707,7 @@ fn validate_opened_path(file: &File, expected: &Path) -> Result<(), String> {
             let actual = PathBuf::from(String::from_utf16(&buffer[..length as usize]).map_err(|_| "resource_path_encoding")?);
             let actual = absolute_lexical(&actual)?;
             let expected = absolute_lexical(expected)?;
-            if relative_beneath(&actual, &expected).is_none_or(|remaining| !remaining.as_os_str().is_empty()) {
+            if !matches_existing_path(&actual, &expected)? {
                 return Err("resource_opened_path_changed".into());
             }
             break;
@@ -705,6 +729,30 @@ mod tests {
             .join(".tmp/storage-core-resource-tests");
         fs::create_dir_all(&root).unwrap();
         tempfile::tempdir_in(root).unwrap()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn short_root_reads_pins_and_publishes_without_accepting_another_file() {
+        let temp = tempfile::Builder::new().prefix("eaclip-resource-root-").tempdir().unwrap();
+        let root = crate::windows_path::short_path(temp.path()).unwrap();
+        let file = temp.path().join("original image.png");
+        fs::write(&file, b"image").unwrap();
+        let short = crate::windows_path::short_path(&file).unwrap();
+        let opened = open_local_read_only(&short).unwrap();
+        let other = root.join("other.png");
+        fs::write(&other, b"other").unwrap();
+        assert!(validate_opened_path(&opened, &other).is_err());
+        drop(hold_local_directory(&root).unwrap());
+        let copied = publish_copy(&short, &root, "copy.png").unwrap();
+        assert_eq!(copied, root.join("copy.png"));
+        let resolver = ResourceResolver::new(&root, &[]).unwrap();
+        for path in [&copied, &file] {
+            assert_eq!(resolver.read_local(path.to_str().unwrap(), LocatorBase::Absolute).unwrap(), b"image");
+        }
+        let long = ResourceResolver::new(temp.path(), &[]).unwrap();
+        assert_eq!(long.read_local(short.to_str().unwrap(), LocatorBase::Absolute).unwrap(), b"image");
+        assert!(ResourceResolver::new(temp.path(), &[root]).is_err());
     }
 
     #[test]
@@ -783,6 +831,7 @@ mod tests {
         assert!(logical.as_os_str().to_string_lossy().encode_utf16().count() > 260);
         let published = publish_copy(&source, &directory, &name).unwrap();
         assert_eq!(published, logical);
+        assert_eq!(crate::windows_path::long_path(&published).unwrap(), logical);
         assert_eq!(fs::read(&published).unwrap(), b"long-path-source");
         let copied = publish_copy(&published, &temp.path().join("Image"), &name).unwrap();
         assert_eq!(copied.file_name().unwrap(), name.as_str());

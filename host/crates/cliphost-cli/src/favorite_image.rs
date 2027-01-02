@@ -148,16 +148,28 @@ fn open_png(path: &Path) -> Result<std::fs::File, crate::Failure> {
     }
     let actual = String::from_utf16(&name[..n]).map_err(invalid)?;
     validate_path(Path::new(&actual)).map_err(invalid)?;
-    let expected = path.to_str().unwrap().replace('/', "\\");
-    if !actual
-        .trim_start_matches(r"\\?\")
-        .eq_ignore_ascii_case(expected.trim_start_matches(r"\\?\"))
-    {
+    if !crate::windows_path::matches_existing(path, |candidate| {
+        candidate.to_str().is_some_and(|name| {
+            actual.trim_start_matches(r"\\?\")
+                .eq_ignore_ascii_case(name.replace('/', "\\").trim_start_matches(r"\\?\"))
+        })
+    }) {
         return Err(invalid(
             "Opened PNG path does not match the requested file.",
         ));
     }
     Ok(file)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn open_png_accepts_short_file_name() {
+    let path = std::env::temp_dir().join(format!("eaclip cli test {}.png", std::process::id()));
+    drop(std::fs::File::create_new(&path).unwrap());
+    let result = open_png(&crate::windows_path::short_path(&path).unwrap());
+    let error = result.err();
+    std::fs::remove_file(path).unwrap();
+    assert!(error.is_none(), "{error:?}");
 }
 
 #[cfg(any(windows, test))]

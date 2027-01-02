@@ -2,6 +2,9 @@
 //! is acquired once; later snapshots never reopen a caller-supplied path.
 
 use serde_json::Value;
+#[cfg(windows)]
+#[path = "../../../shared/windows_path.rs"]
+mod windows_path;
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{Seek, SeekFrom, Write},
@@ -292,7 +295,9 @@ fn validate_opened_path(file: &File, expected: &Path) -> Result<(), String> {
                 String::from_utf16(&buffer[..length as usize])
                     .map_err(|_| "CORE report opened path has invalid text")?,
             );
-            if !same_path(&local_absolute(&actual)?, &local_absolute(expected)?) {
+            let actual = local_absolute(&actual)?;
+            let expected = local_absolute(expected)?;
+            if !windows_path::matches_existing(&expected, |name| same_path(&actual, name)) {
                 return Err("CORE report path changed while opening".into());
             }
             break;
@@ -311,6 +316,14 @@ fn io_error(error: std::io::Error) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(windows)]
+    fn report_directory_pin_accepts_short_name() {
+        let dir = tempfile::Builder::new().prefix("eaclip-report-directory-").tempdir().unwrap();
+        let short = windows_path::short_path(dir.path()).unwrap();
+        drop(inspect_directory_route(&short).unwrap());
+    }
 
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))

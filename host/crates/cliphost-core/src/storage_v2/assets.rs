@@ -70,6 +70,7 @@ pub struct ArchiveSummary {
 
 pub struct AssetImporter {
     source_root: PathBuf,
+    source_spellings: Vec<PathBuf>,
     source_aliases: Vec<PathBuf>,
     destination_root: PathBuf,
     assets: BTreeMap<String, AssetMetadata>,
@@ -98,8 +99,17 @@ impl AssetImporter {
         if same_path(&source_root, &destination_root) || is_under(&source_root, &destination_root) {
             return Err("The candidate root overlaps the source root.".into());
         }
+        #[cfg(windows)]
+        let source_spellings = crate::windows_path::short_path(&source_root)
+            .into_iter()
+            .chain([source])
+            .filter(|path| !same_path(path, &source_root))
+            .collect();
+        #[cfg(not(windows))]
+        let source_spellings = Vec::new();
         Ok(Self {
             source_root,
+            source_spellings,
             source_aliases: Vec::new(),
             destination_root,
             assets: BTreeMap::new(),
@@ -200,14 +210,18 @@ impl AssetImporter {
                 return Ok(reference);
             }
         };
-        let source_relative: PathBuf = path
-            .components()
-            .skip(self.source_root.components().count())
-            .collect();
-        if super::protected_archive::is_sensitive_path(&source_relative) {
-            self.incomplete = true;
+        let root_depth = self.source_root.components().count();
+        let mut reject_sensitive = |name: &Path| {
+            let relative: PathBuf = name.components().skip(root_depth).collect();
+            if !super::protected_archive::is_sensitive_path(&relative) {
+                return false;
+            }
             reference.status = AssetStatus::Unresolved;
             reference.reason = Some("A sensitive source path cannot be imported as a public image asset; protected archival is required.".into());
+            true
+        };
+        if reject_sensitive(&path) {
+            self.incomplete = true;
             return Ok(reference);
         }
         let Some(metadata) = inspect_path(&path)? else {
@@ -223,7 +237,13 @@ impl AssetImporter {
                 path.display()
             ));
         }
-        let mut source = open_checked(&path, &self.source_root)?;
+        let (mut source, actual) = open_checked_with_path(&path, &self.source_root)?;
+        // An 8.3 alias can hide a protected directory name. Check the handle
+        // spelling as well, before reading even the image signature.
+        if reject_sensitive(&actual) {
+            self.incomplete = true;
+            return Ok(reference);
+        }
         let media_type = detect_media_type(&read_prefix(&mut source)?);
         if media_type == "application/octet-stream" {
             let (digest, size) = digest_file(&mut source)?;
@@ -505,9 +525,8 @@ impl AssetImporter {
             // root: strip components lexically and check only the joined clone.
             if relative_beneath(&original, &self.source_root).is_some() {
                 original
-            } else if let Some(relative) = self
-                .source_aliases
-                .iter()
+            } else if let Some(relative) = self.source_spellings.iter()
+                .chain(&self.source_aliases)
                 .find_map(|alias| relative_beneath(&original, alias))
             {
                 validate_relative(&relative)?;
@@ -858,6 +877,10 @@ fn enumerate_tree(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn open_checked(path: &Path, root: &Path) -> Result<File, String> {
+    open_checked_with_path(path, root).map(|(file, _)| file)
+}
+
+fn open_checked_with_path(path: &Path, root: &Path) -> Result<(File, PathBuf), String> {
     inspect_path(path)?.ok_or("An asset disappeared before it could be opened.")?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -878,8 +901,11 @@ fn open_checked(path: &Path, root: &Path) -> Result<File, String> {
     if !is_under(&opened_path, root) {
         return Err("Opened asset escaped its selected data root.".into());
     }
+    for part in opened_path.components() {
+        reject_cloud_directory_name(part.as_os_str())?;
+    }
     inspect_path(path)?.ok_or("An asset path disappeared after opening.")?;
-    Ok(file)
+    Ok((file, opened_path))
 }
 
 #[cfg(windows)]
@@ -1308,6 +1334,30 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(payload, original_payload);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn short_selected_source_accepts_its_own_absolute_locator() {
+        let source = tempfile::Builder::new().prefix("eaclip-source-root-").tempdir().unwrap();
+        let (_temp, _, destination) = fixture();
+        let short = crate::windows_path::short_path(source.path()).unwrap();
+        fs::create_dir(short.join("Image")).unwrap();
+        let path = short.join("Image").join("source.png");
+        fs::write(&path, picture(b"short root")).unwrap();
+        // The migration preflight already canonicalizes the selected directory.
+        let mut importer = AssetImporter::new(&fs::canonicalize(&short).unwrap(), &destination).unwrap();
+        let reference = importer.import_reference("history", "h", "image", 0, path.to_str().unwrap()).unwrap();
+        assert_eq!(reference.status, AssetStatus::Ready);
+        let protected = source.path().join("credentials");
+        fs::create_dir(&protected).unwrap();
+        let hidden = protected.join("private.png");
+        fs::write(&hidden, picture(b"protected fixture")).unwrap();
+        let alias = crate::windows_path::short_path(&hidden).unwrap();
+        let denied = importer.import_reference("history", "h", "image", 1, alias.to_str().unwrap()).unwrap();
+        assert_eq!(denied.status, AssetStatus::Unresolved);
+        assert!(denied.reason.unwrap().contains("sensitive"));
+        assert_eq!(importer.assets().count(), 1);
     }
 
     #[test]
