@@ -172,6 +172,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn built_in_themes_keep_text_and_surfaces_neutral() {
+        let data: Value = serde_json::from_str(TOKENS_JSON).unwrap();
+        for mode in ["light", "dark"] {
+            let theme = &data["themes"][mode];
+            for key in [
+                "background", "surface", "secondary", "tertiary", "text", "textSecondary",
+                "textMuted", "border", "borderSecondary", "selected", "hover", "tabActive",
+                "searchBackground", "titleActive", "scrollbarThumb", "neutralActive",
+            ] {
+                let hex = theme[key].as_str().unwrap().strip_prefix('#').unwrap();
+                assert_eq!(hex, hex[..2].repeat(3), "{mode}.{key}");
+            }
+        }
+    }
+
+    #[test]
     fn toolbar_menu_and_button_text_stays_readable_in_both_themes() {
         for light in [true, false] {
             let p = Palette::new(light);
