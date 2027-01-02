@@ -31,7 +31,7 @@ struct Ack {
 }
 
 impl Client {
-    async fn post(
+    pub(super) async fn post(
         &self,
         action: &str,
         grant: Option<&HeaderValue>,
@@ -57,7 +57,7 @@ impl Client {
             .map_err(|_| NETWORK)?;
         match response.status().as_u16() {
             200 => {}
-            409 if action == "settings-commit" => return Ok(None),
+            409 if action.ends_with("-commit") => return Ok(None),
             401 | 403 => return Err("设置同步授权已失效，稍后将重新获取。".into()),
             400 | 413 => return Err(INVALID.into()),
             _ => return Err(NETWORK.into()),
@@ -74,12 +74,7 @@ impl Client {
             .map_err(|_| INVALID.into())
     }
 
-    pub(super) async fn reconcile(
-        &self,
-        base: Option<&Snapshot>,
-        local: &Profile,
-    ) -> Result<Snapshot, String> {
-        local.validate()?;
+    pub(super) async fn authorize(&self) -> Result<HeaderValue, String> {
         let value = self
             .post("grant", None, json!({"scope":"settings:sync"}))
             .await?
@@ -87,9 +82,19 @@ impl Client {
         let grant: Grant = serde_json::from_value(value).map_err(|_| INVALID)?;
         let mut header = HeaderValue::from_str(&grant.grant).map_err(|_| INVALID)?;
         header.set_sensitive(true);
+        Ok(header)
+    }
+
+    pub(super) async fn reconcile(
+        &self,
+        header: &HeaderValue,
+        base: Option<&Snapshot>,
+        local: &Profile,
+    ) -> Result<Snapshot, String> {
+        local.validate()?;
         for _ in 0..3 {
             let value = self
-                .post("settings-read", Some(&header), json!({}))
+                .post("settings-read", Some(header), json!({}))
                 .await?
                 .ok_or(INVALID)?;
             let remote: Snapshot = serde_json::from_value(value).map_err(|_| INVALID)?;
@@ -111,7 +116,7 @@ impl Client {
                 return Ok(remote);
             }
             let data = json!({"baseVersion":remote.version,"settings":merged});
-            if let Some(value) = self.post("settings-commit", Some(&header), data).await? {
+            if let Some(value) = self.post("settings-commit", Some(header), data).await? {
                 let ack: Ack = serde_json::from_value(value).map_err(|_| INVALID)?;
                 if remote.version.checked_add(1) != Some(ack.version) {
                     return Err(INVALID.into());

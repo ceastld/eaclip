@@ -2161,16 +2161,22 @@ impl HostState {
             let inner = self.inner.lock();
             (inner.hotkeys.clone(), inner.config.use_win_v_shortcut)
         };
+        let statuses = self.register_global_hotkeys(&hotkeys, win_v);
+        self.install_global_hotkeys(&hotkeys, statuses);
+    }
+
+    fn register_global_hotkeys(&self, hotkeys: &GlobalHotkeys, win_v: bool) -> Vec<crate::global_hotkey::BindingStatus> {
         // Only omit disabled entries from registration. Keep the user's chords for reactivation.
         #[cfg(all(windows, feature = "fusion"))]
-        let hotkeys = if self.capture_enabled() {
-            hotkeys
-        } else {
-            GlobalHotkeys { capture_shortcuts: Default::default(), ..hotkeys }
+        let filtered;
+        #[cfg(all(windows, feature = "fusion"))]
+        let hotkeys = if self.capture_enabled() { hotkeys } else {
+            filtered = GlobalHotkeys { capture_shortcuts: Default::default(), ..hotkeys.clone() };
+            &filtered
         };
         let listener_ready = self.hotkey_listener.lock().is_some();
         let mut statuses =
-            crate::global_hotkey::plan_configured_bindings(&hotkeys, win_v, listener_ready);
+            crate::global_hotkey::plan_configured_bindings(hotkeys, win_v, listener_ready);
         if listener_ready {
             let natives = crate::global_hotkey::natives_to_register(&statuses);
             let results = self
@@ -2181,6 +2187,10 @@ impl HostState {
                 .unwrap_or_default();
             crate::global_hotkey::apply_win32_results(&mut statuses, &results);
         }
+        statuses
+    }
+
+    fn install_global_hotkeys(&self, hotkeys: &GlobalHotkeys, statuses: Vec<crate::global_hotkey::BindingStatus>) {
         let enabled = crate::global_hotkey::quick_paste_enabled(&statuses);
         let mut machine = match crate::global_hotkey::try_to_native(&hotkeys.hotkey_quick_paste)
         {
@@ -5668,20 +5678,7 @@ impl HostState {
                     }
                 }
                 let paths = self.inner.lock().paths.clone();
-                let mut files = vec![
-                    (paths.configs.join("QuickPasteConfig.json"), serde_json::to_value(&qp).map_err(|e| e.to_string())?),
-                    (paths.configs.join("GlobalHotkeys.json"), serde_json::to_value(&hotkeys).map_err(|e| e.to_string())?),
-                ];
-                if paths.configs.join("GlobalConfig.json").exists() {
-                    // C# stores these in GlobalConfig, not the Rust-only sidecar.
-                    let mut legacy = serde_json::to_value(&hotkeys).map_err(|e| e.to_string())?;
-                    if let Some(map) = legacy.as_object_mut() {
-                        if let Some(toggle) = map.remove("HotkeyShowClipboard") {
-                            map.insert("HotkeyClipToggle".into(), toggle);
-                        }
-                    }
-                    files.push((paths.configs.join("GlobalConfig.json"), legacy));
-                }
+                let mut files = shortcut_config_files(&paths.configs, &hotkeys, &qp)?;
                 if id == "trigger" {
                     // The editor groups triggers by task. Keep the menu as the
                     // sole owner of top-edge settings, in the same staged save.
@@ -5716,6 +5713,7 @@ impl HostState {
                 }
                 self.inner.lock().hotkeys = hotkeys.clone();
                 self.refresh_global_hotkeys();
+                self.account_settings.changed.notify_one();
                 let next_win_v = self.inner.lock().config.use_win_v_shortcut;
                 hotkey_changed = crate::global_hotkey::changes(
                     &prev_hotkeys, &hotkeys, prev_win_v, next_win_v, &id,
@@ -17862,6 +17860,25 @@ fn save_json(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()
 /// C# `ClipConfig` has no ClipMonitorOn; list/settings must not persist the live monitor flag.
 fn save_clip_config(path: &std::path::Path, cfg: &ClipConfigDto) -> Result<(), String> {
     save_json(path, &persisted_clip_config(cfg)?)
+}
+
+fn shortcut_config_files(configs: &std::path::Path, hotkeys: &GlobalHotkeys, qp: &settings_form::QuickPasteConfig)
+    -> Result<Vec<(std::path::PathBuf, Value)>, String> {
+    let mut legacy = serde_json::to_value(hotkeys).map_err(|e| e.to_string())?;
+    let mut files = vec![
+        (configs.join("QuickPasteConfig.json"), serde_json::to_value(qp).map_err(|e| e.to_string())?),
+        (configs.join("GlobalHotkeys.json"), legacy.clone()),
+    ];
+    if configs.join("GlobalConfig.json").exists() {
+        // C# stores these in GlobalConfig, not the Rust-only sidecar.
+        if let Some(map) = legacy.as_object_mut() {
+            if let Some(toggle) = map.remove("HotkeyShowClipboard") {
+                map.insert("HotkeyClipToggle".into(), toggle);
+            }
+        }
+        files.push((configs.join("GlobalConfig.json"), legacy));
+    }
+    Ok(files)
 }
 
 fn persisted_clip_config(cfg: &ClipConfigDto) -> Result<Value, String> {

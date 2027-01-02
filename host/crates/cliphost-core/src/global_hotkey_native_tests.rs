@@ -183,6 +183,18 @@ fn global_hotkey_private_desktop_event_pump() {
     let replace_ms = started.elapsed().as_millis();
     assert!(replace_ms < 1000);
     desktop.verify_current();
+    // A second owner on this unshown desktop blocks only F24. The listener
+    // must still register F23 and accept a later retry once F24 is released.
+    let reserved = 700;
+    assert_eq!(unsafe { register_one(Default::default(), reserved, MOD_NOREPEAT, 0x87) }, 0);
+    let pair = vec![
+        (HOTKEY_ID_CLIP_TOGGLE, MOD_NOREPEAT, 0x87),
+        (HOTKEY_ID_FAVOR_TOGGLE, MOD_NOREPEAT, 0x86),
+    ];
+    let partial = listener.replace_bindings(pair.clone());
+    unsafe { unregister_all(Default::default(), &mut vec![reserved]); }
+    assert_eq!(partial, vec![(HOTKEY_ID_CLIP_TOGGLE, ERROR_HOTKEY_ALREADY_REGISTERED), (HOTKEY_ID_FAVOR_TOGGLE, 0)]);
+    assert_eq!(listener.replace_bindings(pair), vec![(HOTKEY_ID_CLIP_TOGGLE, 0), (HOTKEY_ID_FAVOR_TOGGLE, 0)]);
     let hwnd = unsafe {
         FindWindowExW(HWND_MESSAGE, None, w!("ClipHostTauriGlobalHotkey"), None).unwrap()
     };

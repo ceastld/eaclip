@@ -18,6 +18,8 @@ use tokio::sync::{watch, Notify};
 mod client;
 #[path = "account_settings/profile.rs"]
 mod profile;
+#[path = "account_settings/shortcuts.rs"]
+mod shortcuts;
 #[cfg(test)]
 #[path = "account_settings/tests.rs"]
 mod tests;
@@ -52,6 +54,9 @@ struct Binding {
     enabled: bool,
     base: Option<Snapshot>,
     previous: Option<Profile>,
+    // Older confirmations explicitly excluded keyboard bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<shortcuts::State>,
 }
 
 #[derive(Default)]
@@ -126,6 +131,9 @@ impl HostState {
             "bound": binding.is_some(), "enabled": binding.is_some_and(|b| b.enabled),
             "initialized":binding.is_some_and(|b| b.base.is_some()),
             "canRestore":binding.is_some_and(|b| b.previous.is_some()),
+            "keysEnabled":binding.is_some_and(|b| b.keys.is_some()),
+            "keyConflicts":binding.and_then(|b| b.keys.as_ref()).map(shortcuts::State::issues),
+            "canRestoreKeys":binding.is_some_and(|b| b.keys.as_ref().is_some_and(|k| k.can_restore())),
             "running":state.running, "lastSync":state.last_sync, "error":state.error,
             "unreadable":state.unreadable
         })
@@ -152,23 +160,62 @@ impl HostState {
             enabled: false,
             base: None,
             previous: None,
+            keys: cfg!(windows).then(shortcuts::State::default),
         });
         let mut restore = None;
         match command {
             "enable" => binding.enabled = true,
             "disable" if binding.enabled => binding.enabled = false,
             "sync" if binding.enabled => {}
+            "enableKeys" if cfg!(windows) && binding.enabled && binding.keys.is_none() => {
+                binding.keys = Some(shortcuts::State::default());
+            }
+            "restoreKeys" if cfg!(windows) && !binding.enabled => {
+                shortcuts::restore(self, &mut binding)?;
+            }
             "restore" if !binding.enabled => {
                 restore = Some(binding.previous.take().ok_or(CHANGED)?);
             }
             _ => return Err(CHANGED.into()),
         }
         if command != "sync" {
-            self.save_account_settings(&binding, restore.as_ref())?;
+            if command != "restoreKeys" {
+                self.save_account_settings(&binding, restore.as_ref())?;
+            }
             state.generation = state.generation.wrapping_add(1);
             state.binding = Some(binding);
         }
         state.error.clear();
+        runtime.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn resolve_account_shortcut(
+        &self,
+        subject: &str,
+        key: &str,
+        retry: bool,
+    ) -> Result<(), String> {
+        let account = self.alinko().ok_or(CHANGED)?;
+        let sessions = account.subscribe();
+        let _settings = self.settings_operation.lock();
+        let AccountState::SignedIn(id) = &*sessions.borrow() else {
+            return Err(CHANGED.into());
+        };
+        let runtime = &self.account_settings;
+        let mut state = runtime.status.lock();
+        let mut binding = state.binding.clone().ok_or(CHANGED)?;
+        if !cfg!(windows)
+            || !binding.enabled
+            || id.subject != subject
+            || binding.scope != id.storage_key()
+        {
+            return Err(CHANGED.into());
+        }
+        binding.keys.as_mut().ok_or(CHANGED)?.resolve(key, retry)?;
+        self.save_account_settings(&binding, None)?;
+        state.binding = Some(binding);
+        state.generation = state.generation.wrapping_add(1);
         runtime.wake.notify_one();
         Ok(())
     }
@@ -295,6 +342,7 @@ struct Job {
     subject: String,
     generation: u64,
     base: Option<Snapshot>,
+    keys: Option<shortcuts::State>,
 }
 
 impl Job {
@@ -312,6 +360,11 @@ impl Job {
             .as_ref()
             .filter(|b| b.enabled && b.scope == id.storage_key())?;
         let base = binding.base.clone();
+        let keys = if cfg!(windows) {
+            binding.keys.clone()
+        } else {
+            None
+        };
         state.running = true;
         Some(Self {
             host: host.clone(),
@@ -319,6 +372,7 @@ impl Job {
             subject: id.subject.clone(),
             generation: state.generation,
             base,
+            keys,
         })
     }
 
@@ -347,13 +401,28 @@ impl Job {
 
     async fn transfer(self, client: &client::Client) -> Result<(), String> {
         let local = self.host.portable_settings()?;
-        let snapshot = client.reconcile(self.base.as_ref(), &local).await?;
-        tokio::task::spawn_blocking(move || self.finish(&local, snapshot))
+        let grant = client.authorize().await?;
+        let snapshot = client.reconcile(&grant, self.base.as_ref(), &local).await?;
+        let keys = match &self.keys {
+            Some(base) => Some(base.reconcile(&self.host, client, &grant).await),
+            None => None,
+        };
+        tokio::task::spawn_blocking(move || self.finish_all(&local, snapshot, keys))
             .await
             .map_err(|_| STORAGE)?
     }
 
+    #[cfg(test)]
     fn finish(&self, local: &Profile, snapshot: Snapshot) -> Result<(), String> {
+        self.finish_all(local, snapshot, None)
+    }
+
+    fn finish_all(
+        &self,
+        local: &Profile,
+        snapshot: Snapshot,
+        keys: Option<Result<shortcuts::Plan, String>>,
+    ) -> Result<(), String> {
         let host = &self.host;
         let _settings = host.settings_operation.lock();
         let AccountState::SignedIn(id) = &*self.sessions.borrow() else {
@@ -383,6 +452,10 @@ impl Job {
         binding.base = Some(snapshot);
         if state.binding.as_ref() != Some(&binding) || apply.is_some() {
             host.save_account_settings(&binding, apply)?;
+            state.binding = Some(binding.clone());
+        }
+        if let Some(plan) = keys {
+            plan?.apply(host, &mut binding)?;
             state.binding = Some(binding);
         }
         Ok(())

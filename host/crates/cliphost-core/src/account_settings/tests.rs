@@ -122,6 +122,25 @@ fn new_computer_takes_cloud_then_merges_disjoint_edits_including_resets() {
 }
 
 #[test]
+#[cfg(windows)]
+fn old_settings_consent_needs_explicit_shortcut_opt_in() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("account-settings.v1.json"),
+        json!({
+            "scope":identity("a").storage_key(),"enabled":true,"base":null,"previous":null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (host, _tx) = computer(root.path());
+    assert!(job(&host).keys.is_none());
+    assert!(host.account_settings_command("b", "enableKeys").is_err());
+    host.account_settings_command("a", "enableKeys").unwrap();
+    assert!(job(&host).keys.is_some());
+}
+
+#[test]
 fn pause_logout_and_account_change_revoke_pending_jobs() {
     let root = tempfile::tempdir().unwrap();
     let (host, tx) = computer(root.path());
@@ -206,6 +225,77 @@ fn broken_local_state_and_failed_writes_do_not_replace_preferences() {
     let runtime = Runtime::load(root.path());
     assert!(runtime.status.lock().unreadable);
     assert_eq!(std::fs::read(&file).unwrap(), b"invalid");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node.js 22 and ALINKO_FAVORITES_DIR"]
+#[cfg(windows)]
+async fn shortcut_round_trip_restores_disabled_keys_and_keeps_conflicts_local() {
+    let (_server, port, token) = super::super::account_favorites::tests::service_fixture();
+    let client = client::Client {
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        token,
+        origin: format!("http://127.0.0.1:{port}"),
+    };
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let (a, _ta) = computer(one.path());
+    let (b, _tb) = computer(two.path());
+    let edit = |host: &HostState, values: Value| {
+        host.settings_form_update(&json!({"configId":"trigger","values":values}))
+            .unwrap();
+    };
+    edit(
+        &a,
+        json!({"HotkeyClipToggle":"Ctrl+F8","HotkeySuperMenu":"","HotkeyQuickPaste":"Win+V",
+        "QuickPasteDeleteKey":"X","QuickPasteFifoKey":"","HotkeyCapture":"PrintScreen"}),
+    );
+    b.inner.lock().config.use_win_v_shortcut = true;
+    for host in [&a, &b] {
+        host.account_settings_command("a", "enable").unwrap();
+        job(host).transfer(&client).await.unwrap();
+    }
+    {
+        let inner = b.inner.lock();
+        assert_eq!(inner.hotkeys.hotkey_show_clipboard, "Ctrl+F8");
+        assert_eq!(inner.hotkeys.hotkey_super_menu, "");
+        assert_eq!(
+            inner.hotkeys.hotkey_quick_paste,
+            crate::global_hotkey::DEFAULT_QUICK_PASTE
+        );
+        assert!(inner.config.use_win_v_shortcut);
+        assert_eq!(inner.qp_config.action_keys.delete, "X");
+        assert!(!inner.qp_config.enable_fifo_shortcut);
+        #[cfg(feature = "fusion")]
+        assert_eq!(
+            inner.hotkeys.capture_shortcuts["HotkeyCapture"],
+            "PrintScreen"
+        );
+    }
+    let conflict = b.account_settings_status()["keyConflicts"].clone();
+    assert_eq!(conflict.as_array().unwrap().len(), 1);
+    assert_eq!(conflict[0]["key"], "HotkeyQuickPaste");
+    drop(b);
+    let (b, _tb) = computer(two.path());
+    job(&b).transfer(&client).await.unwrap();
+    assert_eq!(b.account_settings_status()["keyConflicts"], conflict);
+    assert_eq!(b.inner.lock().hotkeys.hotkey_show_clipboard, "Ctrl+F8");
+    edit(&b, json!({"HotkeyFavorToggle":"Ctrl+F6"}));
+    job(&b).transfer(&client).await.unwrap();
+    job(&a).transfer(&client).await.unwrap();
+    assert_eq!(a.inner.lock().hotkeys.hotkey_quick_paste, "Win+V");
+    assert_eq!(a.inner.lock().hotkeys.hotkey_favor_toggle, "Ctrl+F6");
+    b.resolve_account_shortcut("a", "HotkeyQuickPaste", true)
+        .unwrap();
+    job(&b).transfer(&client).await.unwrap();
+    assert_eq!(b.inner.lock().hotkeys.hotkey_quick_paste, "Win+V");
+    assert_eq!(b.account_settings_status()["keyConflicts"], json!([]));
+    b.account_settings_command("a", "disable").unwrap();
+    b.account_settings_command("a", "restoreKeys").unwrap();
+    assert_eq!(
+        b.inner.lock().hotkeys.hotkey_quick_paste,
+        crate::global_hotkey::DEFAULT_QUICK_PASTE
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

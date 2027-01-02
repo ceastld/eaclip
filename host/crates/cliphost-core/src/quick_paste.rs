@@ -273,7 +273,7 @@ impl QuickPasteKeys {
         }
     }
 
-    fn key_vk(index: usize, value: &str) -> Result<u32, String> {
+    pub(crate) fn key_vk(index: usize, value: &str) -> Result<u32, String> {
         use crate::i18n::tr;
         if value.trim().is_empty() { return Ok(0); }
         let Some((mods, vk)) = crate::global_hotkey::try_to_native(value) else {

@@ -235,7 +235,7 @@ fn main_page_search_schema(id: &str) -> Option<Value> {
         HOME_PAGE => (home_page_label(), json!([
             {"key":"alinko","label":tr("Alinko 账号", "Alinko account"),"description":"账号 登录 邮箱注册 登出 退出登录 身份 alinko account sign in sign out login register sign up"},
             {"key":"cloudFavorites","label":tr("云端收藏", "Cloud favorites"),"description":"云端收藏 云收藏 账号收藏 云存储 云端编辑器 浏览器编辑 容量 cloud favorites cloud storage cloud editor browser editor capacity"},
-            {"key":"cloudSettings","label":tr("设置同步", "Settings sync"),"description":"设置同步 换机 云端设置 恢复偏好 settings sync preferences restore"},
+            {"key":"cloudSettings","label":tr("设置同步", "Settings sync"),"description":"设置同步 换机 云端设置 恢复偏好 快捷键同步 同步快捷键 按键冲突 settings sync preferences restore shortcut sync"},
             {"key":"quickOpen","label":tr("快捷打开", "Quick open"),"description":"剪贴板 超级面板 超级菜单 书签 文件 窗口 收藏 clipboard panel super menu bookmarks"},
             {"key":"windowBehavior","label":tr("托盘与关闭", "Tray & close"),"description":"窗口行为 显示托盘图标 关闭主界面时 关闭行为 在后台运行 缩小到托盘 退出程序 show tray icon on close close behavior minimize to tray keep running background"},
             {"key":"runtime","label":tr("重启或退出 EaClip", "Restart or quit EaClip"),"description":"程序管理 重启程序 退出程序 重启 EaClip 退出 EaClip restart EaClip quit EaClip exit"}

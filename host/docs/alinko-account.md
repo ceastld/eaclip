@@ -75,6 +75,12 @@ rustup run 1.91.0 cargo test --locked -p cliphost-core --lib -- account_favorite
 
 从 `host/` 运行 `rustup run 1.91.0 cargo test --locked -p cliphost-core --lib -- account_settings --test-threads=1`。参照上方网页编辑测试配置 `ALINKO_FAVORITES_DIR` 并追加 `--include-ignored`，验证两台隔离宿主的首次同步、重启和跨端合并。
 
+### Windows 按键同步
+
+[快捷键同步](../crates/cliphost-core/src/account_settings/shortcuts.rs)使用同一轮的设置授权，单独访问 `settings-keys-read` 和 `settings-keys-commit`。按键快照和普通偏好的版本相互独立。旧授权没有 `keys`，需要用户在工作台选择加入。只发送内置键盘动作和便捷粘贴操作键的规范键名，空字符串表示明确解绑。系统 Win+V 接管、鼠标手势与脚本不参与。没有截图模块的构建保留已有的截图按键。
+
+每个动作分别记录上次云端值和本机实际值。被占用时保留原键，下一轮不会将它当作本机新修改。先按整组目标检查互换、重复、便捷粘贴主键和额外截图组合，再通过原生监听器注册。注册失败时撤下失败项，并重新检查其旧键占用。沿用触发设置的保存路径，批量写入按键、兼容配置和同步状态，写入失败恢复原绑定。冲突原因和还原副本只保存在本机。工作台可单项重试、保留本机或跳转修改。
+
 ## 接入新的同步功能
 
 1. 原生业务模块从 `HostState::alinko()` 获取账号。未启用时返回 `None`。用 `Account::subscribe()` 获取当前状态并监听变化，只有 `AccountState::SignedIn` 可启动新任务。是否传输哪类数据还需用户独立开启。
