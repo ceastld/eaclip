@@ -29,7 +29,7 @@
     "clip": [
       { "title": ["剪贴板分类", "Clipboard tabs"], "anchor": "history", "keys": ["ClipListTabMode", "FilterItems"] },
       { "title": ["历史记录", "History"], "anchor": "history", "keys": ["MaxItemSize", "ClipListSeparatePinnedUi", "ClearFilterWhileHide"] },
-      { "title": ["记录内容", "What to record"], "anchor": "copy", "aliases": "复制与通知 Copy & notifications", "keys": ["AllowDuplicateCopy", "IgnoreWhiteSpace", "CollectQuickerSteps"] },
+      { "title": ["记录内容", "What to record"], "anchor": "copy", "aliases": "复制与通知 Copy & notifications", "keys": ["AllowDuplicateCopy", "IgnoreWhiteSpace", "FetchBrowserOriginalImage", "CollectQuickerSteps"] },
       { "title": ["复制通知", "Copy notifications"], "anchor": "copy", "aliases": "复制与通知 Copy & notifications", "keys": ["ShowCopyMessage", "CopyToastPlacement"] },
       { "title": ["文本处理", "Text processing"], "anchor": "copy", "aliases": "内容处理 Content processing", "keys": ["SplitLinesMaxCount", "TextProcessExpresstion"] },
       { "title": ["粘贴操作", "Paste behavior"], "anchor": "paste", "keys": ["ClipListExecuteMode", "UsingNumberKeyToPaste"] },
@@ -83,6 +83,7 @@
     "ClipListTabMode": {"aliases": "分类图标 标签样式 仅图标 图标和文字 图文 分类栏显示 tab style icons only icon and text"},
     "FilterItems": {"aliases": "分类与置顶 分类管理 自定义分类 标签栏 添加分类 修改分类 重命名 排序 tabs filters tabs & pins"},
     "ShowCopyMessage": {"label": ["复制时显示提示", "Notify on copy"], "aliases": "复制通知 复制提示 弹窗 提醒 toast"},
+    "FetchBrowserOriginalImage": {"aliases": "浏览器 原图 图片下载 JPG JPEG WebP PNG ICC 色彩配置 browser original image"},
     "AllowDuplicateCopy": {"aliases": "去重 重复记录 duplicate"},
     "UseWinVShortcut": {"aliases": "win v winv win+v 系统剪贴板"},
     "ShowWindowLocation": {"aliases": "窗口位置 打开位置 显示位置 弹出位置 跟随鼠标"},

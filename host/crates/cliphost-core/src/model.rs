@@ -450,11 +450,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// C# `ImageComparer.GetPerceptualHash`: 8×8 luma vs average, `'1'`/`'0'`.
 pub fn perceptual_hash_png(png: &[u8]) -> Option<String> {
-    let img = image::load_from_memory(png).ok()?.to_rgba8();
+    perceptual_hash_pixels(&image::load_from_memory(png).ok()?.into_rgba8())
+}
+
+pub(crate) fn perceptual_hash_pixels(img: &image::RgbaImage) -> Option<String> {
     if img.width() == 0 || img.height() == 0 {
         return None;
     }
-    let small = image::imageops::resize(&img, 8, 8, image::imageops::FilterType::Triangle);
+    let small = image::imageops::resize(img, 8, 8, image::imageops::FilterType::Triangle);
     let mut gray = [0u8; 64];
     for (i, pixel) in small.pixels().enumerate() {
         if i >= 64 {

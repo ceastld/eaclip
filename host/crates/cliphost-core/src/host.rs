@@ -1534,6 +1534,7 @@ impl HostState {
         let monitor_on = Arc::new(AtomicBool::new(config.clip_monitor_on));
         let deferred_hidden = Arc::new(Mutex::new(HashSet::new()));
         let capture = CaptureHub::default();
+        capture.set_fetch_browser_original(config.fetch_browser_original_image);
         let blacklist = Arc::new(Mutex::new(config.black_list.clone()));
         let collect_quicker = Arc::new(AtomicBool::new(config.collect_quicker_steps));
         let ignore_ws = Arc::new(AtomicBool::new(config.ignore_white_space));
@@ -4117,6 +4118,7 @@ impl HostState {
                 cfg.clip_monitor_on = inner.config.clip_monitor_on;
             }
             *inner.blacklist.lock() = cfg.black_list.clone();
+            inner.capture.set_fetch_browser_original(cfg.fetch_browser_original_image);
             inner
                 .collect_quicker
                 .store(cfg.collect_quicker_steps, Ordering::Relaxed);
@@ -18223,6 +18225,9 @@ fn merge_config(cfg: &mut ClipConfigDto, params: &Value) {
     }
     if let Some(v) = take_bool(params, "ignoreWhiteSpace", "IgnoreWhiteSpace") {
         cfg.ignore_white_space = v;
+    }
+    if let Some(v) = take_bool(params, "fetchBrowserOriginalImage", "FetchBrowserOriginalImage") {
+        cfg.fetch_browser_original_image = v;
     }
     if let Some(v) = take_i32(params, "defaultPasteDelay", "DefaultPasteDelay") {
         cfg.default_paste_delay = v;

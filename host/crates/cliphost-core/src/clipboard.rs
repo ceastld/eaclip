@@ -22,6 +22,10 @@ pub(crate) mod image_identity_preparation;
 #[path = "clipboard_native_read.rs"]
 mod native_read;
 
+#[cfg(windows)]
+#[path = "clipboard_web_image.rs"]
+mod web_image;
+
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos_clipboard.rs"]
 mod macos_clipboard;
@@ -166,6 +170,7 @@ pub struct CaptureHub {
     #[cfg(target_os = "macos")]
     macos_devices: Arc<Mutex<std::sync::Weak<crate::clipboard_sync::SyncRuntime>>>,
     raw_enabled: Arc<AtomicBool>,
+    fetch_browser_original: Arc<AtomicBool>,
     on_error: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
@@ -183,6 +188,7 @@ impl Default for CaptureHub {
             #[cfg(target_os = "macos")]
             macos_devices: Arc::default(),
             raw_enabled: Arc::new(AtomicBool::new(false)),
+            fetch_browser_original: Arc::new(AtomicBool::new(false)),
             on_error: Arc::new(Mutex::new(None)),
         }
     }
@@ -286,6 +292,10 @@ impl CaptureHub {
         if let Some(cb) = cb {
             cb(item);
         }
+    }
+
+    pub(crate) fn set_fetch_browser_original(&self, enabled: bool) {
+        self.fetch_browser_original.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn set_raw_enabled(&self, enabled: bool) {
@@ -1378,6 +1388,8 @@ fn run_monitor(
     // Sample before registering, then check immediately to cover setup races.
     let mut last_seq = clipboard_sequence();
     let mut wake = monitor_wait::MonitorWait::new(&stop);
+    #[cfg(windows)]
+    let mut web_images = web_image::Downloader::default();
     let mut first_check = true;
     let mut retry_pending = false;
     let mut pending_copy = None;
@@ -1528,6 +1540,18 @@ fn run_monitor(
         if !monitored_kind_allowed(item.kind, collect_quicker.load(Ordering::Relaxed)) {
             continue;
         }
+        #[cfg(windows)]
+        let item = if item.kind == ClipKind::ImageClipItem
+            && hub.fetch_browser_original.load(Ordering::Relaxed)
+            && is_browser_process(&process_stem(&item.source_process_name))
+        {
+            let url = native_read::browser_image_url(&mut last_seq, &item.source_process_name);
+            web_images.prefer_original(item, url, || {
+                !stop.is_stopped() && monitor_on.load(Ordering::Relaxed)
+                    && hub.fetch_browser_original.load(Ordering::Relaxed)
+                    && clipboard_sequence() == last_seq
+            })
+        } else { item };
         let allow = allow_dup.load(Ordering::Relaxed);
         let hidden = deferred_hidden.lock().clone();
         persist_monitored_capture_with_notification(&store, &hub, &item, allow, &hidden, notification);
@@ -2082,6 +2106,12 @@ pub fn encode_dib_from_path(path: &str) -> Result<Vec<u8>, String> {
 
 pub(crate) fn encode_dib_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     encode_dib(image::load_from_memory(bytes).map_err(|e| e.to_string())?)
+}
+
+pub(crate) fn profiled_png(image: &image::DynamicImage, icc: &[u8]) -> Option<Vec<u8>> {
+    if !dib_png::is_rgb_profile(icc) { return None; }
+    let pixels = image.to_rgba8();
+    dib_png::encode(&pixels, pixels.width(), pixels.height(), true, DibColor::Icc(icc))
 }
 
 pub(crate) fn encode_dib(image: image::DynamicImage) -> Result<Vec<u8>, String> {

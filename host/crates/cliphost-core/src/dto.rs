@@ -225,6 +225,8 @@ pub struct ClipConfigDto {
     pub collect_quicker_steps: bool,
     #[serde(default, alias = "IgnoreWhiteSpace")]
     pub ignore_white_space: bool,
+    #[serde(default, alias = "FetchBrowserOriginalImage")]
+    pub fetch_browser_original_image: bool,
     #[serde(default, alias = "MaskSensitiveText")]
     pub mask_sensitive_text: bool,
     #[serde(default, alias = "DefaultPasteDelay")]
@@ -379,6 +381,7 @@ impl Default for ClipConfigDto {
             auto_scroll_to_top_idle_seconds: default_auto_scroll_to_top_idle_seconds(),
             collect_quicker_steps: true,
             ignore_white_space: false,
+            fetch_browser_original_image: false,
             mask_sensitive_text: false,
             default_paste_delay: 0,
             plain_text_paste_by_default: false,

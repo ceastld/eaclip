@@ -83,7 +83,7 @@ impl<'a> Color<'a> {
 
 // ICC headers and tag tables are big-endian. Check the envelope, not the
 // vendor-specific tag contents. Do not copy trailing bytes outside the profile.
-fn is_rgb_profile(data: &[u8]) -> bool {
+pub(super) fn is_rgb_profile(data: &[u8]) -> bool {
     if data.len() < 132 || &data[36..40] != b"acsp" || &data[16..20] != b"RGB " {
         return false;
     }

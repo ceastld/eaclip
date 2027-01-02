@@ -269,6 +269,43 @@ fn registered_png_and_v5_profiles_survive_owned_windows_memory() {
 }
 
 #[test]
+#[ignore = "requires an isolated private window station"]
+fn private_station_browser_image_metadata() {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    assert_eq!(std::env::var("CLIPHOST_RUN_PRIVATE_CLIPBOARD_TESTS").as_deref(), Ok("1"));
+    let station = private_station::PrivateStation::create().expect("Private clipboard required");
+    station.verify_current().unwrap();
+    struct ReaderCleanup;
+    impl Drop for ReaderCleanup { fn drop(&mut self) { release_reader_window(); } }
+    let _cleanup = ReaderCleanup;
+    let hwnd = reader_window().unwrap();
+    let source = process_name_and_class(hwnd).0;
+    assert!(!source.is_empty());
+    let html = crate::cf_html::build_clipboard_html(r#"<img src="https://img.example/p3.jpg"/>"#, None);
+    for blocked in [false, true] {
+        station.verify_current().unwrap();
+        let previous = clipboard_sequence();
+        unsafe {
+            OpenClipboard(hwnd).unwrap();
+            let _close = Close::new(None);
+            EmptyClipboard().unwrap();
+            publish(RegisterClipboardFormatW(&HSTRING::from(FMT_HTML)), html.as_bytes());
+            if blocked {
+                publish(RegisterClipboardFormatW(&HSTRING::from("CanUploadToCloudClipboard")), &0u32.to_le_bytes());
+            }
+        }
+        let seq = clipboard_sequence();
+        let read = |sequence, source| read_browser_image_url(&mut Session::new(false, Some(sequence)), source);
+        assert!(read(previous, &source).is_none());
+        assert!(read(seq, "wrong-owner.exe").is_none());
+        assert_eq!(read(seq, &source).as_ref().map(url::Url::as_str),
+            (!blocked).then_some("https://img.example/p3.jpg"));
+        let mut current = seq;
+        assert!(browser_image_url(&mut current, &source).is_none(), "own writes must be excluded");
+    }
+}
+
+#[test]
 #[ignore = "requires a private non-interactive window station and an isolated test process"]
 fn private_station_color_profile_capture() {
     use crate::clipboard::dib_tests::{v5, with_profile};

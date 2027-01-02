@@ -94,6 +94,12 @@ fn layout() -> &'static Layout {
         }) {
             list.keys.push("EnableDeleteShortcut".into());
         }
+        #[cfg(not(windows))]
+        if let Some(sections) = layout.sections.get_mut("clip") {
+            for section in sections {
+                section.keys.retain(|key| key != "FetchBrowserOriginalImage");
+            }
+        }
         #[cfg(target_os = "macos")]
         if let Some(tabs) = layout.sections.get_mut("clip").and_then(|sections| {
             sections.iter_mut().find(|s| s.keys.iter().any(|key| key == "ClipListTabMode"))
@@ -596,6 +602,8 @@ mod tests {
             ("排除应用", "BlackList"),
             ("字号", "ClipListFontSizePx"),
             ("去重", "AllowDuplicateCopy"),
+            #[cfg(windows)]
+            ("ICC", "FetchBrowserOriginalImage"),
             ("分类管理", "FilterItems"),
             ("仅图标", "ClipListTabMode"),
             ("图片右键菜单", "ImageMenuPin"),

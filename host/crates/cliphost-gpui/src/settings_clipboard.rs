@@ -30,6 +30,10 @@ pub(super) fn caption(key: &str) -> Option<&'static str> {
             "置顶记录不计入上限。确认调低上限后，超出的旧记录将永久删除。",
             "Pinned items don’t count. Lowering the limit asks before permanently deleting older items.",
         ),
+        "FetchBrowserOriginalImage" => tr(
+            "会直接访问图片网址，不携带浏览器 Cookie。下载失败时保留剪贴板图片。",
+            "Contacts the image URL without browser cookies. Keeps the clipboard image if the download fails.",
+        ),
         "AllowDuplicateCopy" => tr(
             "多次复制相同内容时，每次都保留一条记录。",
             "Keep a separate history item each time you copy the same content.",
@@ -74,6 +78,7 @@ pub(super) fn field_icon(key: &str) -> Option<&'static str> {
         "ClipListSeparatePinnedUi" => "pin",
         "ClearFilterWhileHide" | "IgnoreWhiteSpace" | "BlackList" => "filter",
         "AllowDuplicateCopy" => "copy",
+        "FetchBrowserOriginalImage" => "image",
         "CollectQuickerSteps" | "TextProcessExpresstion" => "code",
         "ShowCopyMessage" | "MaskSensitiveText" => "info",
         "CopyToastPlacement" | "DismissBehavior" => "layout-sidebar",

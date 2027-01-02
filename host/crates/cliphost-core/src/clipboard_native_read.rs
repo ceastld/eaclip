@@ -366,6 +366,30 @@ pub(super) fn snapshot(monitor_only: bool, expected: Option<u32>) -> Result<Clip
     Ok(ClipboardRead { snapshot: (!session.skipped).then_some(snapshot), sequence: session.sequence.unwrap_or_default() })
 }
 
+// Optional metadata must never invalidate an already captured bitmap. Bind it
+// to the same sequence and verify the publishing process as well as foreground.
+pub(super) fn browser_image_url(sequence: &mut u32, source: &str) -> Option<url::Url> {
+    let mut session = Session::new(true, Some(*sequence));
+    let result = read_browser_image_url(&mut session, source);
+    // Delayed rendering can advance the sequence even if parsing fails.
+    *sequence = session.sequence.unwrap_or(*sequence);
+    result
+}
+
+fn read_browser_image_url(session: &mut Session, source: &str) -> Option<url::Url> {
+    use windows::Win32::System::DataExchange::GetClipboardOwner;
+    let owner = session.copy(None, || {
+        if !clipboard_permission("CanUploadToCloudClipboard") { return None; }
+        unsafe { GetClipboardOwner().ok() }
+    }).ok().flatten().flatten()?;
+    if process_stem(&process_name_and_class(owner).0) != process_stem(source) {
+        return None;
+    }
+    let bytes = session.registered(FMT_HTML).ok()??;
+    if bytes.len() > 256 * 1024 { return None; }
+    web_image::image_url(&decode_cf_html_bytes(&bytes)?)
+}
+
 pub(super) fn text_bytes() -> Result<Option<Vec<u8>>, ClipboardReadFailure> {
     Session::new(false, None).standard(CF_UNICODETEXT)
 }

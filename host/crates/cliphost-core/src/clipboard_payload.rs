@@ -74,8 +74,13 @@ impl Payload {
                 // Keep the existing file-drop fallback if decoding fails. Read
                 // once so PNG and DIB represent the same file snapshot.
                 if let Ok(bytes) = std::fs::read(path) {
-                    if let Ok(dib) = clipboard::encode_dib_from_bytes(&bytes) {
+                    let bitmap = bitmap_and_profile(&bytes)
+                        .or_else(|| clipboard::encode_dib_from_bytes(&bytes).ok().map(|dib| (dib, None)));
+                    if let Some((dib, png)) = bitmap {
                         self.0.push((Format::Standard(8), dib));
+                        if let Some(png) = png {
+                            self.0.push((Format::Registered("PNG"), png));
+                        }
                     }
                     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                         self.0.push((Format::Registered("PNG"), bytes));
@@ -122,13 +127,30 @@ impl Payload {
 /// Decode one bounded local snapshot before OpenClipboard. Keep animations,
 /// inaccessible files and oversized images as the original file drop.
 fn static_bitmap(path: &Path) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    use crate::clipboard_sync::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
-    use image::{DynamicImage, ImageDecoder, ImageFormat};
-    use std::io::Cursor;
+    let bytes = crate::storage_core::resources::read_local_file_bounded(
+        path, crate::clipboard_sync::MAX_IMAGE_BYTES as u64,
+    ).ok()?;
+    let (dib, png) = bitmap_and_profile(&bytes)?;
+    Some((dib, if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some(bytes) } else { png }))
+}
 
-    let bytes = crate::storage_core::resources::read_local_file_bounded(path, MAX_IMAGE_BYTES as u64).ok()?;
-    let format = image::guess_format(&bytes).ok()?;
-    let input = Cursor::new(bytes.as_slice());
+// JPEG/WebP file drops keep the source bytes. Offer a tagged PNG as well
+// for consumers that paste pixels and cannot use the original file.
+fn bitmap_and_profile(bytes: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let format = image::guess_format(bytes).ok()?;
+    let mut decoder = static_decoder(bytes, format)?;
+    let profile = matches!(format, image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        .then(|| decoder.icc_profile().ok().flatten()).flatten();
+    let image = image::DynamicImage::from_decoder(decoder).ok()?;
+    let png = profile.and_then(|icc| clipboard::profiled_png(&image, &icc));
+    Some((clipboard::encode_dib(image).ok()?, png))
+}
+
+pub(crate) fn static_decoder(bytes: &[u8], format: image::ImageFormat) -> Option<Box<dyn image::ImageDecoder + '_>> {
+    use crate::clipboard_sync::MAX_IMAGE_PIXELS;
+    use image::{ImageDecoder, ImageFormat};
+    use std::io::Cursor;
+    let input = Cursor::new(bytes);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
     let mut decoder: Box<dyn ImageDecoder + '_> = match format {
@@ -148,10 +170,9 @@ fn static_bitmap(path: &Path) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         _ => return None,
     };
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS { return None; }
+    if !(1..=MAX_IMAGE_PIXELS).contains(&(u64::from(width) * u64::from(height))) { return None; }
     decoder.set_limits(limits).ok()?;
-    let dib = clipboard::encode_dib(DynamicImage::from_decoder(decoder).ok()?).ok()?;
-    Some((dib, (format == ImageFormat::Png).then_some(bytes)))
+    Some(decoder)
 }
 
 fn utf16(text: &str) -> Vec<u8> {
@@ -1355,6 +1376,28 @@ mod tests {
                 assert_eq!(payload.0.len(), 2);
             }
         }
+    }
+
+    #[test]
+    fn jpeg_paste_offers_png_with_the_original_rgb_profile() {
+        use image::{ImageDecoder, ImageEncoder};
+        let dir = isolated_payload_root();
+        let path = dir.path().join("original.jpg");
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder.encode_image(&image::RgbImage::new(3, 2)).unwrap();
+        std::fs::write(&path, &jpeg).unwrap();
+        for process in ["chrome.exe", "excel.exe"] {
+            let payload = record_payload(&image_record(&path), false, false, false, process).unwrap();
+            let png = bytes(&payload, Format::Registered("PNG"));
+            let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(png)).unwrap();
+            assert_eq!(decoder.icc_profile().unwrap().unwrap(), icc);
+            assert_eq!(bytes(&payload, Format::Standard(8)).len(), 40 + 3 * 2 * 4);
+            assert_eq!(payload.0.iter().any(|(fmt, _)| *fmt == Format::Standard(15)), process == "chrome.exe");
+        }
+        assert_eq!(std::fs::read(path).unwrap(), jpeg);
     }
 
     #[test]

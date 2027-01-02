@@ -13,6 +13,20 @@ fn fixture() -> (tempfile::TempDir, HostState) {
     (dir, host)
 }
 
+#[cfg(windows)]
+#[test]
+fn browser_original_image_is_opt_in_and_survives_reopen() {
+    let (_dir, host) = fixture();
+    assert_eq!(host.config_get()["fetchBrowserOriginalImage"], false);
+    host.settings_form_update(&json!({"configId":"clip","values":{"FetchBrowserOriginalImage":true}})).unwrap();
+    let paths = host.inner.lock().paths.clone();
+    drop(host);
+    let host = HostState::open(paths, 28965).unwrap();
+    assert_eq!(host.config_get()["fetchBrowserOriginalImage"], true);
+    host.settings_form_update(&json!({"configId":"clip","values":{"FetchBrowserOriginalImage":false}})).unwrap();
+    assert_eq!(host.config_get()["fetchBrowserOriginalImage"], false);
+}
+
 #[test]
 fn image_menu_form_saves_individual_choices_and_updates_the_live_menu() {
     use crate::image_menu::{Placement, TOOLS};

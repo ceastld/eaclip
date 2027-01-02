@@ -487,6 +487,17 @@ fn clip_fields(cfg: &ClipConfigDto, filters: &[crate::dto::ClipFilterItemDto]) -
             12,
             json!(cfg.ignore_white_space),
         ),
+        #[cfg(windows)]
+        field(
+            "FetchBrowserOriginalImage",
+            tr("复制网页图片时下载原图", "Download originals when copying web images"),
+            tr("复制单张图片时，EaClip 会直接访问图片网址，不携带浏览器 Cookie。下载失败时保留剪贴板图片。",
+               "EaClip contacts the image URL directly without browser cookies. If the download fails, it keeps the clipboard image."),
+            tr("复制", "Copy"),
+            "checkbox",
+            11,
+            json!(cfg.fetch_browser_original_image),
+        ),
         field(
             "TextProcessExpresstion",
             tr("预处理表达式", "Preprocess"),
@@ -1112,6 +1123,8 @@ mod tests {
                 "ShowCopyMessage",
                 "CopyToastPlacement",
                 "IgnoreWhiteSpace",
+                #[cfg(windows)]
+                "FetchBrowserOriginalImage",
                 "TextProcessExpresstion",
                 "DefaultPasteDelay",
                 "UseShiftInsertToPasteProc",
