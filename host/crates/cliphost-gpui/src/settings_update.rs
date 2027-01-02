@@ -16,6 +16,7 @@ mod schedule;
 
 // The current feed serves Windows x64 archives even for checks without installation.
 const IN_APP_UPDATES: bool = !cfg!(target_os = "macos");
+pub(super) const RELEASE_NOTES_ROUTE: &str = "/main/settings/about/release-notes";
 
 static UPDATE_RUNTIME: OnceLock<Arc<UpdateRuntime>> = OnceLock::new();
 
@@ -33,7 +34,10 @@ impl TitlebarUpdate {
 
     pub fn tooltip(&self) -> String {
         let hint = match (self.phase, self.percent) {
-            (UpdatePhase::Available, _) => tr("点击更新并重启", "Update and restart"),
+            (UpdatePhase::Available, _) => tr(
+                "查看说明并下载更新，完成后自动重启",
+                "View notes, download and restart automatically",
+            ),
             (UpdatePhase::Error, _) => tr("更新未完成，点击重试并重启", "Update failed. Retry and restart"),
             (UpdatePhase::Ready, _) => tr("正在准备重启…", "Preparing to restart…"),
             (UpdatePhase::Downloading, Some(percent)) => {
@@ -82,17 +86,33 @@ mod tests {
     fn release_notes_only_auto_expand_for_a_new_offer() {
         use UpdatePhase::*;
         let mut notes = NotesDisclosure::default();
-        notes.sync(Some("1.2.3"), UpToDate);
+        notes.sync(Some("1.2.3"), UpToDate, false);
         assert!(!notes.expanded);
-        notes.sync(Some("1.2.4"), Available);
+        notes.sync(Some("1.2.4"), Available, false);
         assert!(notes.expanded);
         notes.expanded = false;
         for phase in [Checking, Available, Downloading, Verifying, Error] {
-            notes.sync(Some("1.2.4"), phase);
+            notes.sync(Some("1.2.4"), phase, false);
             assert!(!notes.expanded);
         }
-        notes.sync(Some("1.2.5"), Available);
+        notes.sync(Some("1.2.5"), Available, false);
         assert!(notes.expanded);
+    }
+
+    #[test]
+    fn titlebar_reveals_notes_once_even_if_download_started_before_navigation() {
+        use UpdatePhase::*;
+        for phase in [Available, Downloading, Verifying, Ready, Installing, Error] {
+            let mut notes = NotesDisclosure::default();
+            notes.sync(Some("1.2.4"), phase, true);
+            assert!(notes.expanded);
+            notes.expanded = false;
+            notes.sync(Some("1.2.4"), phase, false);
+            assert!(!notes.expanded);
+            // Reusing an open window, including on retry, reveals the same version again.
+            notes.sync(Some("1.2.4"), phase, true);
+            assert!(notes.expanded);
+        }
     }
 
     #[test]
@@ -111,6 +131,10 @@ mod tests {
             release_notes: None,
         };
         assert!(update_status(Some(&snapshot), false, false).contains("2.0.0"));
+        snapshot.phase = UpdatePhase::Downloading;
+        let downloading = update_status(Some(&snapshot), false, false);
+        assert!(downloading.contains("2.0.0"));
+        assert!(downloading.contains(tr("自动重启", "restart automatically")));
         assert_eq!(update_status(Some(&snapshot), false, true), phase_label(UpdatePhase::Installing));
         let failed = update_status(Some(&snapshot), true, false);
         assert!(failed.contains(phase_label(UpdatePhase::Error)));
@@ -364,6 +388,11 @@ impl UpdateRuntime {
             UpdateAction::Apply => UpdatePhase::Downloading,
         });
         drop(state);
+        // Only a titlebar click supplies an expected version. Navigate after
+        // accepting that offer, before the worker starts. The route only shows UI.
+        if matches!(action, UpdateAction::Apply) && expected_version.is_some() {
+            host.show_web_route(RELEASE_NOTES_ROUTE);
+        }
         if automatic {
             tracing::debug!(target: "cliphost_gpui::updates", "Starting automatic update check");
         }
@@ -507,6 +536,7 @@ pub(super) struct UpdateSettingsPage {
     leave_locked: bool,
     release_notes: MarkdownView,
     notes: NotesDisclosure,
+    pending_update_anchor: Option<gpui::ScrollAnchor>,
     focus: HashMap<&'static str, FocusHandle>,
     tab_order: Vec<FocusHandle>,
     copied: Option<Task<()>>,
@@ -564,6 +594,7 @@ impl UpdateSettingsPage {
             leave_locked: false,
             release_notes: MarkdownView::default(),
             notes: NotesDisclosure::default(),
+            pending_update_anchor: None,
             focus: HashMap::new(),
             tab_order: Vec::new(),
             copied: None,
@@ -572,6 +603,11 @@ impl UpdateSettingsPage {
             auto_check_error: None,
             _watch: watch,
         }
+    }
+
+    pub(super) fn reveal_release_notes(&mut self, scroll: ScrollHandle, cx: &mut Context<Self>) {
+        self.pending_update_anchor = Some(gpui::ScrollAnchor::for_handle(scroll));
+        cx.notify();
     }
 
     pub(super) fn set_design_tokens(
@@ -678,11 +714,11 @@ struct NotesDisclosure {
 }
 
 impl NotesDisclosure {
-    fn sync(&mut self, version: Option<&str>, phase: UpdatePhase) {
+    fn sync(&mut self, version: Option<&str>, phase: UpdatePhase, reveal: bool) {
         // A recheck or progress tick must not override a user's choice.
-        if self.version.as_deref() != version {
+        if reveal || self.version.as_deref() != version {
             self.version = version.map(str::to_owned);
-            self.expanded = matches!(phase, UpdatePhase::Available);
+            self.expanded = reveal || matches!(phase, UpdatePhase::Available);
         }
     }
 }
@@ -1119,7 +1155,12 @@ fn update_status(snapshot: Option<&UpdateSnapshot>, error: bool, awaiting_exit: 
     let status = phase_label(snapshot.phase);
     match (&snapshot.latest_version, snapshot.phase) {
         (Some(version), UpdatePhase::Available) => format!("{status} {version}"),
-        (Some(version), UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Ready) => {
+        (Some(version), UpdatePhase::Downloading) => format!(
+            "{} {version}{}",
+            tr("正在下载", "Downloading"),
+            tr("，完成后自动重启", ". EaClip will restart automatically."),
+        ),
+        (Some(version), UpdatePhase::Verifying | UpdatePhase::Ready) => {
             format!("{status} · {version}")
         }
         _ => status.to_owned(),
@@ -1320,8 +1361,14 @@ impl Render for UpdateSettingsPage {
 
         self.release_notes
             .set_source(snapshot.as_ref().and_then(|s| s.release_notes.as_deref()).unwrap_or_default(), cx);
+        let anchor = self.pending_update_anchor.take();
         if let Some(snapshot) = &snapshot {
-            self.notes.sync(snapshot.latest_version.as_deref(), snapshot.phase);
+            self.notes.sync(snapshot.latest_version.as_deref(), snapshot.phase, anchor.is_some());
+        }
+        if let Some(anchor) = &anchor {
+            // Measure the card with the notes expanded before positioning it.
+            anchor.scroll_to(window, cx);
+            window.request_animation_frame();
         }
         let install_path = snapshot.as_ref().map(|s| s.install_path.clone()).unwrap_or_else(|| {
             self.runtime.executable.parent().unwrap_or(&self.runtime.executable).to_path_buf()
@@ -1340,7 +1387,9 @@ impl Render for UpdateSettingsPage {
             support_rows.push(view.auto_check(awaiting_exit));
         }
         support_rows.extend([view.guide(), view.feedback()]);
-        let support = widgets::card(support_rows, s, p);
+        let support = widgets::card(support_rows, s, p)
+            .id("settings-update-card")
+            .anchor_scroll(anchor);
         let note = if IN_APP_UPDATES {
             tr(
                 "更新不会更改历史、收藏和设置的存放位置。",

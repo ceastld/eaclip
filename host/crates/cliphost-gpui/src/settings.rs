@@ -7208,6 +7208,13 @@ impl SettingsWindow {
             if settings_page_id(&page) != self.active {
                 return;
             }
+            if route == updates::RELEASE_NOTES_ROUTE {
+                if let Some(page) = &self.update_page {
+                    smooth_wheel::cancel_glide("settings-content", cx);
+                    page.update(cx, |page, cx| page.reveal_release_notes(self.scroll.clone(), cx));
+                }
+                return;
+            }
             if page == SYSTEM_PAGE {
                 self.pending_system_anchor = true;
                 self.maybe_scroll_to_system(cx);
@@ -8627,7 +8634,7 @@ mod tests {
 
     #[test]
     fn about_update_routes_and_search_use_dedicated_page_metadata() {
-        for route in ["/main/settings/about", "/settings/ABOUT?from=tray"] {
+        for route in ["/main/settings/about", "/settings/ABOUT?from=tray", updates::RELEASE_NOTES_ROUTE] {
             assert_eq!(settings_page_from_route(route).as_deref(), Some(UPDATE_PAGE));
         }
         let schema = updates::search_schema();
