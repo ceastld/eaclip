@@ -127,6 +127,12 @@ pub(super) fn eligible(node: &Value) -> bool {
         )
 }
 
+// The dwell timer can expire after the child opened. Check the live branch
+// at paint time, including when a nested menu opens back towards the left.
+fn expanded_path(node: &Value, next: Option<&Column>) -> bool {
+    next.is_some_and(|col| node["id"] == col.parent && window_titles::file_path(node).is_some())
+}
+
 fn hint_text(node: &Value, clipped: bool) -> Option<String> {
     if !eligible(node) {
         return None;
@@ -261,6 +267,9 @@ impl SuperMenuWindow {
             Target::Button(_, label) => return Some(label.into()),
             Target::Label(_, width) => width,
         };
+        if expanded_path(node, self.columns.get(row.index + 1)) {
+            return None;
+        }
         if self.file_preview_enabled
             && self.file_preview_owner.is_some()
             && file_preview::content_for_node(node).is_some()
@@ -378,6 +387,20 @@ mod tests {
         assert!(moved(at, point(px(108.), px(200.))));
         assert!(moved(at, point(px(100.), px(190.))));
         assert!(DWELL >= Duration::from_millis(850));
+    }
+
+    #[test]
+    fn hide_only_the_path_owning_the_open_branch() {
+        let folder = |id: &str| json!({"id":id,"role":"file","title":"输出",
+            "payload":{"path":format!("D:/项目/{id}/输出"),"isDirectory":true}});
+        let parent = folder("a");
+        let sibling = folder("b");
+        let child = Column::from_page("a".into(), "children", 0., &Value::Null);
+        assert!(!expanded_path(&parent, None));
+        assert!(expanded_path(&parent, Some(&child)));
+        assert!(!expanded_path(&sibling, Some(&child)));
+        assert!(!expanded_path(&json!({"id":"a","role":"window-copy"}), Some(&child)));
+        assert_eq!(hint_text(&parent, false).as_deref(), Some("D:/项目/a/输出"));
     }
 
     #[test]
