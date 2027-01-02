@@ -405,8 +405,12 @@ fn prepare_background(
     } else {
         let raster = if frosted {
             frost_raster(&decoded)
-        } else {
+        } else if decoded.width().max(decoded.height()) > MAX_RASTER_EDGE {
             decoded.thumbnail(MAX_RASTER_EDGE, MAX_RASTER_EDGE)
+        } else {
+            // thumbnail() also enlarges small images. Let the view fit the
+            // original raster instead of encoding a full-size wallpaper.
+            decoded
         };
         let mut encoded = Cursor::new(Vec::new());
         raster
@@ -861,6 +865,20 @@ mod tests {
         };
         assert_eq!(id(&first), id(&prepare(&[10, 220])));
         assert_ne!(id(&first), id(&prepare(&[10])));
+    }
+
+    #[test]
+    fn sharp_background_preserves_small_rasters_and_rejects_bad_inputs() {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(64, 32)
+            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let prepared = prepare_background("small", false, bytes.into_inner()).unwrap();
+        let decoded = image::load_from_memory(&prepared.image.bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 32));
+        for frost in [false, true] {
+            assert!(matches!(prepare_background("invalid", frost, vec![0; 64]),
+                Err(BackgroundError::DecodeFailed)));
+        }
     }
 
     #[test]
