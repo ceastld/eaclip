@@ -218,7 +218,7 @@ impl NativeHost {
             initial_claim,
             || {
                 prepare_startup_paths(&options, || {
-                    AppPaths::resolve().map_err(|error| error.to_string())
+                    AppPaths::resolve_for_primary_instance().map_err(|error| error.to_string())
                 })
             },
             |global_config| {

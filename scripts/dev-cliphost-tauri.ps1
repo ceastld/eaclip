@@ -16,13 +16,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Install the project toolchain: rustup toolchai
 $env:RUSTC = $taskPinnedRustc.Trim()
 
 $env:INTELLITOOLS_CLIPHOST_TAURI_PORT = "$Port"
-$env:BETTERCLIP_TAURI_DATA_ROOT = if ($env:BETTERCLIP_TAURI_DATA_ROOT) {
-    $env:BETTERCLIP_TAURI_DATA_ROOT
+if ($env:BETTERCLIP_TAURI_DATA_ROOT) {
+    Write-Host "ClipHost Tauri data: $($env:BETTERCLIP_TAURI_DATA_ROOT)"
 } else {
-    Join-Path $env:LOCALAPPDATA 'BetterClipTauri'
+    Write-Host 'ClipHost Tauri uses the saved EaClip data location.'
 }
-
-Write-Host "ClipHost Tauri data: $($env:BETTERCLIP_TAURI_DATA_ROOT)"
 Write-Host "ClipHost Tauri port: $Port"
 
 Set-Location $HostRoot

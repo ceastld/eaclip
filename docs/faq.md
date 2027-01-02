@@ -151,8 +151,8 @@
 ### 启动失败或闪退
 
 1. 出现错误框时，先按 `Ctrl+C` 复制错误信息，记下诊断日志位置和出错时间。
-2. 双击程序目录里的 `Start-ClipHostDiagnostics.cmd`。如果安装时未更改路径，目录通常是 `%LOCALAPPDATA%\Programs\ClipHostRust`。便携版请打开解压后的目录。已有 EaClip 进程在运行时，诊断只采集现况，不会重启或结束它。
-3. 在文件资源管理器地址栏粘贴 `%LOCALAPPDATA%\ClipHostRust\diagnostics`，按 `Enter` 找到新生成的诊断报告。程序还能打开时，也可在 **数据管理 → 维护 → 运行日志** 里点 **查看最新**。
+2. 双击程序目录里的 `Start-ClipHostDiagnostics.cmd`。新安装通常在 `%LOCALAPPDATA%\Programs\EaClip`，升级用户也可检查 `%LOCALAPPDATA%\Programs\ClipHostRust`。便携版请打开解压后的目录。已有 EaClip 进程在运行时，诊断只采集现况，不会重启或结束它。
+3. 在文件资源管理器地址栏粘贴 `%LOCALAPPDATA%\EaClip\diagnostics`，按 `Enter` 找到新生成的诊断报告。升级时的启动日志也可能在 `%LOCALAPPDATA%\ClipHostRust\diagnostics`。程序还能打开时，也可在 **数据管理 → 维护 → 运行日志** 里点 **查看最新**。
 
 诊断结果保存在本机，不会自动上传。日志可能含有本机路径，分享前请检查并移除个人信息。
 

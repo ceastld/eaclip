@@ -24,8 +24,9 @@ if ($null -ne (Get-TestStartup)) { throw 'Existing EaClip startup registration.'
 $menu = [Environment]::GetFolderPath('Programs')
 $link = Join-Path $menu 'EaClip.lnk'
 $oldLink = Join-Path $menu 'EaClip 融合版.lnk'
-$default = Join-Path $env:LOCALAPPDATA 'Programs\ClipHostRust'
-foreach ($path in @($official, $former, $default, $link, $oldLink)) {
+$default = Join-Path $env:LOCALAPPDATA 'Programs\EaClip'
+$legacy = Join-Path $env:LOCALAPPDATA 'Programs\ClipHostRust'
+foreach ($path in @($official, $former, $default, $legacy, $link, $oldLink)) {
     if (Test-Path -LiteralPath $path) { throw "Existing installation or shortcut at $path" }
 }
 if (Get-Process -Name cliphost-app -ErrorAction SilentlyContinue) { throw 'EaClip already running.' }
@@ -119,7 +120,7 @@ function Assert-Installation([string]$Key, [string]$Directory) {
 }
 
 function Uninstall-TestCopy([string]$Directory, [string]$Key) {
-    if ($Directory -notin @($default, $currentDir, $formerDir) -or
+    if ($Directory -notin @($default, $legacy, $currentDir, $formerDir) -or
         (Get-ItemProperty -LiteralPath $Key).'Inno Setup: App Path' -ine $Directory) { throw 'Unexpected uninstall target.' }
     Invoke-SetupProcess (Join-Path $Directory 'unins000.exe')
     if ((Test-Path -LiteralPath $Key) -or (Test-Path -LiteralPath (Join-Path $Directory 'cliphost-app.exe'))) {
@@ -130,6 +131,10 @@ function Uninstall-TestCopy([string]$Directory, [string]$Key) {
 Assert-Installation $official $default
 if ($null -ne (Get-TestStartup)) { throw 'New install enabled startup.' }
 Uninstall-TestCopy $default $official
+Install-PreviousVersion 'eaclip.ClipHostRust' 'EaClip' $legacy
+Assert-Installation $official $legacy
+if (Test-Path -LiteralPath (Join-Path $default 'cliphost-app.exe')) { throw 'Upgrade created a second installation.' }
+Uninstall-TestCopy $legacy $official
 Install-PreviousVersion 'eaclip.ClipHostRust' 'EaClip' $currentDir
 Assert-Installation $official $currentDir
 

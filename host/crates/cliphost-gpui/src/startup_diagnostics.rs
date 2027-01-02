@@ -197,8 +197,39 @@ fn default_log_allowed(
 
 fn default_directory(local_application_data: Option<OsString>) -> Option<PathBuf> {
     let root = PathBuf::from(local_application_data?);
-    root.is_absolute()
-        .then(|| root.join("ClipHostRust").join("diagnostics"))
+    if !root.is_absolute() {
+        return None;
+    }
+    // Logging starts before the singleton. Don't create the destination of
+    // the first-run directory rename before the winning process can claim it.
+    let current = root.join("EaClip");
+    let legacy = root.join("ClipHostRust").join("diagnostics");
+    if !current.exists() && root.join("BetterClipTauri/userdata.db").exists() {
+        return Some(legacy);
+    }
+    Some(current.join("diagnostics"))
+}
+
+#[cfg(windows)]
+fn reuse_previous_reports(directory: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    let Some(parent) = directory.parent() else { return };
+    if parent.file_name() != Some(std::ffi::OsStr::new("EaClip")) || directory.exists() {
+        return;
+    }
+    let Some(local) = parent.parent() else { return };
+    let previous = local.join("ClipHostRust");
+    let reports = previous.join("diagnostics");
+    let plain = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m|
+        m.is_dir() && m.file_attributes() & 0x441400 == 0);
+    if plain(&previous) && plain(&reports)
+        && !reports.join("userdata.db").exists()
+        && !reports.join("application-data-root.json").exists()
+        && fs::create_dir_all(parent).is_ok()
+        && plain(parent) && fs::rename(&reports, directory).is_ok()
+    {
+        let _ = fs::remove_dir(previous); // only if empty
+    }
 }
 
 fn is_startup_log(name: &str) -> bool {
@@ -276,6 +307,8 @@ pub(crate) fn initialize() {
     }
     let directory = default_directory(std::env::var_os("LOCALAPPDATA"));
     if let Some(directory) = &directory {
+        #[cfg(windows)]
+        reuse_previous_reports(directory);
         match StartupLog::create(directory) {
             Ok((log, _)) => {
                 let _ = ACTIVE.set(log);
@@ -484,6 +517,31 @@ mod tests {
                 .count(),
             RETAINED_LOGS
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn diagnostics_leave_the_upgrade_destination_free_and_reuse_old_reports() {
+        let local = tempfile::tempdir().unwrap();
+        let root = local.path();
+        let directory = || default_directory(Some(root.as_os_str().into())).unwrap();
+        let current = root.join("EaClip/diagnostics");
+        assert_eq!(directory(), current);
+        fs::create_dir(root.join("BetterClipTauri")).unwrap();
+        fs::write(root.join("BetterClipTauri/userdata.db"), []).unwrap();
+        let old = directory();
+        assert_eq!(old, root.join("ClipHostRust/diagnostics"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("report.zip"), "original").unwrap();
+        assert!(!root.join("EaClip").exists());
+        fs::create_dir(root.join("EaClip")).unwrap();
+        reuse_previous_reports(&directory());
+        assert_eq!(fs::read(current.join("report.zip")).unwrap(), b"original");
+        assert!(!old.exists());
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("report.zip"), "different").unwrap();
+        reuse_previous_reports(&directory());
+        assert_eq!(fs::read(old.join("report.zip")).unwrap(), b"different");
     }
 
     #[test]

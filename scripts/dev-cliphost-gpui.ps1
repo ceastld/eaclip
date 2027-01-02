@@ -49,7 +49,11 @@ if ($Action -eq 'restart') {
     $taskBuiltCli = Join-Path $taskTarget 'debug/eaclip-cli.exe'
     $taskRuntimeRoot = Join-Path $RepoRoot '.dev/cliphost-gpui'
     $taskRuntimeExe = Join-Path $taskRuntimeRoot 'cliphost-gpui.exe'
-    $taskInstalledExe = Join-Path $env:LOCALAPPDATA 'Programs/ClipHostRust/cliphost-app.exe'
+    $taskInstalledExe = Join-Path $env:LOCALAPPDATA 'Programs/EaClip/cliphost-app.exe'
+    $taskLegacyExe = Join-Path $env:LOCALAPPDATA 'Programs/ClipHostRust/cliphost-app.exe'
+    if (!(Test-Path -LiteralPath $taskInstalledExe) -and (Test-Path -LiteralPath $taskLegacyExe)) {
+        $taskInstalledExe = $taskLegacyExe
+    }
     $taskKnownImages = @($taskInstalledExe, $taskRuntimeExe, $taskBuiltExe,
         (Join-Path $taskTarget 'release/cliphost-gpui.exe'))
     $taskApi = 'http://127.0.0.1:28965'
@@ -306,7 +310,7 @@ try {
                 } catch { $taskMayRegister = $false }
             }
             if ($taskMayRegister) {
-                Set-GpuiDevHostRegistration -RegistrationPath (Join-Path $env:LOCALAPPDATA 'Programs/ClipHostRust/dev-host.json') `
+                Set-GpuiDevHostRegistration -RegistrationPath (Join-Path (Split-Path -Parent $taskInstalledExe) 'dev-host.json') `
                     -Executable $taskForegroundExe -DataRoot $taskForegroundRoot
             }
         } finally {

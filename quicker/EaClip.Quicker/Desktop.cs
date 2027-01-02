@@ -12,8 +12,19 @@ namespace EaClip.Quicker;
 internal static class Desktop
 {
     private const string Service = "intellitools-cliphost-tauri";
-    internal static readonly string InstallDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ClipHostRust");
+    internal static readonly string InstallDirectory = ResolveInstallDirectory(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"));
+    internal static string ResolveInstallDirectory(string programs)
+    {
+        var current = Path.Combine(programs, "EaClip");
+        var previous = Path.Combine(programs, "ClipHostRust");
+        foreach (var file in new[] { Installer.Executable, "dev-host.json" })
+        {
+            if (File.Exists(Path.Combine(current, file))) return current;
+            if (File.Exists(Path.Combine(previous, file))) return previous;
+        }
+        return current;
+    }
     internal static readonly string Executable = Path.Combine(InstallDirectory, Installer.Executable);
     private static readonly HttpClient Client = new(new HttpClientHandler {
         UseProxy = false, UseCookies = false, AllowAutoRedirect = false

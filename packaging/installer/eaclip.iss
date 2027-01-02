@@ -7,7 +7,7 @@ VersionInfoProductName=EaClip
 UninstallDisplayName=EaClip
 AppPublisher=EaClip
 AppPublisherURL=https://github.com/ceastld/eaclip
-DefaultDirName={localappdata}\Programs\ClipHostRust
+DefaultDirName={code:DefaultProgramDirectory}
 UsePreviousAppDir=yes
 UsePreviousLanguage=no
 DisableProgramGroupPage=yes
@@ -46,6 +46,16 @@ const
 var
   FormerExe: String;
   BothInstalled: Boolean;
+
+function DefaultProgramDirectory(Param: String): String;
+var
+  Previous: String;
+begin
+  Result := ExpandConstant('{localappdata}\Programs\EaClip');
+  Previous := ExpandConstant('{localappdata}\Programs\ClipHostRust');
+  if not FileExists(Result + '\cliphost-app.exe') and FileExists(Previous + '\cliphost-app.exe') then
+    Result := Previous;
+end;
 
 function EaClipAppId(Param: String): String;
 begin

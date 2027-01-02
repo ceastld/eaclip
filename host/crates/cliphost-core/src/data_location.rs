@@ -1,4 +1,6 @@
 //! The existing data-folder settings flow: validate, confirm, persist, restart.
+#[cfg(windows)]
+pub(crate) mod migration;
 use crate::paths::data_bootstrap::{
     data_root_value, has_database, readable_database, require_existing_database, strip_utf8_bom,
     LegacyDataSources,
@@ -62,7 +64,8 @@ impl DataLocation {
     pub fn override_path(&self) -> Result<Option<PathBuf>, String> {
         Ok(self
             .read_choice()?
-            .filter(|choice| !choice.use_default)
+            .filter(|choice| !choice.use_default && !self.default_root.as_deref()
+                .is_some_and(|default| same_path(default, &choice.root)))
             .map(|choice| choice.root))
     }
 

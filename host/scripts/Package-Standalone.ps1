@@ -224,9 +224,11 @@ $rendererRequirements
 $captureInstructions
 $cliInstructions
 
-Data: reuse the saved Rust location. On first update, detect and remember an existing C# / WPF data folder,
-including Documents\Quicker\Ceastld; otherwise use %LocalAppData%\BetterClipTauri.
-Existing Rust data is retained. Manage > Data can switch to the previous default data folder.
+Data: the default is %LocalAppData%\EaClip, separate from the extracted program.
+An existing default BetterClipTauri library can move in place on startup. Its old name remains
+a junction to the same data. Do not delete files through that path.
+Custom and C# / WPF data folders, including Documents\Quicker\Ceastld, stay in place.
+Check the active folder in Data Management before backing up or moving data.
 Local API: http://127.0.0.1:28965
 Optional overrides: BETTERCLIP_TAURI_DATA_ROOT, INTELLITOOLS_CLIPHOST_TAURI_PORT.
 
@@ -236,12 +238,12 @@ Quicker integration is optional; cloud synchronization is currently disabled.
 
 Normal startup errors and ordinary Rust panics show a native error dialog.
 Press Ctrl+C in the dialog to copy its details. The full available stack is in the startup log
-under %LocalAppData%\ClipHostRust\diagnostics. PDB files are not required.
+under %LocalAppData%\EaClip\diagnostics (previously %LocalAppData%\ClipHostRust\diagnostics). PDB files are not required.
 Report issues and suggest features at https://github.com/ceastld/eaclip/issues
 Include your version and steps to reproduce the problem.
 For an additional feedback ZIP, double-click Start-ClipHostDiagnostics.cmd.
 It records the exit code, startup errors and related Windows crash events.
-The ZIP is saved under %LocalAppData%\ClipHostRust\diagnostics.
+The ZIP is saved under %LocalAppData%\EaClip\diagnostics (or the previous diagnostics folder during migration).
 GitHub issues are public. Remove personal information from logs and ZIP files before sharing.
 Clipboard contents, databases and account credentials are not collected or uploaded.
 An existing EaClip process is left running; diagnostics do not stop or restart it.

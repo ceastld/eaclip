@@ -70,7 +70,7 @@ export function GpuiUpdateSettingsPreview({ language, initialAvailable = false }
         : ["已关闭自动检查。仍可手动检查更新。", "Only checks when you click Check for updates."])}</p>
     </div>
     <dl className="update-preview-paths">
-      <div><dt>{copy(["安装位置", "Installed in"])}</dt><dd>{"C:\\Users\\Example\\AppData\\Local\\Programs\\ClipHostRust"}</dd></div>
+      <div><dt>{copy(["安装位置", "Installed in"])}</dt><dd>{"C:\\Users\\Example\\AppData\\Local\\Programs\\EaClip"}</dd></div>
       <div><dt>{copy(["数据目录", "Data folder"])}</dt><dd>{"C:\\Users\\Example\\Documents\\Quicker\\Ceastld"}</dd></div>
     </dl>
     <div className="update-preview-fixture"><span>{copy(["固定样例 · 不执行真实更新", "Sample preview · no actual update"])}</span>

@@ -7,7 +7,7 @@
 ## 独立安装包
 
 1. 下载安装包，确认文件名以 `-windows-x64-setup.exe` 结尾。也可以在 [GitHub 最新正式版](https://github.com/ceastld/eaclip/releases/latest) 的 **安装版** 一行找到它。`-setup.sha256` 文件只用于校验。
-2. 双击安装包，按提示完成安装。普通用户权限即可，默认安装到 `%LOCALAPPDATA%\Programs\ClipHostRust`。
+2. 双击安装包，按提示完成安装。普通用户权限即可。新安装默认使用 `%LOCALAPPDATA%\Programs\EaClip`，升级会沿用原安装位置，包括旧版的 `%LOCALAPPDATA%\Programs\ClipHostRust`。
 3. 从 Windows 开始菜单打开 **EaClip**。看到[工作台](fusion.md)就表示安装成功。点 **剪贴板** 可打开历史，点 **区域截图** 可开始框选。
 
 以后可以单击任务栏右侧的 EaClip 托盘图标打开剪贴板。没看到图标时，点时钟旁的小箭头，查看隐藏的图标。
@@ -83,9 +83,11 @@
 
 在 **数据管理 → 剪贴板数据** 中点 **打开目录**，即可查看 EaClip 当前使用的数据文件夹。备份或迁移时，请以这里打开的目录为准。
 
-Windows 版 EaClip 沿用了早期版本的文件夹名 `BetterClipTauri`。如果电脑上没有旧数据，首次启动时默认使用 `%LOCALAPPDATA%\BetterClipTauri`。
+Windows 版默认把数据保存在 `%LOCALAPPDATA%\EaClip`。安装版和便携版共用这份数据。升级时按原来的位置处理。
 
-升级时，EaClip 优先使用已保存的数据位置。如果没有位置记录，EaClip 会先检查默认目录中的 `userdata.db`，找不到时再查找旧版数据库。
+- **旧版默认目录** `%LOCALAPPDATA%\BetterClipTauri` 中有数据库且新目录尚不存在时，EaClip 会尝试直接重命名目录。迁移成功后，旧名称是指向新目录的联接，方便以前保存的图片路径继续使用。两处显示的是同一份文件，**不要为了腾空间删除旧路径下的文件**。
+- **自定义目录和旧版数据库**（例如「文档」下的 `Quicker\Ceastld`）继续在原处使用。没有保存过位置时，EaClip 会先检查默认目录，再查找旧版数据库。
+- **目录被占用或新目录已有文件**时，EaClip 不会自动合并两个目录。请在 **剪贴板数据** 中核对当前路径，再决定是否需要[手动迁移](#把剪贴板数据移到另一个目录)。
 
 | 文件或目录 | 保存的内容 |
 | --- | --- |
@@ -95,7 +97,7 @@ Windows 版 EaClip 沿用了早期版本的文件夹名 `BetterClipTauri`。如�
 | `LanShare\Inbox` | 局域网收到的文件 |
 | `logs` | 运行日志 |
 
-程序把位置记录保存在 `%LOCALAPPDATA%\BetterClipTauri\application-data-root.json`。截图、贴图和录屏有各自的存放位置，可在[数据管理](fusion.md#数据管理)中查看。
+数据位置记录文件是 `application-data-root.json`，通常在 `%LOCALAPPDATA%\EaClip` 下。沿用旧版位置记录的用户仍可在 `%LOCALAPPDATA%\BetterClipTauri` 找到它。截图、贴图和录屏有各自的存放位置，可在[数据管理](fusion.md#数据管理)中查看。
 
 ### 把剪贴板数据移到另一个目录
 
@@ -135,7 +137,7 @@ Windows 版 EaClip 沿用了早期版本的文件夹名 `BetterClipTauri`。如�
 
 请先按[数据位置](#数据位置)核对并备份。删除数据后，历史、收藏和配置将无法从应用内恢复。**同一用户的便携版和安装版共用这些数据。**
 
-确认不再需要后，可以清理当前数据目录和存放诊断输出的 `%LOCALAPPDATA%\ClipHostRust`。如果更改过数据位置，默认目录里可能还留有旧数据。要清除位置记录，只需删除 `%LOCALAPPDATA%\BetterClipTauri\application-data-root.json`。截图、贴图和录屏请在卸载前另行检查。
+确认不再需要后，可以清理已核对的当前数据目录。更改过数据位置时，请先检查默认目录里是否还留有旧数据。只想清除位置记录时，删除上文提到的 `application-data-root.json` 即可。诊断报告位于 `%LOCALAPPDATA%\EaClip\diagnostics`，旧报告也可能保存在 `%LOCALAPPDATA%\ClipHostRust\diagnostics`。截图、贴图和录屏请在卸载前另行检查。
 
 ### 已经删除程序，如何恢复系统快捷键？
 

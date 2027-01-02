@@ -21,7 +21,7 @@ pub const QUICKER_MCP_PORT: u16 = 18765;
 pub const GPUI_IPC_PORT: u16 = 18776;
 pub const CSHARP_LAN_PORT: u16 = 28766;
 pub const DEFAULT_LAN_PORT: u16 = 29766;
-pub const PRODUCT_FOLDER: &str = "BetterClipTauri";
+pub const PRODUCT_FOLDER: &str = "EaClip";
 pub const CSHARP_PRODUCT_FOLDER: &str = "BetterClip";
 pub const GPUI_PRODUCT_FOLDER: &str = "BetterClipRs";
 pub const DATA_ROOT_SIDECAR_FILE: &str = "application-data-root.json";
@@ -95,6 +95,21 @@ impl AppPaths {
         self.fallback_from.is_some()
     }
 
+    /// The caller must hold the primary desktop instance claim. Other callers
+    /// (including the Tauri fallback) can resolve paths but must not move them.
+    pub fn resolve_for_primary_instance() -> Result<Self, PathsError> {
+        #[cfg(windows)]
+        if !cfg!(any(test, feature = "native-acceptance"))
+            && std::env::var(DATA_ROOT_ENV).unwrap_or_default().trim().is_empty()
+        {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                crate::data_location::migration::upgrade(Path::new(&local))
+                    .map_err(PathsError::InvalidRoot)?;
+            }
+        }
+        Self::resolve()
+    }
+
     pub fn resolve() -> Result<Self, PathsError> {
         crate::data_location::DataLocation::from_environment()
             .resolve_paths()
@@ -106,7 +121,13 @@ impl AppPaths {
         {
             macos_data_root(&std::env::home_dir()?, cfg!(debug_assertions))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            std::env::var_os("LOCALAPPDATA").map(|local| {
+                crate::data_location::migration::settings_root(Path::new(&local))
+            })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join(PRODUCT_FOLDER))
         }
@@ -198,6 +219,8 @@ impl AppPaths {
             return false;
         }
         let Some(full) = image_access_comparison_path(full_path) else { return false; };
+        #[cfg(windows)]
+        let full = crate::data_location::migration::image_path(&self.data_root, full);
         [&self.image_library, &self.image_temp].into_iter().any(|root| {
             image_access_comparison_path(root).is_some_and(|root| is_under_directory(&full, &root))
         })
@@ -211,6 +234,8 @@ impl AppPaths {
         let mut set = HashSet::new();
         for path in raw_paths {
             if let Some(full) = resolve_persisted_image_full_path(&path, &self.image_library) {
+                #[cfg(windows)]
+                let full = crate::data_location::migration::image_path(&self.data_root, full);
                 if is_under_directory(&full, &self.image_temp) {
                     set.insert(normalize_path_slash(&full).to_ascii_lowercase());
                 }

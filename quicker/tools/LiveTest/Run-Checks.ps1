@@ -74,7 +74,10 @@ function Invoke-ClipboardV2([string]$Parameter, [bool]$Expected, [switch]$Warmup
             # The Quicker run can finish before the asynchronous install and first frame.
             $script:window = Get-ClipboardWindow
             if ($window) {
-                $manifest = Join-Path $env:LOCALAPPDATA 'Programs/ClipHostRust/build-info.json'
+                $manifest = Join-Path $env:LOCALAPPDATA 'Programs/EaClip/build-info.json'
+                if (!(Test-Path -LiteralPath $manifest)) {
+                    $manifest = Join-Path $env:LOCALAPPDATA 'Programs/ClipHostRust/build-info.json'
+                }
                 if (!(Test-Path -LiteralPath $manifest) -or
                     [version](Read-TestText $manifest | ConvertFrom-Json).version -lt [version]$Versions.host) {
                     $script:window = $null

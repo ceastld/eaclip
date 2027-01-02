@@ -133,7 +133,17 @@ foreach (var invalid in new[] { "cliphost-gpui.exe", @"C:\dev\fake.exe", "C:\\x\
     Check(Desktop.DevelopmentPath(new JObject { ["executable"] = invalid }) == null, "Invalid registration");
 registration["apiPort"] = "28965";
 Check(Desktop.DevelopmentPath(registration) == null, "Wrong registration type");
-Check(Desktop.Executable.EndsWith(@"Programs\ClipHostRust\cliphost-app.exe"), "Stable install path");
+var programsRoot = Directory.CreateTempSubdirectory("eaclip-install-").FullName;
+var currentInstall = Path.Combine(programsRoot, "EaClip");
+var oldInstall = Path.Combine(programsRoot, "ClipHostRust");
+Check(Desktop.ResolveInstallDirectory(programsRoot) == currentInstall, "Fresh install path");
+Directory.CreateDirectory(oldInstall);
+File.WriteAllText(Path.Combine(oldInstall, "cliphost-app.exe"), "");
+Check(Desktop.ResolveInstallDirectory(programsRoot) == oldInstall, "Reuse existing install");
+Directory.CreateDirectory(currentInstall);
+File.WriteAllText(Path.Combine(currentInstall, "cliphost-app.exe"), "");
+Check(Desktop.ResolveInstallDirectory(programsRoot) == currentInstall, "Prefer current install");
+Directory.Delete(programsRoot, true);
 using (var listener = new TcpListener(IPAddress.Loopback, 0))
 {
     listener.Start();

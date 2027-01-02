@@ -8,6 +8,32 @@ EaClip 的 Windows x64 桌面版使用 Visual Studio 提供的 Microsoft Visual 
 
 便携包与安装包在 `README.txt` 和 `build-info.json` 的 `thirdPartyNotices` 字段内保留 `LICENSE-RaiShot.txt`、`THIRD_PARTY_NOTICES-RaiShot.md`、`LICENSE-OmniTrigger.txt`、`LICENSE-GPUI-APACHE.txt` 和本声明全文。Quicker 宿主依赖保留该清单字段。ONNX Runtime 的 `LICENSE-ONNXRuntime.txt`、`THIRD-PARTY-ONNXRuntime.txt` 与运行库一起进入按需下载的版本化缓存。
 
+## Windows 数据目录迁移
+
+[junction](https://crates.io/crates/junction/2.1.0) 2.1.0 用于迁移默认数据目录后保留旧路径。
+
+MIT License
+
+Copyright (c) 2020 lzutao
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## 图标压缩
 
 [miniz_oxide](https://github.com/Frommi/miniz_oxide) 0.9.1 用于构建时压缩图标目录和运行时按需解压。上游以 MIT、Zlib 或 Apache-2.0 许可提供，本项目选用 [Zlib 许可](https://github.com/Frommi/miniz_oxide/blob/4e582392df3a739d2b0dfd2c537dc33e8942be38/miniz_oxide/LICENSE-ZLIB.md)，未修改其源码。

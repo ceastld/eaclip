@@ -142,9 +142,11 @@ fn hosts(explicit: Option<&Path>) -> Result<Vec<HostTarget>, Failure> {
         });
     }
     let mut paths = Vec::new();
-    let installed = std::env::var_os("LOCALAPPDATA")
-        .map(|base| PathBuf::from(base).join("Programs/ClipHostRust"));
-    if let Some(root) = &installed {
+    let installed = std::env::var_os("LOCALAPPDATA").into_iter().flat_map(|base| {
+        let programs = PathBuf::from(base).join("Programs");
+        [programs.join("EaClip"), programs.join("ClipHostRust")]
+    }).collect::<Vec<_>>();
+    for root in &installed {
         let record = root.join("dev-host.json");
         if plain_file(&record) {
             let metadata = fs::metadata(&record).map_err(local)?;
@@ -171,6 +173,7 @@ fn hosts(explicit: Option<&Path>) -> Result<Vec<HostTarget>, Failure> {
                         image: path,
                         data_root,
                     });
+                    break;
                 }
             }
         }
@@ -185,7 +188,7 @@ fn hosts(explicit: Option<&Path>) -> Result<Vec<HostTarget>, Failure> {
             data_root: None,
         });
     }
-    if let Some(root) = installed {
+    for root in installed {
         paths.push(HostTarget {
             image: root.join("cliphost-app.exe"),
             data_root: None,

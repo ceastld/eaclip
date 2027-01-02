@@ -56,6 +56,44 @@ function New-DiagnosticZip([string]$Directory, [string]$ZipPath) {
     } finally { $file.Dispose() }
 }
 
+function Remove-PackedDiagnosticCopies([string]$Directory) {
+    # Only the scratch folder just created by this invocation is eligible.
+    # Leave partial reports and files that are still receiving output alone.
+    $archive = $null
+    $hash = $null
+    try {
+        Assert-DiagnosticLocalPath $Directory
+        Assert-DiagnosticLocalPath ($Directory + '.zip')
+        $archive = [IO.Compression.ZipFile]::OpenRead($Directory + '.zip')
+        $hash = [Security.Cryptography.SHA256]::Create()
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName -cnotmatch '\A(?:README\.txt|report\.json|std(?:out|err)\.log|startup-[0-9]+-[0-9]+\.jsonl)\z') { continue }
+            $path = Join-Path $Directory $entry.FullName
+            $source = $null
+            $packed = $null
+            try {
+                Assert-DiagnosticLocalPath $path
+                $source = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Delete)
+                if ($source.Length -ne $entry.Length) { continue }
+                $packed = $entry.Open()
+                $originalHash = [Convert]::ToBase64String($hash.ComputeHash($source))
+                if ($originalHash -ceq [Convert]::ToBase64String($hash.ComputeHash($packed))) {
+                    [IO.File]::Delete($path)
+                }
+            } catch { continue } finally {
+                if ($packed) { $packed.Dispose() }
+                if ($source) { $source.Dispose() }
+            }
+        }
+        [IO.Directory]::Delete($Directory, $false)
+    } catch {
+        # Cleanup is optional. Never fail the report or remove an unverified file.
+    } finally {
+        if ($hash) { $hash.Dispose() }
+        if ($archive) { $archive.Dispose() }
+    }
+}
+
 function Get-DiagnosticPeArchitecture([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     $reader = New-Object IO.BinaryReader($stream)
@@ -200,9 +238,24 @@ function Test-DiagnosticEventMatch($Event, [string]$ExePath, [int[]]$RelevantPid
     return $hasName -and $hasPid
 }
 
+function Get-EaClipDiagnosticsRoot([string]$LocalRoot) {
+    $current = Join-Path $LocalRoot 'EaClip'
+    $previous = Join-Path $LocalRoot 'BetterClipTauri'
+    # The diagnostic launcher can be the first process after an upgrade.
+    # Leave the rename destination free until the desktop holds its instance lock.
+    if (!(Test-Path -LiteralPath $current) -and (Test-Path -LiteralPath $previous -PathType Container)) {
+        $folder = Get-Item -LiteralPath $previous -Force
+        if (!($folder.Attributes -band 0x441400) -and
+            (Test-Path -LiteralPath (Join-Path $previous 'userdata.db') -PathType Leaf)) {
+            return Join-Path $LocalRoot 'ClipHostRust\diagnostics'
+        }
+    }
+    return Join-Path $current 'diagnostics'
+}
+
 function Invoke-ClipHostDiagnostics {
     if ($env:OS -ne 'Windows_NT') { throw 'EaClip diagnostics requires Windows.' }
-    $diagnosticsRoot = Join-Path $env:LOCALAPPDATA 'ClipHostRust\diagnostics'
+    $diagnosticsRoot = Get-EaClipDiagnosticsRoot $env:LOCALAPPDATA
     Assert-DiagnosticLocalPath $diagnosticsRoot
     New-Item -ItemType Directory -Path $diagnosticsRoot -Force | Out-Null
     $stamp = [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
@@ -228,7 +281,10 @@ function Invoke-ClipHostDiagnostics {
         if ([string]::IsNullOrWhiteSpace($exe)) {
             $exe = Join-Path $PSScriptRoot 'cliphost-app.exe'
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                $exe = Join-Path $env:LOCALAPPDATA 'Programs\ClipHostRust\cliphost-app.exe'
+                $exe = Join-Path $env:LOCALAPPDATA 'Programs\EaClip\cliphost-app.exe'
+                if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+                    $exe = Join-Path $env:LOCALAPPDATA 'Programs\ClipHostRust\cliphost-app.exe'
+                }
             }
         }
         $exe = [IO.Path]::GetFullPath($exe)
@@ -378,6 +434,7 @@ function Invoke-ClipHostDiagnostics {
     [IO.File]::WriteAllLines((Join-Path $output 'README.txt'), $summary, [Text.UTF8Encoding]::new($true))
     $zip = $output + '.zip'
     New-DiagnosticZip $output $zip
+    Remove-PackedDiagnosticCopies $output
     Write-Host ''
     Write-Host ('Result: ' + $report.status)
     Write-Host ('Last health readiness verified: ' + $report.lastReadyVerified)
