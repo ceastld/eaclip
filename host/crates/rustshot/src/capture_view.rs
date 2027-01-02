@@ -228,6 +228,7 @@ pub enum Action {
     Front,
     Back,
     EditText,
+    #[cfg_attr(feature = "embedded-host", allow(dead_code))]
     Theme,
     More,
     OpenImage,

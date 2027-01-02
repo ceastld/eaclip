@@ -297,38 +297,17 @@ impl Render for DeviceSyncSettingsPage {
             && !self.saving
             && !self.leave_locked
             && self.status["enabled"].is_boolean();
-        let knob = (s.switch_height - 6.0).max(1.0);
-        let travel = (s.switch_width - 6.0 - knob).max(0.0);
-        let switch = div()
+        let switch = crate::settings_controls::switch(
+            s.switch_width,
+            s.switch_height,
+            if enabled { 1. } else { 0. },
+            if enabled { color(&t.accent) } else { palette.control_border },
+            color(if enabled { &t.accent } else { &t.tertiary }),
+            if enabled { gpui::white() } else { color(&t.text_muted) },
+        )
             .id("settings-device-sync-enabled")
             .track_focus(&self.switch_focus)
-            .flex_none()
-            .w(px(s.switch_width))
-            .h(px(s.switch_height))
-            .rounded_full()
-            .border_1()
-            .border_color(if enabled {
-                color(&t.accent)
-            } else {
-                palette.control_border
-            })
-            .p(px(2.0))
-            .flex()
-            .bg(color(if enabled { &t.accent } else { &t.tertiary }))
             .focus(|style| style.border_color(palette.focus_border))
-            .child(
-                div()
-                    .relative()
-                    .left(px(if enabled { travel } else { 0.0 }))
-                    .flex_none()
-                    .size(px(knob))
-                    .rounded_full()
-                    .bg(if enabled {
-                        gpui::white()
-                    } else {
-                        color(&t.text_muted)
-                    }),
-            )
             .when(!ready, |control| control.opacity(0.5))
             .when(ready, |control| {
                 control

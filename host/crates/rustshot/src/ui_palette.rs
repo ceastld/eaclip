@@ -45,6 +45,7 @@ pub(crate) fn metrics() -> &'static Metrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(windows, feature = "embedded-host"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Palette {
     pub page: u32,
     pub background: u32,
@@ -99,6 +100,11 @@ fn contrast(a: u32, b: u32) -> f64 {
 
 impl Palette {
     pub(crate) fn new(light: bool) -> Self {
+        // Native controls and the capture toolbar may render without a GPUI App.
+        #[cfg(all(windows, feature = "embedded-host"))]
+        if let Some(palette) = crate::embedded_appearance::palette(light) {
+            return palette;
+        }
         if light {
             DESIGN.light
         } else {

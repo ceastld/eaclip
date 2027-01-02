@@ -547,13 +547,20 @@ fn run() -> Result<(), String> {
     } else {
         UiModel::Fixture(model)
     };
+    #[cfg(all(windows, feature = "fusion"))]
+    let mut capture_appearance = None;
     if let Some(service) = &service {
         let state = service.state();
         i18n::set_language(state.ui_language());
         #[cfg(target_os = "macos")]
         cliphost_gpui::macos_language::sync_capture();
+        let config = state.config_get();
+        #[cfg(all(windows, feature = "fusion"))]
+        if !service.isolated() && !options.headless {
+            capture_appearance = cliphost_gpui::capture_appearance::prepare(&tokens, &config);
+        }
         if !options.theme_given {
-            match state.config_get()["uiThemeMode"]
+            match config["uiThemeMode"]
                 .as_str()
                 .unwrap_or("auto")
                 .to_ascii_lowercase()
@@ -602,6 +609,10 @@ fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let startup_rejected = rejected.clone();
     application.run(move |cx| {
+        #[cfg(all(windows, feature = "fusion"))]
+        if let Some(initial) = capture_appearance {
+            cliphost_gpui::capture_appearance::install(initial, cx);
+        }
         startup_diagnostics::phase("gpui.root_window.create");
         let card_tokens = tokens.clone();
         let bounds = Bounds::centered(
@@ -783,6 +794,8 @@ fn run() -> Result<(), String> {
                 if changed || displayed_language != next_language {
                     displayed_language = next_language;
                     if cx.update(|cx| {
+                        #[cfg(all(windows, feature = "fusion"))]
+                        cliphost_gpui::capture_appearance::sync_language(cx);
                         // A successful settings save already refreshed the menus.
                         #[cfg(target_os = "macos")]
                         if changed {

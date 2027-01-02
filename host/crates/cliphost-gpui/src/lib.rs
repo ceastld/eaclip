@@ -14,6 +14,8 @@ mod fusion_tools;
 #[cfg(all(windows, feature = "fusion"))]
 pub mod host_fusion_triggers;
 pub mod custom_theme;
+#[cfg(all(windows, feature = "fusion"))]
+pub mod capture_appearance;
 pub mod editor;
 pub mod drag_drop;
 pub mod drag_preview;
@@ -99,3 +101,6 @@ pub mod window_background;
 pub mod window_glass;
 
 pub use assets::DesignAssets;
+
+#[path = "../../../shared/settings_controls.rs"]
+mod settings_controls;

@@ -1,6 +1,8 @@
 #[cfg(feature = "embedded-host")]
 pub mod embedded;
 #[cfg(feature = "embedded-host")]
+pub mod embedded_appearance;
+#[cfg(feature = "embedded-host")]
 pub mod embedded_view;
 #[cfg(feature = "embedded-host")]
 pub mod embedded_resident;
@@ -782,3 +784,6 @@ pub fn run_file_launch(args: &[String]) -> Result<bool> {
 
 #[cfg(test)]
 mod pin_draw_bench;
+
+#[path = "../../../shared/settings_controls.rs"]
+mod settings_controls;

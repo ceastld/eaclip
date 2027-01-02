@@ -2021,6 +2021,9 @@ fn run_impl(idle_probe: bool, smoke: bool) -> Result<()> {
                 crate::quick_toast::MESSAGE => {
                     if let Err(error) = crate::quick_toast::show(
                         hwnd,
+                        #[cfg(feature = "embedded-host")]
+                        crate::embedded_appearance::current_theme().unwrap_or_default(),
+                        #[cfg(not(feature = "embedded-host"))]
                         crate::preferences::Preferences::load().theme,
                     ) {
                         eprintln!("快捷动作提示失败：{error}");

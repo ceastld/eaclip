@@ -1339,6 +1339,7 @@ impl CaptureView {
                 None,
                 Action::Cursor,
             ),
+            #[cfg(not(feature = "embedded-host"))]
             MoreItem::new(
                 "theme",
                 Icon::Theme,

@@ -208,7 +208,7 @@ fn restore_if_invalid<T: DeserializeOwned>(
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static TEMP_ID: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path
         .parent()

@@ -56,7 +56,7 @@ pub(super) const PAGES: &[Page] = &[
     #[cfg(windows)]
     page!("toolbar","shot-capture","sliders","工具栏","Toolbar","标注 工具栏顺序 按钮 分组 自定义 toolbar customization buttons layout"),
     #[cfg(windows)]
-    page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 theme appearance capture preferences archive"),
+    page!("general","shot-capture","settings","截图偏好","General","保存截图历史 在本机保留历史 capture preferences archive"),
     #[cfg(windows)]
     page!("hotkeys","trigger","keyboard","更多组合","Extra bindings","高级触发 截图快捷键 贴图热键 鼠标侧键 前缀键 滚轮 切换分组 触发器 CapsLock hotkeys shortcuts advanced triggers mouse wheel prefix"),
     #[cfg(windows)]

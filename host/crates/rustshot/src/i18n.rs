@@ -86,7 +86,7 @@ fn system_language() -> Language {
 
 fn resolve_mode(mode: LanguageMode) -> u8 {
     // 单元测试会读到本机设置文件；固定中文，断言不受用户选择影响。
-    let mode = if cfg!(test) {
+    let mode = if cfg!(test) && std::env::var_os("RUSTSHOT_TEST_LIVE_LANGUAGE").is_none() {
         LanguageMode::Chinese
     } else {
         override_mode().unwrap_or(mode)
@@ -118,7 +118,16 @@ pub fn current() -> Language {
     if CURRENT.load(Ordering::Relaxed) == UNSET {
         // 进程首次取文案时读取偏好；GPUI 进程随后由主题轮询保持同步。
         #[cfg(windows)]
-        apply(crate::preferences::Preferences::load().language);
+        {
+            #[cfg(feature = "embedded-host")]
+            let mode = crate::embedded_appearance::Appearance::load()
+                .map(|a| a.language())
+                .unwrap_or_else(|| crate::preferences::Preferences::load().language);
+            #[cfg(not(feature = "embedded-host"))]
+            let mode = crate::preferences::Preferences::load().language;
+            // A concurrently installed host selection wins over a slow initial read.
+            let _ = CURRENT.compare_exchange(UNSET, resolve_mode(mode), Ordering::Relaxed, Ordering::Relaxed);
+        }
         #[cfg(target_os = "macos")]
         // A first lookup on a worker must not overwrite an explicit UI choice.
         let _ = CURRENT.compare_exchange(

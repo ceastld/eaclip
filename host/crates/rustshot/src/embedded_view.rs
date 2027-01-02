@@ -214,7 +214,7 @@ impl Workspace {
     }
 
     /// 在 panel 之前传入宿主当前 ThemeTokens（含自定义颜色）。
-    /// 仅改变嵌入界面，不覆盖截图、贴图工作进程的外观偏好。
+    /// 工作进程从宿主发布的同一组配色中选择对应的明暗版本。
     pub fn set_theme<T>(&self, tokens: &T, cx: &mut App)
     where
         T: serde::Serialize + Clone + PartialEq + 'static,

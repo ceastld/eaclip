@@ -3590,6 +3590,8 @@ impl SettingsForm {
                                 this.message = None;
                             }
                             if updates_language && set_language(this.host.ui_language()) {
+                                #[cfg(all(windows, feature = "fusion"))]
+                                crate::capture_appearance::sync_language(cx);
                                 #[cfg(target_os = "macos")]
                                 crate::macos_language::refresh_native(cx);
                                 cx.refresh_windows();
@@ -4288,7 +4290,6 @@ impl SettingsForm {
                     return self.list_settings_switch(field, t, cx).into_any_element();
                 }
                 let on = field["value"].as_bool().unwrap_or(false);
-                let knob = (s.switch_height - 6.0).max(1.0);
                 let id = SharedString::from(format!("switch-{key}"));
                 // `.settings-switch`: background/border 0.15s ease, hover border
                 // `--border-primary`; thumb `transform 0.18s ease`.
@@ -4296,22 +4297,17 @@ impl SettingsForm {
                 let on_progress = self.tween(&id, Track::On, target, SWITCH_COLOR);
                 let thumb_progress = self.tween(&id, Track::Thumb, target, SWITCH_THUMB);
                 let hover = self.hover_progress(&id, SWITCH_COLOR);
-                // 1px border and 2px padding on both sides of the travel box.
-                let travel = (s.switch_width - 6.0 - knob).max(0.0);
                 let off_border = mix_hsla(palette.control_border, color(&t.border), hover);
-                div()
+                crate::settings_controls::switch(
+                    s.switch_width,
+                    s.switch_height,
+                    thumb_progress,
+                    mix_hsla(off_border, color(&t.accent), on_progress),
+                    mix_hsla(color(&t.tertiary), color(&t.accent), on_progress),
+                    mix_hsla(color(&t.text_muted), color(&t.surface), on_progress),
+                )
                     .min_w_0()
-                    .flex_none()
                     .id(id.clone())
-                    .w(px(s.switch_width))
-                    .h(px(s.switch_height))
-                    .flex_none()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(mix_hsla(off_border, color(&t.accent), on_progress))
-                    .p(px(2.0))
-                    .flex()
-                    .bg(mix_hsla(color(&t.tertiary), color(&t.accent), on_progress))
                     .cursor_pointer()
                     .on_hover(Self::hover_listener(id, cx))
                     .when_some(self.choice_focus.get(&key), |el, focus| {
@@ -4326,17 +4322,6 @@ impl SettingsForm {
                                 }
                             }))
                     })
-                    .child(
-                        rsx! {
-                            <div flex_none relative left={px(lerp(0.0, travel, thumb_progress))}
-                                size={px(knob)} rounded_full
-                                bg={mix_hsla(
-                                color(&t.text_muted),
-                                color(&t.surface),
-                                on_progress,
-                            )} />
-                        },
-                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.save(&key, json!(!on), window, cx)
                     }))

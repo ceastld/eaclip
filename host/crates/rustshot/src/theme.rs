@@ -197,29 +197,48 @@ pub(crate) fn install_with_preferences(cx: &mut App, preferences: &Preferences) 
     if cx.has_global::<ThemeState>() {
         return;
     }
-    crate::i18n::apply(preferences.language);
-    set_mode(preferences.theme, cx);
+    #[cfg(feature = "embedded-host")]
+    if let Some(appearance) = crate::embedded_appearance::Appearance::load() {
+        appearance.activate();
+        set_mode(appearance.theme(), cx);
+    }
+    if !cx.has_global::<ThemeState>() {
+        crate::i18n::apply(preferences.language);
+        set_mode(preferences.theme, cx);
+    }
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(Duration::from_secs(1)).await;
         let Ok(revision) = cx.update(|cx| cx.global::<ThemeState>().revision) else {
             break;
         };
-        // 设置由多个独立会话共享，磁盘读取放后台；渲染只访问缓存的颜色。
-        let (mode, language) = cx
-            .background_executor()
-            .spawn(async {
-                let preferences = Preferences::load();
-                (preferences.theme, preferences.language)
-            })
+        // The combined build reads only the host cache. A transient I/O failure
+        // must not restore an old per-capture theme or language.
+        #[cfg(feature = "embedded-host")]
+        let appearance = cx.background_executor()
+            .spawn(async { crate::embedded_appearance::Appearance::load() })
             .await;
+        #[cfg(not(feature = "embedded-host"))]
+        let preferences = cx.background_executor().spawn(async { Preferences::load() }).await;
         if cx
             .update(|cx| {
-                if cx.global::<ThemeState>().revision == revision {
-                    apply_mode(mode, cx);
+                #[cfg(feature = "embedded-host")]
+                if let Some(appearance) = appearance {
+                    if cx.global::<ThemeState>().revision == revision {
+                        if appearance.activate() {
+                            cx.global_mut::<ThemeState>().change_identity = Arc::new(());
+                            cx.refresh_windows();
+                        }
+                        apply_mode(appearance.theme(), cx);
+                    }
                 }
-                // 语言与主题同源轮询；切换后重绘已打开窗口，不夺取焦点。
-                if crate::i18n::apply(language) {
-                    cx.refresh_windows();
+                #[cfg(not(feature = "embedded-host"))]
+                {
+                    if cx.global::<ThemeState>().revision == revision {
+                        apply_mode(preferences.theme, cx);
+                    }
+                    if crate::i18n::apply(preferences.language) {
+                        cx.refresh_windows();
+                    }
                 }
                 let windows: Vec<_> = cx
                     .windows()

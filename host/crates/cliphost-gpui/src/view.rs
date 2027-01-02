@@ -5947,6 +5947,10 @@ impl ClipboardPreview {
             )
         };
         let resolved = self.theme_cache.resolve(&self.base_tokens, &self.configuration);
+        #[cfg(all(windows, feature = "fusion"))]
+        if let Some(tokens) = &resolved {
+            crate::capture_appearance::sync_theme(tokens, &self.configuration, cx);
+        }
         let palette_changed = resolved.as_ref()
             .is_some_and(|tokens| self.tokens.theme(dark) != tokens.theme(dark));
         if let Some(tokens) = resolved {

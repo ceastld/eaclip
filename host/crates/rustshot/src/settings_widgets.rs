@@ -38,7 +38,7 @@ fn surface_for(p: Palette) -> Surface {
         raised: p.background,
         line: blend(p.border, p.page, 25),
         row_line: blend(p.border, p.background, 45),
-        track: p.page,
+        track: p.track,
         nav_hover: p.hover,
         nav_selected: p.selected,
         on_accent: p.on_accent,
@@ -86,22 +86,13 @@ pub(crate) fn section(title: impl Into<SharedString>, palette: Palette) -> Div {
 
 /// 圆角卡片；行之间插入内缩分隔线。
 pub(crate) fn card(surface: Surface, rows: impl IntoIterator<Item = AnyElement>) -> Div {
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .p_1()
-        .rounded(px(metrics().card_radius))
-        .border_1()
-        .border_color(rgb(surface.line))
-        .bg(rgb(surface.card));
-    for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
-            card = card.child(div().h(px(1.)).mx(px(10.)).bg(rgb(surface.row_line)));
-        }
-        card = card.child(row);
-    }
-    card
+    let rows = crate::settings_controls::card_rows(rows, 10., rgb(surface.row_line).into());
+    crate::settings_controls::card(
+        rows,
+        metrics().card_radius,
+        rgb(surface.line).into(),
+        rgb(surface.card).into(),
+    )
 }
 
 /// 左侧标题与说明、右侧控件的设置行；调用者追加控件和事件。
@@ -192,50 +183,19 @@ pub(crate) fn note(text: impl Into<SharedString>, palette: Palette) -> Div {
 /// 两种状态保持相同的滑块大小；切换由整行处理。
 pub(crate) fn switch(checked: bool, palette: Palette, surface: Surface) -> Div {
     let m = metrics();
-    div()
-        .w(px(m.switch_width))
-        .h(px(m.switch_height))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .when(checked, |d| d.justify_end())
-        .border_1()
-        .border_color(rgb(if checked {
-            palette.accent
-        } else {
-            surface.line
-        }))
-        .p(px(2.))
-        .rounded_full()
-        .bg(rgb(if checked {
-            palette.accent
-        } else {
-            palette.track_hover
-        }))
-        .child(
-            div()
-                .size(px(m.switch_height - 6.))
-                .rounded_full()
-                .bg(rgb(if checked {
-                    surface.on_accent
-                } else {
-                    palette.muted
-                })),
-        )
+    crate::settings_controls::switch(
+        m.switch_width,
+        m.switch_height,
+        if checked { 1. } else { 0. },
+        rgb(if checked { palette.accent } else { surface.line }).into(),
+        rgb(if checked { palette.accent } else { palette.track_hover }).into(),
+        rgb(if checked { surface.on_accent } else { palette.muted }).into(),
+    )
 }
 
 pub(crate) fn segmented(surface: Surface) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
+    crate::settings_controls::segmented(rgb(surface.line).into(), rgb(surface.track).into())
         .flex_shrink_0()
-        .items_center()
-        .gap(px(2.))
-        .p(px(3.))
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(surface.line))
-        .bg(rgb(surface.track))
 }
 
 /// 用主窗口的实际配色绘制缩略图。系统模式同时展示浅色侧栏与深色正文。

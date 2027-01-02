@@ -442,8 +442,11 @@ impl SettingsView {
                 v.preferences.language = latest.language;
                 v.preferences.ocr_profile = latest.ocr_profile;
                 if !v.is_panel() {
-                    crate::theme::set_mode(latest.theme, cx);
-                    crate::i18n::apply(latest.language);
+                    #[cfg(not(feature = "embedded-host"))]
+                    {
+                        crate::theme::set_mode(latest.theme, cx);
+                        crate::i18n::apply(latest.language);
+                    }
                     v.refresh_autostart();
                     v.update.refresh();
                 }
@@ -651,9 +654,6 @@ impl SettingsView {
         self.preferences = latest.clone();
         self.preferences.language = mode;
         if self.save_preferences() {
-            if self.is_panel() {
-                return true;
-            }
             crate::i18n::apply(mode);
             cx.refresh_windows();
             self.status = tr!("语言已保存并立即应用。", "Language saved and applied.").into();
@@ -669,9 +669,6 @@ impl SettingsView {
         self.preferences = latest.clone();
         self.preferences.theme = mode;
         if self.save_preferences() {
-            if self.is_panel() {
-                return true;
-            }
             crate::theme::set_mode(mode, cx);
             self.status = tr!("主题已保存并立即应用。", "Theme saved and applied.").into();
             true
@@ -765,11 +762,7 @@ impl SettingsView {
                 widgets::theme_choice(
                     id,
                     mode,
-                    if self.is_panel() {
-                        self.preferences.theme == mode
-                    } else {
-                        crate::theme::mode(cx) == mode
-                    },
+                    crate::theme::mode(cx) == mode,
                     palette,
                 )
                 .child(self.settings_probe(id))
@@ -781,11 +774,7 @@ impl SettingsView {
         }
         appearance_row(
             Icon::Theme,
-            if self.is_panel() {
-                tr!("截图与贴图主题", "Capture and pin theme")
-            } else {
-                tr!("界面主题", "Theme")
-            },
+            tr!("界面主题", "Theme"),
             tr!(
                 "跟随 Windows 外观，或固定使用浅色或深色。",
                 "Match Windows or always use light or dark mode."
@@ -829,22 +818,11 @@ impl SettingsView {
         }
         appearance_row(
             Icon::Globe,
-            if self.is_panel() {
-                tr!("截图与贴图语言", "Capture and pin language")
-            } else {
-                tr!("显示语言", "Display language")
-            },
-            if self.is_panel() {
-                tr!(
-                    "主窗口沿用应用的语言。",
-                    "The main window follows the application language."
-                )
-            } else {
-                tr!(
-                    "更改后，已打开的窗口会立即切换语言。",
-                    "Open windows switch languages immediately."
-                )
-            },
+            tr!("显示语言", "Display language"),
+            tr!(
+                "更改后，已打开的窗口会立即切换语言。",
+                "Open windows switch languages immediately."
+            ),
             choices,
             stacked,
             palette,
@@ -1218,8 +1196,6 @@ impl SettingsView {
         match self.tab {
             SettingsTab::General => {
                 let stacked = width < 640.;
-                let theme = self.theme_row(stacked, cx);
-                let language = self.language_row(stacked, cx);
                 let embedded = cfg!(feature = "embedded-host");
                 let history = self.toggle_row(
                     "settings-history",
@@ -1229,10 +1205,14 @@ impl SettingsView {
                     cx,
                 );
                 column
-                    .child(
-                        widgets::section(tr!("外观", "Appearance"), palette)
-                            .child(widgets::card(surface, [theme, language])),
-                    )
+                    .when(!embedded, |column| {
+                        let theme = self.theme_row(stacked, cx);
+                        let language = self.language_row(stacked, cx);
+                        column.child(
+                            widgets::section(tr!("外观", "Appearance"), palette)
+                                .child(widgets::card(surface, [theme, language])),
+                        )
+                    })
                     .child(if embedded {
                         widgets::section(tr!("截图历史", "Capture history"), palette)
                             .child(widgets::card(surface, [history]))

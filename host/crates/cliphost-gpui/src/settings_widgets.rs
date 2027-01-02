@@ -108,35 +108,14 @@ pub(super) fn theme_thumbnail(
 }
 
 pub(super) fn switch(on: bool, s: &SettingsTokens, t: &ThemeTokens, palette: SettingsPalette) -> Div {
-    let knob = (s.switch_height - 6.0).max(1.0);
-    let travel = (s.switch_width - 6.0 - knob).max(0.0);
-    div()
-        .flex_none()
-        .w(px(s.switch_width))
-        .h(px(s.switch_height))
-        .rounded_full()
-        .border_1()
-        .border_color(if on {
-            color(&t.accent)
-        } else {
-            palette.control_border
-        })
-        .p(px(2.0))
-        .flex()
-        .bg(color(if on { &t.accent } else { &t.tertiary }))
-        .child(
-            div()
-                .relative()
-                .left(px(if on { travel } else { 0.0 }))
-                .flex_none()
-                .size(px(knob))
-                .rounded_full()
-                .bg(if on {
-                    color(&t.surface)
-                } else {
-                    color(&t.text_muted)
-                }),
-        )
+    crate::settings_controls::switch(
+        s.switch_width,
+        s.switch_height,
+        if on { 1. } else { 0. },
+        if on { color(&t.accent) } else { palette.control_border },
+        color(if on { &t.accent } else { &t.tertiary }),
+        color(if on { &t.surface } else { &t.text_muted }),
+    )
 }
 
 /// Route tabs keep a visible selection marker independent of hover and focus.
@@ -194,10 +173,7 @@ pub(super) fn navigation_marker(theme: &ThemeTokens) -> Div {
 
 /// Short enumerations share one track rather than separate outlined buttons.
 pub(super) fn segmented(palette: SettingsPalette) -> Div {
-    rsx! {
-        <div flex flex_wrap min_w_0 items_center gap={px(2.0)} p={px(3.0)} rounded={px(8.0)}
-            border_1 border_color={palette.card_border} bg={palette.control_hover} />
-    }
+    crate::settings_controls::segmented(palette.card_border, palette.control_hover)
 }
 
 /// A group heading followed by a card or another settings surface.
@@ -219,12 +195,9 @@ pub(crate) fn card(
     tokens: &SettingsTokens,
     palette: SettingsPalette,
 ) -> Div {
-    card_rows(rows, tokens, palette)
-        .p(px(CARD_INSET))
-        .rounded(px(tokens.card_radius))
-        .border_1()
-        .border_color(palette.card_border)
-        .bg(palette.card)
+    crate::settings_controls::card(
+        card_rows(rows, tokens, palette), tokens.card_radius, palette.card_border, palette.card,
+    )
 }
 
 pub(super) fn card_rows(
@@ -232,18 +205,7 @@ pub(super) fn card_rows(
     tokens: &SettingsTokens,
     palette: SettingsPalette,
 ) -> Div {
-    let mut card = div().w_full().min_w_0().flex_none().flex().flex_col();
-    for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
-            card = card.child(rsx! {
-                <div h={px(1.0)} flex_none
-                    mx={px((tokens.row_padding_x - CARD_INSET).max(0.0))}
-                    bg={palette.row_border} />
-            });
-        }
-        card = card.child(row);
-    }
-    card
+    crate::settings_controls::card_rows(rows, tokens.row_padding_x - CARD_INSET, palette.row_border)
 }
 
 /// The compact popover keeps its original row height and vertical padding.
