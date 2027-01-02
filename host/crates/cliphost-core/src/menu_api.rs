@@ -181,6 +181,7 @@ pub(crate) struct MenuNodesLoad {
 
 enum MenuNodesMaterialization {
     WindowOps { hwnd: i64 },
+    WindowActionsAndInfo { hwnd: i64 },
     WindowGroup { hwnds: Vec<i64>, skip_hwnd: isize, grouping: bool },
     Lazy { lazy: LazyKind, bits: LazySessionBits },
     NativeContext {
@@ -199,6 +200,8 @@ impl MenuNodesLoad {
     pub(crate) fn materialize(self) -> MenuNodesResult {
         let (built, extra) = match &self.materialization {
             MenuNodesMaterialization::WindowOps { hwnd } => window_ops(*hwnd, window_menu::inspect(*hwnd)),
+            MenuNodesMaterialization::WindowActionsAndInfo { hwnd } =>
+                window_menu::inspect(*hwnd).map(window_actions_and_info).unwrap_or_default(),
             MenuNodesMaterialization::WindowGroup { hwnds, skip_hwnd, grouping } =>
                 (window_group_items(hwnds, *skip_hwnd, *grouping), HashMap::new()),
             MenuNodesMaterialization::Lazy { lazy, bits } => materialize_lazy(lazy, bits),
@@ -480,8 +483,12 @@ impl MenuRegistry {
         let session = self.sessions.get(session_id).ok_or("Session not found")?;
         let node = session.nodes.get(node_id).ok_or("Node not found")?;
         let reset = cursor.map(str::trim).filter(|c| !c.is_empty()).is_none();
-        let materialization = match kind {
-            CollectionKind::Children => {
+        let materialization = match (kind, &node.lazy) {
+            // Refresh state when reopening the explicit context menu, like the arrow.
+            (CollectionKind::ContextMenu, Some(LazyKind::WindowOps { hwnd }))
+                if session.menu_cfg.window_actions_on_click =>
+                MenuNodesMaterialization::WindowActionsAndInfo { hwnd: *hwnd },
+            (CollectionKind::Children, _) => {
                 if !reset && !node.child_ids.is_empty() {
                     return Ok(None);
                 }
@@ -498,7 +505,7 @@ impl MenuRegistry {
                     _ => return Ok(None),
                 }
             }
-            CollectionKind::ContextMenu => {
+            (CollectionKind::ContextMenu, _) => {
                 let window_context = matches!(node.role.as_deref(), Some("window" | "window-group"));
                 // File context menus inspect the receiving application for
                 // "open in process" / paste actions, so they share the same
@@ -811,6 +818,7 @@ pub fn style_from_config(cfg: &MenuGlobalSettings) -> Value {
         "showMenuLocation": show_menu_location_code(&cfg.show_menu_location),
         "windowThumbnail": crate::window_thumb::ENABLED && cfg.show_window_thumbnail,
         "windowSwitchKeys": cfg.window_switch_keys,
+        "windowActionsOnClick": cfg.window_actions_on_click,
     })
 }
 
@@ -2610,6 +2618,14 @@ fn favor_adder_context(
         items.push(setting_item("menu"));
     }
     (items, HashMap::new())
+}
+
+fn window_actions_and_info(info: WindowInfo) -> (Vec<MenuItemNode>, HashMap<String, MenuItemNode>) {
+    let details = window_context_from_info(&info);
+    let (mut actions, extra) = window_ops(info.hwnd, Some(info));
+    actions.push(separator());
+    actions.extend(details);
+    (actions, extra)
 }
 
 fn window_context(hwnd: i64) -> Vec<MenuItemNode> {
@@ -4418,6 +4434,26 @@ mod tests {
         let node = window_group_node(&[first, last]);
         assert_eq!(node.payload["windowHandle"], 22);
         assert_eq!(node.role.as_deref(), Some("window-group"));
+    }
+
+    #[test]
+    fn window_click_mode_combines_live_operations_and_copyable_info_for_one_window() {
+        let mut ctx = MenuBuildContext::default();
+        let one = WindowInfo { hwnd: 11, title: "窗口".into(), ..Default::default() };
+        let single = window_node(&one);
+        let mut registry = MenuRegistry::default();
+        crate::extra_settings::apply_menu_global(&mut ctx.menu_cfg, &json!({"WindowActionsOnClick":true}));
+        let created = registry.create_fixture_session(&ctx, vec![single]);
+        let session = created["sessionId"].as_str().unwrap();
+        let id = created["root"]["items"][0]["id"].as_str().unwrap();
+        let load = registry.prepare_nodes(session, id, CollectionKind::ContextMenu, None).unwrap().unwrap();
+        assert!(matches!(load.materialization, MenuNodesMaterialization::WindowActionsAndInfo { hwnd:11 }));
+        let (items, extra) = window_actions_and_info(one);
+        for role in ["window-topmost","window-kill","window-opacity-menu","window-copy"] {
+            let item = items.iter().find(|n| n.role.as_deref() == Some(role)).unwrap();
+            assert_eq!(item.payload["windowHandle"], 11);
+        }
+        assert_eq!(extra.len(), 10);
     }
 
     #[test]

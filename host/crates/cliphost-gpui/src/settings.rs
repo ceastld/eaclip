@@ -8698,7 +8698,7 @@ mod tests {
         assert_eq!(fields[1]["key"], "CategoryBarMode");
         assert!(segmented_settings_choice("menu_global", "CategoryBarMode"));
         assert_eq!(sections.iter().filter(|id| **id == "items").count(), 3);
-        assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 3);
+        assert_eq!(sections.iter().filter(|id| **id == "windows").count(), 4);
         assert_eq!(section("FutureSetting"), "general");
         assert_eq!(section("TopEdgeDock"), "general");
         assert_eq!(section("TopEdgeDockDelay"), "general");

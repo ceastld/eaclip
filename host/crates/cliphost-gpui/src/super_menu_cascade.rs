@@ -19,10 +19,11 @@ const WINDOW_SLIDE: Duration = Duration::from_millis(92);
 pub(super) const WINDOW_ENTER: Duration = Duration::from_millis(76);
 pub(super) const SHOW_LOADING: Duration = Duration::from_millis(140);
 
-fn expand_on_hover(node: &Value, file_dialog: bool) -> bool {
+fn expand_on_hover(node: &Value, file_dialog: bool, click_actions: bool) -> bool {
     // A folder is a destination in Open / Save As. Leave its children on
     // the disclosure arrow, but still expand groups such as Open folders.
     expandable(node) && !(file_dialog && super::browser_workspace::browse_path(node).is_some())
+        && !(click_actions && super::window_visual(node).is_some())
 }
 
 #[derive(Clone, Debug)]
@@ -224,7 +225,8 @@ impl SuperMenuWindow {
         if self.hover_blocked() || !enabled(node) {
             return;
         }
-        let expand = expand_on_hover(node, self.folder_target().0 == "dialog");
+        let expand = expand_on_hover(node, self.folder_target().0 == "dialog",
+            self.state["style"]["windowActionsOnClick"] == true);
         let child = self.columns.get(index + 1);
         // Re-entering the trigger must also preserve an explicit right-click menu.
         if child.is_some_and(|col| col.requested().0 == node["id"]) || (!expand && child.is_none())
@@ -321,13 +323,23 @@ mod tests {
                 "role": role, "hasChildren": true, "invokeMode": "InvokeAndExpand",
                 "payload": { "path": "D:/工作", "isDirectory": true }
             });
-            assert!(!expand_on_hover(&node, true));
-            assert!(expand_on_hover(&node, false));
+            assert!(!expand_on_hover(&node, true, false));
+            assert!(expand_on_hover(&node, false, true));
             assert!(expandable(&node));
             assert!(super::super::primary_invokes(&node));
         }
         let group = json!({"role": "opened-folder", "kind": "Folder", "payload": {}});
-        assert!(expand_on_hover(&group, true));
+        assert!(expand_on_hover(&group, true, true));
+    }
+
+    #[test]
+    fn click_mode_leaves_group_navigation_and_explicit_arrows_alone() {
+        let row = json!({"role":"window","hasChildren":true,"invokeMode":"InvokeAndExpand","visual":{"window":{}}});
+        assert!(expand_on_hover(&row, false, false));
+        assert!(!expand_on_hover(&row, false, true));
+        assert!(expandable(&row) && super::super::primary_invokes(&row));
+        let group = json!({"role":"window-group","kind":"Folder","visual":{"windowGroup":{}}});
+        assert!(expand_on_hover(&group, false, true));
     }
 
     fn sample(parent: &str) -> Column {

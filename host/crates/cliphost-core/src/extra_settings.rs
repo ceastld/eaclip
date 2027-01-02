@@ -389,6 +389,8 @@ pub struct MenuGlobalSettings {
     #[serde(default)]
     pub bookmark_browser_instance_id: String,
     pub grouping: bool,
+    #[serde(default)]
+    pub window_actions_on_click: bool,
     /// Reserved even when the application is absent. Keys are uppercase ASCII.
     #[serde(default)]
     pub window_switch_keys: std::collections::BTreeMap<String, String>,
@@ -428,6 +430,7 @@ impl Default for MenuGlobalSettings {
             show_book_marks_menu: false,
             bookmark_browser_instance_id: String::new(),
             grouping: false,
+            window_actions_on_click: false,
             window_switch_keys: Default::default(),
             quick_load_submenu: false,
             show_window_thumbnail: false,
@@ -872,6 +875,9 @@ pub fn menu_global_fields(cfg: &MenuGlobalSettings) -> Vec<Value> {
         f("ExpandWindowMenu", tr("展开窗口菜单", "Expand windows"), "", tr("显示条目", "Items"), "boolean", 8, json!(cfg.expand_window_menu)),
         f("ShowBookMarksMenu", tr("在收藏中显示书签", "Show bookmarks in Favorites"), "", tr("显示条目", "Items"), "boolean", 9, json!(cfg.show_book_marks_menu)),
         f("Grouping", tr("按进程分组", "Group by process"), "", tr("窗口菜单分组", "Window groups"), "boolean", 10, json!(cfg.grouping)),
+        f("WindowActionsOnClick", tr("仅点击时展开窗口操作", "Click to show window actions"),
+            tr("单击切换窗口，点箭头展开操作，右键同时查看操作和窗口信息。", "Click to switch, use the arrow for actions, or right-click for actions and details."),
+            tr("窗口菜单分组", "Window groups"), "boolean", 11, json!(cfg.window_actions_on_click)),
         f(
             "QuickLoadSubmenu",
             tr("快速加载子菜单", "Load all submenu items"),
@@ -1092,6 +1098,9 @@ pub fn apply_menu_global(cfg: &mut MenuGlobalSettings, values: &Value) {
     }
     if let Some(v) = take_bool(values, "Grouping") {
         cfg.grouping = v;
+    }
+    if let Some(v) = take_bool(values, "WindowActionsOnClick") {
+        cfg.window_actions_on_click = v;
     }
     let binding = &values["WindowSwitchKey"];
     if let (Some(process), Some(key)) = (binding["process"].as_str(), binding["key"].as_str()) {

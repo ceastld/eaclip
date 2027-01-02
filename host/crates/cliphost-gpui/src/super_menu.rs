@@ -799,6 +799,8 @@ const GENERAL_SETTINGS: &[SettingSpec] = &[
 ];
 
 const WINDOW_SETTINGS: &[SettingSpec] = &[
+    hinted(setting("menu_global", "WindowActionsOnClick", ("仅点击时展开窗口操作", "Click to show actions"), SettingControl::Switch),
+        ("点箭头展开操作，右键同时查看操作和信息", "Arrow for actions, right-click for actions and details")),
     hinted(setting("menu_global", "Grouping", ("按进程分组", "Group by process"), SettingControl::Switch),
         ("同一应用的多个窗口合为一组", "Windows of one app share a row")),
 ];
@@ -1122,7 +1124,9 @@ fn column_parent(columns: &[Column], index: usize) -> Option<&Value> {
 
 fn window_action_column(columns: &[Column]) -> Option<&Column> {
     let column = columns.last()?;
-    if column.collection != "children" || column.loading || column.status != "Ready" {
+    let combined = column.collection == "context-menu"
+        && column.items.iter().any(|node| node["role"] == "window-topmost");
+    if !(column.collection == "children" || combined) || column.loading || column.status != "Ready" {
         return None;
     }
     window_visual(column_parent(columns, columns.len() - 1)?)?;
@@ -4744,8 +4748,12 @@ impl SuperMenuWindow {
                 && window_thumbnails_enabled(&self.state["style"]);
             let window_hint = if self.category != Category::Window || col.items.is_empty() {
                 None
+            } else if index == 0 && self.state["style"]["windowActionsOnClick"] == true {
+                Some(tr("点 + 设切换键 · 右键操作和信息", "Set key with + · Right-click for actions and info"))
             } else if index == 0 {
                 Some(tr("点 + 设切换键 · 悬停操作 · 右键信息", "Set key with + · Hover for actions · Right-click for info"))
+            } else if info_parent.is_some() && window_digits {
+                Some(tr("按数字键执行 · 点击信息复制", "Press a number · Click details to copy"))
             } else if window_digits {
                 Some(tr("按数字键执行 · 右键窗口查看信息", "Press a number · Right-click a window for info"))
             } else if window_parent.is_some() && col.collection == "children" {
@@ -7638,6 +7646,8 @@ mod tests {
         assert_eq!(window_action_column(&columns).unwrap().entry, columns[2].entry);
         columns[2].collection = "context-menu";
         assert!(window_action_column(&columns).is_none());
+        columns[2].items.push(json!({"role":"window-topmost","kind":"Check"}));
+        assert!(window_action_column(&columns).is_some());
         columns[2].collection = "children";
         columns[2].loading = true;
         assert!(window_action_column(&columns).is_none());
