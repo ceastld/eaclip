@@ -113,7 +113,7 @@ fn window_samples(similar: bool) -> (Value, Value, Value) {
         }
         json!({"id":id, "kind":"Folder", "role":"window", "title":title, "description":title, "icon":icon,
             "isEnabled":true, "hasChildren":true, "hasContextMenu":true, "invokeMode":"InvokeAndExpand",
-            "payload":{"windowHandle":hwnd}, "visual":{"window":visual}})
+            "payload":{"windowHandle":hwnd, "process":exe.trim_end_matches(".exe"), "pid":visual["pid"]}, "visual":{"window":visual}})
     };
     let mut root = json!({"status":"Ready", "items":[
         window(4208, "fixture-window-code", "super_menu.rs — clip — Visual Studio Code", "Visual Studio Code", "Code.exe",
@@ -125,7 +125,7 @@ fn window_samples(similar: bool) -> (Value, Value, Value) {
         {"id":"fixture-window-group", "kind":"Folder", "role":"window-group", "title":"【前台】explorer clip",
             "description":"C:\\example\\project\\clip", "icon":"icon:C:\\Windows\\explorer.exe",
             "isEnabled":true, "hasChildren":true, "hasContextMenu":true, "invokeMode":"InvokeAndExpand",
-            "payload":{"windowHandle":5680},
+            "payload":{"windowHandle":5680, "process":"explorer", "pid":5200},
             "visual":{"windowGroup":{"app":"Windows 资源管理器", "count":3, "recent":"clip", "foreground":false}}},
         window(4211, "fixture-window-photos", "界面草图.png - 照片", "Microsoft Photos", "Photos.exe",
             "fa:Light_Image", json!({"opacity":75, "penetrate":true})),
@@ -294,7 +294,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
     let mut args = arguments.into_iter();
     while let Some(key) = args.next() {
         if matches!(key.as_str(), "--help" | "-h") {
-            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|file-similar|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-similar|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
+            println!("super_menu_style --output FRESH_ABSOLUTE_REPO_TMP_DIRECTORY [--theme dark|light] [--categories window,file,text] [--scenario file|file-similar|favor|bookmarks|text|clipboard|window-root|window-info|window-management|window-key|window-similar|window-opacity|window-kill-confirm|window-general-settings]\nFixed rows; own-HWND PNG; no input or native services.");
             return Ok(());
         }
         let value = args
@@ -311,7 +311,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 ensure!([
                     "file", "file-similar", "favor", "bookmarks", "text", "clipboard",
                     "window-root", "window-info", "window-management", "window-similar", "window-opacity", "window-kill-confirm",
-                    "window-settings", "file-settings", "window-general-settings",
+                    "window-settings", "file-settings", "window-general-settings", "window-key",
                 ].contains(&value.as_str()), "Invalid scenario");
                 scenario = value;
             }
@@ -409,6 +409,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                 menu.state["anchorScreenY"] = json!(126.);
                 let anchor_y = menu.menu_anchor(viewport).1;
                 menu.columns = vec![Column::from_page("".into(), "children", anchor_y, &root)];
+                menu.state["style"]["windowSwitchKeys"] = json!({"S":"msedge", "6":"WeChat"});
                 if scenario != "window-root" {
                     let (collection, page) = if scenario == "window-info" {
                         ("context-menu", info)
@@ -420,6 +421,12 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                     // Simulate the binding for this isolated view without a system hook.
                     menu.window_keys_bound = menu.active_window_actions().is_some();
                     if scenario == "window-management" {
+                        ensure!(menu.category_tabs_enabled() == (menu.visible_categories.len() > 1
+                            && menu.visible_categories.contains(&Category::Window)), "Category tab scope mismatch");
+                        ensure!(menu.handle_key("6", true, false, cx) && !menu.busy,
+                            "Absent app must not fall through to Close");
+                        ensure!(menu.handle_key("s", true, true, cx) && !menu.busy,
+                            "Repeating a switch key must not dispatch");
                         let mut pin = menu.columns[1].items[0].clone();
                         let root = menu.columns[0].entry;
                         for on in [true, false, true] {
@@ -457,6 +464,11 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
                         .sum::<f32>();
                     menu.columns.push(Column::from_page("fixture-opacity-menu".into(), "children", row_y, &opacity));
                     ensure!(menu.active_window_actions().is_none(), "Opacity submenu still claims numbers");
+                }
+                if scenario == "window-key" {
+                    menu.edit_window_key(&menu.columns[0].items[0].clone(), cx);
+                    ensure!(!menu.category_tabs_enabled(), "Tab would leave the key editor");
+                    ensure!(menu.handle_key("s", true, false, cx) && !menu.busy, "Key recording dispatched an action");
                 }
                 if scenario == "window-kill-confirm" {
                     ensure!(menu.handle_key("7", true, true, cx) && menu.kill_confirm.is_none(), "Repeated key triggered action");

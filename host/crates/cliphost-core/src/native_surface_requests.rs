@@ -104,11 +104,15 @@ impl NativeSuperMenuRequest {
 /// Each scope claims only the keys handled by the active menu or slider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSuperMenuKeyScope {
+    /// Only a visible menu with more than one available category opts into Tab.
+    Categories(Box<Self>),
     Dismiss,
     WindowHub,
     ClipboardHub,
     /// The column entry ties queued shortcuts to one window. Bit N enables digit N.
     WindowActions { entry: u64, digits: u16 },
+    WindowSwitch { keys: String, actions: Option<(u64, u16)> },
+    RecordWindowKey(String),
     /// The row ID prevents a release from committing a different slider.
     Value(String),
 }
@@ -117,11 +121,23 @@ impl NativeSuperMenuKeyScope {
     fn key(&self, vk: u32) -> Option<&'static str> {
         match (self, vk) {
             (_, 0x1B) => Some("Escape"),
+            (Self::Categories(_), 0x09) => Some("Tab"),
+            (Self::Categories(scope), _) => scope.key(vk),
             (Self::WindowHub | Self::Value(_), 0x25) => Some("ArrowLeft"),
             (Self::WindowHub | Self::Value(_), 0x27) => Some("ArrowRight"),
             (Self::ClipboardHub, 0x26) => Some("ArrowUp"),
             (Self::ClipboardHub, 0x28) => Some("ArrowDown"),
             (Self::WindowHub | Self::ClipboardHub, 0x0D) => Some("Enter"),
+            (Self::WindowSwitch { keys, actions }, _) => {
+                let key = window_switch_key(vk)?;
+                if keys.contains(key) {
+                    return Some(key);
+                }
+                let (_, digits) = (*actions)?;
+                let digit = csharp_digit_key_value(vk)?;
+                (digits & (1 << digit) != 0).then_some(key)
+            }
+            (Self::RecordWindowKey(_), _) => window_switch_key(vk),
             (Self::WindowActions { digits, .. }, _) => {
                 let digit = csharp_digit_key_value(vk).filter(|n| (1..=7).contains(n))?;
                 (*digits & (1 << digit) != 0)
@@ -132,6 +148,14 @@ impl NativeSuperMenuKeyScope {
             _ => None,
         }
     }
+}
+
+fn window_switch_key(vk: u32) -> Option<&'static str> {
+    let index = match vk {
+        0x41..=0x5A => 10 + (vk - 0x41) as usize,
+        _ => usize::from(csharp_digit_key_value(vk)?),
+    };
+    Some(&"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[index..=index])
 }
 
 /// Constructed only by the low-level hook after accepting the native binding.
@@ -335,7 +359,7 @@ impl NativeSuperMenuKeyboard {
     }
 
     fn accept_down(&mut self, ev: KeyEvent, repeat: bool) -> bool {
-        if !ev.down || repeat || ev.ctrl || ev.alt || ev.shift || ev.win {
+        if !ev.down || repeat || ev.ctrl || ev.alt || ev.win {
             return false;
         }
         let Some(binding) = self.binding.as_ref() else {
@@ -343,6 +367,11 @@ impl NativeSuperMenuKeyboard {
         };
         let Some(key) = binding.scope.key(ev.vk) else {
             return false;
+        };
+        let key = match (ev.shift, key) {
+            (true, "Tab") => "Shift+Tab",
+            (true, _) => return false,
+            _ => key,
         };
         let mut request = binding.request.clone();
         request.keyboard = Some(NativeSuperMenuKeyIdentity {
@@ -1565,6 +1594,29 @@ impl HostState {
             crate::file_dialog_pick::pick_directories_guarded(initial.as_deref(), owner, &verify)
         })?;
         Ok(json!({ "cancelled": paths.is_empty(), "paths": paths }))
+    }
+
+    /// A switch must never fall back to opening the executable, even for
+    /// the foreground window. A handle may also have been reused since listing.
+    pub fn switch_native_menu_window(
+        &self, node_id: &str, request: &NativeSuperMenuPasteRequest,
+    ) -> Result<Value, String> {
+        self.verify_super_menu_lifecycle(request)?;
+        let node = self.menus.node(&request.session_id, node_id)?;
+        if !node.is_enabled || !matches!(node.role.as_deref(), Some("window" | "window-group")) {
+            return Err(SUPER_MENU_INPUT_RETIRED.into());
+        }
+        self.require_external_effects("switch to a listed window")?;
+        let hwnd = node.payload["windowHandle"].as_i64().unwrap_or_default();
+        let Some(info) = crate::window_menu::inspect(hwnd) else {
+            return Ok(invoke_ok(false, "None", Value::Null));
+        };
+        if node.payload["pid"] != info.pid || node.payload["process"] != info.process_name {
+            return Ok(invoke_ok(false, "None", Value::Null));
+        }
+        self.verify_super_menu_lifecycle(request)?;
+        crate::window_menu::activate(hwnd)?;
+        Ok(invoke_ok(true, "None", Value::Null))
     }
 
     /// params cannot replace the accepted registry source or destination.
@@ -3160,6 +3212,63 @@ mod tests {
     }
 
     #[test]
+    fn native_super_menu_keyboard_tabs_are_opt_in_and_once_per_press() {
+        let base = NativeSuperMenuKeyScope::ClipboardHub;
+        assert_eq!(base.key(9), None);
+        let scope = NativeSuperMenuKeyScope::Categories(Box::new(base));
+        assert_eq!(scope.key(0x28), Some("ArrowDown"));
+        let (f, _) = keyboard_fixture(scope);
+        let dispatch = |event| f.host.dispatch_low_level_key_for_foreground(event, 42);
+        for event in [
+            KeyEvent { alt: true, ..menu_key(9, true) },
+            KeyEvent { ctrl: true, ..menu_key(9, true) },
+            KeyEvent { win: true, ..menu_key(9, true) },
+            KeyEvent { shift: true, ..menu_key(0x28, true) },
+        ] {
+            assert!(!dispatch(event));
+            assert!(!dispatch(menu_key(event.vk, false)));
+        }
+        for (shift, expected) in [(false, "Tab"), (true, "Shift+Tab")] {
+            let press = KeyEvent { shift, ..menu_key(9, true) };
+            assert!(dispatch(press));
+            assert!(dispatch(press));
+            assert_eq!(f.host.take_native_super_menu_key().unwrap().key(), expected);
+            assert!(f.host.take_native_super_menu_key().is_none());
+            assert!(dispatch(menu_key(9, false)));
+            assert!(!f.host.take_native_super_menu_key().unwrap().down());
+        }
+    }
+
+    #[test]
+    fn window_switch_keys_capture_only_reserved_keys_and_current_actions() {
+        let scope = NativeSuperMenuKeyScope::WindowSwitch {
+            keys: "06SW".into(),
+            actions: Some((10, 1 << 3)),
+        };
+        assert_eq!(scope.key(0x60), Some("0"));
+        assert_eq!(scope.key(0x36), Some("6"));
+        assert_eq!(scope.key(0x66), Some("6"));
+        assert_eq!(scope.key(0x63), Some("3"));
+        assert_eq!(scope.key(0x37), None);
+        assert_eq!(scope.key(0x41), None);
+        assert_eq!(scope.key(0x57), Some("W"));
+        let record = NativeSuperMenuKeyScope::RecordWindowKey("msedge".into());
+        assert_eq!(record.key(0x41), Some("A"));
+        assert_eq!(record.key(0x5A), Some("Z"));
+        assert_eq!(record.key(0x69), Some("9"));
+        assert_eq!(record.key(0x1B), Some("Escape"));
+        assert_eq!(record.key(0x20), None);
+        let (f, _) = keyboard_fixture(scope);
+        let dispatch = |event| f.host.dispatch_low_level_key_for_foreground(event, 42);
+        assert!(!dispatch(KeyEvent { ctrl: true, ..menu_key(0x53, true) }));
+        assert!(!dispatch(menu_key(0x53, false)));
+        assert!(dispatch(menu_key(0x53, true)));
+        assert!(dispatch(menu_key(0x53, true)));
+        assert_eq!(f.host.take_native_super_menu_key().unwrap().key(), "S");
+        assert!(f.host.take_native_super_menu_key().is_none());
+    }
+
+    #[test]
     fn native_super_menu_keyboard_window_actions_claim_only_bound_digits_once() {
         let scope = NativeSuperMenuKeyScope::WindowActions { entry: 10, digits: u16::MAX };
         for vk in 0..=255 {
@@ -3665,6 +3774,25 @@ mod tests {
                 .unwrap(),
             node_id,
         )
+    }
+
+    #[test]
+    fn window_switch_rejects_operations_and_never_launches_missing_targets() {
+        let f = fixture();
+        f.host.set_shell_open_runner(|_| panic!("window switch attempted a launch"));
+        for role in ["window", "window-group", "window-close"] {
+            let node = crate::menu_api::command("absent", role,
+                json!({"windowHandle":0, "process":"absent", "pid":123, "path":"absent.exe"}));
+            let (request, id) = single_menu_node_fixture(&f.host, 0, node);
+            let result = f.host.switch_native_menu_window(&id, &request);
+            if role == "window-close" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()["closeMenu"], false);
+            }
+            f.host.super_menu_hide_session();
+            assert!(f.host.switch_native_menu_window(&id, &request).is_err());
+        }
     }
 
     #[test]

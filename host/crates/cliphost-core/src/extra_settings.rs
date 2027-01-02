@@ -386,6 +386,9 @@ pub struct MenuGlobalSettings {
     #[serde(default)]
     pub bookmark_browser_instance_id: String,
     pub grouping: bool,
+    /// Reserved even when the application is absent. Keys are uppercase ASCII.
+    #[serde(default)]
+    pub window_switch_keys: std::collections::BTreeMap<String, String>,
     pub quick_load_submenu: bool,
     /// Retain the stored preference for compatibility while window previews are suspended.
     #[serde(default)]
@@ -421,6 +424,7 @@ impl Default for MenuGlobalSettings {
             show_book_marks_menu: false,
             bookmark_browser_instance_id: String::new(),
             grouping: false,
+            window_switch_keys: Default::default(),
             quick_load_submenu: false,
             show_window_thumbnail: false,
             top_edge_dock: false,
@@ -1069,6 +1073,17 @@ pub fn apply_menu_global(cfg: &mut MenuGlobalSettings, values: &Value) {
     if let Some(v) = take_bool(values, "Grouping") {
         cfg.grouping = v;
     }
+    let binding = &values["WindowSwitchKey"];
+    if let (Some(process), Some(key)) = (binding["process"].as_str(), binding["key"].as_str()) {
+        if !process.trim().is_empty()
+            && (key.is_empty() || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric()))
+        {
+            cfg.window_switch_keys.retain(|_, owner| !owner.eq_ignore_ascii_case(process));
+            if !key.is_empty() {
+                cfg.window_switch_keys.insert(key.to_ascii_uppercase(), process.to_owned());
+            }
+        }
+    }
     if let Some(v) = take_bool(values, "QuickLoadSubmenu") {
         cfg.quick_load_submenu = v;
     }
@@ -1173,6 +1188,25 @@ mod tests {
             let restored: MenuGlobalSettings = serde_json::from_value(stored).unwrap();
             assert_eq!(restored.visible_categories, explicit);
         }
+    }
+
+    #[test]
+    fn window_switch_keys_round_trip_replace_and_clear() {
+        let mut old = serde_json::to_value(MenuGlobalSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("WindowSwitchKeys");
+        let mut cfg: MenuGlobalSettings = serde_json::from_value(old).unwrap();
+        let bind = |cfg: &mut MenuGlobalSettings, process: &str, key: &str| {
+            apply_menu_global(cfg, &json!({"WindowSwitchKey":{"process":process,"key":key}}));
+        };
+        bind(&mut cfg, "msedge", "s");
+        bind(&mut cfg, "WeChat", "6");
+        bind(&mut cfg, "wechat", "Ctrl+W");
+        let mut cfg: MenuGlobalSettings = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert_eq!(crate::menu_api::style_from_config(&cfg)["windowSwitchKeys"], json!({"S":"msedge","6":"WeChat"}));
+        bind(&mut cfg, "WECHAT", "S");
+        assert_eq!(crate::menu_api::style_from_config(&cfg)["windowSwitchKeys"], json!({"S":"WECHAT"}));
+        bind(&mut cfg, "wechat", "");
+        assert!(cfg.window_switch_keys.is_empty());
     }
 
     #[test]

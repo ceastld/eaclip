@@ -810,6 +810,7 @@ pub fn style_from_config(cfg: &MenuGlobalSettings) -> Value {
         "menuMaxWidth": cfg.menu_max_width,
         "showMenuLocation": show_menu_location_code(&cfg.show_menu_location),
         "windowThumbnail": crate::window_thumb::ENABLED && cfg.show_window_thumbnail,
+        "windowSwitchKeys": cfg.window_switch_keys,
     })
 }
 
@@ -1140,7 +1141,7 @@ fn window_node(info: &WindowInfo) -> MenuItemNode {
     let mut node = folder_lazy(
         info.menu_title(),
         "window",
-        info.payload(),
+        window_target(info),
         &info.icon(),
         LazyKind::WindowOps { hwnd: info.hwnd },
     );
@@ -1169,13 +1170,17 @@ fn window_visual(info: &WindowInfo) -> Value {
     })
 }
 
+fn window_target(info: &WindowInfo) -> Value {
+    json!({ "windowHandle": info.hwnd, "process": info.process_name, "pid": info.pid })
+}
+
 fn window_group_node(wins: &[WindowInfo]) -> MenuItemNode {
     let focus = crate::window_menu::last_focus_window(wins).unwrap_or(&wins[0]);
     let hwnds: Vec<i64> = wins.iter().map(|w| w.hwnd).collect();
     let mut node = folder_lazy(
         focus.group_title(),
         "window-group",
-        json!({ "windowHandle": focus.hwnd }),
+        window_target(focus),
         &focus.icon(),
         LazyKind::WindowGroup { hwnds },
     );
@@ -4468,6 +4473,8 @@ mod tests {
             assert_eq!(dto["role"], role);
             assert_eq!(dto["invokeMode"], "InvokeAndExpand");
             assert_eq!(dto["payload"]["windowHandle"], 22);
+            assert_eq!(dto["payload"]["process"], "app");
+            assert_eq!(dto["payload"]["pid"], last.pid);
             assert_eq!(dto["hasChildren"], true);
             assert_eq!(dto["hasContextMenu"], true);
             assert_eq!(registry.node(session, id).unwrap().invoke_mode, "InvokeAndExpand");

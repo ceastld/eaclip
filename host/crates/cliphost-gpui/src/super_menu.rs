@@ -3,6 +3,8 @@
 //! Every asynchronous reply belongs to one visible core session and UI request.
 
 use gpui_rsx::rsx;
+#[path = "super_menu_window_keys.rs"]
+mod window_keys;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
@@ -1127,10 +1129,10 @@ fn window_action_column(columns: &[Column]) -> Option<&Column> {
     Some(column)
 }
 
-fn window_action_scope(column: &Column) -> Option<NativeSuperMenuKeyScope> {
+fn window_action_digits(column: &Column) -> Option<(u64, u16)> {
     let digits = column.items.iter().filter_map(window_action_digit)
         .fold(0u16, |mask, digit| mask | (1 << digit));
-    (digits != 0).then_some(NativeSuperMenuKeyScope::WindowActions { entry: column.entry, digits })
+    (digits != 0).then_some((column.entry, digits))
 }
 
 /// Window flag rows keep their icon and draw the check state on the right.
@@ -1914,6 +1916,7 @@ pub struct SuperMenuWindow {
     active_value: Option<String>,
     keyboard_request: Option<NativeSuperMenuPasteRequest>,
     window_keys_bound: bool,
+    window_key_editor: Option<window_keys::Editor>,
     native_key_request: Option<NativeSuperMenuPasteRequest>,
     value_commit_requests: HashMap<String, NativeSuperMenuPasteRequest>,
     value_keys_down: HashMap<String, String>,
@@ -2049,6 +2052,7 @@ impl SuperMenuWindow {
             active_value: None,
             keyboard_request: None,
             window_keys_bound: false,
+            window_key_editor: None,
             native_key_request: None,
             value_commit_requests: HashMap::new(),
             value_keys_down: HashMap::new(),
@@ -2305,7 +2309,41 @@ impl SuperMenuWindow {
         window_action_column(&self.columns)
     }
 
+    fn category_tabs_enabled(&self) -> bool {
+        self.visible_categories.len() > 1 && self.visible_categories.contains(&self.category)
+            && !self.settings_open && !self.dirs_open && !self.dock_waiting()
+            && self.kill_confirm.is_none() && self.bookmark_delete.is_none()
+            && self.window_key_editor.is_none() && self.value_drag.is_none()
+            && !(self.category == Category::File && self.browsing())
+    }
+
+    fn cycle_category(&mut self, backwards: bool, repeat: bool, cx: &mut Context<Self>) -> bool {
+        if !self.category_tabs_enabled() || (self.category == Category::Text
+            && self.text_launcher.as_ref().is_some_and(|v| !v.read(cx).allows_category_tab(cx)))
+        {
+            return false;
+        }
+        if !repeat && !self.busy {
+            self.category_wheel.clear_pending();
+            let next = self.category.adjacent(&self.visible_categories, if backwards { -1 } else { 1 });
+            self.change_category(next, cx);
+        }
+        true
+    }
+
     fn native_key_scope(&self) -> NativeSuperMenuKeyScope {
+        let scope = self.category_key_scope();
+        if self.category_tabs_enabled() {
+            NativeSuperMenuKeyScope::Categories(Box::new(scope))
+        } else {
+            scope
+        }
+    }
+
+    fn category_key_scope(&self) -> NativeSuperMenuKeyScope {
+        if let Some(editor) = &self.window_key_editor {
+            return NativeSuperMenuKeyScope::RecordWindowKey(editor.process.clone());
+        }
         if let Some(id) = self
             .active_value
             .as_deref()
@@ -2313,7 +2351,14 @@ impl SuperMenuWindow {
         {
             return NativeSuperMenuKeyScope::Value(id.to_string());
         }
-        self.active_window_actions().and_then(window_action_scope)
+        let actions = self.active_window_actions().and_then(window_action_digits);
+        if let Some(keys) = self.window_bindings().filter(|keys| !keys.is_empty()) {
+            return NativeSuperMenuKeyScope::WindowSwitch {
+                keys: keys.keys().cloned().collect(),
+                actions,
+            };
+        }
+        actions.map(|(entry, digits)| NativeSuperMenuKeyScope::WindowActions { entry, digits })
             .unwrap_or_else(|| default_native_key_scope(self.category, !self.clips.is_empty()))
     }
 
@@ -2328,7 +2373,12 @@ impl SuperMenuWindow {
                 return;
             }
             let scope = self.native_key_scope();
-            let actions = matches!(scope, NativeSuperMenuKeyScope::WindowActions { .. });
+            let inner = match &scope {
+                NativeSuperMenuKeyScope::Categories(inner) => inner.as_ref(),
+                other => other,
+            };
+            let actions = matches!(inner, NativeSuperMenuKeyScope::WindowActions { .. }
+                | NativeSuperMenuKeyScope::WindowSwitch { actions: Some(_), .. });
             self.window_keys_bound = self.host.bind_native_super_menu_keyboard(request, scope).is_ok() && actions;
         }
     }
@@ -2420,6 +2470,7 @@ impl SuperMenuWindow {
         self.prepared_category = None;
         self.text_focus_task = None;
         self.window_thumbs.clear();
+        self.window_key_editor = None;
         self.kill_confirm = None;
         self.settings_open = false;
     }
@@ -3165,6 +3216,12 @@ impl SuperMenuWindow {
             }
             return true;
         }
+        if self.window_key_editor.is_some() {
+            if down && !repeat {
+                self.record_window_key(key, cx);
+            }
+            return true;
+        }
         let value_key = match key {
             "left" | "ArrowLeft" => "left",
             "right" | "ArrowRight" => "right",
@@ -3206,6 +3263,12 @@ impl SuperMenuWindow {
         }
         if !down {
             return false;
+        }
+        if matches!(key, "Tab" | "Shift+Tab") {
+            return self.cycle_category(key == "Shift+Tab", repeat, cx);
+        }
+        if self.switch_by_key(key, repeat, cx) {
+            return true;
         }
         if let [digit @ b'1'..=b'7'] = key.as_bytes() {
             // During a dwell the pointer can name a different window than
@@ -3326,7 +3389,11 @@ impl SuperMenuWindow {
                 if !load_key.is_current(&host) {
                     return Err("Session not found".to_string());
                 }
-                host.menu_invoke_native(&id, &params, &request)
+                if params["switchWindow"] == true {
+                    host.switch_native_menu_window(&id, &request)
+                } else {
+                    host.menu_invoke_native(&id, &params, &request)
+                }
             })
             .await;
             let _ = this.update(cx, |menu, cx| {
@@ -4472,7 +4539,28 @@ impl SuperMenuWindow {
             };
             item = item.child(boxed);
         }
-        if let Some(digit) = window_action_digit(node).filter(|_| window_digits) {
+        if index == 0 && self.category == Category::Window {
+            if let Some(process) = window_keys::process(node) {
+                let checked_node = event_node.clone();
+                let label = self.window_key_label(process).unwrap_or("+").to_owned();
+                item = item.child(rsx! {
+                    <div id={("window-key", row)} flex flex_none items_center justify_center
+                        w={px(24.0)} h={px(20.0)} rounded={px(4.0)} border_1 border_color={color(&t.border)}
+                        text_size={px(12.0)} text_color={color(&t.text_secondary)} cursor_pointer>
+                        {label}
+                    </div>
+                }.hover(move |style| style.bg(hover))
+                    .on_hover(self.hint_button(Some(hint_row), tr("设置应用切换键", "Set app switch key"), cx))
+                    .on_click(cx.listener(move |menu, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(current) = checked_node(menu) {
+                            menu.edit_window_key(&current, cx);
+                        }
+                    })));
+            }
+        }
+        if let Some(digit) = window_action_digit(node).filter(|digit| window_digits
+            && !self.window_bindings().is_some_and(|keys| keys.contains_key(&digit.to_string()))) {
             item = item.child(rsx! {
                 <div flex flex_none items_center justify_center w={px(20.0)} h={px(17.0)}
                     rounded={px(4.0)} border_1 border_color={color(&t.border)}
@@ -4657,7 +4745,7 @@ impl SuperMenuWindow {
             let window_hint = if self.category != Category::Window || col.items.is_empty() {
                 None
             } else if index == 0 {
-                Some(tr("单击切换 · 悬停操作 · 右键信息", "Click to switch · Hover for actions · Right-click for info"))
+                Some(tr("点 + 设切换键 · 悬停操作 · 右键信息", "Set key with + · Hover for actions · Right-click for info"))
             } else if window_digits {
                 Some(tr("按数字键执行 · 右键窗口查看信息", "Press a number · Right-click a window for info"))
             } else if window_parent.is_some() && col.collection == "children" {
@@ -6816,6 +6904,17 @@ impl Render for SuperMenuWindow {
             )
             .child(pointer_events)
             .capture_key_down(cx.listener(|menu, event: &gpui::KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && (modifiers.number_of_modifiers() == 0
+                        || (modifiers.shift && modifiers.number_of_modifiers() == 1))
+                    && menu.session.as_ref().is_some_and(|key| menu.current(key))
+                    && menu.cycle_category(modifiers.shift, event.is_held, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if menu.bookmark_delete.is_none() && menu.settings_open && event.keystroke.key == "escape"
                     && !event.keystroke.modifiers.modified()
                     && !menu.browser_composing(cx)
@@ -6968,6 +7067,9 @@ impl Render for SuperMenuWindow {
             root = root.child(card);
         }
         if let Some(card) = self.bookmark_delete_card(size, menu_anchor, cx) {
+            root = root.child(card);
+        }
+        if let Some(card) = self.window_key_card(size, menu_anchor, cx) {
             root = root.child(card);
         }
         root
@@ -7513,9 +7615,9 @@ mod tests {
         actions.items[4]["isEnabled"] = json!(false);
         actions.items.remove(1);
         assert_eq!(digits(&actions), [1, 3, 5, 6, 7]);
-        assert_eq!(window_action_scope(&actions), Some(NativeSuperMenuKeyScope::WindowActions {
-            entry: actions.entry, digits: (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
-        }));
+        assert_eq!(window_action_digits(&actions), Some((
+            actions.entry, (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
+        )));
     }
 
     #[test]

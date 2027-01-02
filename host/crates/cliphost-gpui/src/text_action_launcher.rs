@@ -224,6 +224,10 @@ impl TextActionLauncher {
         self.search.read(cx).focus_handle().focus(window);
     }
 
+    pub(super) fn allows_category_tab(&self, cx: &App) -> bool {
+        !self.preview_open && !self.has_composition(cx)
+    }
+
     pub fn has_composition(&self, cx: &App) -> bool {
         self.search.read(cx).is_composing()
             || self.sample.read(cx).is_composing()
