@@ -339,6 +339,7 @@ export function GpuiAlignmentWindowMenuNext({ grouping, preview, menuFont = 12, 
       onPointerEnter={cancelClose} onPointerLeave={scheduleClose} onPointerDown={(event) => event.stopPropagation()} onContextMenu={(event) => event.preventDefault()}>
       {header(win, preview)}
       {item("top", <><NextIcon name="pin" size={14} /><span>置顶</span></>, () => patch(win, { topmost: !win.topmost }, win.topmost ? "已取消置顶" : "已置顶"), { checked: Boolean(win.topmost) })}
+      {item("close", <><NextIcon name="close" size={14} /><span>关闭窗口</span></>, () => removeWindows((other) => other.id === win.id, `已关闭「${win.title}」`))}
       {!explorer && item("pen", <><Glyph name="penetrate" /><span>鼠标穿透</span></>, () => patch(win, { penetrate: !win.penetrate }, win.penetrate ? "已关闭鼠标穿透" : "已开启鼠标穿透"), { checked: Boolean(win.penetrate) })}
       <div className="wn-separator" />
       {item("min", <><Glyph name="min" /><span>{win.minimized ? "还原" : "最小化"}</span></>, () => patch(win, { minimized: !win.minimized, maximized: false }, win.minimized ? "已还原" : "已最小化"))}
@@ -349,7 +350,6 @@ export function GpuiAlignmentWindowMenuNext({ grouping, preview, menuFont = 12, 
           onChange={(event) => patch(win, { opacity: Number(event.target.value) }, `不透明度 ${event.target.value}%`)} />
         <output htmlFor={`wn-opacity-${win.id}`}>{win.opacity}%</output></div>
       <div className="wn-separator" />
-      {item("close", <><NextIcon name="close" size={14} /><span>关闭窗口</span></>, () => removeWindows((other) => other.id === win.id, `已关闭「${win.title}」`))}
       {item("kill", <><Glyph name="kill" /><span>结束进程…</span><span className="wn-hint">PID {win.pid}</span></>, () => { setLevels([]); setConfirm({ win, all: false }); }, { danger: true })}
       <p className="wn-flyout-foot">右键窗口查看信息</p>
     </div>;

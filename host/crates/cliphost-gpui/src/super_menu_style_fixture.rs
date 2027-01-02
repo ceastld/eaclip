@@ -179,13 +179,13 @@ fn window_samples(similar: bool) -> (Value, Value, Value) {
     let context = json!({"status":"Ready", "items":info});
     let operations = json!({"status":"Ready", "items":[
         {"id":"fixture-pin", "kind":"Check", "role":"window-topmost", "title":"置顶", "icon":"fa:Light_Thumbtack", "isEnabled":true, "check":{"isChecked":false}, "payload":{"windowHandle":4208}},
+        {"id":"fixture-close", "kind":"Command", "role":"window-close", "title":"关闭窗口", "icon":"fa:Light_Times", "isEnabled":true},
         {"id":"fixture-penetrate", "kind":"Check", "role":"window-penetrate", "title":"鼠标穿透", "icon":"fa:Light_MousePointer", "isEnabled":true, "check":{"isChecked":false}},
         {"id":"fixture-ops-separator", "kind":"Separator"},
         {"id":"fixture-min", "kind":"Check", "role":"window-min", "title":"最小化", "icon":"fa:Light_WindowMinimize", "isEnabled":true, "check":{"isChecked":false}},
         {"id":"fixture-max", "kind":"Check", "role":"window-max", "title":"最大化", "icon":"fa:Light_WindowMaximize", "isEnabled":true, "check":{"isChecked":false}},
         {"id":"fixture-center", "kind":"Command", "role":"window-center", "title":"居中", "icon":"fa:Regular_SquareFull", "description":"移动到当前窗口中心", "isEnabled":true},
         {"id":"fixture-ops-separator-2", "kind":"Separator"},
-        {"id":"fixture-close", "kind":"Command", "role":"window-close", "title":"关闭窗口", "icon":"fa:Light_Times", "isEnabled":true},
         {"id":"fixture-kill", "kind":"Command", "role":"window-kill", "title":"结束进程", "icon":"fa:Light_TimesCircle:red", "description":"PID 4208", "isEnabled":true},
         {"id":"fixture-ops-separator-3", "kind":"Separator"},
         {"id":"fixture-opacity-menu", "kind":"Folder", "role":"window-opacity-menu", "title":"不透明度", "icon":"fa:Light_Adjust", "isEnabled":true, "hasChildren":true, "invokeMode":"None",

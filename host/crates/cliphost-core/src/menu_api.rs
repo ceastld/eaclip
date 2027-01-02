@@ -2227,6 +2227,12 @@ fn window_ops(hwnd: i64, info: Option<WindowInfo>) -> (Vec<MenuItemNode>, HashMa
     let explorer = info.as_ref().is_some_and(|i| i.is_explorer_process());
     let penetrate = info.as_ref().is_some_and(|i| i.mouse_penetration);
     let mut items = vec![with_icon(check_item("置顶", "window-topmost", hwnd, topmost), "fa:Light_Thumbtack")];
+    items.push(command_icon(
+        "关闭窗口",
+        "window-close",
+        json!({ "windowHandle": hwnd }),
+        "fa:Light_Times",
+    ));
     if !explorer {
         items.push(with_icon(check_item("鼠标穿透", "window-penetrate", hwnd, penetrate), "fa:Light_MousePointer"));
     }
@@ -2245,12 +2251,6 @@ fn window_ops(hwnd: i64, info: Option<WindowInfo>) -> (Vec<MenuItemNode>, HashMa
     center.description = "移动到当前窗口中心".into();
     items.push(center);
     items.push(separator());
-    items.push(command_icon(
-        "关闭窗口",
-        "window-close",
-        json!({ "windowHandle": hwnd }),
-        "fa:Light_Times",
-    ));
     let mut kill = command_icon(
         "结束进程",
         "window-kill",
@@ -4449,7 +4449,10 @@ mod tests {
         let load = registry.prepare_nodes(session, id, CollectionKind::ContextMenu, None).unwrap().unwrap();
         assert!(matches!(load.materialization, MenuNodesMaterialization::WindowActionsAndInfo { hwnd:11 }));
         let (items, extra) = window_actions_and_info(one);
-        for role in ["window-topmost","window-kill","window-opacity-menu","window-copy"] {
+        assert_eq!(items[0].role.as_deref(), Some("window-topmost"));
+        assert_eq!(items[1].role.as_deref(), Some("window-close"));
+        assert_eq!(items[2].role.as_deref(), Some("window-penetrate"));
+        for role in ["window-topmost","window-close","window-kill","window-opacity-menu","window-copy"] {
             let item = items.iter().find(|n| n.role.as_deref() == Some(role)).unwrap();
             assert_eq!(item.payload["windowHandle"], 11);
         }

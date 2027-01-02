@@ -7608,21 +7608,21 @@ mod tests {
     fn window_shortcuts_keep_their_numbers_when_actions_are_hidden_or_disabled() {
         let mut actions = Column::from_page("win".into(), "children", 0., &json!({"items":[
             {"kind":"Check","role":"window-topmost"},
+            {"kind":"Command","role":"window-close"},
             {"kind":"Check","role":"window-penetrate"},
             {"kind":"Separator"},
             {"kind":"Check","role":"window-min"},
             {"kind":"Check","role":"window-max"},
             {"kind":"Command","role":"window-center"},
-            {"kind":"Command","role":"window-close"},
             {"kind":"Command","role":"window-kill"},
             {"kind":"Folder","role":"window-opacity-menu"},
             {"kind":"Command","role":"window-kill-all"}
         ]}));
         let digits = |col: &Column| col.items.iter().filter_map(window_action_digit).collect::<Vec<_>>();
-        assert_eq!(digits(&actions), [1, 2, 3, 4, 5, 6, 7]);
-        actions.items[4]["isEnabled"] = json!(false);
-        actions.items.remove(1);
-        assert_eq!(digits(&actions), [1, 3, 5, 6, 7]);
+        assert_eq!(digits(&actions), [1, 6, 2, 3, 4, 5, 7]);
+        actions.items[5]["isEnabled"] = json!(false);
+        actions.items.remove(2);
+        assert_eq!(digits(&actions), [1, 6, 3, 5, 7]);
         assert_eq!(window_action_digits(&actions), Some((
             actions.entry, (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
         )));
